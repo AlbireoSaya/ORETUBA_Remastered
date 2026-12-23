@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1"><strong>下载 Windows 最终版</strong></a>　 · 　<a href="docs/BUILD.md">构建指南</a>　 · 　<a href="assets/README.md">素材索引</a>　 · 　<a href="ASSETS_LICENSE.md">许可范围</a>
+  <a href="https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/latest"><strong>下载 Windows 最新版</strong></a>　 · 　<a href="docs/BUILD.md">构建指南</a>　 · 　<a href="assets/README.md">素材索引</a>　 · 　<a href="ASSETS_LICENSE.md">许可范围</a>
 </p>
 
 《我们没有翅膀 重制版》是一款用 **Godot 4.7.2** 重制的中文视觉小说。工程将六个来源的剧情、角色动效和影音资源整合到同一个播放器中，支持章节跳转、剧情流程图、进度管理和鉴赏。
@@ -12,11 +12,11 @@
 
 | 你想做什么 | 需要的文件 | 第一步 |
 | :--- | :--- | :--- |
-| 玩游戏 | [beta1 的四个 Windows 分卷](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1) · 7.12 GB | 将 `.001` 到 `.004` 放在一起，用 7-Zip 从 `.001` 解压，运行 `Wingless.exe`。[玩家指南](docs/PLAYER.md) |
+| 玩游戏 | [beta1 的四个 Windows 分卷](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1) · 7.12 GB | 下载全部四卷，放在同一目录。用 7-Zip 从 `.001` 解压，再运行 `Wingless.exe`。[玩家指南](docs/PLAYER.md) |
 | 改脚本或界面 | 本仓库和解压后的游戏 | [导入运行资源](docs/BUILD.md)，打开 [project.godot](game/project.godot) |
 | 查剧情或做美术 | [剧情包和三份美术包](assets/README.md) · 按需下载 | 用场景名或图像键查找对应的 JSON 和 PNG |
 
-**beta1 是最终版的版本名。** 玩家无需安装引擎或另行准备原作。发行包包含成人内容，请仅在达到适用年龄后访问。
+**当前 Windows 版本为 beta1。** 玩家无需安装引擎或另行准备原作。发行包包含成人内容，请仅在达到适用年龄后访问。
 
 ## 第一次构建
 
