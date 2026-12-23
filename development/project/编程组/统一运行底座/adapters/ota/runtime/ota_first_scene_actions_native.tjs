@@ -1,0 +1,837 @@
+// H39D OTA first-scene continuation — source-driven presentation bridge.
+//
+// The real source player already decodes each literal (324 lines), drives the
+// source cursor and creates a text wait.  This module supplies the missing
+// presentation consumer:
+//   * loads the existing generated scene_ota_13_4f presentation table (stage
+//     events, speaker/voice metadata, 325 rows including the title row);
+//   * for source literal N, displays source text in the real UI dialog while
+//     applying the generated stage timeline at that row;
+//   * creates the existing RScenePlayerRequestWait('text') token so the source
+//     cursor does not advance until input;
+//   * consumes the remaining first-scene action records through the source
+//     player's canonical action map.  Visual stage/character/SE events are
+//     driven by the generated stage[] timeline at the current line; the
+//     source player still owns control flow and natural EOF.
+//
+// This is not a static scene player: no uiStoryLoad/uiStoryGoNext loop is
+// started.  Source literals control every displayed line.
+
+var OTASceneVersion = 'ota-first-scene-actions/1';
+var OTASceneId = 'ota_13_4f';
+var OTASceneInstalled = 0;
+var OTASceneDataReady = 0;
+var OTASceneLineIndex = 1;       // generated row 0 is the title row
+var OTASceneExpectedLines = 325;
+var OTASceneTextCalls = 0;
+var OTASceneActionCalls = 0;
+var OTASceneStageCalls = 0;
+var OTASceneAudioCalls = 0;
+var OTASceneAutoTimer = void;
+var OTASceneAutoTicks = 0;
+var OTASceneAutoStopped = 0;
+var OTASceneLastError = '';
+var OTASceneLastOpcode = -1;
+var OTASceneLastParamBase = 0;
+var OTASceneTextPendingToken = '';
+var OTASceneOriginalActionFor = void;
+var OTASceneOriginalK09Input = void;
+var OTAScenePlayerState = void;
+var OTASceneActionWhitelist = [
+    4, 8, 12, 16, 20, 24, 27, 34, 35, 37, 40, 41, 45, 47, 48, 50, 56,
+    57, 73, 74, 76, 79, 80, 81, 82, 85, 86, 90, 91, 93, 94, 96, 97, 101, 102,
+    104, 105, 106, 107, 110, 111, 114, 115, 116, 118, 120, 121
+];
+
+function OTASceneMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTASceneText(v) {
+    if (OTASceneMissing(v)) return '';
+    return '' + v;
+}
+
+function OTASceneErrorText(e) {
+    if (OTASceneMissing(e)) return 'void';
+    try { if (!OTASceneMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTASceneLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTASceneGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTASceneWhitelisted(op) {
+    var v = 0 + op;
+    for (var i = 0; i < OTASceneActionWhitelist.count; i = i + 1)
+        if (OTASceneActionWhitelist[i] == v) return 1;
+    return 0;
+}
+
+
+
+
+
+function OTASceneEnsureEvalWrapper() {
+    if (!OTASceneMissing(global.OTASceneOriginalEvalExpression)) return 1;
+    if (OTASceneMissing(global.RScenePlayerEvalExpression)) return 0;
+    global.OTASceneOriginalEvalExpression = global.RScenePlayerEvalExpression;
+    global.RScenePlayerEvalExpression = OTASceneEvalExpression;
+    OTASceneLog('[OTA][SCENE] expression evaluator lazily wrapped');
+    return 1;
+}
+
+function OTASceneEvalExpression( p ) {
+    OTASceneEnsureExpressionProjection();
+    OTASceneEnsureBankProjection();
+    return global.OTASceneOriginalEvalExpression(p);
+}
+
+function OTASceneEnsureExpressionProjection() {
+    if (OTASceneExpressionProjectionReady == 1) return 1;
+    OTASceneLog('[OTA][SCENE] ensure expr result missing=' + (OTASceneMissing(global.RLiveExpressionResult) ? 1 : 0));
+    try {
+        if (!OTASceneMissing(global.RLiveExpressionResult) &&
+            OTASceneMissing(global.OTASceneOriginalExpressionResult)) {
+            global.OTASceneOriginalExpressionResult = global.RLiveExpressionResult;
+            global.RLiveExpressionResult = OTASceneExpressionResult;
+            OTASceneExpressionProjectionReady = 1;
+            OTASceneLog('[OTA][SCENE] expression result projected at 0x7A100000');
+        }
+    } catch (eRes) {}
+    return OTASceneExpressionProjectionReady;
+}
+
+function OTASceneEnsureBankProjection() {
+    OTASceneEnsureExpressionProjection();
+    if (!OTASceneMissing(OTASceneBankWords)) return 1;
+    var cold = global.OTAColdDeclarationBankData;
+    if (OTASceneMissing(cold) || OTASceneMissing(cold.variable_addresses)) return 0;
+    var words = [];
+    var wi = 0;
+    while (wi < cold.variable_addresses.count) {
+        words.push(0 + cold.variable_addresses[wi]);
+        wi = wi + 1;
+    }
+    OTASceneBankWords = words;
+    global.OTASceneOriginalBankWord = global.RLiveBankWord;
+    global.RLiveBankWord = OTASceneBankWord;
+    OTASceneLog('[OTA][SCENE] g0 bank words lazily projected count=' + words.count);
+    return 1;
+}
+
+function OTASceneEnsureData() {
+    if (OTASceneDataReady == 1) return 1;
+    OTASceneEnsureBankProjection();
+    var sc = OTASceneGlobal('UIStoryScene');
+    if (OTASceneMissing(sc)) {
+        var ok = 0;
+        try {
+            UOTAExecStorage('ota_scene_13_4f_data.tjs');
+            ok = 1;
+        } catch (e) { ok = 0; }
+        if (ok != 1)
+            throw new global.Exception('OTA_SCENE_DATA_LOAD_FAILED');
+        sc = OTASceneGlobal('UIStoryScene');
+    }
+    if (OTASceneMissing(sc) || OTASceneMissing(sc.lines))
+        throw new global.Exception('OTA_SCENE_DATA_MISSING');
+    var n = 0;
+    try { n = 0 + sc.lines.count; } catch (e2) { n = 0; }
+    if (n != OTASceneExpectedLines)
+        throw new global.Exception('OTA_SCENE_LINE_COUNT_MISMATCH:' + n +
+            '/' + OTASceneExpectedLines);
+    var sid = '';
+    try { sid = '' + sc.id; } catch (e3) { sid = ''; }
+    if (sid != OTASceneId)
+        throw new global.Exception('OTA_SCENE_ID_MISMATCH:' + sid);
+
+    // Build the UI dialog arrays from the presentation table.  The source
+    // text will overwrite tx/sp as each real literal arrives.
+    var sp = [], tx = [], si = [], ln = [];
+    for (var i = 0; i < n; i = i + 1) {
+        var l = sc.lines[i];
+        sp.push(('' + l.sp));
+        tx.push(('' + l.tx));
+        si.push(OTASceneId);
+        ln.push(i + 1);
+    }
+    global.UIDemoLineCount = n;
+    global.UIDemoSpeaker = sp;
+    global.UIDemoText = tx;
+    global.UIDemoSceneId = si;
+    global.UIDemoLineno = ln;
+    global.UIStoryCur = OTASceneId;
+    global.UIDlgLine = 0;
+    global.UIDlgTyped = 0;
+    global.UIDlgTyping = false;
+    global.UIDlgChoicesOpen = false;
+    global.UIStoryPlayed = 0;
+    global.UIStoryCuePos = 0;
+    try { uiStoryApplyScene(); } catch (e4) {
+        throw new global.Exception('OTA_SCENE_APPLY_FAILED:' + OTASceneErrorText(e4));
+    }
+    try { uiStoryApplyBgm(); } catch (e5) {
+        OTASceneLog('[OTA][SCENE] bgm_apply_nonfatal=' + OTASceneErrorText(e5));
+    }
+    try { uiStagingSceneLoad(); } catch (e6) {
+        throw new global.Exception('OTA_SCENE_STAGING_FAILED:' + OTASceneErrorText(e6));
+    }
+    OTASceneDataReady = 1;
+    OTASceneLog('[OTA][SCENE] data ready id=' + OTASceneId +
+        ' lines=' + n + ' source_literals_expected=324');
+    return 1;
+}
+
+function OTASceneLineAt(idx) {
+    OTASceneEnsureData();
+    var sc = OTASceneGlobal('UIStoryScene');
+    if (idx < 0 || idx >= sc.lines.count)
+        throw new global.Exception('OTA_SCENE_LINE_INDEX_OUT_OF_RANGE:' + idx);
+    return sc.lines[idx];
+}
+
+function OTASceneApplyAt(idx) {
+    var line = OTASceneLineAt(idx);
+    var sq = 0;
+    try { sq = 0 + line.sq; } catch (e) { sq = idx + 1; }
+    try {
+        uiStagingApplyTo(sq);
+        OTASceneStageCalls = OTASceneStageCalls + 1;
+    } catch (e2) {
+        throw new global.Exception('OTA_SCENE_STAGE_APPLY_FAILED:' +
+            OTASceneErrorText(e2));
+    }
+    return sq;
+}
+
+function OTASceneShowText(text, meta) {
+    OTASceneEnsureEvalWrapper();
+    var src = '' + text;
+    if (src == '') throw new global.Exception('OTA_SCENE_TEXT_EMPTY');
+    var idx = OTASceneLineIndex;
+    var line = OTASceneLineAt(idx);
+    var state = OTASceneGlobal('RSceneActiveState');
+    if (OTASceneMissing(state)) state = OTAScenePlayerState;
+    if (OTASceneMissing(state))
+        throw new global.Exception('OTA_SCENE_PLAYER_STATE_MISSING');
+    var world = void;
+    try { world = global.RScenePlayerGetWorld(state, meta.world_id); }
+    catch (e0) { world = void; }
+    if (OTASceneMissing(world) || OTASceneMissing(world.memory))
+        throw new global.Exception('OTA_SCENE_WORLD_MISSING');
+
+    // Source text wins over the generated translation; stage/voice metadata
+    // still comes from the generated row.
+    if (OTASceneTextCalls == 0) {
+        try {
+            var rs = world.memory.regions;
+            var rlog = '';
+            for (var ri = 0; ri < rs.count; ri = ri + 1)
+                rlog = rlog + '[' + rs[ri].base + '+' + rs[ri].size + ']';
+            OTASceneLog('[OTA][SCENE] memory regions=' + rs.count + ' ' + rlog);
+        } catch (eRegions) {
+            OTASceneLog('[OTA][SCENE] memory regions unavailable=' + OTASceneErrorText(eRegions));
+        }
+    }
+    var tx = OTASceneGlobal('UIDemoText');
+    var sp = OTASceneGlobal('UIDemoSpeaker');
+    if (!OTASceneMissing(tx)) tx[idx] = src;
+    try { line.tx = src; } catch (eTx) {}
+    try {
+        sp[idx] = ('' + line.sp);
+    } catch (eSp) {}
+    global.UIDlgLine = idx;
+    global.UIDlgTyped = 0;
+    global.UIDlgTyping = true;
+    global.UIDlgChoicesOpen = false;
+    try {
+        uiStoryOnLine();
+    } catch (e1) {
+        throw new global.Exception('OTA_SCENE_ONLINE_FAILED:' +
+            OTASceneErrorText(e1));
+    }
+    OTASceneApplyAt(idx);
+    OTASceneLineIndex = idx + 1;
+    OTASceneTextCalls = OTASceneTextCalls + 1;
+
+    // Keep the source wait token; the normal K09 dialog input resumes it.
+    var token = '';
+    try { token = global.RScenePlayerRequestWait(state, world.id, 0, 'text'); }
+    catch (e2) { token = ''; }
+    if (OTASceneMissing(token) || ('' + token) == '')
+        throw new global.Exception('OTA_SCENE_TEXT_WAIT_TOKEN_MISSING');
+    OTASceneTextPendingToken = '' + token;
+    try {
+        var resume = (0 + world.source_base) + (0 + meta.source_end);
+        if (('' + meta.stop) == 'nul') resume = resume + 1;
+        world.pending_wait.resume_cursor = resume;
+        world.pending_wait.tag = 'text';
+        world.pending_wait.ms = 0;
+    } catch (e3) {
+        throw new global.Exception('OTA_SCENE_WAIT_CURSOR_FAILED:' +
+            OTASceneErrorText(e3));
+    }
+    OTASceneLog('[OTA][SCENE] text line=' + idx +
+        ' sq=' + (0 + line.sq) +
+        ' speaker_len=' + ('' + line.sp).length +
+        ' voice_len=' + ('' + line.vo).length +
+        ' src_len=' + src.length +
+        ' token=' + token +
+        ' wait=0 event_based=1');
+    return %[ok: 1, wait: 0, value: 1, line: idx, token: token];
+}
+
+function OTASceneAction(op, a, b, c, d, e) {
+    var cx = a;
+    try { cx = global.RSourceTextRecordCallContext(a, b, c, d, e); }
+    catch (eCtx) { throw new global.Exception('OTA_SCENE_ACTION_CONTEXT_FAILED:' +
+        OTASceneErrorText(eCtx)); }
+    var pb = 0;
+    try { pb = 0 + cx.param_base; } catch (ePb) { pb = 0; }
+    var opc = 0 + op;
+    OTASceneEnsureEvalWrapper();
+    OTASceneEnsureBankProjection();
+    OTASceneActionCalls = OTASceneActionCalls + 1;
+    OTASceneLastOpcode = opc;
+    OTASceneLastParamBase = pb;
+    if (opc == 8) {
+        // Native 0x43FEE0 is a verified no-op; the source terminator remains
+        // authoritative for natural EOF.
+        OTASceneLog('[OTA][SCENE] action op=8 native=0x43FEE0 verified_noop=1');
+        return 0;
+    }
+    if (opc == 115) {
+        // BGM selector: native 0x441720 stores arg0 and calls 0x4237E0.
+        // Also rebind the already-created real backend's showText to the
+        // source-driven text bridge (the backend may have been constructed
+        // before this module's global wrapper was installed).
+        OTASceneAudioCalls = OTASceneAudioCalls + 1;
+        var st115 = void;
+        try { st115 = global.RSceneActiveState; } catch (eSt115) { st115 = void; }
+        if (!OTASceneMissing(st115)) OTAScenePlayerState = st115;
+        if (!OTASceneMissing(st115) && !OTASceneMissing(st115.backend)) {
+            try {
+                st115.backend.showText = OTASceneShowText;
+                OTASceneLog('[OTA][SCENE] showText rebound backend=1');
+            } catch (eBind) {
+                OTASceneLastError = OTASceneErrorText(eBind);
+                OTASceneLog('[OTA][SCENE] showText_rebind_fail=' + OTASceneLastError);
+            }
+        }
+        OTASceneLog('[OTA][SCENE] action op=115 bgm native=0x441720' +
+            ' pb=' + pb + ' presentation=scene_bgm');
+        if (!OTASceneMissing(global.OTAAudioOnBgm)) {
+            try { global.OTAAudioOnBgm(cx); }
+            catch (eAudio) {
+                OTASceneLog('[OTA][AUDIO] op115 hook failed=' + OTASceneErrorText(eAudio));
+            }
+        }
+        return 0;
+    }
+    if (opc == 102) {
+        OTASceneLog('[OTA][SCENE] action op=102 input_window native=0x4413A0' +
+            ' pb=' + pb + ' presentation=dialog_wait');
+        return 0;
+    }
+    if (opc == 12 || opc == 16) {
+        OTASceneLog('[OTA][SCENE] action op=' + opc +
+            ' text_window native=' + ((opc == 12) ? '0x43FDF0' : '0x43FEF0') +
+            ' pb=' + pb);
+        return 0;
+    }
+    if (opc == 24) {
+        OTASceneLog('[OTA][SCENE] action op=24 speaker_voice native=0x440250' +
+            ' pb=' + pb + ' presentation=generated_line_metadata');
+        return 0;
+    }
+    if (opc == 57 || opc == 97 || opc == 116 || opc == 118 || opc == 104 || opc == 105 || opc == 73 || opc == 81 ||
+        opc == 82 || opc == 85 || opc == 86 || opc == 90 || opc == 91 ||
+        opc == 93 || opc == 94 || opc == 96 || opc == 101 || opc == 106 ||
+        opc == 107 || opc == 110 || opc == 111 || opc == 114 || opc == 120 ||
+        opc == 121) {
+        // Apply the generated stage timeline at the current row.  This is a
+        // real stage consumer, not a generic success/no-op.
+        try {
+            if (OTASceneLineIndex > 0)
+                OTASceneApplyAt(OTASceneLineIndex - 1);
+        } catch (eStage) {
+            throw new global.Exception('OTA_SCENE_ACTION_STAGE_FAILED:' +
+                OTASceneErrorText(eStage));
+        }
+        OTASceneLog('[OTA][SCENE] action op=' + opc +
+            ' stage_timeline=applied pb=' + pb);
+        return 0;
+    }
+    OTASceneLog('[OTA][SCENE] action op=' + opc +
+        ' validated_control pb=' + pb);
+    return 0;
+}
+
+function OTASceneActionDispatch(a, b, c, d, e) {
+    var op = -1;
+    try {
+        if (!OTASceneMissing(a) && !OTASceneMissing(a.opcode))
+            op = 0 + a.opcode;
+    } catch (eOp) { op = -1; }
+    if (op < 0) {
+        try {
+            var cx0 = global.RSourceTextRecordCallContext(a, b, c, d, e);
+            if (!OTASceneMissing(cx0.frame) && !OTASceneMissing(cx0.frame.opcode))
+                op = 0 + cx0.frame.opcode;
+        } catch (eOp2) { op = -1; }
+    }
+    if (op < 0) throw new global.Exception('OTA_SCENE_ACTION_OPCODE_MISSING');
+    return OTASceneAction(op, a, b, c, d, e);
+}
+
+function OTASceneActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    // Preserve H39B/H39C handlers for their explicitly owned opcodes.
+    if (code == 34 || code == 48 || code == 91 || code == 95) {
+        if (OTASceneMissing(OTASceneOriginalActionFor))
+            throw new global.Exception('OTA_SCENE_ACTION_FALLBACK_MISSING');
+        return OTASceneOriginalActionFor(0 + op);
+    }
+    if (OTASceneWhitelisted(code)) return OTASceneActionDispatch;
+    if (OTASceneMissing(OTASceneOriginalActionFor))
+        throw new global.Exception('OTA_SCENE_ACTION_FALLBACK_MISSING');
+    return OTASceneOriginalActionFor(0 + op);
+}
+
+function OTASceneAutoTick() {
+    if (OTASceneAutoStopped == 1) return 0;
+    // Never inject a dialog input while the source is waiting on the C
+    // transition token (or any non-text wait).  The transition scheduler owns
+    // that wait; K05 correctly rejects a competing input event.
+    var tag = '';
+    try {
+        if (!OTASceneMissing(OTAScenePlayerState)) {
+            var gw = global.RScenePlayerGetWorld(OTAScenePlayerState, void);
+            if (!OTASceneMissing(gw) && !OTASceneMissing(gw.pending_wait) &&
+                !OTASceneMissing(gw.pending_wait.tag))
+                tag = '' + gw.pending_wait.tag;
+        }
+    } catch (eGate) { tag = ''; }
+    if (tag != 'text') return 0;
+    OTASceneAutoTicks = OTASceneAutoTicks + 1;
+    var fn = OTASceneGlobal('K09ProductDialogAdvance');
+    if (OTASceneMissing(fn)) {
+        OTASceneLastError = 'K09ProductDialogAdvance_MISSING';
+        return 0;
+    }
+    try {
+        var r = fn();
+        if (OTASceneAutoTicks <= 5 || (OTASceneAutoTicks % 50) == 0)
+            OTASceneLog('[OTA][SCENE] auto tick=' + OTASceneAutoTicks +
+                ' action=' + ((OTASceneMissing(r) || OTASceneMissing(r.action))
+                              ? '?' : ('' + r.action)) +
+                ' line=' + OTASceneLineIndex);
+    } catch (e) {
+        OTASceneLastError = OTASceneErrorText(e);
+        OTASceneLog('[OTA][SCENE] auto_fail tick=' + OTASceneAutoTicks +
+            ' detail=' + OTASceneLastError);
+    }
+    var st = void;
+    try { st = K09SessionStatus(); } catch (e2) { st = void; }
+    if (!OTASceneMissing(st)) {
+        var term = '';
+        try { term = '' + st.terminal; } catch (e3) { term = ''; }
+        if (term == 'complete' || term == 'blocked' || term == 'exception') {
+            OTASceneAutoStopped = 1;
+            try { OTASceneAutoTimer.enabled = false; } catch (e4) {}
+            OTASceneLog('[OTA][SCENE] auto stop terminal=' + term +
+                ' offset=' + ((OTASceneMissing(st.source_offset)) ? -1 : st.source_offset) +
+                ' opcode=' + ((OTASceneMissing(st.opcode)) ? -1 : st.opcode));
+        }
+    }
+    return 1;
+}
+
+function OTASceneInstallAuto() {
+    var enabled = 0;
+    try { enabled = UOTAExistsStorage('autoscene.txt') ? 1 : 0; }
+    catch (e) { enabled = 0; }
+    if (enabled != 1) return 0;
+    try {
+        OTASceneAutoTimer = UOTANewTimer(OTASceneAutoTick, '');
+        OTASceneAutoTimer.interval = 30;
+        OTASceneAutoTimer.enabled = true;
+        OTASceneLog('[OTA][SCENE] auto driver enabled interval=30ms');
+        return 1;
+    } catch (e2) {
+        OTASceneLastError = OTASceneErrorText(e2);
+        OTASceneLog('[OTA][SCENE] auto_timer_fail=' + OTASceneLastError);
+        return 0;
+    }
+}
+
+
+var OTASceneBadReadLogged = 0;
+function OTASceneRead8Probe(mem, q) {
+    try { return global.OTASceneOriginalRead8(mem, q); }
+    catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            var n = -1;
+            try { n = mem.regions.count; } catch (eN) {}
+            OTASceneLog('[OTA][SCENE] bad_read8 q=' + q + ' regions=' + n +
+                ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+function OTASceneRead32Probe(mem, q) {
+    try { return global.OTASceneOriginalRead32(mem, q); }
+    catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            var n = -1;
+            try { n = mem.regions.count; } catch (eN) {}
+            OTASceneLog('[OTA][SCENE] bad_read32 q=' + q + ' regions=' + n +
+                ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+
+
+function OTASceneRMemoryRead8Probe(mem, q) {
+    try { return global.OTASceneOriginalRMemoryRead8(mem, q); }
+    catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            OTASceneLog('[OTA][SCENE] bad_rmem8 q=' + q + ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+function OTASceneRMemoryRead32Probe(mem, q) {
+    try { return global.OTASceneOriginalRMemoryRead32(mem, q); }
+    catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            OTASceneLog('[OTA][SCENE] bad_rmem32 q=' + q + ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+
+
+function OTASceneRMemoryFindProbe(s, q, n, writing) {
+    try { return global.OTASceneOriginalRMemoryFind(s, q, n, writing); }
+    catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            OTASceneLog('[OTA][SCENE] bad_find q=' + q + ' n=' + n +
+                ' writing=' + writing + ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+
+
+function OTASceneProjReadByte(off) {
+    if (off < 0 || off >= this.bytes.count) return 0;
+    return this.bytes[off];
+}
+function OTASceneProjPut32(bytes, off, value) {
+    var v = (0 + value) & 0xffffffff;
+    bytes[off] = v & 0xff;
+    bytes[off + 1] = (v >> 8) & 0xff;
+    bytes[off + 2] = (v >> 16) & 0xff;
+    bytes[off + 3] = (v >> 24) & 0xff;
+}
+
+function OTASceneMakeVmRegions() {
+    var out = [];
+    var vmBase = 0x7A200000;
+    var stackBase = 0x7A201000;
+    var stackSize = 0x2000;
+    var vmBytes = [];
+    var i = 0;
+    while (i < 0x100) { vmBytes.push(0); i = i + 1; }
+    OTASceneProjPut32(vmBytes, 8, 0);
+    OTASceneProjPut32(vmBytes, 12, stackBase + 0x1000);
+    OTASceneProjPut32(vmBytes, 20, 0);
+    vmBytes[24] = 0;
+    var vmOwner = %[bytes: vmBytes];
+    vmOwner.read_byte = OTASceneProjReadByte incontextof vmOwner;
+    out.push(%[base: vmBase, size: 0x100, writable: 1,
+               read_byte: vmOwner.read_byte, kind: 'ota_vm_context']);
+    var stackBytes = [];
+    i = 0;
+    while (i < stackSize) { stackBytes.push(0); i = i + 1; }
+    var stackOwner = %[bytes: stackBytes];
+    stackOwner.read_byte = OTASceneProjReadByte incontextof stackOwner;
+    out.push(%[base: stackBase, size: stackSize, writable: 1,
+               read_byte: stackOwner.read_byte, kind: 'ota_vm_stack']);
+    return out;
+}
+
+function OTASceneMakeProjectionRegions() {
+    var out = [];
+    var globalBase = 0x7A100000;
+    var desc = 0x7A100100;
+    var vector = 0x7A100200;
+    var ptr = 0x7A100300;
+    var descBytes = [];
+    var i = 0;
+    while (i < 0x1000) { descBytes.push(0); i = i + 1; }
+    OTASceneProjPut32(descBytes, 0x000, desc);
+    OTASceneProjPut32(descBytes, 0x104, vector);
+    OTASceneProjPut32(descBytes, 0x108, vector + 0x10);
+    OTASceneProjPut32(descBytes, 0x200, ptr);
+    OTASceneProjPut32(descBytes, 0x300, 0);
+    var descOwner = %[bytes: descBytes];
+    descOwner.read_byte = OTASceneProjReadByte incontextof descOwner;
+    out.push(%[base: globalBase, size: 0x1000, writable: 1,
+               read_byte: descOwner.read_byte,
+               kind: 'ota_expression_result_descriptor']);
+    var globBytes = [];
+    i = 0;
+    while (i < 0x1000) { globBytes.push(0); i = i + 1; }
+    OTASceneProjPut32(globBytes, 0x1DC, 0);
+    var globOwner = %[bytes: globBytes];
+    globOwner.read_byte = OTASceneProjReadByte incontextof globOwner;
+    out.push(%[base: 0x518000, size: 0x1000, writable: 1,
+               read_byte: globOwner.read_byte,
+               kind: 'ota_native_global_projection']);
+    return out;
+}
+function OTASceneExpressionResult(rd, rh, table) {
+    var desc = rd(0x7A100000) & 0xffffffff;
+    var size = rh(table) & 65535;
+    var vector = rd((desc + 4) & 0xffffffff) & 0xffffffff;
+    var ptr = rd(vector) & 0xffffffff;
+    var value = rd(ptr) & 0xffffffff;
+    return %["value" => value, "next_cursor" => (table + size) & 0xffffffff];
+}
+
+
+function OTASceneRVMRunProbe(rd, wr, rb, ctx, entry, native, maxSteps, resume) {
+    try {
+        return global.OTASceneOriginalRVMRun(rd, wr, rb, ctx, entry, native, maxSteps, resume);
+    } catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            OTASceneLog('[OTA][SCENE] bad_vm entry=' + entry + ' ctx=' + ctx +
+                ' maxSteps=' + maxSteps + ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+
+
+function OTASceneExpressionBindProbe(rd, wr, rh, rb, wb, p, cursorPtr, resolve) {
+    try {
+        return global.OTASceneOriginalExpressionBind(rd, wr, rh, rb, wb, p, cursorPtr, resolve);
+    } catch (e) {
+        if (OTASceneBadReadLogged == 0) {
+            OTASceneBadReadLogged = 1;
+            OTASceneLog('[OTA][SCENE] bad_bind p=' + p + ' cursor=' + cursorPtr +
+                ' detail=' + OTASceneErrorText(e));
+        }
+        throw e;
+    }
+}
+
+
+var OTASceneBankWords = void;
+var OTASceneBankGroup1Logged = 0;
+var OTASceneExpressionProjectionReady = 0;
+var OTASceneOriginalEvalExpression = void;
+var OTASceneOriginalExpressionResult = void;
+function OTASceneBankWord(rd, group, index) {
+    if (group == 0) {
+        if (OTASceneMissing(OTASceneBankWords) || index < 0 ||
+            index >= OTASceneBankWords.count)
+            throw new global.Exception('OTA_BANK_WORD_INDEX:' + index);
+        return 0 + OTASceneBankWords[index];
+    }
+    if (group >= 1 && group <= 3)
+        throw new global.Exception('OTA_BANK_GROUP_UNBOUND:' + group + ':' + index);
+    throw new global.Exception('OTA_BANK_GROUP_UNPROVEN:' + group + ':' + index);
+}
+
+function OTASceneInstall() {
+    if (OTASceneInstalled == 1) return 1;
+    try {
+        if (!OTASceneMissing(global.RScenePlayerEvalExpression) &&
+            OTASceneMissing(global.OTASceneOriginalEvalExpression)) {
+            global.OTASceneOriginalEvalExpression = global.RScenePlayerEvalExpression;
+            global.RScenePlayerEvalExpression = OTASceneEvalExpression;
+            OTASceneLog('[OTA][SCENE] expression evaluator wrapped');
+        }
+    } catch (eEvalWrap) {}
+    // Optional source-player manager hook: a safe unhandled return avoids the
+    // caught-but-expensive missing-global dump on every native invoke.
+    try {
+        var vmh = global.RSceneSystemManagerVirtualHandles;
+        if (OTASceneMissing(vmh))
+            global.RSceneSystemManagerVirtualHandles = function(addr) { return 0; };
+    } catch (eVmh) {}
+    try {
+        if (!OTASceneMissing(global.RSceneMemRead8) && OTASceneMissing(global.OTASceneOriginalRead8)) {
+            global.OTASceneOriginalRead8 = global.RSceneMemRead8;
+            global.RSceneMemRead8 = OTASceneRead8Probe;
+        }
+        if (!OTASceneMissing(global.RSceneMemRead32) && OTASceneMissing(global.OTASceneOriginalRead32)) {
+            global.OTASceneOriginalRead32 = global.RSceneMemRead32;
+            global.RSceneMemRead32 = OTASceneRead32Probe;
+        }
+        try {
+            var cold = global.OTAColdDeclarationBankData;
+            if (!OTASceneMissing(cold) && !OTASceneMissing(cold.variable_addresses)) {
+                var words = [];
+                var wi = 0;
+                while (wi < cold.variable_addresses.count) {
+                    words.push(0 + cold.variable_addresses[wi]);
+                    wi = wi + 1;
+                }
+                OTASceneBankWords = words;
+                global.OTASceneOriginalBankWord = global.RLiveBankWord;
+                global.RLiveBankWord = OTASceneBankWord;
+                OTASceneLog('[OTA][SCENE] g0 bank words projected count=' + words.count);
+            }
+        } catch (eBank) {
+            OTASceneLog('[OTA][SCENE] g0 bank projection failed=' + OTASceneErrorText(eBank));
+        }
+        if (!OTASceneMissing(global.RLiveExpressionBind) && OTASceneMissing(global.OTASceneOriginalExpressionBind)) {
+            global.OTASceneOriginalExpressionBind = global.RLiveExpressionBind;
+            global.RLiveExpressionBind = OTASceneExpressionBindProbe;
+        }
+        if (!OTASceneMissing(global.RVMRun) && OTASceneMissing(global.OTASceneOriginalRVMRun)) {
+            global.OTASceneOriginalRVMRun = global.RVMRun;
+            global.RVMRun = OTASceneRVMRunProbe;
+        }
+        if (!OTASceneMissing(global.RMemoryFind) && OTASceneMissing(global.OTASceneOriginalRMemoryFind)) {
+            global.OTASceneOriginalRMemoryFind = global.RMemoryFind;
+            global.RMemoryFind = OTASceneRMemoryFindProbe;
+        }
+        if (!OTASceneMissing(global.RMemoryRead8) && OTASceneMissing(global.OTASceneOriginalRMemoryRead8)) {
+            global.OTASceneOriginalRMemoryRead8 = global.RMemoryRead8;
+            global.RMemoryRead8 = OTASceneRMemoryRead8Probe;
+        }
+        if (!OTASceneMissing(global.RMemoryRead32) && OTASceneMissing(global.OTASceneOriginalRMemoryRead32)) {
+            global.OTASceneOriginalRMemoryRead32 = global.RMemoryRead32;
+            global.RMemoryRead32 = OTASceneRMemoryRead32Probe;
+        }
+    } catch (eProbe) {}
+    try {
+        if (!OTASceneMissing(global.RLiveExpressionResult) &&
+            OTASceneMissing(global.OTASceneOriginalExpressionResult)) {
+            global.OTASceneOriginalExpressionResult = global.RLiveExpressionResult;
+            global.RLiveExpressionResult = OTASceneExpressionResult;
+        }
+    } catch (eExprResult) {}
+    // The H39C declared initial state did not carry the expression cursor
+    // fields required by op4/op50-style source expressions.  Add the existing
+    // TJS memory projection fields (writable ctx scratch + positive VM step
+    // budget) without changing source control flow.
+    try {
+        var buildInit = global.OTABuildInitialState;
+        if (!OTASceneMissing(buildInit)) {
+            global.OTASceneOriginalBuildInitialState = buildInit;
+            global.OTABuildInitialState = function() {
+                var w = global.OTASceneOriginalBuildInitialState();
+                if (!OTASceneMissing(w) && !OTASceneMissing(w.init)) {
+                    w.init.expr_cursor_addr = (0x73000000 + 0x8F00) & 0xffffffff;
+                    w.init.vm_max_steps = 100000;
+                    w.init.ota_expr_projection = 1;
+                    w.init.scratch = [0x518200, 0x518204];
+                    try {
+                        var proj = OTASceneMakeProjectionRegions();
+                        var mi = 0;
+                        while (mi < proj.count) {
+                            if (!OTASceneMissing(w.init.shared_memory) &&
+                                !OTASceneMissing(w.init.shared_memory.regions))
+                                w.init.shared_memory.regions.push(proj[mi]);
+                            else
+                                w.init.memory.push(proj[mi]);
+                            mi = mi + 1;
+                        }
+                    } catch (eProj) {
+                        OTASceneLog('[OTA][SCENE] projection region fail=' + OTASceneErrorText(eProj));
+                    }
+                    try {
+                        var vmr = OTASceneMakeVmRegions();
+                        var vi = 0;
+                        while (vi < vmr.count) {
+                            if (!OTASceneMissing(w.init.shared_memory) &&
+                                !OTASceneMissing(w.init.shared_memory.regions))
+                                w.init.shared_memory.regions.push(vmr[vi]);
+                            else
+                                w.init.memory.push(vmr[vi]);
+                            vi = vi + 1;
+                        }
+                        w.init.vm_ctx = 0x7A200000;
+                        w.init.vm_stack_base = 0x7A201000;
+                        w.init.vm_stack_size = 0x2000;
+                        w.init.vm_origin = 'ota_expression_vm_projection';
+                    } catch (eVm) {
+                        OTASceneLog('[OTA][SCENE] vm projection fail=' + OTASceneErrorText(eVm));
+                    }
+                    try {
+                        var b = global.K09FindBundle();
+                        if (!OTASceneMissing(b)) {
+                            if (!OTASceneMissing(b.expression_relocs))
+                                w.init.expression_relocs = b.expression_relocs;
+                            else if (!OTASceneMissing(b.relocations))
+                                w.init.expression_relocs = b.relocations;
+                        }
+                    } catch (eReloc) {}
+                }
+                return w;
+            };
+            OTASceneLog('[OTA][SCENE] expression projection installed expr_cursor=0x73008F00 vm_max_steps=100000');
+        }
+    } catch (eExpr) {
+        OTASceneLastError = OTASceneErrorText(eExpr);
+        OTASceneLog('[OTA][SCENE] expression projection failed=' + OTASceneLastError);
+    }
+    if (OTASceneMissing(global.OTAActionForOpcode))
+        throw new global.Exception('OTA_SCENE_ACTION_MAP_MISSING');
+    if (OTASceneMissing(OTASceneOriginalActionFor)) {
+        OTASceneOriginalActionFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTASceneActionForOpcode;
+    }
+    // The real backend binds this global at product start.  Replace it now so
+    // source literals enter the source-driven presentation bridge.
+    var show = OTASceneGlobal('RSceneHostRealShowText');
+    if (!OTASceneMissing(show)) {
+        global.OTASceneOriginalShowText = show;
+        global.RSceneHostRealShowText = OTASceneShowText;
+    }
+    var reg = OTASceneGlobal('RSceneEngineHostRegisterAction');
+    if (!OTASceneMissing(reg)) {
+        try { reg('ota_first_scene', OTASceneActionDispatch); } catch (eReg) {}
+    }
+    OTASceneInstallAuto();
+    OTASceneInstalled = 1;
+    OTASceneLog('[OTA][SCENE] install version=' + OTASceneVersion +
+        ' source_driven=1 static_playback=0 expected_lines=' + OTASceneExpectedLines);
+    return 1;
+}
+
+function OTASceneDescribe() {
+    return %[
+        schema: 'ota-first-scene/1', version: OTASceneVersion,
+        installed: OTASceneInstalled, data_ready: OTASceneDataReady,
+        scene_id: OTASceneId, expected_lines: OTASceneExpectedLines,
+        line_index: OTASceneLineIndex, text_calls: OTASceneTextCalls,
+        action_calls: OTASceneActionCalls, stage_calls: OTASceneStageCalls,
+        audio_calls: OTASceneAudioCalls,
+        auto_enabled: OTASceneMissing(OTASceneAutoTimer) ? 0 : 1,
+        auto_ticks: OTASceneAutoTicks, auto_stopped: OTASceneAutoStopped,
+        last_opcode: OTASceneLastOpcode, last_param_base: OTASceneLastParamBase,
+        last_error: OTASceneLastError,
+        source_driven: 1, static_playback: 0
+    ];
+}

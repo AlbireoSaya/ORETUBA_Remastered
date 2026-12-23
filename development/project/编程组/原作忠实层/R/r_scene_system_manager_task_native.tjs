@@ -1,0 +1,350 @@
+// r_scene_system_manager_task_native.tjs
+// -----------------------------------------------------------------------------
+// Real manager task creation/registration -> source owner update activation.
+//
+// The fresh30 source creates tag=424e90 manager tasks through 0x424E90 but never
+// calls 0x41ECE0 itself.  The task is the real production input: it carries the
+// source wrapper, bitmap and point/arg fields.  Activation therefore belongs to
+// task registration, not to a fixture-only enqueue:
+//   0x424E90 -> activation -> create a real draw-owner for the task source ->
+//   insert source -> source update enqueue on q+0xA0 -> host task tick ->
+//   owner Draw -> child update0 -> manager poll/DrawById/remove.
+//
+// The point array (+0x34) and arg30 are preserved/reported but not interpreted
+// as a timer.  No arbitrary completion or fixed return is used.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemManagerTaskVersion = 'r-scene-system-manager-task-native/1';
+var RSceneSystemManagerTaskSchema = 'r-scene-system-manager-task-native/1';
+
+function RTMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RTFunction(v)
+{
+    if (RTMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RTU32(v) { return (0 + v) & 0xffffffff; }
+function RTText(e)
+{
+    if (RTMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RTLog(code, detail)
+{
+    try { Debug.message('[R][SYSTEM-MANAGER-TASK] ' + ('' + code) + ' ' + ('' + detail)); }
+    catch (e) { }
+}
+function RTGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+function RTState(world, create)
+{
+    if (RTMissing(world) || typeof world != 'Object') return void;
+    var s = void;
+    try { s = world.real_task_owner_state; } catch (e0) { s = void; }
+    if (RTMissing(s))
+    {
+        if (create != 1) return void;
+        s = %[
+            schema:RSceneSystemManagerTaskSchema,
+            version:RSceneSystemManagerTaskVersion,
+            world:world,
+            activations:[],
+            created:0,
+            activated:0,
+            enqueue_failed:0,
+            ticked:0,
+            detached:0,
+            owner_draws:0,
+            child_zero:0,
+            last_handle:0,
+            last_source:0,
+            last_owner:0,
+            last_draw_count:0,
+            last_child_update:-1,
+            last_error:''
+        ];
+        world.real_task_owner_state = s;
+    }
+    if (typeof s != 'Object' || s.schema != RSceneSystemManagerTaskSchema)
+        throw new global.Exception('MANAGER_TASK_STATE_INVALID');
+    return s;
+}
+function RTFind(state, handle)
+{
+    var i = 0;
+    while (i < state.activations.count)
+    {
+        var a = state.activations[i];
+        if (!RTMissing(a) && RTU32(a.handle) == RTU32(handle))
+            return %[ok:1, index:i, record:a];
+        i = i + 1;
+    }
+    return %[ok:0];
+}
+function RTSourceSize(world, source)
+{
+    var invoke = RTGlobal('RSceneSystemEyecatchObjectVirtualInvoke');
+    if (RTFunction(invoke) != 1) return %[ok:0, code:'MANAGER_TASK_OBJECT_BACKEND_MISSING'];
+    try
+    {
+        var w = invoke(world, 0x458270, source, []);
+        var h = invoke(world, 0x458280, source, []);
+        if (RTU32(w) > 0 && RTU32(h) > 0)
+            return %[ok:1, width:RTU32(w), height:RTU32(h)];
+    }
+    catch (eSize) { }
+    try
+    {
+        var factsFn = RTGlobal('RSceneSystemEyecatchObjectChildFacts');
+        if (RTFunction(factsFn) == 1)
+        {
+            var f = factsFn(world, source);
+            if (!RTMissing(f) && f.ok == 1 && !RTMissing(f.fields))
+            {
+                var w2 = RTU32(f.fields.src_right) - RTU32(f.fields.src_left);
+                var h2 = RTU32(f.fields.src_bottom) - RTU32(f.fields.src_top);
+                if (w2 > 0 && h2 > 0)
+                    return %[ok:1, width:w2, height:h2, via:'child-facts'];
+            }
+        }
+    }
+    catch (eFacts) { }
+    return %[ok:0, code:'MANAGER_TASK_SOURCE_SIZE_UNAVAILABLE'];
+}
+function RSceneSystemManagerTaskActivate(world, handle)
+{
+    var s = RTState(world, 1);
+    var h = RTU32(handle);
+    var existing = RTFind(s, h);
+    if (existing.ok == 1)
+        return %[ok:1, existing:1, handle:h, record:existing.record];
+    var svcFn = RTGlobal('RSceneSystemManagerFindService');
+    if (RTFunction(svcFn) != 1) return %[ok:0, code:'MANAGER_TASK_SERVICE_MISSING'];
+    var service = void;
+    try { service = svcFn(world); } catch (eSvc) { service = void; }
+    if (RTMissing(service)) return %[ok:0, code:'MANAGER_TASK_SERVICE_MISSING'];
+    var desc = void;
+    try { desc = service.find(h); } catch (eFind) { desc = void; }
+    if (RTMissing(desc) || desc.removed == 1)
+        return %[ok:0, code:'MANAGER_TASK_DESCRIPTOR_MISSING', handle:h];
+    var kind = RTMissing(desc.tag) ? '' : ('' + desc.tag);
+    if (kind != '424d20' && kind != '424e90')
+        return %[ok:0, code:'MANAGER_TASK_KIND_UNSUPPORTED', kind:kind];
+    var source = RTU32(desc.source);
+    var bitmap = RTU32(desc.source_bitmap);
+    if (source == 0 || bitmap == 0)
+        return %[ok:0, code:'MANAGER_TASK_SOURCE_OR_BITMAP_MISSING',
+            handle:h, source:source, bitmap:bitmap];
+    var size = RTSourceSize(world, source);
+    if (size.ok != 1) return %[ok:0, code:size.code, handle:h, source:source];
+    var create = RTGlobal('RSceneSystemEyecatchDrawOwnerCreate9');
+    var insert = RTGlobal('RSceneSystemEyecatchDrawOwnerInsert');
+    var enqueue = RTGlobal('RSceneSystemSourceUpdateEnqueue');
+    if (RTFunction(create) != 1 || RTFunction(insert) != 1 || RTFunction(enqueue) != 1)
+        return %[ok:0, code:'MANAGER_TASK_OWNER_BACKEND_MISSING'];
+    var drawInstall = RTGlobal('RSceneSystemManagerDrawInstall');
+    var drawInstallResult = void;
+    if (RTFunction(drawInstall) == 1)
+    {
+        try { drawInstallResult = drawInstall(world, %[]); }
+        catch (eDrawInstall) { drawInstallResult = %[ok:0, code:RTText(eDrawInstall)]; }
+    }
+    var owner = 0;
+    try
+    {
+        owner = create(world, size.width, size.height, 32, 1, %[bitmap_handle:bitmap]);
+    }
+    catch (eCreate) { owner = 0; }
+    if (owner == 0)
+    {
+        s.last_error = 'MANAGER_TASK_OWNER_CREATE_FAILED';
+        return %[ok:0, code:'MANAGER_TASK_OWNER_CREATE_FAILED',
+            handle:h, width:size.width, height:size.height];
+    }
+    var ins = -1;
+    try { ins = insert(world, owner, source, 0, 0, 1); }
+    catch (eInsert) { ins = -1; }
+    if (ins != 0)
+    {
+        try { RTGlobal('RSceneSystemEyecatchDrawOwnerDestroy')(world, owner); } catch (eDtor) { }
+        s.last_error = 'MANAGER_TASK_OWNER_INSERT_FAILED';
+        return %[ok:0, code:'MANAGER_TASK_OWNER_INSERT_FAILED',
+            handle:h, owner:owner, insert:ins];
+    }
+    var enq = void;
+    try { enq = enqueue(world, owner, source, RTU32(desc.arg30), 0); }
+    catch (eEnq) { enq = %[ok:0, code:'MANAGER_TASK_ENQUEUE_EXCEPTION', detail:RTText(eEnq)]; }
+    if (RTMissing(enq) || enq.ok != 1)
+    {
+        s.enqueue_failed = s.enqueue_failed + 1;
+        s.last_error = RTMissing(enq) ? 'MANAGER_TASK_ENQUEUE_FAILED' : enq.code;
+        try { RTGlobal('RSceneSystemEyecatchDrawOwnerDestroy')(world, owner); } catch (eDtor2) { }
+        return %[ok:0, code:'MANAGER_TASK_ENQUEUE_FAILED', handle:h, owner:owner, enqueue:enq];
+    }
+    var rec = %[
+        handle:h, id:RTU32(desc.id), source:source, bitmap:bitmap,
+        owner:owner, width:size.width, height:size.height,
+        arg30:RTU32(desc.arg30), point_count:RTU32(desc.point_count),
+        enqueued:1, detached:0, owner_draws:0, child_update:-1,
+        enqueue:enq, tag:kind,
+        draw_install_ok:(RTMissing(drawInstallResult) || !RTMissing(drawInstallResult.ok)
+            ? (RTMissing(drawInstallResult) ? -1 : (drawInstallResult.ok ? 1 : 0)) : -1)
+    ];
+    s.activations.push(rec);
+    s.created = s.created + 1;
+    s.activated = s.activated + 1;
+    s.last_handle = h;
+    s.last_source = source;
+    s.last_owner = owner;
+    s.last_error = '';
+    RTLog('ACTIVATE', 'handle=' + h + ' source=' + source + ' bitmap=' + bitmap
+        + ' owner=' + owner + ' ' + size.width + 'x' + size.height
+        + ' arg30=' + rec.arg30 + ' points=' + rec.point_count
+        + ' enqueue=' + ((RTMissing(enq)) ? 'void' : enq.id)
+        + ' drawInstall=' + rec.draw_install_ok);
+    return %[ok:1, existing:0, handle:h, id:rec.id, source:source,
+        bitmap:bitmap, owner:owner, width:size.width, height:size.height,
+        enqueue:enq, arg30:rec.arg30, point_count:rec.point_count, record:rec];
+}
+function RSceneSystemManagerTaskTick(world, options)
+{
+    var s = RTState(world, 1);
+    var draw = 1;
+    if (!RTMissing(options) && typeof options == 'Object' && options.draw == 0) draw = 0;
+    var tickFn = RTGlobal('RSceneSystemSourceUpdateTick');
+    var tick = %[ok:0, code:'SOURCE_UPDATE_TICK_MISSING'];
+    if (RTFunction(tickFn) == 1)
+    {
+        try { tick = tickFn(world, %[draw:draw]); }
+        catch (eTick) { tick = %[ok:0, code:'SOURCE_UPDATE_TICK_EXCEPTION', detail:RTText(eTick)]; }
+    }
+    var drawOwnerStatus = void;
+    try
+    {
+        var stFn = RTGlobal('RSceneSystemEyecatchDrawOwnerStatus');
+        if (RTFunction(stFn) == 1) drawOwnerStatus = stFn(world);
+    }
+    catch (eStatus) { drawOwnerStatus = void; }
+    var childGet = RTGlobal('RSceneSystemEyecatchObjectVirtualInvoke');
+    var removeFn = RTGlobal('RSceneSystemEyecatchDrawOwnerRemove');
+    var detached = 0;
+    var zero = 0;
+    var i = 0;
+    while (i < s.activations.count)
+    {
+        var a = s.activations[i];
+        i = i + 1;
+        if (a.detached == 1) continue;
+        var childUpdate = -1;
+        if (RTFunction(childGet) == 1)
+        {
+            try { childUpdate = RTU32(childGet(world, 0x458210, a.source, [])); }
+            catch (eChild) { childUpdate = -1; }
+        }
+        a.child_update = childUpdate;
+        if (childUpdate == 0)
+        {
+            // Owner Draw has consumed the update.  Keep the source attached and
+            // the owner layer visible for the evidence check; the explicit
+            // Detach below prepares the manager DrawById.
+            zero = zero + 1;
+        }
+    }
+    s.ticked = s.ticked + 1;
+    s.detached = s.detached + detached;
+    s.child_zero = s.child_zero + zero;
+    if (!RTMissing(tick) && tick.ok == 1)
+    {
+        s.owner_draws = s.owner_draws + RTU32(tick.draw_ok);
+        s.last_draw_count = RTU32(tick.draw_ok);
+    }
+    s.last_child_update = (s.activations.count > 0) ? s.activations[s.activations.count - 1].child_update : -1;
+    return %[ok:1, tick:tick, detached:detached, child_zero:zero,
+        activations:s.activations.count, owner_draws:s.owner_draws,
+        last_draw_count:s.last_draw_count, last_child_update:s.last_child_update,
+        last_error:s.last_error];
+}
+function RSceneSystemManagerTaskDetach(world)
+{
+    var s = RTState(world, 1);
+    var removeFn = RTGlobal('RSceneSystemEyecatchDrawOwnerRemove');
+    var detached = 0;
+    var i = 0;
+    while (i < s.activations.count)
+    {
+        var a = s.activations[i];
+        i = i + 1;
+        if (a.detached == 1) continue;
+        if (RTFunction(removeFn) != 1)
+            return %[ok:0, code:'MANAGER_TASK_OWNER_REMOVE_MISSING'];
+        var rem = -1;
+        try { rem = removeFn(world, a.owner, a.source); }
+        catch (eRemove) { rem = -1; }
+        a.detached = 1;
+        a.detach_rc = rem;
+        detached = detached + 1;
+    }
+    s.detached = s.detached + detached;
+    return %[ok:1, detached:detached, activations:s.activations.count];
+}
+function RSceneSystemManagerTaskCleanup(world)
+{
+    var s = RTState(world, 0);
+    if (RTMissing(s)) return %[ok:0, code:'MANAGER_TASK_STATE_MISSING'];
+    var removeFn = RTGlobal('RSceneSystemEyecatchDrawOwnerRemove');
+    var destroyFn = RTGlobal('RSceneSystemEyecatchDrawOwnerDestroy');
+    var destroyed = 0;
+    var i = 0;
+    while (i < s.activations.count)
+    {
+        var a = s.activations[i];
+        i = i + 1;
+        if (a.owner != 0)
+        {
+            if (a.detached != 1 && RTFunction(removeFn) == 1)
+            {
+                try { removeFn(world, a.owner, a.source); } catch (eR) { }
+            }
+            if (RTFunction(destroyFn) == 1)
+            {
+                try { destroyFn(world, a.owner); destroyed = destroyed + 1; } catch (eD) { }
+            }
+        }
+    }
+    s.activations = [];
+    RTLog('CLEANUP', 'destroyed=' + destroyed);
+    return %[ok:1, destroyed:destroyed];
+}
+function RSceneSystemManagerTaskStatus(world)
+{
+    var s = RTState(world, 0);
+    if (RTMissing(s)) return %[ok:0, code:'MANAGER_TASK_STATE_MISSING'];
+    var out = [];
+    var i = 0;
+    while (i < s.activations.count)
+    {
+        var a = s.activations[i];
+        out.push(%[handle:a.handle, source:a.source, owner:a.owner,
+            width:a.width, height:a.height, arg30:a.arg30,
+            point_count:a.point_count, enqueued:a.enqueued, detached:a.detached,
+            draw_install_ok:a.draw_install_ok,
+            child_update:a.child_update, detach_rc:a.detach_rc]);
+        i = i + 1;
+    }
+    return %[ok:1, version:RSceneSystemManagerTaskVersion,
+        activations:out, count:out.count, created:s.created,
+        activated:s.activated, enqueue_failed:s.enqueue_failed,
+        ticked:s.ticked, detached:s.detached, owner_draws:s.owner_draws,
+        child_zero:s.child_zero, last_handle:s.last_handle,
+        last_source:s.last_source, last_owner:s.last_owner,
+        last_draw_count:s.last_draw_count, last_child_update:s.last_child_update,
+        last_error:s.last_error,
+        claims:%[arbitrary_completion:0, fixed_timer:0, real_task_activation:1] ];
+}

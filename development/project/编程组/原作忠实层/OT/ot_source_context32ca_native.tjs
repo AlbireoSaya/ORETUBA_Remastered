@@ -1,0 +1,463 @@
+// Source/profile-backed H532 type-32CA context ABI.
+//
+// The original handler receives an owner/context pair from its frame. This
+// module does not invent that frame or an original C++ context class. It binds
+// an explicit source profile to a target guest context, lays out only the
+// fields consumed by 0x481230, and supplies the selector out-value through the
+// already-bound context vtable+0x38 callback bridge.
+//
+// Load after ot_scene_bridge.tjs and before the production adapter that calls
+// OTK10SourceContext32CAAttach/Retire. No default profile or timer selector is
+// provided.
+
+var OTK10SourceContext32CANativeVersion = "ot-source-context32ca-native/1";
+var OTK10SourceContext32CANativeState = "ready";
+var OTK10SourceContext32CANativeRows = [];
+var OTK10SourceContext32CANativeNextTableBase = 0x62000000;
+var OTK10SourceContext32CANativeFreeTables = [];
+var OTK10SourceContext32CANativeLastOutcome = "unbound";
+
+function OTK10SC32CAMissing(value)
+{
+    var t = typeof value;
+    return t == "void" || t == "undefined" || t == "Undefined" ||
+           value === null;
+}
+
+function OTK10SC32CAGap(code, detail)
+{
+    OTK10SourceContext32CANativeLastOutcome = "blocked:" + code;
+    throw new Exception("OTK10_SOURCE_CONTEXT_32CA_GAP:" + code + ":" + detail);
+}
+
+function OTK10SC32CAU32(value, label)
+{
+    var kind = typeof value;
+    if (kind != "Integer" && kind != "Real")
+        OTK10SC32CAGap("U32_INVALID", label + "=" + value);
+    value = 0 + value;
+    if (value != Math.floor(value) || value < -2147483648 ||
+        value > 4294967295)
+        OTK10SC32CAGap("U32_INVALID", label + "=" + value);
+    if (value < 0) value += 4294967296;
+    return value;
+}
+
+function OTK10SC32CAGet(object, key, label)
+{
+    if (OTK10SC32CAMissing(object)) OTK10SC32CAGap("PROFILE_FIELD_MISSING", label);
+    var value = void;
+    try { value = object[key]; } catch (eGet) { value = void; }
+    if (OTK10SC32CAMissing(value)) OTK10SC32CAGap("PROFILE_FIELD_MISSING", label);
+    return value;
+}
+
+function OTK10SC32CAFunction(value, label)
+{
+    var isFunction = 0;
+    try { isFunction = OTK10IsFunction(value); } catch (eFunction) { isFunction = 0; }
+    if (isFunction != 1) OTK10SC32CAGap("CALLBACK_MISSING", label);
+    return value;
+}
+
+function OTK10SC32CAFindRow(contextPointer)
+{
+    for (var i = 0; i < OTK10SourceContext32CANativeRows.count; i++)
+        if (OTK10SourceContext32CANativeRows[i].context == contextPointer)
+            return OTK10SourceContext32CANativeRows[i];
+    return void;
+}
+
+function OTK10SC32CARemoveRow(row)
+{
+    var kept = [];
+    for (var i = 0; i < OTK10SourceContext32CANativeRows.count; i++)
+        if (OTK10SourceContext32CANativeRows[i] !== row)
+            kept.push(OTK10SourceContext32CANativeRows[i]);
+    OTK10SourceContext32CANativeRows = kept;
+}
+
+function OTK10SC32CARequireGuestRange(address, size, label)
+{
+    if (typeof OTK10Segments == "void" || OTK10Segments === null)
+        OTK10SC32CAGap("GUEST_MEMORY_NOT_READY", label);
+    for (var i = 0; i < OTK10Segments.count; i++)
+    {
+        var segment = OTK10Segments[i];
+        if (address >= segment.base && address + size <= segment.base + segment.size)
+            return segment;
+    }
+    OTK10SC32CAGap("GUEST_RANGE_UNMAPPED", label + "=" + address + "/" + size);
+}
+
+function OTK10SC32CAWriteU16(address, value)
+{
+    OTK10Write8(address, value & 255);
+    OTK10Write8(address + 1, (value >> 8) & 255);
+}
+
+function OTK10SC32CAOverlapsGuest(address, size)
+{
+    var end = address + size;
+    for (var i = 0; i < OTK10Segments.count; i++)
+    {
+        var segment = OTK10Segments[i];
+        if (address < segment.base + segment.size && segment.base < end)
+            return 1;
+    }
+    return 0;
+}
+
+function OTK10SC32CAFreeRangeIndex(address, size)
+{
+    for (var i = OTK10SourceContext32CANativeFreeTables.count - 1; i >= 0; i--)
+    {
+        var range = OTK10SourceContext32CANativeFreeTables[i];
+        if (range.base == address && range.size == size) return i;
+    }
+    return -1;
+}
+
+function OTK10SC32CAAllocTable(profile, mode, count)
+{
+    if (count == 0) return %[pointer: 0, segment: void, bytes: 0];
+    var width = (mode == 1) ? 1 : 2;
+    var bytes = count * width;
+    if (typeof bytes != "Integer" || bytes <= 0 || bytes > 0xffffffff)
+        OTK10SC32CAGap("SAMPLE_TABLE_SIZE", "count=" + count + ":width=" + width);
+    var allocationSize = (bytes + 3) & 0xfffffffc;
+    var hasSegmentAllocator = 0;
+    try { hasSegmentAllocator = OTK10IsFunction(OTK10AddSegment); }
+    catch (eAllocator) { hasSegmentAllocator = 0; }
+    if (hasSegmentAllocator != 1)
+        OTK10SC32CAGap("SEGMENT_ALLOCATOR_MISSING", "OTK10AddSegment");
+
+    var base = -1;
+    for (var freeIndex = OTK10SourceContext32CANativeFreeTables.count - 1;
+         freeIndex >= 0; freeIndex--)
+    {
+        var freeRange = OTK10SourceContext32CANativeFreeTables[freeIndex];
+        if (freeRange.size >= allocationSize &&
+            OTK10SC32CAOverlapsGuest(freeRange.base, allocationSize) == 0)
+        {
+            base = freeRange.base;
+            if (freeRange.size == allocationSize)
+                OTK10SourceContext32CANativeFreeTables =
+                    OTK10SC32CARemoveRangeAt(
+                        OTK10SourceContext32CANativeFreeTables, freeIndex);
+            else
+            {
+                freeRange.base += allocationSize;
+                freeRange.size -= allocationSize;
+            }
+            break;
+        }
+    }
+
+    if (base < 0)
+    {
+        base = (OTK10SourceContext32CANativeNextTableBase + 3) & 0xfffffffc;
+        var moved = 1;
+        while (moved == 1)
+        {
+            moved = 0;
+            var end = base + allocationSize;
+            if (end > 0xffffffff)
+                OTK10SC32CAGap("TABLE_ADDRESS_EXHAUSTED", "bytes=" + bytes);
+            for (var i = 0; i < OTK10Segments.count; i++)
+            {
+                var existing = OTK10Segments[i];
+                var existingEnd = existing.base + existing.size;
+                if (base < existingEnd && existing.base < end)
+                {
+                    base = (Math.floor((existingEnd + 3) / 4) * 4) | 0;
+                    moved = 1;
+                    break;
+                }
+            }
+        }
+        OTK10SourceContext32CANativeNextTableBase = base + allocationSize;
+    }
+
+    var segment = OTK10AddSegment(base, allocationSize);
+    var samples = OTK10SC32CAGet(profile, "samples", "samples");
+    for (var n = 0; n < count; n++)
+    {
+        var sample = samples[n];
+        if (mode == 1)
+        {
+            if (typeof sample != "Integer" || sample < 0 || sample > 255)
+                OTK10SC32CAGap("U8_SAMPLE_INVALID", "index=" + n + ":value=" + sample);
+            OTK10Write8(base + n, sample);
+        }
+        else
+        {
+            if (typeof sample != "Integer" || sample < -32768 || sample > 32767)
+                OTK10SC32CAGap("S16_SAMPLE_INVALID", "index=" + n + ":value=" + sample);
+            OTK10SC32CAWriteU16(base + n * 2, sample & 0xffff);
+        }
+    }
+    return %[pointer: base, segment: segment, bytes: bytes,
+        allocation_size: allocationSize];
+}
+
+function OTK10SC32CARemoveRangeAt(values, index)
+{
+    var kept = [];
+    for (var i = 0; i < values.count; i++)
+        if (i != index) kept.push(values[i]);
+    return kept;
+}
+
+function OTK10SC32CAUnmapTable(row)
+{
+    if (OTK10SC32CAMissing(row.table_segment)) return 0;
+    var kept = [];
+    var removed = 0;
+    for (var i = 0; i < OTK10Segments.count; i++)
+    {
+        var segment = OTK10Segments[i];
+        if (segment === row.table_segment) removed = 1;
+        else kept.push(segment);
+    }
+    if (removed == 1) OTK10Segments = kept;
+    if (removed == 1 && row.table_allocation_size > 0)
+        OTK10SourceContext32CANativeFreeTables.push(%[
+            base: row.table_pointer, size: row.table_allocation_size]);
+    row.table_segment = void;
+    return removed;
+}
+
+function OTK10SC32CARestore(row)
+{
+    try
+    {
+        OTK10Write8(row.context + 0x4A, row.previous.mode);
+        OTK10Write32(row.context + 0x44, row.previous.count);
+        OTK10SC32CAWriteU16(row.context + 0x4C, row.previous.divisor);
+        OTK10Write32(row.context + 0x50, row.previous.table_pointer);
+        OTK10Write32(row.owner + 0x88, row.previous.owner_scale);
+    }
+    catch (eRestore) { row.restore_error = "" + eRestore; }
+    if (row.context_row.methods.vtable38 === row.wrapper)
+        row.context_row.methods.vtable38 = row.previous_vtable38;
+    OTK10SC32CAUnmapTable(row);
+}
+
+function OTK10SC32CAContextMethod(contextPointer, first, second, contextRow)
+{
+    var row = OTK10SC32CAFindRow(contextPointer);
+    if (OTK10SC32CAMissing(row) || row.state != "attached")
+        OTK10SC32CAGap("CONTEXT_NOT_ATTACHED", "context=" + contextPointer);
+    if (contextRow !== row.context_row)
+        OTK10SC32CAGap("CONTEXT_ROW_MISMATCH", "context=" + contextPointer);
+
+    if (first === 0 && second === 0)
+    {
+        var gate = row.previous_vtable38(contextPointer, 0, 0, contextRow);
+        if (typeof gate != "Integer")
+            OTK10SC32CAGap("GATE_RESULT_INVALID", "context=" + contextPointer);
+        row.gate_calls++;
+        return gate & 255;
+    }
+
+    if (typeof first == "Object" && second === 0)
+    {
+        // The profile provider returns a scalar. This vtable wrapper owns the
+        // target ABI write into the caller's out-cell.
+        var selector = row.selector_provider(contextPointer, contextRow, row.profile);
+        OTK10SC32CAU32(selector, "contextSelector");
+        // No selector value is reserved. A normal return means the validated
+        // full-U32 provider value has been written; provider failures throw.
+        first.value = selector;
+        if (first.value != selector)
+            OTK10SC32CAGap("SELECTOR_OUT_WRITE_FAILED", "context=" + contextPointer);
+        row.last_selector = selector;
+        row.selector_calls++;
+        return 0;
+    }
+
+    OTK10SC32CAGap("V38_CALL_SHAPE", "context=" + contextPointer +
+        ":first=" + first + ":second=" + second);
+}
+
+// Explicit profile ABI:
+//   profile.schema == "ot-source-context32ca-profile/1"
+//   profile.mode: nonzero U8; 1 => U8 table, all other values => S16 table
+//   profile.sample_count: U32 and exactly samples.count
+//   profile.sample_divisor: U16 (zero is preserved; source resolver returns 0)
+//   profile.samples: Array<U8> or Array<S16>, selected by mode
+//   profile.owner_scale: explicit U32 source value for owner+0x88
+//   profile.selectorProvider(context, contextRow, profile): returns the
+//     current source selector U32 on every second vtable+38 call. The bound
+//     vtable method writes that scalar to the caller-owned outCell.
+//   profile.owner_scale_origin / selector_origin: nonempty provenance labels
+//   profile.provenance: source-profile plus evidence ref/SHA, or fixture-only
+//
+// The context memory is the target guest record, not a claimed original C++
+// object. Its existing vtable+0x38 implementation is preserved for the first
+// (0,0) gate shape; only the selector shape is supplied by selectorProvider.
+function OTK10SourceContext32CAAttach(contextPointer, contextCapacity,
+                                       ownerPointer, profile, contextRow)
+{
+    if (typeof contextPointer != "Integer" || contextPointer <= 0)
+        OTK10SC32CAGap("CONTEXT_POINTER_INVALID", "value=" + contextPointer);
+    if (typeof contextCapacity != "Integer" || contextCapacity < 0x54)
+        OTK10SC32CAGap("CONTEXT_CAPACITY", "need=0x54:got=" + contextCapacity);
+    if (typeof ownerPointer != "Integer" || ownerPointer <= 0)
+        OTK10SC32CAGap("OWNER_POINTER_INVALID", "value=" + ownerPointer);
+    OTK10SC32CARequireGuestRange(contextPointer, 0x54, "context");
+    OTK10SC32CARequireGuestRange(ownerPointer + 0x88, 4, "owner+0x88");
+    if (OTK10SC32CAMissing(contextRow) || contextRow.pointer != contextPointer ||
+        OTK10SC32CAMissing(contextRow.methods))
+        OTK10SC32CAGap("CONTEXT_ROW_INVALID", "context=" + contextPointer);
+    var previousVtable38 = OTK10SC32CAFunction(
+        contextRow.methods.vtable38, "contextRow.methods.vtable38");
+    if (!OTK10SC32CAMissing(OTK10SC32CAFindRow(contextPointer)))
+        OTK10SC32CAGap("CONTEXT_ALREADY_ATTACHED", "context=" + contextPointer);
+
+    var schema = OTK10SC32CAGet(profile, "schema", "schema");
+    if (schema != "ot-source-context32ca-profile/1")
+        OTK10SC32CAGap("PROFILE_SCHEMA", "got=" + schema);
+    var sourceId = "" + OTK10SC32CAGet(profile, "source_id", "source_id");
+    if (sourceId == "") OTK10SC32CAGap("SOURCE_ID_EMPTY", "profile");
+    var mode = OTK10SC32CAGet(profile, "mode", "mode");
+    if (typeof mode != "Integer" || mode <= 0 || mode > 255)
+        OTK10SC32CAGap("MODE_INVALID", "value=" + mode);
+    var count = OTK10SC32CAU32(
+        OTK10SC32CAGet(profile, "sample_count", "sample_count"), "sample_count");
+    var divisor = OTK10SC32CAGet(profile, "sample_divisor", "sample_divisor");
+    if (typeof divisor != "Integer" || divisor < 0 || divisor > 0xffff)
+        OTK10SC32CAGap("DIVISOR_INVALID", "value=" + divisor);
+    var samples = OTK10SC32CAGet(profile, "samples", "samples");
+    var sampleCount = void;
+    try { sampleCount = samples.count; } catch (eCount) { sampleCount = void; }
+    if (OTK10SC32CAMissing(sampleCount) || typeof sampleCount != "Integer" ||
+        sampleCount != count)
+        OTK10SC32CAGap("SAMPLE_COUNT_MISMATCH",
+            "declared=" + count + ":actual=" + sampleCount);
+    var ownerScale = OTK10SC32CAU32(
+        OTK10SC32CAGet(profile, "owner_scale", "owner_scale"), "owner_scale");
+    var ownerScaleOrigin = "" + OTK10SC32CAGet(
+        profile, "owner_scale_origin", "owner_scale_origin");
+    var selectorOrigin = "" + OTK10SC32CAGet(
+        profile, "selector_origin", "selector_origin");
+    if (ownerScaleOrigin == "" || selectorOrigin == "")
+        OTK10SC32CAGap("PROFILE_ORIGIN_EMPTY", "owner_scale/selector");
+    var provenance = OTK10SC32CAGet(profile, "provenance", "provenance");
+    var provenanceKind = "" + OTK10SC32CAGet(
+        provenance, "kind", "provenance.kind");
+    if (provenanceKind != "source-profile" && provenanceKind != "fixture-only")
+        OTK10SC32CAGap("PROVENANCE_KIND", "kind=" + provenanceKind);
+    if (provenanceKind == "source-profile")
+    {
+        var evidenceRef = "" + OTK10SC32CAGet(
+            provenance, "evidence_ref", "provenance.evidence_ref");
+        var evidenceSha = ("" + OTK10SC32CAGet(
+            provenance, "evidence_sha256", "provenance.evidence_sha256")).toLowerCase();
+        if (evidenceRef == "" || evidenceSha.length != 64)
+            OTK10SC32CAGap("SOURCE_PROFILE_EVIDENCE", sourceId);
+    }
+    var selectorProvider = OTK10SC32CAFunction(
+        OTK10SC32CAGet(profile, "selectorProvider", "selectorProvider"),
+        "selectorProvider");
+
+    var old = %[
+        mode: OTK10Read8(contextPointer + 0x4A),
+        count: OTK10Read32(contextPointer + 0x44),
+        divisor: OTK10Read8(contextPointer + 0x4C) |
+                 (OTK10Read8(contextPointer + 0x4D) << 8),
+        table_pointer: OTK10Read32(contextPointer + 0x50),
+        owner_scale: OTK10Read32(ownerPointer + 0x88)
+    ];
+    var table = void;
+    try
+    {
+        table = OTK10SC32CAAllocTable(profile, mode, count);
+        OTK10Write8(contextPointer + 0x4A, mode);
+        OTK10Write32(contextPointer + 0x44, count);
+        OTK10SC32CAWriteU16(contextPointer + 0x4C, divisor);
+        OTK10Write32(contextPointer + 0x50, table.pointer);
+        OTK10Write32(ownerPointer + 0x88, ownerScale);
+
+        var row = %[
+            context: contextPointer, context_capacity: contextCapacity,
+            owner: ownerPointer, context_row: contextRow, profile: profile,
+            source_id: sourceId, provenance_kind: provenanceKind,
+            owner_scale_origin: ownerScaleOrigin,
+            selector_origin: selectorOrigin,
+            selector_provider: selectorProvider,
+            previous_vtable38: previousVtable38,
+            wrapper: void, table_pointer: table.pointer,
+            table_segment: table.segment, table_bytes: table.bytes,
+            table_allocation_size: table.allocation_size,
+            previous: old, state: "attached", gate_calls: 0,
+            selector_calls: 0, last_selector: -1
+        ];
+        row.wrapper = function (pointer, first, second, boundRow) {
+            return OTK10SC32CAContextMethod(pointer, first, second, boundRow);
+        };
+        contextRow.methods.vtable38 = row.wrapper;
+        OTK10SourceContext32CANativeRows.push(row);
+        OTK10SourceContext32CANativeLastOutcome =
+            "attached:" + sourceId + ":" + provenanceKind;
+        return row;
+    }
+    catch (eAttach)
+    {
+        try
+        {
+            OTK10Write8(contextPointer + 0x4A, old.mode);
+            OTK10Write32(contextPointer + 0x44, old.count);
+            OTK10SC32CAWriteU16(contextPointer + 0x4C, old.divisor);
+            OTK10Write32(contextPointer + 0x50, old.table_pointer);
+            OTK10Write32(ownerPointer + 0x88, old.owner_scale);
+        }
+        catch (eRollback) { }
+        if (!OTK10SC32CAMissing(table) && !OTK10SC32CAMissing(table.segment))
+        {
+            var rollbackRow = %[table_segment: table.segment,
+                table_pointer: table.pointer,
+                table_allocation_size: table.allocation_size];
+            OTK10SC32CAUnmapTable(rollbackRow);
+        }
+        OTK10SC32CAGap("ATTACH_FAILED", "context=" + contextPointer +
+            ":" + OTK10ExceptionText(eAttach));
+    }
+}
+
+function OTK10SourceContext32CARetire(contextPointer, source)
+{
+    var row = OTK10SC32CAFindRow(contextPointer);
+    if (OTK10SC32CAMissing(row)) return 0;
+    if (row.state == "retired") return 0;
+    row.state = "retiring";
+    OTK10SC32CARestore(row);
+    row.state = "retired";
+    row.retired_by = OTK10SC32CAMissing(source) ? "unspecified" : "" + source;
+    OTK10SC32CARemoveRow(row);
+    OTK10SourceContext32CANativeLastOutcome =
+        "retired:" + row.source_id + ":" + row.retired_by;
+    return 1;
+}
+
+function OTK10SourceContext32CAStatus()
+{
+    var attached = 0;
+    var sourceProfiles = 0;
+    var fixtures = 0;
+    for (var i = 0; i < OTK10SourceContext32CANativeRows.count; i++)
+    {
+        var row = OTK10SourceContext32CANativeRows[i];
+        attached++;
+        if (row.provenance_kind == "source-profile") sourceProfiles++;
+        if (row.provenance_kind == "fixture-only") fixtures++;
+    }
+    return %[
+        version: OTK10SourceContext32CANativeVersion,
+        state: OTK10SourceContext32CANativeState,
+        attached: attached, source_profiles: sourceProfiles,
+        fixture_only: fixtures,
+        last_outcome: OTK10SourceContext32CANativeLastOutcome
+    ];
+}

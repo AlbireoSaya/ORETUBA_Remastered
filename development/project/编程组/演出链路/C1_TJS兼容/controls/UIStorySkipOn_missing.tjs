@@ -1,0 +1,248 @@
+delete global.UIStorySkipOn;
+// ============================================================
+// ui_scene_layers_fixture.tjs —— M2 独立轻量 fixture（只需 mock UI 接口）
+//
+// 目的：在**不启动 GUI、不装配大游戏**的前提下，验证 `ui_scene_layers.tjs` 的状态机：
+//   · 消费各 op（cg_add/cg_expr/cg_move/cg_remove/cg_z/bg_prepare/bg_commit/bg_move/bg_remove/bg_z/cg_cover）
+//   · 状态检查（槽 / pending / current / covered / busy）
+//   · 重放（replay=true 直接到最终态）
+//   · reset（CG/动画/覆盖/pending 清空，背景不触碰、无残留）
+//   · unsupported op 返回 false
+//
+// mock 面（**只 mock UI 接口**）：
+//   · `UILayoutData`：本文件顶层声明并注入一个最小 dialog 屏（含 `dlg.content` 前景 + `stg.slot0` 角色哨兵）
+//   · `uiSceneLayersAssetExists`：覆写为「路径含 absent 即缺件」，隔离文件系统
+//   · `uiSceneLayersNow`：覆写为可控时钟 `UISceneFixClock`，使毫秒动画可确定性断言
+//   其余（Debug / Storages / System / Timer / Math）用引擎内建，不 mock。
+//
+// 运行方式（**由主代理统一在引擎里跑**，本文件自身不 auto-run、不 quit）：
+//   做一个 3 行 startup（或临时工程根）：
+//       Scripts.execStorage("ui_scene_layers_fixture.tjs");
+//       uiSceneLayersFixtureMain();      // 跑全部断言 + 打 ★CGLFIX★ 判词 + quit()
+//   判词行：★CGLFIX★ PASS <n> / FAIL <m>（FAIL>0 即退出码由调用方按此判定）
+//
+// TJS2 纪律：无 for...in / in / closure / call / apply；不写 `typeof x != "number"`；
+//   数组/字典字面量无尾逗号；内联字典键不带引号。
+// ============================================================
+
+var UILayoutData     = void;      // 顶层声明（使模块可读到；函数内注入真实数据）
+var UISceneFixClock  = 0;         // 可控时钟（毫秒）
+var UISceneFixPass   = 0;
+var UISceneFixFail   = 0;
+var UISceneFixMsgs   = [];
+
+function uiSceneFixLog(m)
+{
+	var s = "" + m;
+	UISceneFixMsgs.push(s);
+	try { Debug.message("[CGLAYER][FIX] " + s); } catch(e0) { }
+}
+
+function uiSceneFixOK(cond, name)
+{
+	if(cond === true) { UISceneFixPass++; uiSceneFixLog("PASS  " + name); }
+	else { UISceneFixFail++; uiSceneFixLog("FAIL  " + name); }
+}
+
+function uiSceneFixEq(actual, expect, name)
+{
+	uiSceneFixOK(("" + actual) == ("" + expect), name + "（期望=" + expect + " 实际=" + actual + "）");
+}
+
+function uiSceneFixNow() { return UISceneFixClock; }
+
+// 缺件路径（含 "absent"）⇒ false；其余 ⇒ true
+function uiSceneFixAssetExists(p)
+{
+	var s = "" + p;
+	if(s == "") return false;
+	if(s.indexOf("absent") >= 0) return false;
+	return true;
+}
+
+// 取 CG 槽摘要（模块未就绪时给安全默认）
+function uiSceneFixCg(i) { return uiSceneLayersCgAt(i); }
+
+// ============================================================
+// 主入口
+// ============================================================
+function uiSceneLayersFixtureRun()
+{
+	UISceneFixPass = 0;
+	UISceneFixFail = 0;
+	UISceneFixMsgs = [];
+	UISceneFixClock = 1000;
+
+	// 0) 装载模块
+	if(uiSceneLayersInstall === void)
+	{
+		try { Scripts.execStorage("ui_scene_layers.tjs"); }
+		catch(eL) { uiSceneFixLog("模块 execStorage 失败：" + eL.message); }
+	}
+	if(uiSceneLayersInstall === void)
+	{
+		uiSceneFixLog("模块未装载 ⇒ fixture 无法继续");
+		return %[ pass: UISceneFixPass, fail: UISceneFixFail + 1, msgs: UISceneFixMsgs ];
+	}
+
+	// 1) 注入最小 dialog 屏：dlg.content 前景 + stg.slot0 角色哨兵
+	UILayoutData = %[ screens: %[ dialog: %[ elements: [
+		%[ id: "dlg.content", kind: "image", z: 1, visible_default: true, asset: "bg/orig.png",
+			x: 0, y: 0, w: 1920, h: 1080 ],
+		%[ id: "stg.slot0", kind: "image", z: 10, visible_default: true, asset: "chr/a.png",
+			opacity: 255, x: 50, y: 60, w: 300, h: 600 ]
+	] ] ] ];
+
+	// 2) 覆写时钟与素材存在性
+	uiSceneLayersNow = uiSceneFixNow;
+	uiSceneLayersAssetExists = uiSceneFixAssetExists;
+
+	// 3) 安装
+	uiSceneLayersInstall(null);
+	var s0 = uiSceneFixCg(0);
+	uiSceneFixOK(s0.ok === true, "安装后 cgl.slot0 元素已建");
+	uiSceneFixEq(s0.visible, false, "CG 槽初始不可见");
+
+	// 4) unsupported op ⇒ false
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "chr_add", slot: 0, t: "chr/a.png" ], true), false,
+		"角色 op（chr_add）不由本模块认领 ⇒ false");
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "unknown_zzz" ], true), false,
+		"未知 op ⇒ false");
+	uiSceneFixEq(uiSceneLayersConsume(void, true), false, "空事件 ⇒ false");
+
+	// 5) cg_add
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "cg_add", slot: 0, fam: "cin", t: "cg/a.png",
+		x: 100, y: 100, w: 200, h: 300, z: 12 ], false), true, "cg_add 被认领 ⇒ true");
+	var c0 = uiSceneFixCg(0);
+	uiSceneFixEq(c0.visible, true, "cg_add 后可见");
+	uiSceneFixEq(c0.file, "a.png", "cg_add 实件 basename");
+	uiSceneFixEq(c0.fam, "cin", "cg_add 族");
+	uiSceneFixEq(c0.x + "," + c0.y + "," + c0.w + "," + c0.h, "100,100,200,300", "cg_add 显式几何");
+	uiSceneFixEq(c0.z, 12, "cg_add 显式 z");
+	uiSceneFixEq(c0.opacity, 255, "cg_add 显式 alpha=255");
+
+	// 6) 缺件 / 空路径 ⇒ 认领但拒绝（状态不变、计数增加）
+	var rejBefore = UISceneRejectCount;
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "cg_add", slot: 0, t: "" ], false), true, "cg_add 空路径仍被认领");
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "cg_add", slot: 0, t: "cg/absent.png" ], false), true, "cg_add 缺件仍被认领");
+	uiSceneFixEq(UISceneRejectCount, rejBefore + 2, "空路径 + 缺件各记一次拒绝");
+	uiSceneFixEq(uiSceneFixCg(0).file, "a.png", "被拒绝的 cg_add 不改槽状态");
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "cg_add", slot: 99, t: "cg/a.png" ], false), true, "cg_add slot 越界仍被认领（拒绝）");
+
+	// 7) cg_expr：同槽更新（不多占槽）
+	uiSceneLayersConsume(%[ op: "cg_expr", slot: 0, fam: "cin", t: "cg/b.png",
+		x: 100, y: 100, w: 200, h: 300, z: 12 ], false);
+	uiSceneFixEq(uiSceneFixCg(0).file, "b.png", "cg_expr 同槽换图");
+	uiSceneFixEq(uiSceneLayersCgCount(), 1, "cg_expr 不新增槽");
+
+	// 8) cg_move：dur=0 瞬时
+	uiSceneLayersConsume(%[ op: "cg_move", slot: 0, x: 500, y: 100, dur: 0 ], false);
+	uiSceneFixEq(uiSceneFixCg(0).x, 500, "cg_move dur=0 瞬时到位");
+	uiSceneFixEq(uiSceneLayersBusy(), false, "瞬时移动无动画残留");
+
+	// 9) cg_move：dur=1000 真实毫秒动画（时钟 1000 起）
+	UISceneFixClock = 1000;
+	uiSceneLayersConsume(%[ op: "cg_move", slot: 0, x: 700, y: 100, dur: 1000 ], false);
+	uiSceneFixEq(uiSceneFixCg(0).x, 500, "动画起始位置未跳变");
+	uiSceneFixEq(uiSceneLayersBusy(), true, "dur>0 ⇒ 有未完成动画");
+	uiSceneLayersTick(1500);                                  // p=0.5
+	uiSceneFixEq(uiSceneFixCg(0).x, 600, "半程插值（真实毫秒 p=0.5）");
+	uiSceneLayersTick(2000);                                  // p=1
+	uiSceneFixEq(uiSceneFixCg(0).x, 700, "动画到最终态");
+	uiSceneFixEq(uiSceneLayersBusy(), false, "动画结束不残留");
+
+	// 10) cg_z
+	uiSceneLayersConsume(%[ op: "cg_z", slot: 0, z: 20 ], false);
+	uiSceneFixEq(uiSceneFixCg(0).z, 20, "cg_z 改层序");
+
+	// 11) 第二槽 + cg_remove 单槽（不碰角色哨兵）
+	uiSceneLayersConsume(%[ op: "cg_add", slot: 1, fam: "cin", t: "cg/c.png",
+		x: 800, y: 100, w: 200, h: 300, z: 12 ], false);
+	uiSceneFixEq(uiSceneLayersCgCount(), 2, "两槽并存");
+	uiSceneLayersConsume(%[ op: "cg_remove", slot: 0 ], false);
+	uiSceneFixEq(uiSceneFixCg(0).visible, false, "cg_remove 单槽隐藏");
+	uiSceneFixEq(uiSceneFixCg(1).visible, true, "cg_remove 不影响其它槽");
+	var stgA = uiSceneLayersFindEl(uiSceneLayersDialogScreen(), "stg.slot0");
+	uiSceneFixEq(stgA.asset, "chr/a.png", "cg_remove 不动角色槽（哨兵件）");
+	uiSceneFixEq(stgA.visible_default, true, "cg_remove 不动角色槽（哨兵可见）");
+
+	// 12) cg_remove slot<0 ⇒ 清空全部 CG，**不清空角色**
+	uiSceneLayersConsume(%[ op: "cg_remove", slot: -1 ], false);
+	uiSceneFixEq(uiSceneLayersCgCount(), 0, "slot<0 清空全部 CG");
+	uiSceneFixEq(stgA.asset, "chr/a.png", "slot<0 仍不动角色槽");
+	uiSceneFixEq(stgA.visible_default, true, "slot<0 角色槽仍可见");
+
+	// 13) bg_prepare：只缓存，不改前景
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "bg_prepare", t: "bg/new.png",
+		x: 0, y: 0, w: 1920, h: 1080, z: 1 ], false), true, "bg_prepare 被认领");
+	var pend = uiSceneLayersBgPending();
+	uiSceneFixEq(pend.has, true, "bg_prepare 写入 pending");
+	uiSceneFixEq(pend.t, "bg/new.png", "pending 件路径");
+	uiSceneFixEq(uiSceneLayersBgCurrent().asset, "bg/orig.png", "bg_prepare **不改当前前景**");
+
+	// 14) bg_commit：原子应用 + 清 pending
+	uiSceneLayersConsume(%[ op: "bg_commit" ], false);
+	uiSceneFixEq(uiSceneLayersBgPending().has, false, "bg_commit 清空 pending");
+	uiSceneFixEq(uiSceneLayersBgCurrent().asset, "bg/new.png", "bg_commit 应用待背景到前景");
+	uiSceneFixEq(uiSceneLayersBgCurrent().visible, true, "commit 后前景可见");
+
+	// 15) bg_commit 无 pending ⇒ 无操作（不抛）
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "bg_commit" ], false), true, "空 pending 的 bg_commit 仍被认领");
+	uiSceneFixEq(uiSceneLayersBgCurrent().asset, "bg/new.png", "空 pending commit 不改前景");
+
+	// 16) bg_move dur=0 / bg_z / bg_remove
+	uiSceneLayersConsume(%[ op: "bg_move", x: 10, y: 20, dur: 0 ], false);
+	uiSceneFixEq(uiSceneLayersBgCurrent().x + "," + uiSceneLayersBgCurrent().y, "10,20", "bg_move 瞬时位移");
+	uiSceneLayersConsume(%[ op: "bg_z", z: 3 ], false);
+	uiSceneFixEq(uiSceneLayersBgCurrent().z, 3, "bg_z 改层序");
+	uiSceneLayersConsume(%[ op: "bg_remove" ], false);
+	uiSceneFixEq(uiSceneLayersBgCurrent().visible, false, "bg_remove 隐藏前景");
+
+	// 17) cg_cover：显式 on 才生效；不动角色逻辑状态
+	uiSceneFixEq(uiSceneLayersConsume(%[ op: "cg_cover" ], false), true, "cg_cover 缺 on 仍被认领（拒绝）");
+	uiSceneFixEq(uiSceneLayersCharsCovered(), false, "缺 on 不置覆盖（不猜）");
+	uiSceneLayersConsume(%[ op: "cg_cover", on: true ], false);
+	uiSceneFixEq(uiSceneLayersCharsCovered(), true, "cg_cover on=true 置覆盖");
+	uiSceneFixEq(stgA.asset, "chr/a.png", "覆盖期间角色逻辑状态不动");
+	uiSceneFixEq(stgA.visible_default, true, "本模块不直接改角色可见性（交集成层 show 过滤）");
+	uiSceneLayersConsume(%[ op: "cg_cover", on: false ], false);
+	uiSceneFixEq(uiSceneLayersCharsCovered(), false, "cg_cover on=false 解除覆盖");
+
+	// 18) reset：CG/动画/覆盖/pending 清空，背景不触碰、无残留
+	uiSceneLayersConsume(%[ op: "cg_add", slot: 2, fam: "cin", t: "cg/d.png",
+		x: 10, y: 10, w: 100, h: 100, z: 12 ], false);
+	uiSceneLayersConsume(%[ op: "cg_cover", on: true ], false);
+	uiSceneLayersConsume(%[ op: "bg_prepare", t: "bg/pend.png", w: 1920, h: 1080 ], false);
+	UISceneFixClock = 5000;
+	uiSceneLayersConsume(%[ op: "cg_move", slot: 2, x: 900, y: 900, dur: 3000 ], false);
+	uiSceneFixEq(uiSceneLayersBusy(), true, "reset 前有在跑动画");
+	var bgBefore = uiSceneLayersBgCurrent().asset;
+	uiSceneLayersReset();
+	uiSceneFixEq(uiSceneLayersCgCount(), 0, "reset 清空 CG");
+	uiSceneFixEq(uiSceneLayersCharsCovered(), false, "reset 取消覆盖");
+	uiSceneFixEq(uiSceneLayersBgPending().has, false, "reset 清 bg pending");
+	uiSceneFixEq(uiSceneLayersBusy(), false, "reset 无动画残留");
+	uiSceneFixEq(uiSceneLayersBgCurrent().asset, bgBefore, "reset **不触碰背景**（按场景规则继承）");
+	uiSceneFixEq(stgA.asset, "chr/a.png", "reset 不动角色槽");
+
+	// 19) replay=true ⇒ 直接到最终态（不起动画）
+	uiSceneLayersConsume(%[ op: "cg_add", slot: 3, fam: "cin", t: "cg/e.png",
+		x: 0, y: 0, w: 100, h: 100, z: 12 ], false);
+	uiSceneLayersConsume(%[ op: "cg_move", slot: 3, x: 1234, y: 567, dur: 100000 ], true);
+	uiSceneFixEq(uiSceneFixCg(3).x + "," + uiSceneFixCg(3).y, "1234,567", "replay 位移直接到最终态");
+	uiSceneFixEq(uiSceneLayersBusy(), false, "replay 不留动画");
+
+	uiSceneFixLog("★CGLFIX★ 结果 PASS " + UISceneFixPass + " / FAIL " + UISceneFixFail
+		+ " ｜ 拒绝计数 " + UISceneRejectCount + " ｜ " + uiSceneLayersStats());
+	return %[ pass: UISceneFixPass, fail: UISceneFixFail, msgs: UISceneFixMsgs ];
+}
+
+// 运行 + 打判词（可选：由主代理的 startup 调用；跑完 quit）
+function uiSceneLayersFixtureMain()
+{
+	var r = uiSceneLayersFixtureRun();
+	var verdict = (r.fail == 0) ? "PASS" : "FAIL";
+	try { Debug.message("★CGLFIX★ " + verdict + " " + r.pass + "/" + (r.pass + r.fail)); } catch(e0) { }
+	try { quit(); } catch(e1) { }
+	return r;
+}

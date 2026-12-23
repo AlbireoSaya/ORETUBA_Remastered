@@ -1,0 +1,2111 @@
+extends Control
+
+const PreludeMoviePlay := preload("res://formal/prelude_main_movieplay.gd")
+const NpLegacyA06 := preload("res://formal/np_legacy_a06_visual.gd")
+const OtExistingPortrait := preload("res://formal/ot_existing_portrait.gd")
+const Pictures := preload("res://formal/ot_picture_calls.gd")
+const Zz04 := preload("res://formal/ot_zz04_picture.gd")
+const Kob02 := preload("res://formal/ot_kob02_picture.gd")
+const SavedEf05b := preload("res://formal/ot_saved_ef05b_restore.gd")
+const SavedBlack := preload("res://formal/ot_saved_black_restore.gd")
+const SavedKobatoCarry := preload("res://formal/ot_saved_kobato_carry.gd")
+
+const NPPairTrial := preload("res://formal/np_r01_pair_trial.gd")
+const NPR10 := preload("res://formal/np_r10_presentation.gd")
+var _np_r10: Control
+const LegacyG850Restore=preload("res://formal/ot_legacy_g850_restore.gd")
+var _legacy_g850_owner:Dictionary={}
+
+const OTAServicePresentation := preload("res://formal/ota_service_presentation.gd")
+const OTANoticeView := preload("res://formal/ota_notice_view.gd")
+const OTANativeStaff := preload("res://formal/ota_native_staff_roll.gd")
+const OTAFullAudio := preload("res://formal/ota_full_audio.gd")
+const OTACompiled := preload("res://formal/ota_compiled_program.gd")
+const OTASharedVoice := preload("res://formal/ota_shared_voice_exit.gd")
+
+signal completed(token: Variant, receipt: Dictionary)
+signal media_issue(issue: Dictionary)
+signal movie_visibility_changed(active: bool)
+signal dialogue_window_fade_requested(duration_ms: int)
+
+const EffectContext = preload("res://formal/ot_effect_reference_context.gd")
+const Source04B = preload("res://formal/ot_04b_reconciliation.gd")
+const Catalog = preload("res://formal/presentation_catalog.gd")
+const AudioPayload := preload("res://formal/audio_payload_store.gd")
+const Stage = preload("res://formal/presentation_stage.gd")
+const Movie = preload("res://formal/ot_opening_movie.gd")
+const OpeningObserver = preload("res://formal/ot_opening_reference_observer.gd")
+const CreditsLayers = preload("res://formal/credits_layers.gd")
+const StaffRoll = preload("res://formal/presentation_staff_roll.gd")
+const OpeningPageCustody=preload("res://formal/ot_opening_page_custody.gd")
+const AudioOT = preload("res://formal/presentation_audio_ot.gd")
+const AudioOTV=preload("res://formal/presentation_audio_otv.gd")
+const SeOTV=preload("res://formal/presentation_se_otv.gd")
+var _otv_candidate_view
+const OTVRouteOwner = preload("res://formal/otv_route_owner.gd")
+const OTVSavedStage = preload("res://formal/otv_route_saved_stage.gd")
+var otv_source_restore_ok := true
+var _otv_production_binding: Dictionary = {}
+
+func open_otv_source_route(dialogue: Control, data: String) -> Dictionary:
+	if _otv_production_binding.is_empty():
+		_otv_production_binding = OTVRouteOwner.open(self, dialogue, data)
+	if not _otv_production_binding.is_empty():
+		_otv_candidate_view = _otv_production_binding.view
+	return _otv_production_binding
+
+const OTA11Audio = preload("res://formal/side_ota_11_1a_audio.gd")
+const OTAChapterAudio = preload("res://formal/side_ota_chapter_audio.gd")
+const OTNativeEye := preload("res://formal/ot_native_eyecatch_scope.gd")
+const ChapterEyeCatch = preload("res://formal/ot_eyecatch_s01_02a.gd")
+const OTAOriginalStage = preload("res://formal/ota_original_stage.gd")
+const AudioSE = preload("res://formal/presentation_audio_se_ot.gd")
+const ReferenceG850 = preload("res://formal/ot_g850_reference.gd")
+const OtStageCapabilities = preload("res://formal/ot_stage_capabilities.gd")
+const OtStageEntry = preload("res://formal/ot_stage_entry.gd")
+const OtStageCarry = preload("res://formal/ot_stage_carry.gd")
+const OtStageSpan = preload("res://formal/ot_stage_span.gd")
+const Otr06AHazePreview=preload("res://formal/otr_06a_haze_preview.gd")
+var _otr_06a_haze_preview=Otr06AHazePreview.new()
+const OtrTargetBackgroundPreview=preload("res://formal/otr_target_background_preview.gd")
+var _otr_target_background_preview=OtrTargetBackgroundPreview.new()
+const OtrActorTargetPreview=preload("res://formal/otr_actor_target_preview.gd")
+var _otr_actor_target_preview=OtrActorTargetPreview.new()
+const OtrAudioBridge=preload("res://formal/otr_audio_bridge.gd")
+const OtrAudioAdmission=preload("res://formal/otr_audio_admission.gd")
+var _otr_audio_bridge=OtrAudioBridge.new()
+const OtrStageSpan=preload("res://formal/otr_stage_span.gd")
+const OtStageCgSpan = preload("res://formal/ot_stage_cg_span.gd")
+const WholePlan=preload("res://formal/ot_whole_owner_plan.gd")
+const OtApproxProgram = preload("res://formal/ot_approx_program.gd")
+const OtTextbox = preload("res://formal/ot_textbox_adapter.gd")
+const R_OPENING_SITES := {
+	"otr-23a-open": {"scene": "s03_23a.tob", "entry": 158, "bgm": 1473, "background": 1568},
+	"otr-04c-open": {"scene": "s03c_04c.tob", "entry": 730, "bgm": 1963, "background": 1988},
+}
+
+var _catalog
+var _voice_payload_owner := {}
+var _ot_stage_capabilities = OtStageCapabilities.new()
+var _ot_stage_entry = OtStageEntry.new()
+var _ot_stage_carry = OtStageCarry.new()
+var _ot_stage_span = OtStageSpan.new()
+var _otr_stage_span=OtrStageSpan.new()
+var _otr_live_visual = preload("res://formal/otr_visual_live_presentation.gd").new()
+
+const R24Paths := preload("res://formal/data_paths.gd")
+var _r24_present := preload("res://formal/r24_present.gd").new()
+
+func _process(delta: float) -> void:
+	_otr_live_visual.tick(delta,self)
+	_r24_present.tick(delta,self)
+var _ot_stage_cg_span = OtStageCgSpan.new()
+var _ot_approx_program = OtApproxProgram.new()
+const InheritedTail=preload("res://formal/ot_inherited_tail.gd")
+var _inherited_tail=InheritedTail.new()
+var _opening_program=OtApproxProgram.new()
+var _opening_plan_sha:String=""
+var _opening_program_sha:String=""
+var _opening_handoff:Dictionary={}
+var _opening_started:=false
+var _chapter01_owner_tail:Dictionary={}
+const OPENING_PLAN="presentation-ot-opening-owner-upgrades-v1.json"
+const OPENING_PROGRAM="presentation-ot-opening-owner-program-v1.json"
+const CHAPTER01_TAIL=["chapter01.visual:s01_01a.sob:5828","chapter01.visual:s01_01a.sob:5868","chapter01.visual:s01_01a.sob:5940","chapter01.visual:s01_01a.sob:5972"]
+var _inherited_program=OtApproxProgram.new()
+var _inherited_handoff:Dictionary={}
+var _inherited_started:=false
+var _inherited_plan_sha:String=""
+var _inherited_program_sha:String=""
+var _whole_upgrade_program=OtApproxProgram.new()
+var _whole_upgrade_plan_sha:String=""
+var _whole_upgrade_program_sha:String=""
+var _whole_upgrade_admitted:Dictionary={}
+var _source_ui = OtTextbox.new()
+var _stage
+var _movie
+var _opening_native_observer: Callable
+var _opening_explicit_reference_settings: Dictionary
+
+func configure_original_opening_observer(observer:Callable)->void:
+	_opening_native_observer=observer
+
+# Explicit product reference-normal profile only; not silently inferred.
+func configure_original_opening_reference_settings(settings:Dictionary)->void:
+	_opening_explicit_reference_settings=settings.duplicate(true)
+var _credits
+var _staff
+var _post_movie := false
+var _native_credits := false
+var _player_skip_allowed := false
+var _prelude_movie_playing := false
+var _muted := false
+var _paused := false
+var _generation := 0
+var _audio: Dictionary
+var _audio_paths: Dictionary
+var _sound_fades: Dictionary
+var _audio_suspended := false
+var _parked_sounds: Dictionary
+var _bgm_successor := ""
+var _reference_audio_mode:=false
+var _reference_g850:=ReferenceG850.new()
+
+func set_reference_audio_mode(enabled:bool)->void:
+	_reference_audio_mode=enabled
+
+func reference_audio_preflight(assets:Array,sound_enabled:=true)->bool:
+	if not _reference_audio_mode or _catalog==null:return false
+	if not sound_enabled:return true # explicit H9 disable requires no future decode
+	for asset:Variant in assets:
+		if not asset is Dictionary or not asset.get("path") is String or not asset.get("sha256") is String:return false
+		var physical:String=_catalog.physical_path(asset.path)
+		if physical.is_empty() or not FileAccess.file_exists(physical) or FileAccess.get_sha256(physical)!=asset.sha256:return false
+		var stream:AudioStream=_catalog.audio(asset.path)
+		if stream==null or stream.get_length()<=0.0:return false
+	return true
+
+func reference_g850_body_start(location:Dictionary,ctx:Dictionary)->void:
+	if not _legacy_g850_owner.is_empty() and not LegacyG850Restore.matches(_legacy_g850_owner,location):_stop_legacy_g850()
+	var receipt:Dictionary=_reference_g850.start_body(self,location,ctx)
+	if not receipt.ok:push_warning(str(receipt.status))
+
+func reference_g850_body_finish(location:Dictionary)->void:
+	if LegacyG850Restore.matches(_legacy_g850_owner,location):
+		_stop_legacy_g850()
+	var receipt:Dictionary=_reference_g850.finish_body(self,location)
+	if not receipt.ok:push_warning(str(receipt.status))
+
+func reference_g850_rebind(location:Dictionary,enabled:bool)->void:
+	if not _legacy_g850_owner.is_empty() and not LegacyG850Restore.matches(_legacy_g850_owner,location):_stop_legacy_g850()
+	_reference_g850.rebind_restored_body(self,location,enabled)
+
+func _stop_legacy_g850()->void:
+	if _audio.has("se:7") and _audio_paths.get("se:7")==_legacy_g850_owner.get("path") and _audio["se:7"].get_meta("ot_legacy_g850_restore",false)==true:_stop_sound("se:7")
+	_legacy_g850_owner={}
+
+var _voice_path := ""
+var _armed_voice: Dictionary
+var _has_issues: Dictionary
+var _chapter_eyecatch: ChapterEyeCatch
+var _ota_original_stage: OTAOriginalStage
+var _ota_notice: OTANoticeView
+var _ota_staff: OTANativeStaff
+var _ota_effects_enabled := true
+
+
+func _ready() -> void:
+	mouse_filter = MOUSE_FILTER_IGNORE
+	clip_contents = true
+	_stage = Stage.new()
+	add_child(_stage)
+	_stage.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_np_r10 = NPR10.new()
+	add_child(_np_r10)
+	_np_r10.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_movie = Movie.new()
+	add_child(_movie)
+	_movie.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_movie.visibility_changed.connect(_movie_visibility)
+	_credits = CreditsLayers.new()
+	add_child(_credits)
+	_credits.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_credits.visibility_changed.connect(_movie_visibility)
+	_staff = StaffRoll.new()
+	add_child(_staff)
+	_staff.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_staff.visibility_changed.connect(_movie_visibility)
+	_ota_notice = OTANoticeView.new()
+	add_child(_ota_notice)
+	_ota_notice.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_ota_staff = OTANativeStaff.new()
+	add_child(_ota_staff)
+	_ota_staff.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_ota_staff.visibility_changed.connect(_movie_visibility)
+
+
+const ReplayPrefix = preload("res://formal/ot_replay_prefix_plan.gd")
+var _gallery_prefix := ReplayPrefix.new()
+
+var _validated_program_root := ""
+
+
+func configure(formal_data_root: String, muted := false, program_owner: Object = null) -> bool:
+	_validated_program_root = ""
+	_gallery_prefix.configure(formal_data_root)
+	_muted = muted
+	_catalog = Catalog.open(formal_data_root)
+	_np_r10.configure(self, _catalog, muted)
+	# Optional target-only approximation; missing or malicious table never
+	# disables the unchanged baseline. Native source owner is not altered.
+	_otr_actor_target_preview.configure(formal_data_root)
+	_otr_06a_haze_preview.configure(formal_data_root)
+	_otr_target_background_preview.configure(formal_data_root)
+	if _muted and _stage != null:
+		_stage.set_paused(true)
+	_whole_upgrade_admitted={}
+	_opening_handoff={};_opening_started=false;_chapter01_owner_tail={}
+	_opening_plan_sha="";_opening_program_sha=""
+	if FileAccess.file_exists(formal_data_root.path_join(OPENING_PLAN)) and FileAccess.file_exists(formal_data_root.path_join(OPENING_PROGRAM)) and _opening_program.configure(formal_data_root,{},OPENING_PROGRAM):
+		_opening_plan_sha=FileAccess.get_sha256(formal_data_root.path_join(OPENING_PLAN))
+		_opening_program_sha=FileAccess.get_sha256(formal_data_root.path_join(OPENING_PROGRAM))
+	_inherited_plan_sha="";_inherited_program_sha="";_inherited_handoff={};_inherited_started=false
+	if _inherited_tail.configure(formal_data_root) and not _inherited_tail.rows.is_empty() and _inherited_program.configure(formal_data_root,{},InheritedTail.PROGRAM):
+		_inherited_plan_sha=FileAccess.get_sha256(formal_data_root.path_join(InheritedTail.PLAN))
+		_inherited_program_sha=FileAccess.get_sha256(formal_data_root.path_join(InheritedTail.PROGRAM))
+	_whole_upgrade_plan_sha="";_whole_upgrade_program_sha=""
+	if FileAccess.file_exists(formal_data_root.path_join(WholePlan.FILE)) and FileAccess.file_exists(formal_data_root.path_join(WholePlan.PROGRAM)) and _whole_upgrade_program.configure(formal_data_root,{},WholePlan.PROGRAM):
+		_whole_upgrade_plan_sha=FileAccess.get_sha256(formal_data_root.path_join(WholePlan.FILE))
+		_whole_upgrade_program_sha=FileAccess.get_sha256(formal_data_root.path_join(WholePlan.PROGRAM))
+	var audio_manifest:Variant=JSON.parse_string(FileAccess.get_file_as_string(formal_data_root.path_join("执行稿/r07/manifest.json")))
+	var audio_ok:bool=not FileAccess.file_exists(formal_data_root.path_join("presentation-otr-audio-source-program-v1.json"))or (audio_manifest is Dictionary and _otr_audio_bridge.configure(formal_data_root,audio_manifest))
+	if not (audio_ok and _catalog.error.is_empty() and _ot_stage_capabilities.configure(formal_data_root)
+			and _ot_stage_entry.configure(formal_data_root) and _ot_stage_carry.configure(formal_data_root)
+			and _ot_stage_span.configure(formal_data_root) and _otr_stage_span.configure(formal_data_root)
+			and _ot_stage_cg_span.configure(formal_data_root)):
+		return false
+	var root := formal_data_root.simplify_path()
+	var borrowed: bool = (muted and is_instance_valid(program_owner) and program_owner != self
+		and program_owner.get_script() == get_script() and not program_owner._muted
+		and program_owner._validated_program_root == root and program_owner._catalog == _catalog
+		and _ot_approx_program.share_validated_program(program_owner._ot_approx_program, root))
+	if not borrowed and not _ot_approx_program.configure(root):
+		return false
+	_validated_program_root = root
+	return true
+
+
+
+func title_backdrop_texture() -> Texture2D:
+	if _catalog == null:
+		return null
+	# BG15A keeps the title's native 4:3 composition. Use the same cache as the stage.
+	var part: Dictionary = _catalog.verified_source_picture_part(
+		"objects/63/637052e335dfc2817fcb41135b583374dd6369412c8ec7f2226c662902f29b32.png",
+		"637052e335dfc2817fcb41135b583374dd6369412c8ec7f2226c662902f29b32", 3358600, [1920, 1440])
+	if part.is_empty():
+		return null
+	return _catalog.picture_parts_texture({"main": part}, "file")
+
+
+func _whole_marker_matches(marker:Variant,location:Dictionary)->bool:
+	return marker is Dictionary and marker.get("schema")==WholePlan.MARKER and marker.get("source")=="OT" and location.get("source")=="OT" and marker.get("scene")==location.get("scene") and marker.get("epoch")==location.get("epoch") and marker.get("visit_id")==location.get("visit_id") and ((not _whole_upgrade_plan_sha.is_empty() and marker.get("plan_sha256")==_whole_upgrade_plan_sha and marker.get("program_sha256")==_whole_upgrade_program_sha) or (not _inherited_plan_sha.is_empty() and marker.get("plan_sha256")==_inherited_plan_sha and marker.get("program_sha256")==_inherited_program_sha) or (not _opening_plan_sha.is_empty() and marker.get("plan_sha256")==_opening_plan_sha and marker.get("program_sha256")==_opening_program_sha))
+
+## Fresh source scope admission, no visible Stage changes and no old cue retirement.
+func whole_upgrade_preflight(marker:Dictionary,pin:Dictionary,flags:Dictionary,effects_context:Dictionary)->Dictionary:
+	if not _whole_marker_matches(marker,marker) or pin.get("scene")!=marker.scene or _stage==null or not _stage.is_inside_tree() or _stage._paused or _muted:return {}
+	if not EffectContext.valid_context(effects_context) or not EffectContext.source_flags_valid(flags) or flags.get("905")!=0 or not flags.get("864") is int or flags.get("892")!=0 or not flags.get("787") is int or not flags.get("788") is int:return {}
+	var proposed_live:Dictionary=pin.get("actual_inherited_receipt",{}).get("edge",{}).get("live_main_owner_contract",{})
+	if marker.scene!="s01_14j1.sob" or proposed_live.get("mode")!="source_H251_cross_carry_14i_14j1":proposed_live={}
+	if not proposed_live.is_empty() and flags.get("864")!=0:return {}
+	# Do not retire unsettled actual prior visual ownership at scene boundary.
+	# An independent seed may replace a settled visible page, not guessed tasks.
+	if _stage._chapter01!=null and not _stage._chapter01._transition.is_empty():return {}
+	if not _stage._previous_data.is_empty() or not _stage._pending_background.is_empty():return {}
+	for tween:Variant in _stage._tweens.values():
+		if is_instance_valid(tween) and tween.is_running():return {}
+	if _stage._ot_approx_host!=null and _stage._ot_approx_host.active():
+		var h=_stage._ot_approx_host
+		if h._busy or (h.transition.is_active() and proposed_live.is_empty()) or not h.portrait_zoom_tasks.is_empty():return {}
+		for page:Dictionary in h.model.physical:
+			if not page.tasks.is_empty():return {}
+	var inherited:bool=marker.get("plan_sha256")==_inherited_plan_sha
+	var admitted:Dictionary={}
+	if marker.get("plan_sha256")==_opening_plan_sha:
+		var receipt:Dictionary=pin.get("actual_opening_receipt",{})
+		var prior:Dictionary=receipt.get("previous",{})
+		if receipt.get("epoch")!=marker.epoch or not _actual_opening_white(prior,marker.epoch):return {}
+		var tail:Array=receipt.get("tail",[])
+		if tail.size()!=4:return {}
+		for i:int in 4:
+			if tail[i].get("id")!=CHAPTER01_TAIL[i] or tail[i].get("status")!="original_visual_applied":return {}
+		admitted=_opening_program.preflight_inherited(marker.scene,pin,flags,_catalog)
+		if admitted.get("ok",false):_opening_handoff={"previous":prior.duplicate(true),"epoch":marker.epoch};_opening_started=false
+	elif inherited:
+		var receipt:Dictionary=pin.get("actual_inherited_receipt",{})
+		var seal:Dictionary=receipt.get("edge",{})
+		var prev:Dictionary=receipt.get("previous",{})
+		var host=_stage._ot_approx_host
+		if receipt.get("epoch")!=marker.epoch or host==null or not host.active() or host.scope!=prev or _stage._ot_visual_scope!=prev or seal not in _inherited_tail.rows.get(marker.scene,[]):return {}
+		if (host.model.visible_index!=host.model.logical_to_physical[0] and proposed_live.is_empty()) or not host._paired_pending.is_empty() or not host.effects.camera.is_empty() or not host.effects._pause_task.is_empty():return {}
+		for page:Dictionary in host.model.physical:
+			if not page.tasks.is_empty() or not page.retiring_tasks.is_empty():return {}
+		for g:int in [0,1]:
+			var fx:Dictionary=host.effects._state(host.effects._entry(g))
+			if not fx.get("task",{}).is_empty() or not fx.get("noise",{}).is_empty() or not fx.get("haze",{}).is_empty():return {}
+		var frames:Dictionary=seal.expected_source_end_state
+		var source_serial:int=host.transition.port.clock.serial
+		if not proposed_live.is_empty():
+			if not _inherited_tail.live_main_owner_matches(host,frames,proposed_live,prev,source_serial):return {}
+		elif not _inherited_tail.frame_matches(host._chapter()._capture(),frames.front,host.model,0) or not _inherited_tail.frame_matches(host._chapter()._pending,frames.spare,host.model,1):return {}
+		admitted=_inherited_program.preflight_inherited(marker.scene,pin,flags,_catalog)
+		if admitted.get("ok",false):
+			_inherited_handoff={"previous":prev.duplicate(true),"frames":frames.duplicate(true),"live_contract":proposed_live.duplicate(true),"serial":source_serial}
+			_inherited_started=false
+	else:
+		if flags["864"]==0 and pin.get("initial_source_route",{}).has("disabled_prelude_actual_tail") and not _disabled_prelude_actual_stage(marker,pin):return {}
+		admitted=_whole_upgrade_program.preflight_whole(marker.scene,pin,flags,_catalog)
+	if not admitted.get("ok",false):
+		if Pictures.is_picture_failure(admitted):
+			return Pictures.load_failure(admitted.reason,admitted.picture).merged({"marker":marker.duplicate(true)})
+		return {}
+	_whole_upgrade_admitted=marker.duplicate(true)
+	return marker.duplicate(true)
+
+# Exact source normal +11324(0) body return in 14j1. Native H462
+# submits dialogue while inherited H251 is live; only actual accepted
+# normal return executes +26772/+105384. Never finish at H1 or display.
+func source_live_owner_dialogue_return(location:Dictionary,marker:Dictionary,flags:Dictionary)->Dictionary:
+	if not _whole_marker_matches(marker,location) or _whole_upgrade_admitted!=marker or marker.get("plan_sha256")!=_inherited_plan_sha or location.get("scene")!="s01_14j1.sob" or flags.get("864")!=0 or flags.get("905")!=0 or flags.get("892")!=0:return {}
+	var contract:Dictionary=_inherited_handoff.get("live_contract",{})
+	if contract.get("mode")!="source_H251_cross_carry_14i_14j1" or location.get("step")!=contract.get("first_normal_dialogue_line") or location.get("source_address")!=contract.get("first_normal_dialogue_source_address") or location.get("normal_manual_return")!=true:return {}
+	var h=_stage._ot_approx_host
+	var prior:Dictionary=_inherited_handoff.get("previous",{})
+	var frames:Dictionary=_inherited_handoff.get("frames",{})
+	if h==null or _stage._ot_visual_scope!=prior or _inherited_handoff.get("normal_dialogue_return_seen")==true or not _inherited_tail.live_main_owner_matches(h,frames,contract,prior,int(_inherited_handoff.get("serial",-1))):return {}
+	var logical_before:int=h.transition.port.clock.logical_swaps
+	if h.transition.is_active():
+		var r:Dictionary=h.transition.dialogue_return(true,_catalog)
+		if not r.get("ok",false) or not h._events(r.get("events",[])):return {}
+	if h.transition.is_active() or h.transition.port.clock.logical_swaps!=logical_before or not _inherited_tail.live_main_owner_matches(h,frames,contract,prior,int(_inherited_handoff.get("serial",-1))):return {}
+	_inherited_handoff["normal_dialogue_return_seen"]=true
+	return {"ok":true,"status":"source_14j1_normal_dialogue_main_owner_return","source":"OT","scene":location.scene,"step":location.step,"epoch":location.epoch,"visit_id":location.visit_id}
+
+# Actual same-visit previous black/EC28 source pages only; no reconstruction.
+func _disabled_prelude_actual_stage(marker:Dictionary,pin:Dictionary)->bool:
+	var c:Dictionary=pin.get("initial_source_route",{}).get("disabled_prelude_actual_tail",{})
+	var receipt:Dictionary=pin.get("actual_disabled_prelude_receipt",{})
+	if marker.get("scene") not in ["s01_04a.sob","s04_26b.sob","s04_26c.sob"] or receipt.get("epoch")!=marker.get("epoch") or receipt.get("contract")!=c:return false
+	var previous:Dictionary=receipt.get("previous",{})
+	var h=_stage._ot_approx_host
+	if previous.get("source")!="OT" or previous.get("scene")!=c.get("previous_scene") or h==null or not h.active() or h.scope!=previous or _stage._ot_visual_scope!=previous:return false
+	if h._busy or not h.error.is_empty() or not h._chapter()._quake_state.is_empty() or h.transition.is_active() or h.model.publication_pending or h.model.visible_index!=h.model.logical_to_physical[0] or not h._paired_pending.is_empty() or not h.effects.camera.is_empty() or not h.effects._pause_task.is_empty() or not h.portrait_zoom_tasks.is_empty():return false
+	for page:Dictionary in h.model.physical:
+		if not page.tasks.is_empty() or not page.retiring_tasks.is_empty():return false
+	for group:int in [0,1]:
+		var fx:Dictionary=h.effects._state(h.effects._entry(group))
+		if not fx.get("task",{}).is_empty() or not fx.get("noise",{}).is_empty() or not fx.get("haze",{}).is_empty():return false
+	var frames:Dictionary=c.get("expected_source_end_state",{})
+	if not frames.has("front") or not frames.has("spare"):return false
+	return _inherited_tail.frame_matches(h._chapter()._capture(),frames.front,h.model,0) and _inherited_tail.frame_matches(h._chapter()._pending,frames.spare,h.model,1)
+
+
+func _actual_opening_white(prior:Dictionary,epoch:String)->bool:
+	if _stage==null or _stage._chapter01==null or prior.get("source")!="OT" or prior.get("scene")!="s01_01a.sob" or prior.get("visit_id","")=="" or _chapter01_owner_tail.get("scope")!=prior or _chapter01_owner_tail.get("epoch")!=epoch or _chapter01_owner_tail.get("stage_instance")!=_stage.get_instance_id() or _chapter01_owner_tail.get("ids")!=CHAPTER01_TAIL:return false
+	var c=_stage._chapter01
+	if not c._transition.is_empty() or not c._prior.is_empty() or not c._quake_state.is_empty() or not is_zero_approx(c._flash.color.a) or not _stage._previous_data.is_empty() or not _stage._pending_background.is_empty() or not _stage._sprite_data.is_empty():return false
+	if _stage._ot_approx_host!=null and _stage._ot_approx_host.active():return false
+	var frame:Dictionary=c._capture()
+	var bg:Dictionary=frame.get("background",{})
+	if bg.get("asset",{}).get("solid_color")!=16777215 or not frame.get("layers",{}).is_empty() or not frame.get("layouts",{}).is_empty():return false
+	for a:Dictionary in [bg.get("args",{}),c._pending.get("background",{}).get("args",{})]:
+		if a.has("source_haze") or a.has("source_noise") or a.has("ot_approx_bg_effects"):return false
+	return true
+
+func _chapter01_observe(location:Dictionary,action:Dictionary,receipt:Dictionary)->void:
+	if location.get("source")!="OT" or location.get("scene")!="s01_01a.sob" or action.get("verified_source_cue")!=true or receipt.get("status")!="original_visual_applied" or action.get("id") not in CHAPTER01_TAIL:
+		_chapter01_owner_tail={};return
+	var scope:Dictionary={"source":"OT","scene":location.scene,"visit_id":location.get("visit_id","")}
+	if action.id==CHAPTER01_TAIL[0]:
+		_chapter01_owner_tail={"scope":scope,"epoch":location.get("epoch",""),"stage_instance":_stage.get_instance_id(),"ids":[action.id]};return
+	var ids:Array=_chapter01_owner_tail.get("ids",[])
+	if scope!=_chapter01_owner_tail.get("scope") or location.get("epoch")!=_chapter01_owner_tail.get("epoch") or ids.is_empty() or ids.size()>=4 or CHAPTER01_TAIL[ids.size()]!=action.id:
+		_chapter01_owner_tail={};return
+	ids.append(action.id)
+
+func _whole_program_for(location:Dictionary,action:Dictionary):
+	if action.get("whole_upgrade_source")!=true:return _ot_approx_program
+	var marker:Variant=action.get("whole_upgrade_visit")
+	if not _whole_marker_matches(marker,location):return null
+	if _whole_upgrade_admitted==marker:
+		if marker.get("plan_sha256")==_opening_plan_sha:
+			if not _opening_started:
+				var h=_stage._ot_approx_host
+				var wanted:Dictionary={"source":"OT","scene":location.scene,"visit_id":location.visit_id}
+				if h!=null and h.active() and h.scope==wanted and _stage._ot_visual_scope==wanted:_opening_started=true
+				elif not _actual_opening_white(_opening_handoff.get("previous",{}),_opening_handoff.get("epoch","")):return null
+			return _opening_program
+		if marker.get("plan_sha256")!=_inherited_plan_sha:return _whole_upgrade_program
+		if not _inherited_started:
+			var host=_stage._ot_approx_host
+			if host==null or not host.active():return null
+			var wanted:Dictionary={"source":"OT","scene":location.scene,"visit_id":location.visit_id}
+			if host.scope==wanted and _stage._ot_visual_scope==wanted:_inherited_started=true
+			elif host.scope!=_inherited_handoff.get("previous") or _stage._ot_visual_scope!=host.scope:return null
+			else:
+				var frames:Dictionary=_inherited_handoff.get("frames",{})
+				var live_contract:Dictionary=_inherited_handoff.get("live_contract",{})
+				if not live_contract.is_empty():
+					if not _inherited_tail.live_main_owner_matches(host,frames,live_contract,_inherited_handoff.get("previous",{}),int(_inherited_handoff.get("serial",-1))):return null
+					if action.get("id") in live_contract.get("zero_branch_skipped_ids",[]):
+						if action.get("source_flags",{}).get("864")!=0:return null
+					elif action.get("id")!=live_contract.get("first_enabled_stage_id") or _inherited_handoff.get("normal_dialogue_return_seen")!=true or host.transition.is_active():return null
+				elif not _inherited_tail.frame_matches(host._chapter()._capture(),frames.get("front",{}),host.model,0) or not _inherited_tail.frame_matches(host._chapter()._pending,frames.get("spare",{}),host.model,1):return null
+		return _inherited_program
+	if marker.get("plan_sha256") in [_inherited_plan_sha,_opening_plan_sha]:return null
+	# A new upgraded bookmark may resume only with actual restored Stage owner.
+	# Missing/old history never creates a new admission or replays old native cues.
+	if action.get("whole_upgrade_history")==true and _stage!=null and _stage._ot_approx_host!=null and _stage._ot_approx_host.active() and _stage._ot_visual_scope=={"source":"OT","scene":location.scene,"visit_id":location.visit_id}:
+		# Actual restored owner attests this exact saved visit once. Later
+		# legitimate generic fallback may release Stage ownership, just as
+		# on a fresh admitted route; never switch the selected cue view.
+		_whole_upgrade_admitted=marker.duplicate(true)
+		return _whole_upgrade_program
+	return null
+
+func run_action(location: Dictionary, action: Dictionary, token: Variant, context_provider:Variant={}) -> void:
+	var generation := _generation
+	if cinematic_action(action):
+		_player_skip_allowed = action.get("args", {}).get("allow_player_skip", false)
+	var receipt: Dictionary = await _execute(location, action, context_provider)
+	if generation == _generation:
+		if cinematic_action(action):
+			_player_skip_allowed = false
+		completed.emit.call_deferred(token, receipt)
+
+
+func cinematic_action(action: Dictionary) -> bool:
+	var command: String = action.get("command", "")
+	if command in ["video.play", "movie.play", "movie.start"]:
+		return true
+	return command == "control.service" and action.get("args", {}).get("service") in [
+		"ot-animated-opening", "ot-credits", "otr-credits", "ota-story-credits", "ota-native-staff-roll", "np-asuka-ending",
+	]
+
+
+func bind_source_textbox(d:Control,n:Control,m:RichTextLabel,c:Control,shortcuts:Control=null)->void:
+	_source_ui.attach(d,n,m,c,shortcuts)
+
+func source_textbox_action(action:Dictionary)->bool:
+	return action.get("command")=="ot.stage_approx" and int(action.get("origin",{}).get("site",{}).get("callee",-1)) in [29824,30496,32968,33216]
+
+func source_textbox_normal_line(has_name:bool)->void:
+	_source_ui.normal_line(has_name)
+
+func source_textbox_choice(active:bool)->void:
+	_source_ui.set_choice_active(active)
+
+func source_textbox_preserve(action:Dictionary,source:String)->bool:
+	if source == "OTR" and action.get("command") == "otr.r24_source" and action.get("args",{}).get("cursor",{}).get("scene") == "s03_24.tob":
+		return true
+	if source == "OTR" and action.get("command") == "otr.live_visual_delta" and action.has("otr_live_visual_context"):
+		return true
+	return (source=="OT" and (_source_ui.enabled or (action.get("command")=="ot.stage_approx" and action.get("verified_source_cue")==true))) or (source=="OTR" and action.get("command")=="otr.stage_span" and action.get("verified_source_cue")==true )
+
+func _execute(location: Dictionary, action: Dictionary, context_provider:Variant={}) -> Dictionary:
+	if action.get("command") == "otr.r24_source":
+		return await _r24_present.execute(self,location,action,context_provider,R24Paths.root())
+	if not NpLegacyA06.in_scene(location) or str(action.get("command", "")).begins_with("np.r10."):
+		_stage.retire_np_legacy_wave()
+	if NpLegacyA06.owns(location, action):
+		return await NpLegacyA06.run(self, _catalog, _stage, _muted, _generation)
+	if action.get("command") == "otr.live_visual_delta":
+		return await _otr_live_visual.run(location, action, self, context_provider)
+	_otr_live_visual.foreign(location, action)
+	var receipt := await _execute_with_standard_owners(location, action, context_provider)
+	_otr_live_visual.foreign_result(location, action, receipt)
+	if action.has("otr_legacy_audio_lane"):
+		preload("res://formal/otr_visual_mixed_audio.gd").note_stock_sound(self,location,action,receipt)
+	return receipt
+
+func _execute_with_standard_owners(location: Dictionary, action: Dictionary, context_provider:Variant={}) -> Dictionary:
+	if str(action.get("command", "")).begins_with("np.r10."):
+		return await _np_r10.run(self, location, action, context_provider)
+	await _otr_06a_haze_preview.flush_if_foreign(location,action)
+	var haze_previous_active:bool=not _otr_06a_haze_preview.owner.is_empty()
+	_otr_06a_haze_preview.before_action(location,action)
+	var haze_previous_overlap:bool=haze_previous_active and _otr_06a_haze_preview.owner.is_empty()
+	var otr_background_previous_overlap:bool=_otr_target_background_preview.before_action(location,action)
+	var otr_target_previous_overlap:bool=_otr_actor_target_preview.before_action(location,action)
+	if action.get("command")=="audio.otv_source_bgm":
+		if _otv_candidate_view==null or location.get("epoch")!=action.get("epoch") or location.get("visit_id")!=action.get("visit_id"):return {"ok":false,"status":"otv_preview_owner_absent"}
+		return AudioOTV.run(self,_otv_candidate_view.bgm_plan,location,action)
+	if action.get("command")=="audio.otv_source_se":
+		if _otv_candidate_view==null or location.get("epoch")!=action.get("epoch") or location.get("visit_id")!=action.get("visit_id"):return {"ok":false,"status":"otv_preview_owner_absent"}
+		return await SeOTV.run(self,_otv_candidate_view.se_plan,location,action)
+	if action.get("command")=="otv.stage_pilot":
+		if _otv_candidate_view==null or action.get("verified_otv_stage_pilot")!=true or location.get("epoch")!=action.get("epoch") or location.get("visit_id")!=action.get("visit_id"):return {"ok":false,"status":"otv_preview_owner_absent"}
+		var row:Dictionary=action.get("args",{}).get("row",{})
+		if row.get("kind")=="FadeOut" and _otv_candidate_view.stage_pilot.has_method("source_row_ready") and _otv_candidate_view.stage_pilot.source_row_ready(location,row):stop_voice()
+		elif row.get("task")=="Task950" and row.get("site",{}).get("offset")==13498 and not _otv_candidate_view.stage_pilot.has_method("source_row_ready"):stop_voice()
+		return await _otv_candidate_view.stage_pilot.run(location,action.get("args",{}).get("row",{}))
+	if _ot_stage_cg_span.has_pending() and (action.has("actions") or action.get("command") != "ot.stage_cg_wait"):
+		return {"ok":false,"status":"cg_span_foreign_dispatch_while_pending"}
+	if action.has("actions"):
+		_chapter01_owner_tail={}
+		var batch: Array = action.get("actions", [])
+		var jobs: Array[Dictionary] = []
+		for member: Dictionary in batch:
+			var reference := location.duplicate()
+			reference["step"] = member.get("id", location.get("step", ""))
+			# Start every child before awaiting any completion.
+			var job := {"done": false, "receipt": {}}
+			_execute_member.call_deferred(reference, member, job, _generation,context_provider)
+			jobs.append(job)
+		if action.get("join") == "all":
+			return await _await_batch(jobs)
+		return {"ok": true, "status": "submitted"}
+
+	var command: String = action.get("command", "")
+	if command!="ot.chapter01_visual" and not (command=="ot.stage_approx" and not _opening_plan_sha.is_empty() and action.get("whole_upgrade_visit",{}).get("plan_sha256")==_opening_plan_sha) and not source_textbox_action(action) and (action.has("actions") or command.begins_with("stage.") or command.begins_with("background.") or command.begins_with("transition.") or command in ["ot.stage_approx","ot.stage_visual","ot.stage_span","ot.stage_cg_shot","ot.stage_cg_wait","ot.stage_entry","control.service"]):_chapter01_owner_tail={}
+	var args: Dictionary = action.get("args", {})
+	if command=="ot.gallery_replay_prefix":
+		if not args.get("state") is Dictionary or not context_provider is Callable or args.get("operation_id")!=action.get("operation_id") or location.get("source")!="OT" or location.get("scene")!=args.state.get("ot",{}).get("replay_context",{}).get("scene") or location.get("epoch")!=action.get("epoch") or location.get("visit_id")!=action.get("visit_id"):
+			return {"ok":false,"status":"source_replay_prefix_dispatch_invalid"}
+		var receipt:Dictionary=await _gallery_prefix.execute(self,args.state,location.epoch,location.visit_id,context_provider)
+		receipt["operation_id"]=action.operation_id
+		return receipt
+	var media: Variant = action.get("media", {})
+	var wanted: Dictionary = media if media is Dictionary else {}
+	var native := bool(action.get("native_dispatched", args.get("native_dispatched", false)))
+	if (command == "text.arm_speaker_voice" and location.get("source") == "OTR"
+			and location.get("scene") == "s03c_01d2.tob" and location.get("step") == "native-2077"
+			and args.get("execution_line_id") == "site-line-2140" and args.get("pending_voice_only", false)):
+		native = true
+	var when: Variant = action.get("when")
+	if when is Dictionary and not when.is_empty() and not native and not args.get("condition_satisfied", false):
+		return {"ok": false, "status": "condition_unverified", "reason": command}
+	match command:
+		OTASharedVoice.COMMAND:
+			return OTASharedVoice.present(self, location, action)
+		"ota.service.voice_stop":
+			return OTAServicePresentation.voice_stop(self, location, action)
+		"ota.service.staff_bgm":
+			return OTAServicePresentation.staff_bgm(self, location, action)
+		"ota.service.notice":
+			return await _ota_notice.run(self, location, action)
+		"ota.chapter_eyecatch":
+			return await _ota_stage().run_common_eyecatch(location, action, _catalog)
+		"ota.chapter_visual":
+			return await _ota_stage().apply(location, action, _catalog)
+		OTNativeEye.COMMAND:
+			if _chapter_eyecatch == null:
+				_chapter_eyecatch = ChapterEyeCatch.new(_stage)
+			return await _chapter_eyecatch.play_bound_parent(location, action, _catalog)
+		"ot.chapter01_eyecatch":
+			if _chapter_eyecatch == null:
+				_chapter_eyecatch = ChapterEyeCatch.new(_stage)
+			return await _chapter_eyecatch.play(location, action, _catalog)
+		"ot.stage_approx":
+			var program=_whole_program_for(location,action)
+			if program==null:return {"ok":true,"status":"ot_stage_approx_fallback","reason":"whole_upgrade_actual_admission_unbound","program_id":action.get("id","")}
+			var approved: Dictionary = program.resolve(location,action,_catalog)
+			if approved.status != "ot_approx_program_admitted":
+				return approved
+			if approved.row.id=="ot-approx:s03c_04b.sob:51536" and approved.row.get("source_suffix_scope",{}).get("role")=="seed":
+				if not Source04B.tail_owner_matches(self,action.get("source_04b_tail_owner",{}),location):
+					return {"ok":true,"status":"ot_stage_approx_fallback","program_id":approved.row.id,"reason":"ot_04b_actual_reconciliation_owner_missing"}
+			var ui_ops:Array=approved.row.operations.filter(func(op:Dictionary)->bool:return op.method=="ui_textbox")
+			if not ui_ops.is_empty():
+				if ui_ops.size()!=1 or approved.row.operations.size()!=1:
+					return {"ok":true,"status":"ot_stage_approx_fallback","reason":"mixed_ui_stage_program_unproved"}
+				var ui:Dictionary=ui_ops[0].args
+				if ui.get("helper")!=approved.row.origin_site.get("callee") or ui.get("raw_stack")!=approved.row.get("raw_stack"):
+					return {"ok":true,"status":"ot_stage_approx_fallback","reason":"ui_source_stack_pin_mismatch"}
+				var receipt:Dictionary=await _source_ui.run(self,int(ui.helper),ui.raw_stack,action.get("source_flags",{}),context_provider)
+				if not receipt.ok:return {"ok":true,"status":"ot_stage_approx_fallback","reason":receipt.status}
+				receipt["status"]="ot_stage_approx_complete"
+				return receipt
+			var loc:Dictionary=_source_effect_location(location,context_provider)
+			if program==_opening_program and not _opening_started:loc["chapter01_visible_only_admission"]=true
+			if program==_inherited_program and not _inherited_started and not _inherited_handoff.get("live_contract",{}).is_empty():
+				loc["source_live_inherited_admission"]={"previous":_inherited_handoff.previous.duplicate(true),"serial":_inherited_handoff.serial,"normal_dialogue_return":_inherited_handoff.get("normal_dialogue_return_seen")==true}
+			return await _stage.apply_ot_approx(approved.row,_catalog,loc,action.get("source_flags",{}))
+		"ot.stage_cg_shot", "ot.stage_cg_wait":
+			return await _ot_stage_cg_span.run(location,action,_stage,_catalog,_ot_stage_capabilities)
+		"ot.chapter01_visual":
+			if location.get("source") != "OT" or location.get("scene") not in ["s01_01a.sob", "s01_02a.sob", "s01_02b.sob"]:
+				return {"ok": false, "status": "chapter01_visual_outside_source"}
+			if args.has("chapter_pc") and location.get("scene") != "s01_01a.sob":
+				return {"ok": false, "status": "chapter01_opening_outside_source"}
+			if args.has("chapter_pc"):
+				return await _stage.apply_chapter01(args, _catalog)
+			if args.get("op")=="noise":
+				# Exact legacy chapter01 source sites only: +72460 owns H9
+				# option [0,6] after stopping prior selected noise task.
+				var site:Dictionary=action.get("origin",{}).get("site",{})
+				var offset:Variant=site.get("offset")
+				var expected:Dictionary={3352:128,3900:96,4352:64,4804:32,5256:16}
+				var gate:Variant=args.get("source_gate")
+				if location.get("scene")!="s01_02a.sob" or action.get("verified_source_cue")!=true or action.get("origin",{}).get("system")!="original_source" or site.get("coordinate")!="SOB_CODE" or site.get("callee")!=72460 or not (offset is int or (offset is float and is_finite(offset) and floor(offset)==offset)) or not expected.has(int(offset)) or action.get("id")!="chapter01.visual:s01_02a.sob:"+str(int(offset)) or location.get("step")!=action.id or args.get("amount")!=expected[int(offset)] or not gate is Dictionary or gate.get("flag")!=905 or gate.get("equals")!=0:
+					return {"ok":false,"status":"original_noise_source_option_pin_invalid"}
+				var ctx:Dictionary=AudioSE._context(context_provider)
+				var fx:Variant=ctx.get("effects_reference",{})
+				if not fx is Dictionary or not EffectContext.valid_context(fx):
+					return {"ok":false,"status":"original_noise_source_option_unbound"}
+				args=args.duplicate(true)
+				args["effects_enabled"]=fx.effects_enabled
+			var picture_scope:Dictionary={}
+			if action.get("verified_source_cue")==true and action.get("origin",{}).get("system")=="original_source":
+				picture_scope={"scene":location.scene,"site":action.origin.site}
+			var receipt:Dictionary=await _stage.apply_chapter01(args, _catalog, picture_scope)
+			_chapter01_observe(location,action,receipt)
+			return receipt
+		"otr.source_audio":
+			return await OtrAudioAdmission.run(_otr_audio_bridge,self,location,action,context_provider)
+		"otr.stage_span":
+			return await _otr_stage_span.run(location,action,self,context_provider)
+		"ot.stage_span":
+			return await _ot_stage_span.run(location, action, _stage, _catalog, _ot_stage_capabilities)
+		"ot.stage_entry":
+			var entry_result: Dictionary = _ot_stage_entry.resolve(location, action, _stage, _catalog)
+			if not entry_result.ok and action.get("optional_stage_route") == true and not Pictures.is_picture_failure(entry_result):
+				return {"ok":true,"status":"ot_stage_entry_fallback","reason":entry_result.status}
+			return entry_result
+		"ot.stage_visual":
+			var scope: Dictionary = _ot_stage_capabilities.resolve(location, action, _catalog)
+			if not scope.ok:
+				return scope
+			return await _stage.apply_ot_visual(args, _catalog, scope.bindings, location)
+		"video.play", "movie.play", "movie.start":
+			return await _play_movie(location, action, wanted, native)
+		"control.service":
+			return await _play_service(location, action, context_provider)
+		"flow.donor_tail":
+			return await _play_donor_tail(location, action)
+		"text.arm_speaker_voice":
+			var resource: Dictionary = args.get("resources", [{}])[0]
+			var row: Dictionary = _catalog.find(location, resource, "audio", true)
+			_armed_voice = {
+				"step": args.get("execution_line_id", ""), "source": location.get("source"),
+				"scene": location.get("scene"), "path": _main_file(row),
+			}
+			if _armed_voice.path.is_empty():
+				_issue(location, resource, "voice", row.get("reason", "voice_not_ready"))
+			return {"ok": true, "status": "armed"}
+		"audio.ot_source_bgm":
+			return await AudioOT.run(self, location, action)
+		"audio.ota_11_1a_bgm":
+			return await OTA11Audio.run(self, location, action)
+		"audio.ota_chapter":
+			return await OTAFullAudio.run(self, location, action)
+		"audio.ot_source_se":
+			var ctx:Dictionary=AudioSE._context(context_provider)
+			if ctx.get("reference_mode")!="reference_approximate":return {"ok":false,"status":"reference_se_context_missing"}
+			if args.has("reference_media_sha256") and not args.get("original_missing",false) and ctx.get("sound_enabled")==true and int(ctx.get("G905",0))==0:
+				var physical:String=_catalog.physical_path(str(args.get("path","")))
+				if physical.is_empty() or FileAccess.get_sha256(physical)!=args.reference_media_sha256:return {"ok":false,"status":"reference_se_media_changed"}
+			return await AudioSE.run(self,location,action,context_provider)
+		"audio.ot_reference_g850_reserve":
+			return _reference_g850.reserve(self,location,action,AudioSE._context(context_provider))
+		"audio.bgm_play", "audio.se_play", "audio.voice_play":
+			if not OS.get_environment("NP_R01_PAIR_INPUT").is_empty() and NPPairTrial.owns(location, command):
+				return NPPairTrial.start(self)
+			if command=="audio.bgm_play"and location.get("source")=="OTR"and location.get("scene")=="s03c_06a.tob"and action.get("id")=="g08:otr_s03c_06a:bgm[0]":
+				var deferred:Dictionary=_otr_06a_haze_preview.defer_exact_legacy_bgm(self,location,action,wanted,native,context_provider)
+				if not deferred.is_empty():return deferred
+			if location.get("source")=="OTR" and command in ["audio.bgm_play","audio.se_play"]:OtrAudioAdmission.legacy_handoff(_otr_audio_bridge,self,"bgm" if command=="audio.bgm_play"else "se")
+			var actual_audio:Dictionary=await _play_audio(location, action, wanted, native)
+			if action.get("id")=="g08:otr_s03c_06a:stage[1]" and location.get("source")=="OTR"and location.get("scene")=="s03c_06a.tob":
+				var hz:Dictionary=await _otr_06a_haze_preview.run_exit_after_actual_se(self,location,action,actual_audio,context_provider)
+				if not hz.is_empty():actual_audio["otr_06a_haze_target_exit"]=hz
+			return actual_audio
+		"audio.bgm_stop", "audio.se_stop", "audio.voice_stop":
+			if location.get("source")=="OTR"and command in ["audio.bgm_stop","audio.se_stop"]:OtrAudioAdmission.legacy_handoff(_otr_audio_bridge,self,"bgm" if command=="audio.bgm_stop"else "se")
+			_stop_group(command.get_slice(".", 1).get_slice("_", 0), args)
+			return {"ok": true, "status": "stopped"}
+		"transition.wait":
+			await _stage.wait_transition()
+			return {"ok": true, "status": "complete"}
+		"wait", "stage.wait":
+			await _wait(float(args.get("duration_ms", 0)) / 1000.0)
+			return {"ok": true, "status": "complete"}
+		"stage.background", "background.draw", "background.prepare", "stage.sprite_show", "stage.layer_show", "stage.cutin":
+			if command == "stage.sprite_show":
+				var retained := OtExistingPortrait.retained(location, action, _stage, _catalog)
+				if not retained.is_empty():
+					return retained
+			var haze_entry_audio_fallback:Dictionary={}
+			if command=="stage.background" and action.get("id")=="g08:otr_s03c_06a:stage[0]"and location.get("source")=="OTR"and location.get("scene")=="s03c_06a.tob":
+				var hz:Dictionary=await _otr_06a_haze_preview.run_entry(self,location,action,context_provider)
+				var source_audio:Dictionary=await _otr_06a_haze_preview.finish_entry_audio(self,location,action,hz,context_provider)
+				if hz.get("applied")==true:
+					hz["otr_06a_entry_audio"]=source_audio
+					return hz
+				if not source_audio.is_empty():haze_entry_audio_fallback=source_audio
+			if command == "stage.background" and _ot_stage_carry.can_retain(location, action, _stage):
+				return {"ok":true,"status":"ot_stage_carry_retained"}
+			var row: Dictionary = _catalog.find(location, wanted, "image", native)
+			var asset: Dictionary = _catalog.descriptor(row)
+			var target_preview:Dictionary={}
+			var target_background:Dictionary={}
+			if command=="stage.background"and location.get("source")=="OTR":
+				target_background=await _otr_target_background_preview.run(self,location,action,context_provider,otr_target_previous_overlap or otr_background_previous_overlap or haze_previous_overlap)
+				if target_background.get("applied")==true:return target_background
+			if command=="stage.sprite_show" and location.get("source")=="OTR":
+				target_preview=await _otr_actor_target_preview.run(self,location,action,asset,context_provider,otr_target_previous_overlap or otr_background_previous_overlap or haze_previous_overlap)
+				if target_preview.get("applied")==true:return target_preview
+			var result: Dictionary = await _stage.apply(command, args, asset, _catalog, action.get("wait") == "complete")
+			if target_preview.has("reason"):result["otr_target_preview_fallback"]=target_preview.reason
+			if not haze_entry_audio_fallback.is_empty():result["otr_06a_entry_audio_fallback"]=haze_entry_audio_fallback
+			if target_background.has("reason"):result["otr_target_background_preview_fallback"]=target_background.reason
+			if not result.ok:
+				_issue(location, wanted, "image", row.get("reason", result.status))
+				var unavailable:Dictionary={"ok":true,"status":"visual_unavailable","reason":row.get("reason",result.status)}
+				if not haze_entry_audio_fallback.is_empty():unavailable["otr_06a_entry_audio_fallback"]=haze_entry_audio_fallback
+				if target_preview.has("reason"):unavailable["otr_target_preview_fallback"]=target_preview.reason
+				if target_background.has("reason"):unavailable["otr_target_background_preview_fallback"]=target_background.reason
+				return unavailable
+			if command in ["stage.background", "background.draw"] and result.get("status") != "retained":
+				_finish_ota_handoff(location)
+			return result
+		"stage.sprite_place", "stage.sprite_move", "stage.sprite_z", "stage.sprite_remove", "stage.layer_remove", "stage.fade", "transition.cross":
+			var result: Dictionary = await _stage.apply(command, args, {}, _catalog, action.get("wait") == "complete")
+			if command == "transition.cross" and result.ok:
+				_finish_ota_handoff(location)
+			return result
+	return {"ok": false, "status": "unsupported_action", "reason": command}
+
+
+func _execute_member(location: Dictionary, action: Dictionary, job: Dictionary, generation: int,context_provider:Variant={}) -> void:
+	if generation != _generation:
+		return
+	job.receipt = await _execute(location, action,context_provider)
+	job.done = true
+
+
+func _await_batch(jobs: Array[Dictionary]) -> Dictionary:
+	var generation := _generation
+	var receipts: Array[Dictionary] = []
+	for job in jobs:
+		while not job.done and generation == _generation:
+			await get_tree().process_frame
+		if generation != _generation:
+			return {"ok": false, "status": "superseded"}
+		receipts.append(job.receipt)
+		if not job.receipt.get("ok", false):
+			return {"ok": false, "status": "parallel_member_failed", "reason": job.receipt}
+	return {"ok": true, "status": "complete", "members": receipts}
+
+
+func show_line(location: Dictionary, line: Dictionary, continue_voice := true) -> void:
+	if not NpLegacyA06.in_scene(location) or line.has("np_line"):
+		_stage.retire_np_legacy_wave()
+	_voice_payload_owner = {}
+	_otr_live_visual.foreign(location,{})
+	if location.get("source") == "NP" and line.has("np_line"):
+		return
+	_otr_06a_haze_preview.on_line(location)
+	_otr_target_background_preview.on_line(location)
+	_otr_actor_target_preview.on_line(location)
+	if AudioOT.is_chapter_voice(location, line):
+		AudioOT.show_chapter_voice(self, location, line, continue_voice)
+		return
+	AudioOT.restore_chapter_voice(self, {})
+	_voice_path = ""
+	var voice: Variant = line.get("voice")
+	var wanted: Dictionary = voice if voice is Dictionary else {}
+	var request: Variant = line.get("voice_request")
+	var gate: Variant = line.get("voice_gate")
+	var arm: Dictionary = _armed_voice
+	_armed_voice = {}
+	if line.get("voice_allowed", true) == false:
+		if not continue_voice:
+			stop_voice()
+		return
+	if not arm.is_empty() and arm.step == location.get("step") and arm.source == location.get("source") and arm.scene == location.get("scene"):
+		_voice_path = arm.path
+		_voice_payload_owner = arm.get("audio_payload_owner", {})
+	elif gate is Dictionary and gate.has("arm"):
+		_issue(location, wanted, "voice", "voice_arm_not_dispatched", request)
+	elif not wanted.is_empty() or (request != null and not str(request).is_empty()):
+		# The already-admitted line key may carry an original row alongside a product path.
+		var row: Dictionary = _catalog.find(location, wanted, "audio")
+		_voice_path = _main_file(row)
+		if _voice_path.is_empty():
+			_issue(location, wanted, "voice", row.get("reason", "voice_not_ready"), request)
+	if not _voice_path.is_empty():
+		replay_voice()
+		OTAFullAudio.mark_page_voice(self, location)
+	elif not continue_voice:
+		stop_voice()
+
+
+func has_current_voice() -> bool:
+	return not _voice_path.is_empty() and not _muted
+
+
+func np_r10_can_retire_page(location: Dictionary, original: Dictionary, page: Dictionary) -> bool:
+	if location.get("source") != "NP":
+		return true
+	# The original page process consumes a fresh manual edge after glyph completion.
+	if page.get("retirement_input", "") == "manual":
+		return true
+	var allow_fast: bool = page.get("c210", true) == true
+	if allow_fast and page.get("fast_input", false) == true:
+		return true
+	# Original IPL sets both speeds to 15, only the read page display is instant.
+	var interval := float(page.get("effective_interval", 128 - 15))
+	var instant: bool = page.get("effective_instant", page.get("seen", false)) == true
+	var smooth: bool = int(page.get("source_word104", 1)) != 0 and interval < 128.0 and not instant
+	var waits: bool = smooth or not allow_fast or page.get("script_forced", false) == true \
+			or page.get("pref_wait", false) == true
+	if not waits:
+		return true
+	# The source gives the carried deadline priority over a recent request.
+	if page.get("carry", false) == true:
+		return float(_np_r10.voice_status(-1).get("remaining_ms", 0.0)) <= 0.0
+	var use: Variant = original.get("voice_setup_use_id")
+	if use == null or original.get("voice_policy") != "use_preceding_source_request_result":
+		return true
+	return float(_np_r10.voice_status(int(use)).get("deadline_remaining_ms", 0.0)) <= 0.0
+
+
+func np_r10_voice_active() -> bool:
+	return _np_r10.voice_status(-1).get("active", false) == true
+
+
+func np_r10_present_page(location: Dictionary, original: Dictionary) -> Dictionary:
+	return _np_r10.present_page(location, original)
+
+
+func np_r10_set_message_visible(visible_value: bool) -> void:
+	_np_r10.set_message_visible(visible_value)
+
+
+func np_r10_owns_input() -> bool:
+	return _np_r10 != null and _np_r10.owns_input()
+
+
+func np_r10_input(event: InputEvent) -> bool:
+	return _np_r10 != null and _np_r10.source_input(event)
+
+
+func np_r10_request_driver_cancel(ticket: Dictionary, signal_record: Dictionary) -> bool:
+	return _np_r10 != null and _np_r10.request_driver_cancel(ticket, signal_record)
+
+
+func chapter_eyecatch_state() -> Dictionary:
+	return _chapter_eyecatch.current_state() if _chapter_eyecatch != null else {}
+
+
+func _ota_stage() -> OTAOriginalStage:
+	if _ota_original_stage == null:
+		_ota_original_stage = OTAOriginalStage.new(_stage)
+		_ota_original_stage.set_paused(_paused or _muted)
+		_ota_original_stage.set_effects_enabled(_ota_effects_enabled)
+	return _ota_original_stage
+
+
+func set_ota_effects_enabled(enabled: bool) -> void:
+	_ota_effects_enabled = enabled
+	if _ota_original_stage != null:
+		_ota_original_stage.set_effects_enabled(enabled)
+
+
+func _finish_ota_handoff(location: Dictionary) -> void:
+	if _ota_original_stage != null and (location.get("source") != "OTA" or (not OTACompiled.owns(location)
+			and location.get("scene") not in ["11_1a", "11_1b", "11_2a"])):
+		_ota_original_stage.leave()
+
+
+func _input(event: InputEvent) -> void:
+	if request_story_action_input(event):
+		get_viewport().set_input_as_handled()
+
+
+func request_story_action_input(event: InputEvent) -> bool:
+	if _ota_original_stage != null and _ota_original_stage.request_input(event):
+		return true
+	return _chapter_eyecatch != null and _chapter_eyecatch.request_input(event)
+
+
+func ota_notice_active() -> bool:
+	return _ota_notice != null and _ota_notice.active()
+
+
+func request_ota_notice_input(event: InputEvent) -> void:
+	if ota_notice_active():
+		_ota_notice.request_input(event)
+
+
+func request_ota_staff_input(event: InputEvent) -> bool:
+	return _ota_staff != null and OTAServicePresentation.staff_input(_ota_staff, event)
+
+
+func request_ota_movie_input(event: InputEvent) -> bool:
+	return _movie != null and OTAServicePresentation.movie_input(_movie, event)
+
+
+func chapter_voice_playing() -> bool:
+	var player: AudioStreamPlayer = _audio.get("voice")
+	return not _muted and not _audio_suspended and is_instance_valid(player) and player.stream != null \
+		and (player.playing or int(player.get_meta("start_frame", -1)) == Engine.get_process_frames())
+
+
+func replay_voice() -> void:
+	if AudioOT.replay_chapter_voice(self):
+		return
+	if has_current_voice():
+		_start_sound("voice", _voice_path, false, 0.0, 0.0, false, _voice_payload_owner)
+
+
+func stop_voice() -> void:
+	_stop_sound("voice")
+
+
+func _play_audio(location: Dictionary, action: Dictionary, wanted: Dictionary, native: bool) -> Dictionary:
+	var args: Dictionary = action.get("args", {})
+	var group: String = action.command.get_slice(".", 1).get_slice("_", 0)
+	var row: Dictionary = _catalog.find(location, wanted, "audio", native)
+	var path := _main_file(row)
+	if path.is_empty():
+		_issue(location, wanted, group, row.get("reason", "audio_not_ready"))
+		return {"ok": true, "status": "audio_unavailable"}
+	if _muted:
+		return {"ok": true, "status": "muted"}
+	var channel := _channel(group, args)
+	var existing: AudioStreamPlayer = _audio.get(channel)
+	if not args.get("restart_same", group != "bgm") and existing != null and existing.playing and _audio_paths.get(channel) == path:
+		return {"ok": true, "status": "retained"}
+	var player := _start_sound(channel, path, args.get("loop", group == "bgm"), 0.0, _volume(args))
+	if player == null:
+		_issue(location, wanted, group, "audio_decode_failed")
+		return {"ok": true, "status": "audio_unavailable"}
+	if action.get("wait") == "complete":
+		var generation := _generation
+		while is_instance_valid(player) and player.playing and generation == _generation and _audio.get(channel) == player:
+			await get_tree().process_frame
+		return {"ok": generation == _generation, "status": "complete" if generation == _generation else "superseded"}
+	return {"ok": true, "status": "submitted"}
+
+
+func _channel(group: String, args: Dictionary) -> String:
+	if group == "se":
+		return "se:" + str(args.get("channel", args.get("slot", 0)))
+	return group
+
+
+func _start_sound(channel: String, path: String, loop: bool, offset: float, volume_db: float,
+		deferred_resume := false, payload_owner: Dictionary = {}) -> AudioStreamPlayer:
+	if _muted:
+		return null
+	var payload: Dictionary = _catalog.payload_part(path, payload_owner) if not payload_owner.is_empty() else {}
+	var stream: AudioStream = _catalog.payload_stream(payload) if not payload.is_empty() else _catalog.audio(path)
+	if stream == null:
+		return null
+	if stream is AudioStreamOggVorbis:
+		stream.loop = loop
+	elif stream is AudioStreamWAV:
+		stream.loop_mode = AudioStreamWAV.LOOP_FORWARD if loop else AudioStreamWAV.LOOP_DISABLED
+	_stop_sound(channel)
+	var player := AudioStreamPlayer.new()
+	player.stream = stream
+	player.volume_db = volume_db
+	player.set_meta("loop", loop)
+	if not payload.is_empty():
+		player.set_meta("audio_payload_part", payload)
+	player.set_meta("start_frame", Engine.get_process_frames())
+	player.set_meta("start_offset", offset)
+	add_child(player)
+	_audio[channel] = player
+	_audio_paths[channel] = path
+	if _audio_suspended:
+		player.set_meta("play_on_resume", offset)
+		_parked_sounds[channel] = _sound_receipt(channel, player, offset)
+	elif deferred_resume:
+		_resume_after_bookmark.call_deferred(channel,player,offset)
+	else:
+		player.play(offset)
+	if not loop:
+		player.finished.connect(_retire_sound.bind(channel, player), CONNECT_ONE_SHOT)
+	return player
+
+
+func _resume_after_bookmark(channel: String, player: AudioStreamPlayer, offset: float) -> void:
+	if not is_instance_valid(player) or _audio.get(channel) != player:
+		return
+	if _audio_suspended:
+		player.set_meta("play_on_resume", offset)
+		_parked_sounds[channel] = _sound_receipt(channel, player, offset)
+	else:
+		player.play(offset)
+
+
+func _retire_sound(channel: String, player: AudioStreamPlayer) -> void:
+	if AudioSE.retire(self,channel,player):return
+	if _audio.get(channel) == player:
+		var successor := _bgm_successor if channel == "bgm" else str(player.get_meta("ot_successor", ""))
+		var source_fields := AudioOT.snapshot_fields(player, _sound_fades.get(channel))
+		source_fields.erase("ot_successor")
+		var volume := player.volume_db if not source_fields.is_empty() or player.get_meta("np_r01_pair", false) else 0.0
+		_stop_sound(channel)
+		if not successor.is_empty():
+			var loop := _start_sound(channel, successor, true, 0.0, volume)
+			if loop == null:
+				push_warning("BGM 后继音轨加载失败 " + successor)
+			AudioOT.restore_fields(self, channel, loop, source_fields)
+
+
+func _stop_sound(channel: String) -> void:
+	var fade: Tween = _sound_fades.get(channel)
+	if fade != null:
+		fade.kill()
+	_sound_fades.erase(channel)
+	var player: AudioStreamPlayer = _audio.get(channel)
+	if player != null:
+		player.stop()
+		player.stream = null
+		player.queue_free()
+	_audio.erase(channel)
+	_audio_paths.erase(channel)
+	_parked_sounds.erase(channel)
+	if channel == "bgm":
+		_bgm_successor = ""
+
+
+func _stop_group(group: String, args: Dictionary) -> void:
+	if group == "se" and args.get("all", false):
+		for channel: String in _audio.keys():
+			if channel.begins_with("se:"):
+				_stop_sound(channel)
+	else:
+		_stop_sound(_channel(group, args))
+
+
+func _volume(args: Dictionary) -> float:
+	return float(args.get("volume_db", float(args.get("volume_centibels", 0)) / 100.0))
+
+
+func _main_file(row: Dictionary) -> String:
+	return row.get("files", {}).get("main", "")
+
+
+func _issue(location: Dictionary, wanted: Dictionary, kind: String, reason: String, requested: Variant = null) -> void:
+	var issue := {"location": location, "media": wanted, "kind": kind, "reason": reason, "request": requested}
+	var key := JSON.stringify(issue)
+	if not _has_issues.has(key):
+		_has_issues[key] = true
+		media_issue.emit(issue)
+		if not _muted:
+			push_warning("正式演出取件 " + key)
+
+
+func _identity(action: Dictionary, wanted: Dictionary) -> Dictionary:
+	var args: Dictionary = action.get("args", {})
+	var result := {
+		"asset_key": wanted.get("asset_key", ""),
+		"use_id": wanted.get("use_id"),
+	}
+	for key in ["operation_id", "epoch", "visit_id", "generation"]:
+		if action.has(key):
+			result[key] = action[key]
+		elif args.has(key):
+			result[key] = args[key]
+	return result
+
+
+func play_prelude_movie_request(request: Dictionary) -> Dictionary:
+	if not PreludeMoviePlay.matches_bridge_request(request) or _catalog == null or _movie == null:
+		return {"ok": false, "status": "prelude_movie_bridge_unavailable"}
+	if _muted or _prelude_movie_playing or movie_active():
+		return {"ok": false, "status": "prelude_movie_bridge_busy"}
+	var action: Dictionary = request.action
+	var binding: Dictionary = _catalog.movie(request.location, action.media, true)
+	var path := _main_file(binding)
+	if path != request.expected_path or not PreludeMoviePlay.verified_file(_catalog.physical_path(path)):
+		return {"ok": false, "status": "prelude_movie_bridge_exact_file_unavailable"}
+	var generation := _generation
+	_prelude_movie_playing = true
+	_player_skip_allowed = true
+	var receipt := await _play_movie(request.location, action, action.media, true)
+	if generation != _generation:
+		return {"ok": false, "status": "prelude_movie_bridge_superseded"}
+	_prelude_movie_playing = false
+	_player_skip_allowed = false
+	receipt["verified_video_sha256"] = request.video_sha256
+	receipt["shared_decoder_inactive"] = not _movie.active()
+	return receipt
+
+
+func _play_movie(location: Dictionary, action: Dictionary, wanted: Dictionary, native: bool) -> Dictionary:
+	var row: Dictionary = _catalog.movie(location, wanted, native)
+	var path := _main_file(row)
+	var identity := _identity(action, wanted)
+	if path.is_empty():
+		_issue(location, wanted, "video", row.get("reason", "movie_not_ready"))
+		identity.merge({"ok": false, "status": "media_unavailable", "did_start": false, "did_attempt_open": false, "released": true})
+		return identity
+	if _muted:
+		return {"ok": true, "status": "muted"}
+	var args: Dictionary = action.get("args", {})
+	if args.get("allow_cancel", false) and not args.has("allow_skip"):
+		args = args.merged({"allow_skip": true})
+	var generation := _generation
+	var fence: Dictionary
+	var ending: Dictionary
+	if (location.get("source") == "OTV" and location.get("scene") == "M09_01"
+			and int(args.get("completion_site", -1)) == 147530 and int(wanted.get("use_id", -1)) == 556880):
+		var prior := _exact_picture(location, "native-147178", "Task6380:L6980", "CG.cpk::BG_WHITE.png", 85370)
+		ending = _exact_picture(location, "native-147592", "Task6400:L6999", "CG.cpk::BG_BLACK.png", 85371)
+		if _catalog.texture(prior) == null or _catalog.texture(ending) == null:
+			return identity.merged({"ok": false, "status": "misaki_movie_stage_unavailable"})
+		fence = {"done": false, "ok": false, "aborted": false}
+		if _otv_candidate_view!=null and _otv_candidate_view.active.get("scene")=="M09_01" and _otv_candidate_view.active.get("visit_id")==location.get("visit_id"):
+			if not _otv_candidate_view.movie_tail_admit(location,action):
+				return identity.merged({"ok":false,"status":"otv_movie_tail_pin_missing"})
+			fence["otv_source_location"]=location.duplicate(true)
+		_show_movie_underlay.call_deferred(prior, fence, generation)
+		_post_movie = true
+	var cover_ota_stage: bool = args.get("ota_movieplay") == true and _ota_original_stage != null
+	if cover_ota_stage:
+		_ota_original_stage.set_covered_by_movie(true)
+	_set_sound_movie_pause(true)
+	var receipt: Dictionary = await _movie.play_file(_catalog.physical_path(path), args, row.get("geometry", {}))
+	if cover_ota_stage and generation == _generation:
+		_ota_original_stage.set_covered_by_movie(false)
+	if not fence.is_empty() and generation == _generation:
+		if (receipt.get("did_start", false) or receipt.get("abandoned_before_start", false)) and receipt.get("state") in ["ended", "cancelled"]:
+			receipt = await _after_misaki_movie(receipt, fence, ending, generation)
+		else:
+			fence.aborted = true
+		if generation == _generation:
+			_post_movie = false
+			_movie_visibility()
+	if generation == _generation:
+		_set_sound_movie_pause(false)
+	if action.get("command") == "movie.start":
+		if receipt.get("state") == "ended":
+			receipt["status"] = "natural"
+		elif receipt.get("state") == "cancelled":
+			receipt["status"] = "allowed_cancel"
+	identity.merge(receipt, true)
+	return identity
+
+
+func _exact_picture(location: Dictionary, step: String, site: String, key: String, use: int) -> Dictionary:
+	var row: Dictionary = _catalog.find(location.merged({"step": step}, true), {"asset_key": key, "use_id": use}, "image", true)
+	if row.get("status") != "staged":
+		return {}
+	var request := {"source": location.source, "scene": location.scene, "site": site,
+		"role": "stage-background", "asset_key": key, "use_id": use}
+	var selection: Dictionary = _catalog.picture_selection(request, {"original_site_admitted": true})
+	if selection.is_empty() or not _catalog.picture_selection_available(selection):
+		return {}
+	var asset: Dictionary = _catalog.descriptor(row)
+	asset["image_selection_request"] = request
+	return asset
+
+
+func _show_movie_underlay(asset: Dictionary, fence: Dictionary, generation: int) -> void:
+	if fence.has("otv_source_location"):
+		if generation != _generation or fence.aborted:return
+		var white:Dictionary=await _otv_candidate_view.stage_pilot.movie_white(fence.otv_source_location,func():return generation==_generation and not fence.aborted)
+		if generation != _generation or fence.aborted:return
+		fence.ok=white.ok;fence.done=true
+		return
+	await _wait(0.5)
+	if generation != _generation or fence.aborted:
+		return
+	var drawn: Dictionary = await _stage.apply("stage.background", {}, asset, _catalog, false)
+	fence.ok = drawn.ok
+	fence.done = true
+
+
+func _after_misaki_movie(receipt: Dictionary, fence: Dictionary, ending: Dictionary, generation: int) -> Dictionary:
+	while not fence.done and generation == _generation:
+		await get_tree().process_frame
+	if generation != _generation:
+		return {"ok": false, "status": "superseded"}
+	if not fence.ok:
+		return {"ok": false, "status": "misaki_movie_underlay_failed"}
+	if fence.has("otv_source_location"):
+		var black_source:Dictionary=await _otv_candidate_view.stage_pilot.movie_black(fence.otv_source_location,receipt)
+		if not black_source.ok:return black_source
+		return receipt.merged({"completion_site":147530,"post_movie_site":147592,"otv_source_movie_tail_completed":true})
+	var prepared: Dictionary = await _stage.apply("background.prepare", {}, ending, _catalog, false)
+	if not prepared.ok:
+		return {"ok": false, "status": "misaki_movie_return_failed"}
+	var black: Dictionary = await _stage.apply("transition.cross", {"duration_ms": 2000}, {}, _catalog, true)
+	if not black.ok:
+		return {"ok": false, "status": "misaki_movie_return_failed"}
+	return receipt.merged({"completion_site": 147530, "post_movie_site": 147592})
+
+
+func ot_post_choice_admission(location:Dictionary,context_provider:Variant)->Dictionary:
+	return _stage.ot_post_choice_admission(_source_effect_location(location,context_provider))
+
+func _play_service(location: Dictionary, action: Dictionary, context_provider:Variant={}) -> Dictionary:
+	var args: Dictionary = action.get("args", {})
+	var service: String = args.get("service", "")
+	var identity := _identity(action, {})
+	if service=="ot-opening-page-custody":
+		if _muted or (_movie!=null and _movie.active()):
+			return identity.merged(OpeningPageCustody._fallback("opening_custody_presenter_not_released"),true)
+		return identity.merged(OpeningPageCustody.install(_stage,_catalog,location,args),true)
+	if service == "ota-native-staff-roll":
+		return await OTAServicePresentation.staff(self, _ota_staff, location, action)
+	if (service in ["ot-credits", "otr-credits"] and args.get("credits_presentation") == "subtitled_mp4"
+			and args.get("adapter_id") == "same_character_subtitled_ed"):
+		return await _play_adapted_credits(location, action, service)
+	if service == "otr-01d-handoff":
+		stop_voice()
+		_voice_path = ""
+		_armed_voice = {}
+		_stage.settle_transition()
+		identity.merge({"ok": true, "status": "ended", "state": "ended", "did_start": true, "released": true})
+		return identity
+	if service == "ot-post-choice-background-wait":
+		if location.get("source")!="OT" or location.get("scene")!="s01_02c.sob" or location.get("step")!="native-choice-15612" or args.get("source_pc")!=15928 or args.get("callee")!=71288 or args.get("row") not in [0,1] or args.get("raw_stack")!=[0,1]:
+			return identity.merged({"ok":false,"status":"ot_post_choice_source_pin_invalid"})
+		var generation:=_generation
+		var live_location:=_source_effect_location(location,context_provider)
+		var admitted:Dictionary=args.get("post_choice_admission",{})
+		if admitted.is_empty() or admitted!=_stage.ot_post_choice_admission(live_location):
+			# No wait started; the former baseline selection remains valid.
+			return identity.merged({"ok":true,"status":"ot_post_choice_wait_baseline_unadmitted","state":"not_started","did_start":false,"released":true,"source_wait_completed":false,"source_pc":15928,"row":args.row})
+		var receipt:Dictionary=await _stage.await_ot_post_choice_background(_catalog,live_location,args.get("source_flags",{}),admitted)
+		if generation!=_generation:return identity.merged({"ok":false,"status":"superseded"})
+		if not receipt.get("ok",false):return identity.merged(receipt,true)
+		return identity.merged({"ok":true,"status":"ot_post_choice_wait_complete","state":"ended","did_start":true,"released":true,"source_pc":15928,"row":args.row,"effect_receipt":receipt.status})
+	if service == "ot-gallery-replay-return":
+		# Actual separate Gallery cleanup projection. Never enter normal GameReset/title.
+		if args.get("source")!="OT" or args.get("parent_resume")!=1364 or args.get("main_G910_test")!=1376 or args.get("main_cleanup")!=1428 or args.get("gallery_entry")!=932:
+			return identity.merged({"ok":false,"status":"ot_gallery_return_unbound"})
+		if args.get("stop_voice_slot5")==true:stop_voice()
+		clear_presentation(true)
+		return identity.merged({"ok":true,"status":"ended","state":"ended","did_start":true,"released":true,"reference_gallery_cleanup":true})
+	if service == "ot-main-reset":
+		var generation := _generation
+		var fade: Dictionary = args.get("fade", {})
+		if not fade.is_empty():
+			var fade_receipt:Dictionary=await _stage.apply("stage.fade", {"direction": "out", "duration_ms": int(fade.get("duration_ms", 0))}, {}, _catalog, true)
+			if not fade_receipt.get("ok",false):
+				return identity.merged({"ok":false,"status":"ot_source_return_fade_unsettled"})
+		if generation != _generation:
+			return identity.merged({"ok": false, "status": "superseded"})
+		_stage.clear()
+		for channel: String in _audio.keys():
+			_stop_sound(channel)
+		_voice_path = ""
+		_armed_voice = {}
+		identity.merge({"ok": true, "status": "ended", "state": "ended", "did_start": true, "released": true})
+		return identity
+	var program: Dictionary = _catalog.service(service, args.get("scene", location.get("scene", "")))
+	# The installed direct opening service remains available. A fresh normal
+	# S00_00 H352 can use the separately pinned r17 source program.
+	if service == "ot-animated-opening" and location.get("source") == "OT" \
+			and location.get("scene") == "s00_00.sob" and args.get("source") == "OT" \
+			and args.get("scene") == "op.sob" and args.get("call") == 668 \
+			and args.get("visit_id") == "1" and args.get("epoch") is String \
+			and args.get("source_opening_fresh_epoch") == args.get("epoch"):
+		var source_opening: Dictionary = _catalog.fresh_ot_opening_service()
+		if not source_opening.is_empty():
+			program = source_opening
+	if service=="otr-credits" and program.get("schema")=="wingless-otr-sr05-native-credits/1":
+		if _muted:return identity.merged({"ok":false,"status":"muted","released":true})
+		var sr05_generation:=_generation
+		_set_sound_movie_pause(true)
+		_native_credits=true
+		var sr05_receipt:Dictionary=await _movie.play_otr_sr05(program,args,_catalog,location)
+		if sr05_generation==_generation:
+			_native_credits=false
+			_reconcile_service_audio(service,sr05_receipt)
+		return identity.merged(sr05_receipt,true)
+	if service == "otr-04b-reconcile":
+		if location.get("source")=="OTR":return await _play_r04b1_public_reconciliation(program,identity,args,location)
+		if program.get("schema")=="wingless-ot-04b-source-reconciliation/1" and program.get("source_sha256")==Source04B.SOURCE_SHA and program.get("source_04b_additive_pin")==Catalog.OT_04B_RECONCILIATION_SHA:
+			return await Source04B.run(self,program,identity,args,location,context_provider)
+		return await _play_reconciliation(program, identity)
+	if R_OPENING_SITES.has(service):
+		var sites: Dictionary = R_OPENING_SITES[service]
+		if (args.get("fresh") != true or args.get("source") != "OTR" or args.get("scene") != sites.scene
+				or int(args.get("native_entry_at", -1)) != sites.entry):
+			return identity.merged({"ok": false, "status": "otr_original_opening_gate_unavailable"})
+		if service == Zz04.SERVICE and not Zz04.service_is_bound(location, args):
+			return identity.merged({"ok": false, "status": "otr_zz04_original_opening_unproved"})
+		return await _play_r_opening(program, identity, sites, service == Zz04.SERVICE)
+	if service == "otr-23a-close":
+		return await _close_r23a(args, identity)
+	if service == "ota-story-credits" and program.has("original_program"):
+		if _muted:
+			return {"ok": true, "status": "muted"}
+		return await _play_staff_credits(program.original_program, identity)
+	if service == "ot-credits" and program.has("original_program") and not program.has("steps"):
+		if _credits == null:
+			return identity.merged({"ok": false, "status": "credits_renderer_unavailable"})
+		if _muted:
+			return {"ok": true, "status": "muted"}
+		return await _play_layered_credits(program, args, identity)
+	if service=="ot-animated-opening" and program.get("schema")=="wingless-ot-opening-source-candidate/1" and program.get("source_sha256")=="55deed6d868e0dc4064da2956e089b95fc76c0bfd9c1b3abe3ef0de6f07fd444":
+		if _muted:
+			return {"ok":true,"status":"muted"}
+		var opening_generation:=_generation
+		var provider:Variant=null
+		if context_provider is Callable and context_provider.is_valid():
+			var current:Variant=context_provider.call()
+			if current is Dictionary and not current.is_empty():provider=context_provider
+		var source_observer=OpeningObserver.new(provider,_opening_explicit_reference_settings)
+		var observe:Callable=_opening_native_observer if _opening_native_observer.is_valid() else source_observer.observe
+		_set_sound_movie_pause(true)
+		var opening_receipt:Dictionary=await _movie.play_original_opening(program,args,_catalog,observe)
+		if opening_generation==_generation:
+			_reconcile_service_audio(service,opening_receipt)
+		return identity.merged(opening_receipt,true)
+	if program.is_empty() or not program.get("steps") is Array or program.steps.is_empty():
+		identity.merge({"ok": false, "status": "service_not_bound", "reason": service, "did_start": false, "released": true})
+		return identity
+	if _muted:
+		return {"ok": true, "status": "muted"}
+	if service == "ot-animated-opening" and Pictures.enabled(_catalog):
+		if location.get("source") != "OT" or location.get("scene") != "s00_00.sob" \
+				or args.get("call") != 668 or args.get("resume") != 696:
+			return identity.merged({"ok": false, "status": "ot_legacy_opening_parent_unbound", "released": true})
+		var pictures := Pictures.legacy_opening_plan(_catalog, program, _catalog.fresh_ot_opening_service())
+		if not pictures.ok:
+			return identity.merged(pictures.merged({"released": true}), true)
+		program = pictures.plan
+	if service == "ot-credits":
+		var pictures := Pictures.simple_credits_plan(_catalog, program)
+		if not pictures.ok:
+			return identity.merged(pictures, true)
+		program = pictures.plan
+	var generation := _generation
+	_set_sound_movie_pause(true)
+	_native_credits = service in ["ot-credits", "otr-credits", "np-asuka-ending"]
+	var receipt: Dictionary = await _movie.play_sequence(program, args, _catalog)
+	if generation == _generation:
+		_native_credits = false
+		_reconcile_service_audio(service, receipt, location, args)
+	identity.merge(receipt, true)
+	return identity
+
+
+func _play_adapted_credits(location: Dictionary, action: Dictionary, service: String) -> Dictionary:
+	var args: Dictionary = action.get("args", {})
+	var media: Variant = args.get("adapter_media")
+	if (not media is Dictionary or not media.has("source") or not media.has("asset_key")
+			or not media.has("scene") or not media.has("use_id")):
+		return _identity(action, {}).merged({"ok": false, "status": "credits_adapter_unbound"})
+	var request := action.merged({"command": "video.play", "args": args.merged({
+		"allow_first_escape": true, "skip_inputs": args.get("skip_inputs", ["escape", "confirm", "cancel", "start_edge"]),
+	})}, true)
+	var generation := _generation
+	var receipt: Dictionary = await _play_movie(location, request, media, true)
+	if generation == _generation:
+		_reconcile_service_audio(service, receipt, location, args)
+	receipt["adapter_id"] = args.adapter_id
+	return receipt
+
+
+func _play_staff_credits(program: Dictionary, identity: Dictionary) -> Dictionary:
+	var generation := _generation
+	_set_sound_movie_pause(true)
+	_native_credits = true
+	var receipt: Dictionary = await _staff.play(program, _catalog)
+	if generation == _generation:
+		_native_credits = false
+		_reconcile_service_audio("ota-story-credits", receipt)
+	return identity.merged(receipt, true)
+
+
+func _play_layered_credits(program: Dictionary, args: Dictionary, identity: Dictionary) -> Dictionary:
+	var generation := _generation
+	_set_sound_movie_pause(true)
+	_native_credits = true
+	var receipt: Dictionary = await _credits.play(program, args, _catalog)
+	if generation == _generation:
+		_native_credits = false
+		_reconcile_service_audio("ot-credits", receipt)
+	return identity.merged(receipt, true)
+
+
+func _reconcile_service_audio(service: String, receipt: Dictionary, location: Dictionary = {},
+		args: Dictionary = {}) -> void:
+	if receipt.get("ok", false) and receipt.get("did_start", false) and service in ["ot-credits", "ota-story-credits", "np-asuka-ending", "otr-credits"]:
+		for channel: String in _audio.keys():
+			_stop_sound(channel)
+		_voice_path = ""
+		if service in ["ot-credits", "otr-credits"]:
+			_stage.clear()
+			_restore_sr04_closing_page(service, receipt, location, args)
+	_set_sound_movie_pause(false)
+
+
+func ot_14a_front_is_current(entry: Dictionary) -> bool:
+	if _chapter_eyecatch == null:
+		_chapter_eyecatch = ChapterEyeCatch.new(_stage)
+	return _chapter_eyecatch.retained_14a_front(entry.get("previous_visit_id", ""))
+
+
+func _restore_sr04_closing_page(service: String, receipt: Dictionary, location: Dictionary,
+		args: Dictionary) -> void:
+	if service != "ot-credits" or location.get("source") != "OT" or location.get("scene") != "s04_27a.sob" \
+			or location.get("step") != "ot-3195:s04_27a.sob:credits" or args.get("film_id") != "ot.credits.sr_04" \
+			or args.get("source") != "OT" or args.get("scene") != "sr_04.sob" \
+			or args.get("call") != 20544 or args.get("resume") != 20572 or receipt.get("released") != true \
+			or receipt.get("state") not in ["ended", "cancelled"]:
+		return
+	# Both original SR_04 endings settle on black. The next chapter's G864=0
+	# path retains that front page until its own EyeCatch takes ownership.
+	var canvas := {"canvas": [800, 600], "rect": [0, 0, 800, 600]}
+	if _stage._set_background({"solid_color": 0}, canvas, _catalog):
+		receipt["ot_sr04_closing_page"] = {"source": "OT", "child": "sr_04.sob", "parent_resume": 20572}
+
+
+func _play_reconciliation(program: Dictionary, identity: Dictionary) -> Dictionary:
+	var cues: Array = program.get("steps", [])
+	if cues.size() != 3:
+		return identity.merged({"ok": false, "status": "reconciliation_not_bound"})
+	var expected_sites := [50796, 50980, 51052]
+	for index in cues.size():
+		if int(cues[index].get("site", -1)) != expected_sites[index]:
+			return identity.merged({"ok": false, "status": "reconciliation_site_mismatch"})
+	var generation := _generation
+	for cue: Dictionary in cues:
+		if cue.has("background"):
+			var media := {"files": {"main": cue.background}, "geometry": {"native_size": cue.get("size", [800, 600])}}
+			var prepared: Dictionary = await _stage.apply("background.prepare", {}, media, _catalog, false)
+			if not prepared.ok:
+				return identity.merged({"ok": false, "status": prepared.status})
+			var transitioned: Dictionary = await _stage.apply("transition.cross", {"duration_ms": cue.transition_ms}, {}, _catalog, true)
+			if not transitioned.ok:
+				return identity.merged({"ok": false, "status": transitioned.status})
+		elif cue.has("se"):
+			if not _muted and _start_sound("se:0", cue.se, false, 0.0, 0.0) == null:
+				return identity.merged({"ok": false, "status": "reconciliation_sound_unavailable"})
+		else:
+			return identity.merged({"ok": false, "status": "reconciliation_action_unsupported"})
+		if generation != _generation:
+			return identity.merged({"ok": false, "status": "superseded"})
+	return identity.merged({"ok": true, "state": "ended", "status": "ended", "did_start": true, "released": true})
+
+
+func _play_r_opening(program: Dictionary, identity: Dictionary, sites: Dictionary, is_23a := false) -> Dictionary:
+	var bgm: Dictionary = program.get("bgm", {})
+	var background: Dictionary = program.get("background", {})
+	if (program.get("source") != "OTR" or program.get("scene") != sites.scene
+			or program.get("requires_fresh") != true or int(bgm.get("site", -1)) != sites.bgm
+			or int(background.get("site", -1)) != sites.background):
+		return identity.merged({"ok": false, "status": "otr_opening_not_bound"})
+	var intro: String = bgm.get("intro", "")
+	var loop: String = bgm.get("loop", "")
+	var asset := {"files": {"main": background.get("file", "")}, "geometry": {"native_size": background.get("size", [800, 600])}}
+	var layout := {}
+	if is_23a and background.get("file") != Zz04.LEGACY:
+		asset = Zz04.otr_admitted(_catalog, background)
+		if asset.is_empty():
+			return identity.merged({"ok": false, "status": "otr_zz04_rendition_not_admitted"})
+		layout = {"canvas": Zz04.CANVAS, "rect": Zz04.RECT}
+	if _catalog.texture(asset) == null or _catalog.physical_path(intro).is_empty() or _catalog.physical_path(loop).is_empty():
+		return identity.merged({"ok": false, "status": "otr_opening_media_unavailable"})
+	if not _muted:
+		if _start_sound("bgm", intro, false, 0.0, 0.0) == null:
+			return identity.merged({"ok": false, "status": "otr_opening_bgm_decode_failed"})
+		_bgm_successor = loop
+	var drawn: Dictionary = await _stage.apply("stage.background", layout, asset, _catalog, false)
+	if not drawn.ok:
+		return identity.merged({"ok": false, "status": drawn.status})
+	await get_tree().process_frame
+	return identity.merged({"ok": true, "state": "ended", "status": "ended", "did_start": true, "released": true})
+
+
+func _close_r23a(args: Dictionary, identity: Dictionary) -> Dictionary:
+	if args.get("source") != "OTR" or args.get("scene") != "s03_23a.tob":
+		return identity.merged({"ok": false, "status": "otr23a_closing_gate_unavailable"})
+	var dialogue_ms := int(args.get("window_fade_ms", -1))
+	var black_ms := int(args.get("fade_to_black_ms", -1))
+	var music_ms := int(args.get("bgm_fade_ms", -1))
+	if (dialogue_ms != 800 or black_ms != 1600 or music_ms != 1600
+			or int(args.get("window_site", -1)) != 4919 or int(args.get("audio_site", -1)) != 4948
+			or int(args.get("fade_site", -1)) != 4978 or int(args.get("stage_wait_site", -1)) != 4996
+			or int(args.get("audio_wait_site", -1)) != 5013 or int(args.get("character_clear_site", -1)) != 5030):
+		return identity.merged({"ok": false, "status": "otr23a_closing_timing_unbound"})
+	var generation := _generation
+	_bgm_successor = ""
+	dialogue_window_fade_requested.emit(dialogue_ms)
+	var fade := _fade_sound("bgm", music_ms / 1000.0)
+	await _stage.apply("stage.fade", {"direction": "out", "duration_ms": black_ms}, {}, _catalog, true)
+	while fade != null and fade.is_valid() and generation == _generation:
+		await get_tree().process_frame
+	if generation != _generation:
+		return identity.merged({"ok": false, "status": "superseded"})
+	_stop_sound("bgm")
+	stop_voice()
+	_voice_path = ""
+	_armed_voice = {}
+	await _stage.apply("stage.sprite_remove", {"all": true}, {}, _catalog, false)
+	return identity.merged({"ok": true, "state": "ended", "status": "ended", "did_start": true, "released": true})
+
+
+func _play_donor_tail(location: Dictionary, action: Dictionary) -> Dictionary:
+	var args: Dictionary = action.get("args", {})
+	var identity := _identity(action, {})
+	if location.get("source") != "OTV" or location.get("scene") != "S01_14J2":
+		return identity.merged({"ok": false, "status": "unbound_donor_tail"})
+	var cues: Array = args.get("actions", [])
+	var order := ["native-17142", "native-17323", "native-17384", "native-18093", "native-18169",
+		"native-18297", "native-18359", "native-18441", "native-18771"]
+	if cues.size() != order.size():
+		return identity.merged({"ok": false, "status": "donor_tail_incomplete"})
+	var media := {}
+	for index in cues.size():
+		var cue: Dictionary = cues[index]
+		if cue.get("id") != order[index]:
+			return identity.merged({"ok": false, "status": "donor_tail_site_mismatch"})
+		var resources: Array = cue.get("args", {}).get("resources", [])
+		for resource: Dictionary in resources:
+			if resource.get("asset_key") == null or cue.command == "window.set_visibility":
+				continue
+			var exact := location.merged({"step": cue.id}, true)
+			var kind := "audio" if cue.command == "audio.se.start" else "image"
+			var row: Dictionary = _catalog.find(exact, resource, kind, true)
+			if _main_file(row).is_empty():
+				_issue(exact, resource, kind, row.get("reason", "donor_tail_media_unavailable"))
+				return identity.merged({"ok": false, "status": "donor_tail_media_unavailable", "reason": cue.id})
+			media[cue.command] = row
+	var generation := _generation
+	await get_tree().process_frame
+	if generation != _generation:
+		return identity.merged({"ok": false, "status": "superseded"})
+	var eye: Dictionary = _catalog.descriptor(media["eyecatch.show"])
+	if not _stage.show_eyecatch(_catalog.texture(eye), eye):
+		return identity.merged({"ok": false, "status": "eyecatch_decode_failed"})
+	await _stage.wait_eyecatch()
+	if generation != _generation:
+		return identity.merged({"ok": false, "status": "superseded"})
+	if not _muted and _start_sound("se:6", _main_file(media["audio.se.start"]), false, 0.0, 0.0) == null:
+		return identity.merged({"ok": false, "status": "donor_se_decode_failed"})
+	_fade_sound("bgm", 0.8)
+	await _stage.apply("stage.fade", {"direction": "out", "duration_ms": 800}, {}, _catalog, true)
+	if generation != _generation:
+		return identity.merged({"ok": false, "status": "superseded"})
+	_stage.close_eyecatch()
+	await _stage.apply("stage.sprite_remove", {"all": true}, {}, _catalog, false)
+	var black: Dictionary = _catalog.descriptor(media["sprite.show"])
+	var drawn: Dictionary = await _stage.apply("stage.background", {}, black, _catalog, false)
+	if not drawn.ok:
+		return identity.merged({"ok": false, "status": drawn.status})
+	await _stage.apply("stage.fade", {"direction": "in", "duration_ms": 0}, {}, _catalog, true)
+	return identity.merged({"ok": true, "status": "natural", "state": "ended", "did_start": true, "released": true})
+
+
+func _fade_sound(channel: String, duration: float) -> Tween:
+	var player: AudioStreamPlayer = _audio.get(channel)
+	if player == null:
+		return null
+	var old: Tween = _sound_fades.get(channel)
+	if old != null:
+		old.kill()
+	var tween := player.create_tween()
+	_sound_fades[channel] = tween
+	tween.tween_property(player, "volume_db", -80.0, duration)
+	tween.tween_callback(_finish_sound_fade.bind(channel, player))
+	if _paused:
+		tween.pause()
+	return tween
+
+
+func _finish_sound_fade(channel: String, player: AudioStreamPlayer) -> void:
+	_sound_fades.erase(channel)
+	_retire_sound(channel, player)
+
+
+func _movie_visibility() -> void:
+	movie_visibility_changed.emit(movie_active())
+
+
+func movie_active() -> bool:
+	return (_post_movie or (_movie != null and _movie.active())
+		or (_credits != null and _credits.active()) or (_staff != null and _staff.active())
+		or (_ota_staff != null and _ota_staff.active()))
+
+
+func native_credits_active() -> bool:
+	return _native_credits and movie_active()
+
+
+func cinematic_confirmation_ready() -> bool:
+	return (_credits!=null and _credits.active() and _credits.source_input_ready("confirm")) or (_movie != null and _movie.confirmation_ready())
+
+func layered_credit_source_input_ready(input_name:String)->bool:
+	return (_credits!=null and _credits.active() and _credits.source_input_ready(input_name)) or (_movie!=null and _movie.otr_sr05_input_ready(input_name))
+
+
+func skip_movie(input_name := "escape") -> bool:
+	if input_name == "player_skip" and not _player_skip_allowed:
+		return false
+	if _prelude_movie_playing and (input_name != "player_skip" or _movie == null or not _movie._started):
+		return false
+	if _credits != null and _credits.active():
+		return _credits.skip(input_name)
+	if _staff != null and _staff.active():
+		return _staff.skip(input_name)
+	if _movie != null and _movie.active():
+		return _movie.skip(input_name)
+	return input_name == "player_skip" and _post_movie
+
+
+func _set_sound_movie_pause(movie_playing: bool) -> void:
+	var suspend := _paused or movie_playing
+	if suspend == _audio_suspended:
+		return
+	if suspend:
+		_parked_sounds = _active_sound_snapshot()
+	_audio_suspended = suspend
+	for tween: Tween in _sound_fades.values():
+		if tween.is_valid():
+			if suspend:
+				tween.pause()
+			else:
+				tween.play()
+	for channel: String in _audio.keys():
+		var player: AudioStreamPlayer = _audio[channel]
+		if not suspend and player.has_meta("play_on_resume"):
+			var offset: float = player.get_meta("play_on_resume")
+			player.remove_meta("play_on_resume")
+			player.set_meta("start_frame", Engine.get_process_frames())
+			player.play(offset)
+		else:
+			player.stream_paused = suspend
+	if not suspend:
+		_parked_sounds.clear()
+
+
+func set_paused(paused: bool) -> void:
+	_paused = paused
+	_np_r10.set_paused(paused)
+	if not _otv_production_binding.is_empty():
+		_otv_production_binding.view.stage_pilot.set_paused(paused)
+	if _ota_original_stage != null:
+		_ota_original_stage.set_paused(paused or _muted)
+	_source_ui.set_paused(paused)
+	if _stage != null:
+		_stage.set_paused(paused)
+	if _movie != null:
+		_movie.set_paused(paused)
+	if _credits != null:
+		_credits.set_paused(paused)
+	if _staff != null:
+		_staff.set_paused(paused)
+	if _ota_notice != null:
+		_ota_notice.set_paused(paused)
+	if _ota_staff != null:
+		_ota_staff.set_paused(paused)
+	_set_sound_movie_pause(movie_active() and (_ota_staff == null or not _ota_staff.active()))
+
+
+func _wait(duration: float) -> void:
+	var remaining := duration
+	var generation := _generation
+	while remaining > 0.0 and generation == _generation:
+		await get_tree().process_frame
+		if not _paused:
+			remaining -= get_process_delta_time()
+
+
+func _sound_receipt(channel: String, player: AudioStreamPlayer, position: float) -> Dictionary:
+	return {
+		"path": _audio_paths[channel], "position": position,
+		"loop": player.get_meta("loop", false), "volume_db": player.volume_db,
+	}.merged(AudioOT.snapshot_fields(player, _sound_fades.get(channel))).merged(AudioSE.snapshot_fields(player,_sound_fades.get(channel))).merged(
+		OTAChapterAudio.snapshot_fields(player, _sound_fades.get(channel))).merged(OTAFullAudio.voice_snapshot(player)).merged(
+		AudioOTV.snapshot_fields(player, _sound_fades.get(channel))).merged(
+		SeOTV.snapshot_fields(player, _sound_fades.get(channel)))
+
+
+func _active_sound_snapshot() -> Dictionary:
+	var sounds := {}
+	for channel: String in _audio:
+		var player: AudioStreamPlayer = _audio[channel]
+		if player.playing:
+			var position := player.get_playback_position()
+			var starting: bool = int(player.get_meta("start_frame", -1)) == Engine.get_process_frames()
+			if starting:
+				position = maxf(position, float(player.get_meta("start_offset", 0.0)))
+			sounds[channel] = _sound_receipt(channel, player, position)
+		elif player.get_meta("start_frame", -1) == Engine.get_process_frames():
+			sounds[channel] = _sound_receipt(channel, player, player.get_meta("start_offset", 0.0))
+	return sounds
+
+
+func snapshot() -> Dictionary:
+	var sounds := _parked_sounds.duplicate(true) if _audio_suspended else _active_sound_snapshot()
+	if _audio_suspended:
+		for channel: String in sounds:
+			if _audio.has(channel):
+				sounds[channel] = _sound_receipt(channel, _audio[channel], sounds[channel].position)
+	var value:Dictionary={
+		"stage": _stage.snapshot(), "sounds": sounds, "voice": _voice_path,
+		"armed_voice": _armed_voice.duplicate(true), "bgm_successor": _bgm_successor,
+		"ot_chapter_voice": AudioOT.chapter_voice_snapshot(self),
+		"ota_visual": _ota_original_stage.snapshot() if _ota_original_stage != null else {},
+		"ot_se_state":AudioSE.snapshot_state(self),"ot_reference_g850":_reference_g850.snapshot(),"ot_source_textbox":_source_ui.snapshot(),
+		"ota_full_audio": OTAFullAudio.snapshot(self),
+	}
+	if not _otr_audio_bridge.runtime.epoch.is_empty():value["otr_source_audio_cache"]=_otr_audio_bridge.runtime.snapshot()
+	if not _otv_production_binding.is_empty():
+		var view = _otv_production_binding.view
+		if not view.active.is_empty() and not view.stage_pilot._entry.is_empty():
+			value["otv_source_stage"] = OTVSavedStage.capture(view.stage_pilot)
+			value["otv_source_audio"] = {"bgm": AudioOTV.logical_current(self),
+				"se": SeOTV._identities(self)}
+	var np_state: Dictionary = _np_r10.snapshot()
+	if not np_state.is_empty():
+		value["np_r10_visual"] = np_state
+	return value
+
+func restore_otr_source_audio_cache(value:Dictionary,context:Dictionary)->Dictionary:
+	var cache:Variant=value.get("otr_source_audio_cache")
+	if not cache is Dictionary:return {"ok":false,"status":"otr_audio_saved_cache_unbound"}
+	return _otr_audio_bridge.runtime.restore_source_cache(self,cache,context)
+
+
+func prepare_ot_carry_bookmark(bookmark: Dictionary, history: Dictionary) -> Dictionary:
+	return SavedKobatoCarry.prepare(_catalog, bookmark, history)
+
+
+func prepare_source_picture_bookmark(runtime: Dictionary, presentation: Dictionary) -> Dictionary:
+	var guarded := Zz04.prepare_bookmark(_catalog, runtime, presentation)
+	if guarded.has("failure") or guarded.get("status") == "zz04_legacy_retained_unproved_owner":
+		return guarded
+	return Kob02.prepare_bookmark(_catalog, runtime, guarded.presentation)
+
+
+func preflight_ot_picture_restore(runtime: Dictionary, presentation: Dictionary) -> Dictionary:
+	var stage: Dictionary = presentation.get("stage",{})
+	var original_legacy: bool = stage.get("background",{}).get("asset",{}).get("files",{}).get("main") == SavedEf05b.LEGACY
+	if runtime.get("reference",{}).get("source") != "OT" or (stage.get("ot_stage_scope",{}).get("source") != "OT" and not original_legacy and not SavedBlack.targets(stage,runtime.reference)):
+		return {}
+	if _catalog == null:
+		return Pictures.load_failure("ot_picture_restore_catalog_invalid",runtime.reference)
+	var sample: Dictionary = _catalog.migrate_saved_media(presentation)
+	var reference: Dictionary = runtime.reference.merged({"visit_id":runtime.get("visit_id")},true)
+	var choice := SavedEf05b.prepare(_catalog,sample.stage,reference)
+	if choice.has("failure"):
+		return choice.failure
+	if choice.get("remapped") == true and not SavedEf05b.runtime_pins_match(runtime):
+		return Pictures.load_failure("ot_saved_ef05b_runtime_owner_unproved",SavedEf05b.PICTURE)
+	var legacy_black := SavedBlack.prepare(_catalog,choice.stage,reference)
+	if legacy_black.has("failure"):
+		return legacy_black.failure
+	var original_actors: Dictionary = _catalog.restore_miy_stage(legacy_black.stage, reference)
+	var staged: Dictionary = _catalog.prepare_platform_stage_restore(original_actors, reference.get("source", ""))
+	return Pictures.scoped_restore_failure(_catalog, staged)
+
+
+const Late06C = preload("res://formal/otr_06c_late_save.gd")
+
+func capture_otr_06c_bg20c(runtime: Dictionary,value: Dictionary) -> void:
+	if not runtime.has(Late06C.RUNTIME_KEY):
+		return
+	var live = _otr_live_visual
+	var proof: Dictionary = runtime[Late06C.RUNTIME_KEY]
+	var saved := {}
+	if live.dispatcher!=null and not live.running and Late06C.same_owner(live.owner,proof):
+		var model = live.dispatcher.model
+		if (model.active_transition.is_empty() and live.dispatcher.render.active.is_empty()
+				and model.visible_front==model.logical_front and live.dispatcher.portrait.active_count(0)==0
+				and live.dispatcher.portrait.active_count(1)==0 and live.dispatcher.render._visible_matches(model.visible_frame())
+				and model.logical_frame(1)=={"background":Late06C.WHITE,"layers":{},"layouts":{}}):
+			saved={"schema":Late06C.PAGES_SCHEMA,"proof":proof.duplicate(true),
+				"front":model.logical_front,"sequence":model.sequence}
+	if not saved.is_empty():
+		value[Late06C.PRESENTATION_KEY]=saved
+	if not Late06C.pair_matches(runtime,value):
+		runtime.erase(Late06C.RUNTIME_KEY)
+		value.erase(Late06C.PRESENTATION_KEY)
+
+
+func restore_otr_06c_bg20c(runtime: Dictionary,value: Dictionary,visit: Dictionary) -> bool:
+	if not runtime.has(Late06C.RUNTIME_KEY):
+		return true
+	if not Late06C.pair_matches(runtime,value):
+		return false
+	var pin: Dictionary=runtime[Late06C.RUNTIME_KEY]
+	var expected: Dictionary=pin.merged({"epoch":visit.get("epoch","")},true)
+	if visit.get("epoch")==pin.epoch or not Late06C.same_owner(expected,visit):
+		return false
+	var restored: Dictionary=_stage.snapshot()
+	if not Late06C.stable_frame(restored):
+		return false
+	var context: Dictionary=visit.merged({"source":"OTR","actual_source_owner":true,"actual_source_cursor":true},true)
+	var current: int=value[Late06C.PRESENTATION_KEY].front
+	var spare := 1-current
+	var was = _otr_live_visual
+	var next = was.Dispatcher.new(_stage,was.Actor.new(),_catalog)
+	if not next.model.bind_completed_front_owner(context).get("ok",false):
+		return false
+	# Recreate original custody in memory. No stage drawing, animation, voice
+	# or BGM instruction is reissued on restore.
+	var front: Dictionary=restored.background
+	next.model.pages[current]={"background":front.duplicate(true),"background_verified":true,
+		"actor_bank_verified":true,"actual_old_product_frame":{}}
+	next.model.pages[spare]={"background":Late06C.WHITE.duplicate(true),"background_verified":true,
+		"actor_bank_verified":true,"actual_old_product_frame":{}}
+	next.model.logical_front=current
+	next.model.logical_spare=spare
+	next.model.visible_front=current
+	next.model.sequence=value[Late06C.PRESENTATION_KEY].sequence
+	var actor: Dictionary=restored.layers["0:0"].asset
+	var loaded: Dictionary=next.portrait.load_actor(current,0,0,actor,"CHR\\KOB03D.ELG",1,0,true)
+	var placed: Dictionary=next.portrait.instant_place(current,0,0,"r>6",true) if loaded.get("ok") else {}
+	if not placed.get("ok",false) or not next.render._visible_matches(next.model.visible_frame()):
+		next.retire()
+		return false
+	was.retire()
+	was.owner=context
+	was.dispatcher=next
+	return true
+
+
+func capture_otr_20a_bookmark(runtime: Dictionary, value: Dictionary) -> void:
+	if not runtime.has("otr_20a_checkpoint_v1"):
+		return
+	var pin := _otr_live_visual.capture_20a(self, runtime.otr_20a_checkpoint_v1, value)
+	if pin.is_empty():
+		# A valid ordinary bookmark is still available when no verified
+		# original page and source audio cursor were available to capture.
+		runtime.erase("otr_20a_checkpoint_v1")
+		runtime.erase("otr_visual_visit_v1")
+	else:
+		value["otr_20a_live_v1"] = pin
+
+
+func capture_r24_bookmark(runtime: Dictionary, value: Dictionary, owner: Dictionary) -> void:
+	_r24_present.capture_reading(runtime, value, owner)
+
+
+func prepare_r24_bookmark(runtime: Dictionary, value: Dictionary, owner: Dictionary) -> Dictionary:
+	return _r24_present.preflight_reading(self, runtime, value, owner, R24Paths.root())
+
+
+func stage_entry_validate_snapshot(runtime: Dictionary, presentation: Dictionary) -> bool:
+	if not _r24_present.Bookmark.pair_matches(runtime, presentation):
+		return false
+	if not Late06C.pair_matches(runtime,presentation):
+		return false
+	if not _otr_live_visual.saved_20a_pair_matches(runtime, presentation):
+		return false
+	if runtime.has("otv_source_prefix") and not OTVSavedStage.matches(presentation.get("otv_source_stage"), runtime):
+		return false
+	if not runtime.has("otv_source_prefix") and presentation.has("otv_source_stage"):
+		return false
+	return not runtime.has("stage_mode") or _ot_stage_entry.validate_snapshot(runtime, presentation)
+
+
+func scoped_actor_bookmark_available(value: Dictionary, source_reference: Dictionary) -> bool:
+	var preview: Dictionary = _otr_actor_target_preview.prepare_bookmark_stage(_catalog, value.get("stage", {}), source_reference)
+	if not preview.get("ok"):
+		return false
+	var layers: Variant = preview.stage.get("layers", {})
+	if not layers is Dictionary:
+		return false
+	for layer: Variant in layers.values():
+		if not layer is Dictionary or not layer.get("asset") is Dictionary:
+			return false
+		if not layer["asset"].is_empty() and _catalog.restore_scoped_actor_layer(layer["asset"], layer, source_reference).is_empty():
+			return false
+	return true
+
+
+func is_valid_snapshot(value: Dictionary) -> bool:
+	return value.get("stage") is Dictionary and value.get("sounds") is Dictionary and value.get("voice") is String \
+		and (not value.has("np_r10_visual") or (value.np_r10_visual is Dictionary and _np_r10.validate_snapshot(value.np_r10_visual)))
+
+
+func restore(value: Dictionary, replay_current_voice := false, legacy_context:Dictionary={}, source_reference:Dictionary={}, before_np_audio := Callable()) -> bool:
+	if _catalog == null:
+		return false
+	var preview: Dictionary = _otr_actor_target_preview.prepare_bookmark_stage(_catalog, value.get("stage", {}), source_reference)
+	if not preview.get("ok"):
+		return false
+	value = value.merged({"stage": preview.stage}, true)
+	value = _catalog.migrate_saved_media(value)
+	var prepared := SavedEf05b.prepare(_catalog,value.get("stage",{}),source_reference)
+	if prepared.has("failure"):
+		return false
+	var legacy_black := SavedBlack.prepare(_catalog,prepared.stage,source_reference)
+	if legacy_black.has("failure"):
+		return false
+	var restore_otv := value.has("otv_source_stage") and not _otv_production_binding.is_empty()
+	var otv_view = _otv_production_binding.get("view")
+	var saved_active: Dictionary = otv_view.active.duplicate(true) if restore_otv else {}
+	var saved_actual: Dictionary = otv_view.actual.duplicate(true) if restore_otv else {}
+	clear_presentation()
+	otv_source_restore_ok = not value.has("otv_source_stage") or restore_otv
+	if restore_otv:
+		otv_view.active = saved_active
+		otv_view.actual = saved_actual
+		if saved_active.is_empty() or not OTVSavedStage.restore(otv_view.stage_pilot, value.otv_source_stage, saved_active.admit, saved_actual):
+			clear_presentation()
+			otv_source_restore_ok = false
+			return false
+	var legacy_reference: Dictionary = {} if value.get("np_r10_visual") is Dictionary else source_reference
+	var stage_state := NpLegacyA06.prepare(legacy_black.stage, legacy_reference, _catalog)
+	_stage.restore(stage_state, _catalog, source_reference)
+	if value.has("otr_r24_bookmark_v1") and not _r24_present.apply_reading(self, source_reference.get("otr_r24_restore", {})):
+		return false
+	if value.has("otr_20a_live_v1") and not _otr_live_visual.resume_20a(self, value, source_reference.get("otr_20a_resume",{})):
+		return false
+	if value.get("np_r10_visual") is Dictionary and not _np_r10.restore(value.np_r10_visual, before_np_audio):
+		push_warning("NP 原位呈现书签资源或活动状态无法恢复")
+		return false
+	var ota_visual: Variant = value.get("ota_visual", {})
+	if ota_visual is Dictionary and not ota_visual.is_empty():
+		_ota_stage().restore(ota_visual, _catalog, source_reference)
+	if _source_ui.attached():_source_ui.restore(value.get("ot_source_textbox",{}))
+	_armed_voice = value.get("armed_voice", {}).duplicate(true)
+	_voice_path = value.get("voice", "")
+	_voice_payload_owner = _catalog.restored_page_voice_payload(_voice_path, source_reference)
+	OTAFullAudio.restore(self, value.get("ota_full_audio", {}))
+	var chapter_voice: Variant = value.get("ot_chapter_voice", {})
+	AudioOT.restore_chapter_voice(self, chapter_voice)
+	if _reference_audio_mode:
+		var se_state:Variant=value.get("ot_se_state",{})
+		if se_state is Dictionary:AudioSE.restore_state(self,se_state)
+		var g850:Variant=value.get("ot_reference_g850",{})
+		if g850 is Dictionary:_reference_g850.restore_descriptor(g850)
+	if _muted:
+		return true
+	var sounds: Dictionary = value.get("sounds", {})
+	var retained_chapter_voice: bool = chapter_voice is Dictionary \
+		and chapter_voice.get("source_chapter", false) and _voice_path.is_empty()
+	var legacy_target:bool=LegacyG850Restore.target(legacy_context) and not _reference_audio_mode
+	var legacy:Dictionary=LegacyG850Restore.admit(self,value,legacy_context) if legacy_target else {}
+	for channel: String in sounds:
+		if channel.begins_with("otr:"):continue # explicit native-source cache restore only
+		if restore_otv and channel in [AudioOTV.L4, AudioOTV.L5, SeOTV.L6, SeOTV.L7]:
+			var native_sound: Dictionary = sounds[channel]
+			var native_ok := false
+			if channel in [AudioOTV.L4, AudioOTV.L5]:
+				native_ok = AudioOTV.restore_lane(self, otv_view.bgm_plan, channel, native_sound)
+			else:
+				native_ok = SeOTV.restore_lane(self, otv_view.se_plan, channel, native_sound,
+					value.get("otv_source_audio", {}).get("se", {}).get(channel))
+			if not native_ok:
+				clear_presentation()
+				otv_source_restore_ok = false
+				return false
+			continue
+		var sound: Dictionary = sounds[channel]
+		var retained_manual_voice: bool = sound.get("ota_manual_voice") == true and _voice_path.is_empty()
+		if channel == "voice" and replay_current_voice and not retained_chapter_voice and not retained_manual_voice:
+			continue
+		# Old physical slot 0 is not source slot 7, even if its path happens
+		# to match. Only an actual saved active slot-7 can resume.
+		if channel=="se:0" and legacy_target:continue
+		if channel=="se:7" and not legacy.is_empty():
+			var resumed:=_start_sound(channel,legacy.path,false,legacy.position,legacy.volume_db)
+			if resumed!=null:
+				resumed.set_meta("ot_legacy_g850_restore",true)
+				_legacy_g850_owner=legacy
+			continue
+		if channel=="se:7" and not sound.has("ota_se") and (not _reference_audio_mode or _reference_g850.owner.is_empty()):continue
+		if channel in ["se:6","se:8"] and sound.has("ot_se_descriptor") and not _reference_audio_mode:continue
+		var owner := AudioPayload.restored_ot_music(source_reference, channel, sound)
+		if channel == "voice" and (sound.get("ota_page_voice_active") == true or sound.path == _voice_path):
+			owner = _catalog.restored_page_voice_payload(sound.path, source_reference, sound.get("ota_page_voice_active") == true)
+		var deferred_resume: bool = prepared.get("remapped", false) or legacy_black.get("remapped", false)
+		var player := _start_sound(channel, sound.path, sound.loop, sound.position, sound.volume_db, deferred_resume, owner)
+		AudioOT.restore_fields(self, channel, player, sound)
+		OTAChapterAudio.restore_fields(self, channel, player, sound)
+		OTAFullAudio.restore_voice(player, sound)
+		if _reference_audio_mode:
+			AudioSE.restore_fields(self,channel,player,sound)
+			if player!=null and not _reference_g850.restore_player(self,channel,player,sound):_stop_sound(channel)
+	if restore_otv:set_meta(AudioOTV.LOGICAL_META, value.get("otv_source_audio", {}).get("bgm", -1))
+	_bgm_successor = value.get("bgm_successor", "")
+	if replay_current_voice:
+		replay_voice()
+	return true
+
+
+func clear_presentation(preserve_generation:=false) -> void:
+	_r24_present.retire(self)
+	_otr_live_visual.retire()
+	if not _otv_production_binding.is_empty():
+		var view = _otv_production_binding.view
+		view.stage_pilot.clear()
+		view.stage_pilot.hide()
+		view.active = {}
+		view.actual = {}
+		view.carry = {}
+		AudioOTV.clear(self)
+		SeOTV.clear(self)
+	if _np_r10 != null:
+		_np_r10.reset()
+	_otr_06a_haze_preview.clear_all()
+	_otr_target_background_preview.retire()
+	_otr_actor_target_preview.retire()
+	_otr_audio_bridge.clear(self)
+	_legacy_g850_owner={}
+	_chapter01_owner_tail={};_opening_handoff={};_opening_started=false
+	_source_ui.reset()
+	_reference_g850.clear(self)
+	AudioSE.clear_state(self)
+	_ot_stage_cg_span.clear()
+	if not preserve_generation:_generation += 1
+	OTAFullAudio.restore(self, {})
+	if _chapter_eyecatch != null:
+		_chapter_eyecatch.cancel()
+	if _ota_original_stage != null:
+		_ota_original_stage.clear()
+	_prelude_movie_playing = false
+	_player_skip_allowed = false
+	_post_movie = false
+	_native_credits = false
+	if _movie != null:
+		_movie.cancel()
+	if _credits != null:
+		_credits.cancel()
+	if _staff != null:
+		_staff.cancel()
+	if _ota_notice != null:
+		_ota_notice.cancel()
+	if _ota_staff != null:
+		_ota_staff.cancel()
+	for channel: String in _audio.keys():
+		_stop_sound(channel)
+	_voice_path = ""
+	_voice_payload_owner = {}
+	AudioOT.restore_chapter_voice(self, {})
+	_armed_voice = {}
+	if _stage != null:
+		_stage.clear()
+
+
+## Ephemeral live input provider; never serialized in a Stage bookmark.
+func _source_effect_location(location:Dictionary,provider:Variant)->Dictionary:
+	var loc:=location.duplicate(true)
+	loc["source_effect_provider"]=func()->Dictionary:
+		var ctx:Dictionary=AudioSE._context(provider)
+		var fx:Variant=ctx.get("effects_reference",{})
+		return fx if fx is Dictionary and EffectContext.valid_context(fx) else {}
+	return loc
+
+func _play_r04b1_public_reconciliation(program:Dictionary,identity:Dictionary,args:Dictionary,location:Dictionary)->Dictionary:
+	if program.get("schema")!="otr-04b1-reviewed-public-reconciliation/1"or program.get("source")!="OTR"or location.get("source")!="OTR"or location.get("scene")!="s03c_04b1.tob"or location.get("step")!="OTR:s03c_04b1.tob@TOB:302:otr.ai_04b1_canonical_slice"or args.get("source")!="OTR"or args.get("scene")!=location.scene or args.get("native_body_at")!=302 or not args.get("source_interval")is Array or args.source_interval.size()!=2 or args.source_interval[0]!=50716 or args.source_interval[1]!=51128 or args.get("epoch")!=location.get("epoch")or args.get("visit_id")!=location.get("visit_id")or not args.get("operation_id")is String or args.operation_id.is_empty():return identity.merged({"ok":false,"status":"otr_04b1_public_source_scope_unverified"},true)
+	var cues:Variant=program.get("steps");var expected:Array=[50796,50980,51052];var uses:Array=[46628,46629,46630]
+	if not cues is Array or cues.size()!=3:return identity.merged({"ok":false,"status":"otr_04b1_public_program_unbound"},true)
+	for i:int in range(3):
+		var c:Dictionary=cues[i];var path:String=c.get("background",c.get("se",""));var local:String=_catalog.physical_path(path)
+		if c.get("site")!=expected[i]or c.get("use_id")!=uses[i]or local.is_empty()or FileAccess.get_sha256(local)!=c.get("sha256"):return identity.merged({"ok":false,"status":"otr_04b1_public_media_pin_failed"},true)
+		if i==1:
+			if _catalog.audio(path)==null:return identity.merged({"ok":false,"status":"otr_04b1_public_audio_decode_failed"},true)
+		else:
+			if not c.get("size")is Array or c["size"].size()!=2 or c["size"][0]!=800 or c["size"][1]!=600 or c.get("transition_ms")!=(300 if i==0 else 500)or _catalog.texture({"files":{"main":path},"geometry":{"native_size":[800,600]}})==null:return identity.merged({"ok":false,"status":"otr_04b1_public_background_decode_failed"},true)
+	var generation:=_generation;var receipts:Array=[]
+	for c:Dictionary in cues:
+		if c.has("background"):
+			var asset:Dictionary={"files":{"main":c.background},"geometry":{"native_size":[800,600]}}
+			var prep:Dictionary=await _stage.apply("background.prepare",{"canvas":[800,600],"rect":[0,0,800,600]},asset,_catalog,false)
+			if not prep.ok:return identity.merged({"ok":false,"status":prep.status},true)
+			var cross:Dictionary=await _stage.apply("transition.cross",{"duration_ms":c.transition_ms}, {},_catalog,true)
+			if not cross.ok:return identity.merged({"ok":false,"status":cross.status},true)
+			receipts.append({"site":c.site,"use_id":c.use_id,"status":"actual_target_cross_complete"})
+		else:
+			if not _muted and _start_sound("se:0",c.se,false,0.0,0.0)==null:return identity.merged({"ok":false,"status":"otr_04b1_public_audio_play_failed"},true)
+			receipts.append({"site":c.site,"use_id":c.use_id,"status":"actual_target_se_submitted" if not _muted else "actual_target_muted"})
+		if generation!=_generation:return identity.merged({"ok":false,"status":"superseded"},true)
+	# OT shared BG72B native wrapper clear word1; target endpoint clear is
+	# exact. Generic two-background cross is only reviewed product projection,
+	# not the original R native stage or OT branch source custody.
+	var cleared:Dictionary=await _stage.apply("stage.sprite_remove",{"all":true},{},_catalog,false)
+	var snap:Dictionary=_stage.snapshot()
+	if not cleared.ok or not snap.get("layers",{}).is_empty()or snap.get("background",{}).get("asset",{}).get("files",{}).get("main")!=cues[2].background:return identity.merged({"ok":false,"status":"otr_04b1_public_visible_endpoint_unverified"},true)
+	return identity.merged({"ok":true,"state":"ended","status":"ended","did_start":true,"released":true,"source_04b1_public_receipt_schema":"otr-04b1-public-reconciliation-receipt/1","source_04b1_native_entry":302,"source_04b1_public_pcs":expected,"source_04b1_public_use_ids":uses,"actual_public_receipts":receipts,"native_otr_state_inferred":false,"native_ot_source_owner":false},true)
+
+func recover_06c_completed_front(candidate: Dictionary, legacy_stage: Dictionary) -> void:
+	if not candidate.is_empty():
+		_otr_live_visual.recover_06c_completed_front(candidate.context,candidate.proof,legacy_stage,self)

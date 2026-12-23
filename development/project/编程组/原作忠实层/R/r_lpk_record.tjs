@@ -1,0 +1,165 @@
+// ===========================================================================
+// r_lpk_record.tjs  —  ISSUE-20261011-02 / R LPK 原生记录层（模块 B）
+//
+//   RLPKSeekEntry     原 0x4912a0..0x49135c  (ret 0x14, 5 个栈参数)
+//   RLPKOpenByIndex   入口 0x4913f0，末 ret 0x491426  (ret 0x14, 5 个栈参数)
+//
+// 原 EXE: 备份/我们没有翅膀R-安装介质/SET_UP/ORETUBAR.EXE
+//   SHA256 b26795b15a5b8a1f58102d30dcd60ae2b04cd19a6a936cd7024f55993a8ebf33
+// 反汇编依据: 子代理工作区/ISSUE-20261011-02/r-lpk-reader-decoder-20261018/
+//              record-contract-disasm.txt  (0x4912a0 全量)
+//              工程/<作品>/编程组/演出链路/R_TJSLPK索引与按名入口证据_20261018/
+//              tools/archive-reader-disasm.txt  (0x4913f0 全量)
+//
+// 复刻纪律
+//   1) 所有客体内存访问一律经调用方回调 rd/rb/wr/wb（u32 地址），
+//      宽度（BYTE/DWORD）与先后顺序按原内存读写序与原指令；保留原寄存器缓存、必要的 fresh 读按原指令。
+//   2) 对象里的字节字段（obj+0x0c / obj+0x0f）在写之后必须“现读”，
+//      不得复用先前读到的值（别名用例会改变它们）。
+//   3) SetFilePointer 目标指针在调用前 rd(0x518244) 现读，绝不跨调用缓存。
+//   4) 不擅自修复原错误路径：SetFilePointer 返回 -1 时先返回 6，
+//      不写 offsetOut；表路径的 sizeOut 中间写入是对外可见的。
+//
+// 回调约定（本模块与夹具/宿主一致）
+//   rd(addr)        -> u32     读 DWORD
+//   rb(addr)        -> u32     读 BYTE（0..255）
+//   wr(addr,value)  -> 任意    写 DWORD（低 32 位）
+//   wb(addr,value)  -> 任意    写 BYTE（低 8 位）
+//   foreign(target,args) -> u32     函数指针调用（args 为 TJS 数组）
+//   invoke(target,thisPtr,args) -> u32   统一调用口，直接 cdecl 时 thisPtr=0
+// ===========================================================================
+
+// u32 规范化：本 helper 以 0xffffffff 掩码并折算到 0..4294967295。
+function RLPKRecord_U32(v)
+{
+    var u = v & 0xffffffff;
+    if (u < 0) { u = u + 4294967296; }
+    return u;
+}
+
+// ---------------------------------------------------------------------------
+// RLPKSeekEntry(rd,rb,wr,wb,obj,index,flagOut,storedOut,sizeOut,offsetOut,foreign)
+//   -> u32   0 成功 / 6 SetFilePointer 失败
+//
+//   原 0x4912a0: mov eax,[ecx+0x38] / test / je 0x4912cf
+//     cache 路径 (obj+0x38 != 0):
+//       ent = [[obj+0x38] + index*8 + 4]
+//       *flagOut  = BYTE  [ent+0x1d]        0x4912b9->0x4912bc
+//       *storedOut= DWORD [ent+4]           0x4912be->0x4912c4
+//       esi       = DWORD [ent+0x14]        0x4912c1   (seek 目标)
+//       *sizeOut  = DWORD [ent+8]           0x4912c6->0x49132e
+//       注意: cache 路径从不写 offsetOut，除非最后的成功写（下面公共尾段）。
+//     表路径 (obj+0x38 == 0):
+//       stride = ([obj+0x0f] != 0) ? 13 : 9     0x4912cf..0x4912df
+//       rec    = [obj+0x2c] + stride*index      0x4912e6 imul（32 位回绕）
+//       *flagOut  = BYTE  [rec]                 0x4912eb->0x4912f8
+//       esi       = DWORD [rec+1]               0x4912fa
+//       if ([obj+0x0c] != 0) esi <<= 11         0x4912fd..0x491304
+//       *storedOut= DWORD [rec+5]               0x49130b->0x49130e
+//       *sizeOut  = 0                           0x491314
+//       if ([obj+0x0f] != 0) 现读 *sizeOut = DWORD [rec+9]   0x49131a..0x491325
+//       if (*sizeOut == 0)   *sizeOut = *storedOut          0x491327..0x49132e
+//   公共尾段 0x491330:
+//       handle = DWORD [obj+8]   （在上述写入之后现读，可被别名写入改变）
+//       target = DWORD [0x518244]（现读 IAT 槽）
+//       eax = SetFilePointer(handle, esi, NULL, FILE_BEGIN)
+//       if (eax == -1) return 6                 0x49133f..0x49134b
+//       if (offsetOut != 0) *offsetOut = esi    0x49134e..0x491356
+//       return 0
+// ---------------------------------------------------------------------------
+function RLPKSeekEntry(rd, rb, wr, wb, obj, index, flagOut, storedOut, sizeOut, offsetOut, foreign)
+{
+    var base    = RLPKRecord_U32(obj);
+    var idx     = RLPKRecord_U32(index);
+    var pFlag   = RLPKRecord_U32(flagOut);
+    var pStored = RLPKRecord_U32(storedOut);
+    var pSize   = RLPKRecord_U32(sizeOut);
+    var pOffset = RLPKRecord_U32(offsetOut);
+    var seekLow = 0;
+
+    var cached = RLPKRecord_U32(rd(RLPKRecord_U32(base + 0x38)));       // 0x4912a0
+
+    if (cached != 0) {
+        // ---- cache 路径 0x4912a9..0x4912cd ----
+        var slot = RLPKRecord_U32(cached + RLPKRecord_U32(idx * 8) + 4); // 0x4912b5
+        var ent  = RLPKRecord_U32(rd(slot));
+
+        var fl = RLPKRecord_U32(rb(RLPKRecord_U32(ent + 0x1d))) & 255;   // 0x4912b9
+        wb(pFlag, fl);                                                   // 0x4912bc
+
+        var storedVal = RLPKRecord_U32(rd(RLPKRecord_U32(ent + 4)));     // 0x4912be
+        var fileOff   = RLPKRecord_U32(rd(RLPKRecord_U32(ent + 0x14)));  // 0x4912c1
+        wr(pStored, storedVal);                                          // 0x4912c4
+
+        var sizeVal = RLPKRecord_U32(rd(RLPKRecord_U32(ent + 8)));       // 0x4912c6
+        seekLow = fileOff;
+        wr(pSize, sizeVal);                                              // 0x49132e
+    } else {
+        // ---- 表路径 0x4912cf..0x49132e ----
+        var f0f = RLPKRecord_U32(rb(RLPKRecord_U32(base + 0xf))) & 255;  // 0x4912cf
+        var stride = 9;
+        if (f0f != 0) { stride = 13; }                                   // lea eax,[eax*4+1]
+
+        var table = RLPKRecord_U32(rd(RLPKRecord_U32(base + 0x2c)));     // 0x4912dc
+        var rec   = RLPKRecord_U32(table + RLPKRecord_U32(stride * idx));// 0x4912e6 imul
+
+        var fl2 = RLPKRecord_U32(rb(rec)) & 255;                         // 0x4912eb
+        wb(pFlag, fl2);                                                  // 0x4912f8
+
+        var low = RLPKRecord_U32(rd(RLPKRecord_U32(rec + 1)));           // 0x4912fa
+        var f0c = RLPKRecord_U32(rb(RLPKRecord_U32(base + 0xc))) & 255;  // 0x4912fd
+        if (f0c != 0) { low = RLPKRecord_U32(low << 11); }               // 0x491304 shl 0xb
+
+        var st = RLPKRecord_U32(rd(RLPKRecord_U32(rec + 5)));            // 0x49130b
+        wr(pStored, st);                                                 // 0x49130e
+        wr(pSize, 0);                                                  // 0x491314
+
+        // 写之后必须现读对象字节字段（别名可使其为 0）
+        var f0f2 = RLPKRecord_U32(rb(RLPKRecord_U32(base + 0xf))) & 255; // 0x49131a
+        if (f0f2 != 0) {
+            var size9 = RLPKRecord_U32(rd(RLPKRecord_U32(rec + 9)));      // 0x491322
+            wr(pSize, size9);                                           // 0x491325
+        }
+        if (RLPKRecord_U32(rd(pSize)) == 0) {                          // 0x491327
+            var stv = RLPKRecord_U32(rd(pStored));                       // 0x49132c
+            wr(pSize, stv);                                            // 0x49132e
+        }
+        seekLow = low;
+    }
+
+    // ---- 公共尾段 0x491330 ----
+    var handle = RLPKRecord_U32(rd(RLPKRecord_U32(base + 8)));           // 0x491330
+    var target = RLPKRecord_U32(rd(0x518244));                           // 0x491339 现读 IAT
+    var ret    = RLPKRecord_U32(foreign(target, [handle, seekLow, 0, 0]));
+
+    if (ret == 0xffffffff) { return 6; }                                 // 0x49133f
+    if (pOffset != 0) {
+        wr(pOffset, seekLow);                                            // 0x491356
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// RLPKOpenByIndex(rd,obj,index,allocCB,outSlots,progressCB,progressCtx,invoke)
+//   -> u32   3 越界 / 否则 0x491430 的返回值（原样传播）
+//
+//   原 0x4913f0:
+//     mov esi,ecx ; mov eax,[esi] ; call dword ptr [eax+4]   (thiscall, ecx=obj)
+//     mov ecx,[esp+8] (index) ; cmp ecx,eax ; jae 0x491420 -> return 3
+//     push arg5..arg2, index ; mov ecx,esi ; call 0x491430 ; ret 0x14
+//   无符号比较：index >= count（count 按 u32 解释，0xFFFFFFFF 是很大的数）。
+//   参数顺序（进 0x491430）：index, allocCB, outSlots, progressCB, progressCtx。
+// ---------------------------------------------------------------------------
+function RLPKOpenByIndex(rd, obj, index, allocCB, outSlots, progressCB, progressCtx, invoke)
+{
+    var base   = RLPKRecord_U32(obj);
+    var vtbl   = RLPKRecord_U32(rd(base));                                // 0x4913f3 mov eax,[esi]
+    var countFn= RLPKRecord_U32(rd(RLPKRecord_U32(vtbl + 4)));            // 0x4913f5 call [eax+4]
+    var count  = RLPKRecord_U32(invoke(countFn, base, []));
+
+    if (RLPKRecord_U32(index) >= count) { return 3; }                     // 0x4913fe jae
+
+    return RLPKRecord_U32(invoke(0x491430, base,
+        [RLPKRecord_U32(index), RLPKRecord_U32(allocCB), RLPKRecord_U32(outSlots),
+         RLPKRecord_U32(progressCB), RLPKRecord_U32(progressCtx)]));      // 0x491417
+}

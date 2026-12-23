@@ -1,0 +1,133 @@
+extends RefCounted
+## Reuses the frozen source-audio program and actual Player audio settings.
+const AudioSettingsProjection = preload("res://formal/otr_audio_reference_projection.gd")
+
+static func _bad(reason: String) -> Dictionary:
+	return {"ok":false,"status":reason}
+
+static func _context(source: Dictionary, host, provider: Variant) -> Dictionary:
+	var selected: Variant = provider.call() if provider is Callable and provider.is_valid() else provider
+	if not selected is Dictionary:
+		return {}
+	var fx: Dictionary = selected.get("effects_reference", {})
+	var audio: Dictionary = selected.get("otr_mixed_product_audio", {})
+	var value := AudioSettingsProjection.from_product(audio,fx,{"otr_source_audio_context":source},not host._stage._paused)
+	if value.is_empty():
+		return {}
+	return source.merged(value.get("otr_source_audio_live",{}),true).merged({"settings":value.otr_audio_settings},true)
+
+static func _legacy_playing(host, group: String) -> bool:
+	for channel: String in host._audio:
+		var belongs := channel == "bgm" if group=="bgm" else channel.begins_with("se:")
+		if not belongs:
+			continue
+		var p: Variant = host._audio[channel]
+		if is_instance_valid(p) and (p.playing or host._audio_suspended):
+			return true
+	return false
+
+static func note_stock_sound(host, location: Dictionary, action: Dictionary, receipt: Dictionary) -> void:
+	var contract: Dictionary = action.get("otr_legacy_audio_lane", {})
+	if contract.is_empty() or receipt.get("status") not in ["submitted","retained"] or action.get("command")!="audio.se_play":
+		return
+	var channel: String = host._channel("se",action.get("args",{}))
+	var player: Variant = host._audio.get(channel)
+	var path: String = host._audio_paths.get(channel,"")
+	if not is_instance_valid(player) or location.get("step")!=contract.legacy_id or location.get("scene")!=contract.source_scene:
+		return
+	var expected: String = contract.actual_product_sha256 if path==contract.actual_product_uri else ""
+	for native: Dictionary in contract.original_exact_media:
+		if path==native.path:
+			expected = native.sha256
+	var physical: String = host._catalog.physical_path(path)
+	if expected.is_empty() or physical.is_empty() or FileAccess.get_sha256(physical)!=expected:
+		return
+	player.set_meta("otr_original_legacy_sound",contract)
+
+static func _confirmed_legacy_lane(host, ctx: Dictionary, native_slot: int) -> Dictionary:
+	var result := {}
+	for channel: String in host._audio:
+		if not channel.begins_with("se:"):
+			continue
+		var player: Variant = host._audio.get(channel)
+		if not is_instance_valid(player) or not (player.playing or host._audio_suspended):
+			continue
+		var original: Variant = player.get_meta("otr_original_legacy_sound",{})
+		if not original is Dictionary or original.get("source_owner")!=ctx.source_owner or original.get("epoch")!=ctx.epoch:
+			return {"unproved_channel":channel,"actual_uri":host._audio_paths.get(channel,"")}
+		if int(original.get("lane",-1))==native_slot:
+			result[channel]=original
+	return result
+
+static func run(row: Dictionary, ctx: Dictionary, host, provider: Variant) -> Dictionary:
+	var runtime = host._otr_audio_bridge.runtime
+	var id: String = row.verified_audio_program_id
+	var native: Dictionary = runtime.program.lookup(id)
+	var site: Dictionary = row.origin_site
+	if native.is_empty() or native.scene!=ctx.scene or native.origin_site.start!=site.start or native.origin_site.sha256!=site.sha256 or native.media!=row.exact_audio_media:
+		return _bad("otr_mixed_audio_original_site_mismatch")
+	var source := {"schema":"otr-source-audio-context/1","source":"OTR","scene":ctx.scene,"epoch":ctx.epoch,
+		"visit_id":ctx.visit_id,"source_owner":ctx.source_owner,"source_pc":site.start,"record_sha256":site.sha256,
+		"source_owner_admitted":true}
+	if _context(source,host,provider).is_empty() or not runtime.bind_owner(ctx.epoch,ctx.source_owner):
+		return _bad("otr_mixed_audio_configuration_or_owner_held")
+	var values: Array = row.source_operand_values
+	var bgm_legacy: bool = site.native=="op116" and _legacy_playing(host,"bgm")
+	var outgoing: Dictionary = {}
+	if bgm_legacy and row.has("retire_exact_20a_legacy_bgm"):
+		outgoing=_transfer_20a_outgoing(row,ctx,host,runtime)
+		if not outgoing.get("ok",false):
+			return outgoing
+		bgm_legacy=false
+	if bgm_legacy and values[1]!=null and int(values[1])>0:
+		return _bad("otr_mixed_timed_bgm_prior_not_native")
+	var prior_se := {}
+	if site.native in ["op119","op122"]:
+		var native_slot: int = runtime._slot(values[1] if site.native=="op119" else values[0])
+		prior_se = _confirmed_legacy_lane(host,ctx,native_slot)
+		if prior_se.has("unproved_channel"):
+			return _bad("otr_mixed_se_prior_legacy_slot_unproved").merged(prior_se,true)
+		if site.native=="op122" and not runtime.lanes.has(native_slot) and prior_se.is_empty():
+			return _bad("otr_mixed_se_clear_prior_slot_unproved")
+	var loc := {"source":"OTR","scene":ctx.scene,"epoch":ctx.epoch,"visit_id":ctx.visit_id,"step":id}
+	var sample := func() -> Dictionary: return _context(source,host,provider)
+	var result: Dictionary = await runtime.run(host,loc,id,sample)
+	if result.get("ok") and not outgoing.is_empty():
+		result["retired_exact_product_bgm"]=outgoing
+	if result.get("ok") and bgm_legacy:
+		host._stop_sound("bgm")
+		host._bgm_successor=""
+		result["retired_actual_product_bgm"]=true
+	if result.get("status") in ["otr_se_playing","otr_se_manager_denied","otr_se_cleared_buffer_retained"]:
+		for channel: String in prior_se:
+			host._stop_sound(channel)
+		if not prior_se.is_empty():
+			result["retired_same_original_legacy_lane"]=prior_se
+	return result
+
+
+static func _transfer_20a_outgoing(row: Dictionary, ctx: Dictionary, host, runtime) -> Dictionary:
+	var pin: Dictionary = row.retire_exact_20a_legacy_bgm
+	var path: String = host._audio_paths.get("bgm","")
+	var hash := "b73cfcb7f62c3770a2d1778a1dd160a4c531137b14bb5021b3473cb2ee602e9c"
+	if (ctx.scene!="s03c_20a.tob" or not ctx.get("aya_20a") in ["legacy_line2","fresh_named_19a"]
+		or row.origin_site.start!=11986 or row.source_operand_values!=[0.0,1000.0,1.0]
+		or pin.get("sha256")!=hash or path!=pin.get("uri") or path.get_file().get_basename()!=hash
+		or pin.get("source_stage_id")!="g08:otr_s03c_20a:bgm[0]" or host._audio_suspended
+		or host._sound_fades.has("bgm") or host._audio.has(runtime.BG) or host._audio.has(runtime.OUT)):
+		return _bad("otr_20a_prior_product_bgm_unverified")
+	var physical: String = host._catalog.physical_path(path)
+	var p: AudioStreamPlayer = host._audio.get("bgm")
+	if physical.is_empty() or FileAccess.get_sha256(physical)!=hash or p==null or not p.get_meta("loop",false):
+		return _bad("otr_20a_prior_product_bgm_bytes_unverified")
+	# Move the live player and its clock. The next ordinary native stop
+	# operation consumes it as the outgoing fade only, never as track 48.
+	var offset := p.get_playback_position()
+	host._audio.erase("bgm")
+	host._audio_paths.erase("bgm")
+	host._bgm_successor=""
+	p.set_meta("otr_audio_owner",ctx.source_owner)
+	p.set_meta("otr_audio_epoch",ctx.epoch)
+	host._audio[runtime.BG]=p
+	host._audio_paths[runtime.BG]=path
+	return {"ok":true,"sha256":hash,"offset_seconds":offset,"device_role":"outgoing_legacy_fade_only"}

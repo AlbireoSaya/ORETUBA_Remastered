@@ -1,0 +1,97 @@
+# Rebuild a single picture index alongside the current script load. Never
+# expose data to a subsequent restore, even on cancellation or invalid input.
+class ScenePass extends RefCounted:
+	var scratch:RefCounted
+	var key:String
+	var pin:Dictionary
+	var job:=-1
+	var ready:=false
+	var adopted:=false
+
+	func build()->void:
+		ready=not scratch._scene_rows(pin.source,pin.scene).is_empty()
+
+	func join()->void:
+		if job<0:return
+		if WorkerThreadPool.wait_for_task_completion(job)!=OK:ready=false
+		job=-1
+
+	func finish()->void:
+		join()
+		scratch=null
+		ready=false
+
+
+var _pass:ScenePass
+var _ahead:WeakRef
+
+
+func start_scene_index(ref:Variant)->ScenePass:
+	if _pass!=null or not Thread.is_main_thread() or OS.get_processor_count()<4 or OS.has_feature("nothreads"):return null
+	if not ref is Dictionary or not ref.get("source") is String or not ref.get("scene") is String:return null
+	if ref.source not in ["OT","OTV","OTA","OTR","NP"]:return null
+	var key:=_scene_key(ref.source,ref.scene)
+	if _loaded_scenes.has(key) or not _scene_pins.has(key):return null
+	var pin:Dictionary=_scene_pins[key]
+	# Only known release files need a head start. A scene reference never
+	# supplies a physical path, byte range, or a new trust decision.
+	if not _integral(pin.get("rows")) or pin.rows<8 or not _relative_json(pin.get("file")):return null
+	if pin.get("source")!=ref.source or pin.get("scene")!=ref.scene or not _digest(pin.get("sha256")):return null
+	var absolute:=_root.path_join(pin.file)
+	var split:=FastData._location(absolute)
+	if split<=0 or not _root.is_absolute_path() or _root.begins_with("res://") or _root.begins_with("user://"):return null
+	var record:Array=FastData._documents.get(absolute.substr(split+1),[])
+	if record.size()!=7 or record[1]!=pin.sha256 or record[6]!=1 or record[4]>8*1048576 or FileAccess.file_exists(absolute):return null
+	if not error.is_empty() or preload("res://fast/pressure.gd").headroom()<512*1048576:return null
+	var work:=ScenePass.new()
+	work.scratch=get_script().new()
+	work.scratch._root=_root
+	work.key=key
+	work.pin=pin.duplicate(true)
+	work.scratch._scene_pins[key]=work.pin
+	work.job=WorkerThreadPool.add_task(work.build,true,"Current chapter picture index")
+	if work.job<0:return null
+	_pass=work
+	return work
+
+
+func finish_scene_index(work:ScenePass)->void:
+	if work==null:return
+	work.finish()
+	if work==_pass:_pass=null
+	if _ahead!=null and _ahead.get_ref()==work:_ahead=null
+
+
+# A line read-ahead may finish long before the first visual cue. Lend only
+# its completed private result. A chapter restore still has its own slot.
+func offer_scene_index(work:ScenePass)->bool:
+	if work==null or work!=_pass or work.job>=0 or not work.ready or work.adopted:return false
+	if work.scratch==null or not work.scratch.error.is_empty() or not error.is_empty():return false
+	if _loaded_scenes.has(work.key) or _scene_pins.get(work.key)!=work.pin:return false
+	_pass=null
+	_ahead=weakref(work)
+	return true
+
+
+func _take_scene_index(key:String,pin:Dictionary)->Dictionary:
+	var lease:=_pass
+	if lease==null or lease.key!=key:
+		if _ahead==null:return {}
+		lease=_ahead.get_ref() as ScenePass
+		if lease==null or lease.key!=key or lease.job>=0:return {}
+	lease.join()
+	if not lease.ready or lease.pin!=pin or lease.adopted:return {}
+	var scratch:=lease.scratch
+	if scratch==null or scratch._root!=_root or not scratch.error.is_empty():return {}
+	if not scratch._loaded_scenes.has(key) or not scratch._asset_sites.has(key) or not scratch._ordered_calls.has(key):return {}
+	var absolute:=_root.path_join(pin.file)
+	if FileAccess.file_exists(absolute) or FastData.document_sha(absolute)!=pin.sha256:return {}
+	# The private store rejects internal conflicts already. Also reject any
+	# disagreement with the parts known to the destination, before publishing.
+	for sha:String in scratch._parts:
+		if _parts.has(sha) and _parts[sha]!=scratch._parts[sha]:return {}
+	_parts.merge(scratch._parts,true)
+	_asset_sites[key]=scratch._asset_sites[key]
+	_ordered_calls[key]=scratch._ordered_calls[key]
+	lease.adopted=true
+	return scratch._loaded_scenes[key]

@@ -1,0 +1,1305 @@
+// ota_as_vm_sound_native.tjs
+// -----------------------------------------------------------------------------
+// AS (OT_AFTER_CN.EXE) script-VM subsystem +0x14C sound-slot vector family.
+//
+// PE evidence (OT_AFTER_CN.EXE SHA-256
+// 92FCE0231FCBCEEB00D13544DCEA6C7AC2A1D66C1819D7A6216EDF3CFB3D25F5):
+//
+//   0x413330  allocates 0x418 bytes, calls 0x414C70, stores at [app+0x1A30].
+//   0x414C70  constructs subsystem+0x14C with 0x464DC0; overwrites the vector
+//             vtable with 0x511E20; constructs subsystem+0x384 with 0x42D980;
+//             sets the subsystem vtable 0x511E00.
+//   0x4173F6  lea eax,[esi+0x14C]; mov [0x529DD0],eax
+//             The same vector is also aliased at [0x529DB8]; this module
+//             publishes only 0x529DD0.
+//   0x464DC0  vector ctor:
+//               +0x1DC=this+4, +0x1E0=0x100, +0x1E4=0, +0x1E8=0,
+//               +0x1EC=length, +0x1F0=entry pointer array,
+//               +0x1F4/+0x1F8/+0x1FC=-1, +0x200..+0x203=1, +0x204=0,
+//               +0x208 owner left 0 by this ctor, +0x20C=0, +0x234=0.
+//   0x465B70  resize(n): n<=0 -> 1; n==length -> 0; grow/shrink exact.
+//   0x465AF0  clear: release +0x20C, destroy entries, free pointer array,
+//             set +0x1EC=0 and +0x1F0=0.  Native clear does not release a
+//             per-entry +0x144; this host module does so explicitly.
+//   0x465EE0  prepare(index,path,childSelect,unused): remove old slot;
+//             set +0x134=0x64 and maybe +0x138; open child +0x04 or +0xE0;
+//             copy the path to +0xDC; call child vtable +0x40 with +0x13C;
+//             success 0, open failure 2.
+//   0x4660D0  start(index,loop): release +0x144 if owner +0x208 exists;
+//             select +0x201/+0x202/+0x203 by entry mode 1/2/4; call child
+//             vtable +0x18 (loop) or +0x14 (once); set +0x140=(loop+1)&0xFF;
+//             return 0 if selected!=0 else -1 (child failure is result+1).
+//   0x466250  stop/dispose(index): release +0x144; call child vtable +0x24;
+//             set +0x140=0; return 0.
+//   0x466010  remove(index): destroy child pointer +0x00; free path +0xDC;
+//             release +0x144; set +0x140=0; return 0.
+//
+// Native non-null child classes:
+//   entry+0x04  0xEC-byte child, ctor 0x4A9E00
+//   entry+0xE0  0x54-byte sound-buffer, ctor 0x495080, vtable 0x5137F8
+//   entry+0x144 COM-style handle, released by [vector+0x208] vtable+8
+//                (vtable 0x5126A0, function 0x44E040)
+// These native vtable/COM paths are NOT called from TJS.  A native child or
+// unknown handle stays typed.
+//
+// Host contract:
+//   * The vector is materialized at a target-owned subsystem image and only
+//     0x529DD0 is published.  The R 0x530C9C container and app+0x9C0 are not
+//     substituted.
+//   * A host-owned non-null slot uses child=0 and a tagged host lane token in
+//     +0x144.  The token is mapped to an existing uiAudio SE lane:
+//       uiAudioSeEnsure(lane) / uiAudioPlaySe(path,lane,void) /
+//       uiAudioStopSe(lane) / uiAudioSeVolume()
+//     No player, channel table, decoder, or second audio context is created.
+//   * The vector/entry field writes are the exact PE ctor/resize/start/stop
+//     fields.  The only host deltas are: lane token lifetime until stop, host
+//     clear releasing per-entry lane tokens, and the uiAudio volume mapping.
+//   * The native serialized list loader 0x465240 is evidence for the producer
+//     shape only; its byte-level table format is not claimed.  LoadList() is
+//     the logical host producer entry point.
+// -----------------------------------------------------------------------------
+
+var OTAAsVmSoundVersion = 'ota-as-vm-sound-native/1';
+var OTAAsVmSoundSlot = 0x529dd0;
+var OTAAsVmSoundSubsystemBase = 0x53720000;
+var OTAAsVmSoundSubsystemSize = 0x418;
+var OTAAsVmSoundVectorOffset = 0x14c;
+var OTAAsVmSoundVector = 0x5372014c;
+var OTAAsVmSoundVectorVtable = 0x511e20;
+var OTAAsVmSoundSubsystemVtable = 0x511e00;
+var OTAAsVmSoundAppSlot = 0x53701a30;
+var OTAAsVmSoundEntrySize = 0x148;
+var OTAAsVmSoundArenaBase = 0x53730000;
+var OTAAsVmSoundArenaSize = 0x80000;
+var OTAAsVmSoundMaxEntries = 0x100;
+var OTAAsVmSoundLaneCount = 12;
+var OTAAsVmSoundHostTokenBase = 0x91000000;
+var OTAAsVmSoundModeMask = 7;
+
+// Handlers implemented by this module.  0x42C840/0x42C860 are also routed by
+// ota_application_abi_native.tjs; the ABI path is authoritative when both are
+// loaded.  The other addresses are producer/control wrappers observed in the
+// 15 SOB closure (0x42C780/0x42C7A0 have no observed 172/15-SOB site yet).
+var OTAAsVmSoundHandlesList = [
+    0x42c760, 0x42c780, 0x42c7a0, 0x42c7c0, 0x42c7e0, 0x42c800,
+    0x42c820, 0x42c840, 0x42c860, 0x42ca50, 0x42ca70, 0x42ca90
+];
+
+var OTAAsVmSoundLastError = '';
+var OTAAsVmSoundLastRow = void;
+
+function OTAAsVmSoundMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAAsVmSoundIsInteger(v) {
+    var t = typeof v;
+    return (t == 'Integer') || (t == 'integer');
+}
+
+function OTAAsVmSoundIsFunction(v) {
+    if (OTAAsVmSoundMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e0) { }
+    try { if (typeof v == 'Function') return 1; } catch (e1) { }
+    return 0;
+}
+
+function OTAAsVmSoundGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTAAsVmSoundLog(line) {
+    try { Debug.message('[OTA][AS-VM-SOUND] ' + line); } catch (e0) { }
+}
+
+function OTAAsVmSoundErrorText(e) {
+    if (OTAAsVmSoundMissing(e)) return 'void';
+    try { if (!OTAAsVmSoundMissing(e.message)) return '' + e.message; } catch (e1) { }
+    return '' + e;
+}
+
+function OTAAsVmSoundSigned32(v) {
+    var n = (0 + v) & 0xffffffff;
+    if (n >= 0x80000000) return n - 0x100000000;
+    return n;
+}
+
+function OTAAsVmSoundInt(v, def) {
+    if (OTAAsVmSoundMissing(v)) return 0 + def;
+    var t = typeof v;
+    if (t == 'Integer' || t == 'integer' || t == 'Real' || t == 'real')
+        return 0 + v;
+    return 0 + def;
+}
+
+function OTAAsVmSoundHex32(v) {
+    var n = (0 + v) & 0xffffffff;
+    var digits = '0123456789ABCDEF';
+    var out = '';
+    var i = 0;
+    while (i < 8) {
+        out = digits.charAt(n & 0xf) + out;
+        n = n >> 4;
+        i = i + 1;
+    }
+    return '0x' + out;
+}
+
+function OTAAsVmSoundField(obj, name) {
+    var v = void;
+    try { v = obj[name]; } catch (e) { return void; }
+    if (OTAAsVmSoundMissing(v)) return void;
+    return v;
+}
+
+function OTAAsVmSoundIntField(obj, name, def) {
+    var v = OTAAsVmSoundField(obj, name);
+    if (OTAAsVmSoundMissing(v)) return 0 + def;
+    var t = typeof v;
+    if (t == 'Integer' || t == 'integer' || t == 'Real' || t == 'real')
+        return 0 + v;
+    return 0 + def;
+}
+
+function OTAAsVmSoundBoolField(obj, name, def) {
+    var v = OTAAsVmSoundField(obj, name);
+    if (OTAAsVmSoundMissing(v)) return 0 + def;
+    if (v == true) return 1;
+    if (v == false) return 0;
+    var t = typeof v;
+    if (t == 'Integer' || t == 'integer' || t == 'Real' || t == 'real')
+        return ((0 + v) != 0) ? 1 : 0;
+    return 0 + def;
+}
+
+function OTAAsVmSoundStringField(obj, name) {
+    var v = OTAAsVmSoundField(obj, name);
+    if (OTAAsVmSoundMissing(v)) return '';
+    var t = typeof v;
+    if (t == 'String') return '' + v;
+    return '';
+}
+
+function OTAAsVmSoundRead32(world, address, code) {
+    if (address <= 0 || OTAAsVmSoundMissing(world)
+        || OTAAsVmSoundMissing(world.memory))
+        throw new global.Exception('OTA_AS_VM_SOUND_READ_API_MISSING:' + code);
+    var fn = OTAAsVmSoundGlobal('OTAApp9C0ReceiverRead32');
+    if (OTAAsVmSoundIsFunction(fn) == 1) {
+        try { return (0 + fn(world, address, code)) & 0xffffffff; }
+        catch (e1) {
+            throw new global.Exception('OTA_AS_VM_SOUND_READ_FAILED:' + code
+                + ':' + (0 + address) + ':' + OTAAsVmSoundErrorText(e1));
+        }
+    }
+    fn = OTAAsVmSoundGlobal('RMemoryRead32');
+    if (OTAAsVmSoundIsFunction(fn) != 1)
+        throw new global.Exception('OTA_AS_VM_SOUND_READ32_MISSING:' + code);
+    try { return (0 + fn(world.memory, address & 0xffffffff)) & 0xffffffff; }
+    catch (e2) {
+        throw new global.Exception('OTA_AS_VM_SOUND_READ_FAILED:' + code
+            + ':' + (0 + address) + ':' + OTAAsVmSoundErrorText(e2));
+    }
+}
+
+function OTAAsVmSoundWrite32(world, address, value, code) {
+    if (address <= 0 || OTAAsVmSoundMissing(world)
+        || OTAAsVmSoundMissing(world.memory))
+        throw new global.Exception('OTA_AS_VM_SOUND_WRITE_API_MISSING:' + code);
+    var fn = OTAAsVmSoundGlobal('OTAApp9C0ReceiverWrite32');
+    if (OTAAsVmSoundIsFunction(fn) == 1) {
+        try { fn(world, address, value, code); return 1; }
+        catch (e1) {
+            throw new global.Exception('OTA_AS_VM_SOUND_WRITE_FAILED:' + code
+                + ':' + (0 + address) + ':' + OTAAsVmSoundErrorText(e1));
+        }
+    }
+    fn = OTAAsVmSoundGlobal('RMemoryWrite32');
+    if (OTAAsVmSoundIsFunction(fn) != 1)
+        throw new global.Exception('OTA_AS_VM_SOUND_WRITE32_MISSING:' + code);
+    try { fn(world.memory, address & 0xffffffff, value & 0xffffffff); return 1; }
+    catch (e2) {
+        throw new global.Exception('OTA_AS_VM_SOUND_WRITE_FAILED:' + code
+            + ':' + (0 + address) + ':' + OTAAsVmSoundErrorText(e2));
+    }
+}
+
+function OTAAsVmSoundWrite8(world, address, value, code) {
+    if (address <= 0 || OTAAsVmSoundMissing(world)
+        || OTAAsVmSoundMissing(world.memory))
+        throw new global.Exception('OTA_AS_VM_SOUND_WRITE8_API_MISSING:' + code);
+    var fn = OTAAsVmSoundGlobal('OTAApp9C0ReceiverWrite8');
+    if (OTAAsVmSoundIsFunction(fn) == 1) {
+        try { fn(world, address, value, code); return 1; }
+        catch (e1) {
+            throw new global.Exception('OTA_AS_VM_SOUND_WRITE8_FAILED:' + code
+                + ':' + (0 + address) + ':' + OTAAsVmSoundErrorText(e1));
+        }
+    }
+    fn = OTAAsVmSoundGlobal('RMemoryWrite8');
+    if (OTAAsVmSoundIsFunction(fn) != 1)
+        throw new global.Exception('OTA_AS_VM_SOUND_WRITE8_MISSING:' + code);
+    try { fn(world.memory, address & 0xffffffff, value & 0xff); return 1; }
+    catch (e2) {
+        throw new global.Exception('OTA_AS_VM_SOUND_WRITE8_FAILED:' + code
+            + ':' + (0 + address) + ':' + OTAAsVmSoundErrorText(e2));
+    }
+}
+
+function OTAAsVmSoundTryRead32(world, address) {
+    try { return OTAAsVmSoundRead32(world, address, 'try'); }
+    catch (e) { return void; }
+}
+
+function OTAAsVmSoundZero(world, address, size, code) {
+    var i = 0;
+    var n = 0 + size;
+    while (i + 4 <= n) {
+        OTAAsVmSoundWrite32(world, address + i, 0, code);
+        i = i + 4;
+    }
+    while (i < n) {
+        OTAAsVmSoundWrite8(world, address + i, 0, code);
+        i = i + 1;
+    }
+}
+
+function OTAAsVmSoundEnsureRegion(world, base, size, label) {
+    var fn = OTAAsVmSoundGlobal('OTAApp9C0ReceiverEnsureRegion');
+    if (OTAAsVmSoundIsFunction(fn) == 1) {
+        var r = 0;
+        try { r = 0 + fn(world, base, size, label); }
+        catch (e0) {
+            throw new global.Exception('OTA_AS_VM_SOUND_REGION_EXCEPTION:'
+                + label + ':' + OTAAsVmSoundErrorText(e0));
+        }
+        if (r == 1) return 1;
+        throw new global.Exception('OTA_AS_VM_SOUND_REGION_FAILED:' + label);
+    }
+    fn = OTAAsVmSoundGlobal('RSceneSystemManagerEnsureWritableRegion');
+    if (OTAAsVmSoundIsFunction(fn) == 1) {
+        var rr = void;
+        try { rr = fn(world, base, size, label); }
+        catch (e1) {
+            throw new global.Exception('OTA_AS_VM_SOUND_REGION_EXCEPTION:'
+                + label + ':' + OTAAsVmSoundErrorText(e1));
+        }
+        if (!OTAAsVmSoundMissing(rr) && !OTAAsVmSoundMissing(rr.ok)
+            && (0 + rr.ok) == 1)
+            return 1;
+        throw new global.Exception('OTA_AS_VM_SOUND_REGION_FAILED:' + label);
+    }
+    throw new global.Exception('OTA_AS_VM_SOUND_REGION_API_MISSING:' + label);
+}
+
+function OTAAsVmSoundState(world, create) {
+    if (OTAAsVmSoundMissing(world) || typeof world != 'Object') return void;
+    var s = void;
+    try { s = world.ota_as_vm_sound; } catch (e0) { s = void; }
+    if (OTAAsVmSoundMissing(s)) {
+        if (create != 1) return void;
+        s = %[version:OTAAsVmSoundVersion, installed:0, adopted:0,
+              adopted_nonempty:0, vector:0, subsystem:0, slot:0, app_link:0,
+              arena_next:0, arena_end:0, generation:0,
+              host:%[], lane_owner:%[], free_entries:[], free_entry_count:0,
+              resize_count:0, clear_count:0, prepare_count:0, start_count:0,
+              stop_count:0, dispose_count:0, remove_count:0, typed_count:0,
+              stop_failed_count:0, last_error:'', last_row:void];
+        world.ota_as_vm_sound = s;
+    }
+    return s;
+}
+
+function OTAAsVmSoundAllocBytes(world, s, size, code) {
+    var n = (0 + size + 3) & 0xfffffffc;
+    var at = 0 + s.arena_next;
+    var end = 0 + s.arena_end;
+    if (at <= 0 || end <= at || at + n > end) {
+        OTAAsVmSoundLastError = 'OTA_AS_VM_SOUND_ARENA_EXHAUSTED:' + code;
+        s.last_error = OTAAsVmSoundLastError;
+        return 0;
+    }
+    s.arena_next = at + n;
+    return at;
+}
+
+function OTAAsVmSoundAllocEntry(world, s) {
+    var free = s.free_entries;
+    var n = 0 + s.free_entry_count;
+    if (!OTAAsVmSoundMissing(free) && n > 0) {
+        var last = n - 1;
+        var e = 0 + free[last];
+        free[last] = void;
+        s.free_entry_count = last;
+        return e;
+    }
+    return OTAAsVmSoundAllocBytes(world, s, OTAAsVmSoundEntrySize, 'entry');
+}
+
+function OTAAsVmSoundFreeEntry(s, entry) {
+    var free = s.free_entries;
+    if (OTAAsVmSoundMissing(free)) return 0;
+    var n = 0 + s.free_entry_count;
+    free[n] = 0 + entry;
+    s.free_entry_count = n + 1;
+    return 1;
+}
+
+function OTAAsVmSoundEntryInit(world, entry) {
+    OTAAsVmSoundZero(world, entry, OTAAsVmSoundEntrySize, 'entry-init');
+    OTAAsVmSoundWrite32(world, entry + 0x134, 0x64, 'entry-volume');
+    OTAAsVmSoundWrite32(world, entry + 0x138, 0x100, 'entry-balance');
+    OTAAsVmSoundWrite8(world, entry + 0x142, 1, 'entry-mode');
+}
+
+function OTAAsVmSoundEntryAt(world, s, index) {
+    var i = 0 + index;
+    var len = 0 + OTAAsVmSoundRead32(world, s.vector + 0x1ec, 'length');
+    if (i < 0 || i >= len) return 0;
+    var ptr = OTAAsVmSoundRead32(world, s.vector + 0x1f0, 'entries');
+    if (ptr == 0) return 0;
+    return OTAAsVmSoundRead32(world, ptr + i * 4, 'entry');
+}
+
+function OTAAsVmSoundEntryInVector(world, s, entry) {
+    var e = 0 + entry;
+    if (e == 0) return 0;
+    var len = 0 + OTAAsVmSoundRead32(world, s.vector + 0x1ec, 'length');
+    var ptr = OTAAsVmSoundRead32(world, s.vector + 0x1f0, 'entries');
+    if (ptr == 0) return 0;
+    var i = 0;
+    while (i < len) {
+        if ((0 + OTAAsVmSoundRead32(world, ptr + i * 4, 'scan-entry')) == e)
+            return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function OTAAsVmSoundSelected(world, vector, mode) {
+    var m = 0 + mode;
+    if (m == 1)
+        return (0 + OTAAsVmSoundRead32(world, vector + 0x201, 'mode1')) & 0xff;
+    if (m == 2)
+        return (0 + OTAAsVmSoundRead32(world, vector + 0x202, 'mode2')) & 0xff;
+    if (m == 4)
+        return (0 + OTAAsVmSoundRead32(world, vector + 0x203, 'mode4')) & 0xff;
+    return -1;
+}
+
+function OTAAsVmSoundHostRecord(s, entry) {
+    if (OTAAsVmSoundMissing(s)) return void;
+    var rec = void;
+    try { rec = s.host['' + (0 + entry)]; } catch (e0) { rec = void; }
+    return rec;
+}
+
+function OTAAsVmSoundHostSlot(world, entry, child, handle) {
+    var s = OTAAsVmSoundState(world, 0);
+    if (OTAAsVmSoundMissing(s) || (0 + s.installed) != 1) return 0;
+    if (entry == 0 || child != 0 || handle == 0) return 0;
+    var rec = OTAAsVmSoundHostRecord(s, entry);
+    if (OTAAsVmSoundMissing(rec)) return 0;
+    if (('' + rec.state) == 'released') return 0;
+    if (((0 + rec.token) & 0xffffffff) != ((0 + handle) & 0xffffffff))
+        return 0;
+    return 1;
+}
+
+function OTAAsVmSoundNextToken(s, lane) {
+    var gen = (0 + s.generation) + 1;
+    if (gen > 0x7fff) gen = 1;
+    s.generation = gen;
+    return (OTAAsVmSoundHostTokenBase
+        | ((gen & 0x7fff) << 8) | ((0 + lane) & 0xff)) & 0xffffffff;
+}
+
+function OTAAsVmSoundFindFreeLane(s) {
+    var i = 0;
+    while (i < OTAAsVmSoundLaneCount) {
+        var owner = void;
+        try { owner = s.lane_owner['' + i]; } catch (e0) { owner = void; }
+        if (OTAAsVmSoundMissing(owner)) return i;
+        i = i + 1;
+    }
+    return -1;
+}
+
+function OTAAsVmSoundReleaseHost(world, s, entry) {
+    var rec = OTAAsVmSoundHostRecord(s, entry);
+    if (OTAAsVmSoundMissing(rec)) return 0;
+    var lane = 0 + rec.lane;
+    var stop = OTAAsVmSoundGlobal('uiAudioStopSe');
+    if (OTAAsVmSoundIsFunction(stop) == 1) {
+        try { stop(lane); }
+        catch (eStop) {
+            s.stop_failed_count = (0 + s.stop_failed_count) + 1;
+            rec.last_error = 'uiAudioStopSe:' + OTAAsVmSoundErrorText(eStop);
+        }
+    } else {
+        s.stop_failed_count = (0 + s.stop_failed_count) + 1;
+        rec.last_error = 'uiAudioStopSe_missing';
+    }
+    rec.state = 'released';
+    s.host['' + (0 + entry)] = void;
+    s.lane_owner['' + lane] = void;
+    OTAAsVmSoundWrite32(world, entry + 0x144, 0, 'host-token-clear');
+    s.stop_count = (0 + s.stop_count) + 1;
+    return 1;
+}
+
+function OTAAsVmSoundApplyHostVolume(world, s, entry) {
+    var rec = OTAAsVmSoundHostRecord(s, entry);
+    if (OTAAsVmSoundMissing(rec)) return 0;
+    var vol = (0 + OTAAsVmSoundRead32(world, entry + 0x134, 'volume')) & 0xff;
+    var bal = (0 + OTAAsVmSoundRead32(world, entry + 0x138, 'balance'))
+        & 0xffff;
+    if (vol > 100) vol = 100;
+    if (bal > 256) bal = 256;
+    var eff = 0 + Math.floor((bal * vol) / 100);
+    var base = 0;
+    var vfn = OTAAsVmSoundGlobal('uiAudioSeVolume');
+    if (OTAAsVmSoundIsFunction(vfn) == 1) {
+        try { base = 0 + vfn(); } catch (eV) { base = 0; }
+    }
+    var efn = OTAAsVmSoundGlobal('uiAudioSeEnsure');
+    if (OTAAsVmSoundIsFunction(efn) != 1) return 0;
+    var buf = void;
+    try { buf = efn(rec.lane); } catch (eB) { buf = void; }
+    if (OTAAsVmSoundMissing(buf)) return 0;
+    var target = 0 + Math.floor((base * eff) / 256);
+    try { buf.volume = target; }
+    catch (eSet) { rec.last_error = 'volume:' + OTAAsVmSoundErrorText(eSet); return 0; }
+    rec.volume = vol;
+    rec.balance = bal;
+    rec.effective = eff;
+    rec.volume_applied = 1;
+    return 1;
+}
+
+function OTAAsVmSoundEnsure(world) {
+    var s = OTAAsVmSoundState(world, 1);
+    if (OTAAsVmSoundMissing(s)) {
+        OTAAsVmSoundLastError = 'OTA_AS_VM_SOUND_WORLD_MISSING';
+        return 0;
+    }
+    try {
+        if ((0 + s.installed) == 1 && (0 + s.vector) != 0) {
+            var cur = OTAAsVmSoundTryRead32(world, OTAAsVmSoundSlot);
+            if (cur == (0 + s.vector)
+                && OTAAsVmSoundRead32(world, s.vector, 'vtable')
+                    == OTAAsVmSoundVectorVtable)
+                return 1;
+        }
+        var slotValue = OTAAsVmSoundTryRead32(world, OTAAsVmSoundSlot);
+        if (!OTAAsVmSoundMissing(slotValue) && (0 + slotValue) != 0) {
+            if (OTAAsVmSoundRead32(world, 0 + slotValue, 'adopt-vtable')
+                != OTAAsVmSoundVectorVtable) {
+                OTAAsVmSoundLastError =
+                    'OTA_AS_VM_SOUND_SLOT_FOREIGN:' + (0 + slotValue);
+                s.last_error = OTAAsVmSoundLastError;
+                return 0;
+            }
+            s.vector = 0 + slotValue;
+            s.subsystem = (0 + slotValue - OTAAsVmSoundVectorOffset) & 0xffffffff;
+            s.installed = 1;
+            s.adopted = 1;
+            s.adopted_nonempty =
+                (OTAAsVmSoundRead32(world, s.vector + 0x1ec, 'adopt-length') != 0)
+                ? 1 : 0;
+            if ((0 + s.adopted_nonempty) != 1) {
+                OTAAsVmSoundEnsureRegion(world, OTAAsVmSoundArenaBase,
+                    OTAAsVmSoundArenaSize, 'ota_as_vm_sound_arena');
+                s.arena_next = OTAAsVmSoundArenaBase;
+                s.arena_end = OTAAsVmSoundArenaBase + OTAAsVmSoundArenaSize;
+            } else {
+                // A nonempty native vector is consumed read-only; no host
+                // allocation is allowed, so the arena is not required.
+                s.arena_next = 0;
+                s.arena_end = 0;
+            }
+            s.app_link = 0;
+            OTAAsVmSoundLog('ADOPT vector=' + s.vector + ' nonempty='
+                + s.adopted_nonempty);
+            return 1;
+        }
+        OTAAsVmSoundEnsureRegion(world, OTAAsVmSoundSubsystemBase,
+            OTAAsVmSoundSubsystemSize, 'ota_as_vm_sound_subsystem');
+        OTAAsVmSoundEnsureRegion(world, OTAAsVmSoundArenaBase,
+            OTAAsVmSoundArenaSize, 'ota_as_vm_sound_arena');
+        OTAAsVmSoundEnsureRegion(world, OTAAsVmSoundSlot, 4,
+            'ota_as_vm_sound_slot');
+        OTAAsVmSoundZero(world, OTAAsVmSoundSubsystemBase,
+            OTAAsVmSoundSubsystemSize, 'subsystem-zero');
+        var v = OTAAsVmSoundVector;
+        OTAAsVmSoundWrite32(world, v, OTAAsVmSoundVectorVtable, 'vector-vtable');
+        OTAAsVmSoundWrite32(world, v + 0x1dc, (v + 4) & 0xffffffff,
+            'vector-inline');
+        OTAAsVmSoundWrite32(world, v + 0x1e0, 0x100, 'vector-step');
+        OTAAsVmSoundWrite32(world, v + 0x1e4, 0, 'vector-field1e4');
+        OTAAsVmSoundWrite32(world, v + 0x1e8, 0, 'vector-field1e8');
+        OTAAsVmSoundWrite32(world, v + 0x1ec, 0, 'vector-length');
+        OTAAsVmSoundWrite32(world, v + 0x1f0, 0, 'vector-entries');
+        OTAAsVmSoundWrite32(world, v + 0x1f4, 0xffffffff, 'vector-field1f4');
+        OTAAsVmSoundWrite32(world, v + 0x1f8, 0xffffffff, 'vector-field1f8');
+        OTAAsVmSoundWrite32(world, v + 0x1fc, 0xffffffff, 'vector-field1fc');
+        OTAAsVmSoundWrite8(world, v + 0x200, 1, 'vector-mode200');
+        OTAAsVmSoundWrite8(world, v + 0x201, 1, 'vector-mode201');
+        OTAAsVmSoundWrite8(world, v + 0x202, 1, 'vector-mode202');
+        OTAAsVmSoundWrite8(world, v + 0x203, 1, 'vector-mode203');
+        OTAAsVmSoundWrite8(world, v + 0x204, 0, 'vector-field204');
+        // +0x208 owner and +0x210 critical section are not constructed by
+        // 0x464DC0; leave them zero and never call a native vtable through
+        // them.  +0x234 is zeroed by 0x414CAA.
+        OTAAsVmSoundWrite32(world, v + 0x208, 0, 'vector-owner-zero');
+        OTAAsVmSoundWrite32(world, v + 0x20c, 0, 'vector-field20c');
+        OTAAsVmSoundWrite32(world, v + 0x234, 0, 'vector-field234');
+        OTAAsVmSoundWrite32(world, OTAAsVmSoundSubsystemBase,
+            OTAAsVmSoundSubsystemVtable, 'subsystem-vtable');
+        var appLink = 0;
+        try {
+            OTAAsVmSoundWrite32(world, OTAAsVmSoundAppSlot,
+                OTAAsVmSoundSubsystemBase, 'app-link');
+            appLink = 1;
+        } catch (eApp) { appLink = 0; }
+        OTAAsVmSoundWrite32(world, OTAAsVmSoundSlot, v, 'vector-slot');
+        s.vector = v;
+        s.subsystem = OTAAsVmSoundSubsystemBase;
+        s.slot = OTAAsVmSoundSlot;
+        s.installed = 1;
+        s.adopted = 0;
+        s.adopted_nonempty = 0;
+        s.app_link = appLink;
+        s.arena_next = OTAAsVmSoundArenaBase;
+        s.arena_end = OTAAsVmSoundArenaBase + OTAAsVmSoundArenaSize;
+        s.last_error = '';
+        OTAAsVmSoundLog('INSTALL vector=' + v + ' subsystem='
+            + OTAAsVmSoundSubsystemBase + ' slot=' + OTAAsVmSoundSlot
+            + ' app_link=' + appLink);
+        return 1;
+    } catch (eEnsure) {
+        OTAAsVmSoundLastError = 'OTA_AS_VM_SOUND_ENSURE_EXCEPTION:'
+            + OTAAsVmSoundErrorText(eEnsure);
+        s.last_error = OTAAsVmSoundLastError;
+        OTAAsVmSoundLog('ENSURE_FAILED ' + OTAAsVmSoundLastError);
+        return 0;
+    }
+}
+
+function OTAAsVmSoundResize(world, count) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 0;
+    var s = OTAAsVmSoundState(world, 0);
+    if ((0 + s.adopted_nonempty) == 1) {
+        OTAAsVmSoundLastError = 'OTA_AS_VM_SOUND_ADOPTED_NONEMPTY:resize';
+        s.last_error = OTAAsVmSoundLastError;
+        return 2;
+    }
+    var n = 0 + count;
+    if (n <= 0) return 1;
+    if (n > OTAAsVmSoundMaxEntries) return 2;
+    var len = 0 + OTAAsVmSoundRead32(world, s.vector + 0x1ec, 'length');
+    if (n == len) return 0;
+    var oldPtr = OTAAsVmSoundRead32(world, s.vector + 0x1f0, 'entries');
+    var ptr = OTAAsVmSoundAllocBytes(world, s, n * 4, 'pointer-array');
+    if (ptr == 0) return 2;
+    var i = 0;
+    var keep = (n < len) ? n : len;
+    while (i < keep) {
+        var oldEntry = OTAAsVmSoundRead32(world, oldPtr + i * 4, 'old-entry');
+        OTAAsVmSoundWrite32(world, ptr + i * 4, oldEntry, 'copy-entry');
+        i = i + 1;
+    }
+    while (i < n) {
+        var e = OTAAsVmSoundAllocEntry(world, s);
+        if (e == 0) return 2;
+        OTAAsVmSoundEntryInit(world, e);
+        OTAAsVmSoundWrite32(world, ptr + i * 4, e, 'new-entry');
+        i = i + 1;
+    }
+    i = n;
+    while (i < len) {
+        var drop = OTAAsVmSoundRead32(world, oldPtr + i * 4, 'drop-entry');
+        if (drop != 0) {
+            OTAAsVmSoundReleaseHost(world, s, drop);
+            OTAAsVmSoundFreeEntry(s, drop);
+        }
+        i = i + 1;
+    }
+    OTAAsVmSoundWrite32(world, s.vector + 0x1ec, n, 'vector-length-write');
+    OTAAsVmSoundWrite32(world, s.vector + 0x1f0, ptr, 'vector-entries-write');
+    s.resize_count = (0 + s.resize_count) + 1;
+    OTAAsVmSoundLastRow = %[action:'resize', length:n, entries:ptr];
+    return 0;
+}
+
+function OTAAsVmSoundClear(world) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 0;
+    var s = OTAAsVmSoundState(world, 0);
+    if ((0 + s.adopted_nonempty) == 1) {
+        OTAAsVmSoundLastError = 'OTA_AS_VM_SOUND_ADOPTED_NONEMPTY:clear';
+        s.last_error = OTAAsVmSoundLastError;
+        return 0;
+    }
+    var len = 0 + OTAAsVmSoundRead32(world, s.vector + 0x1ec, 'length');
+    var ptr = OTAAsVmSoundRead32(world, s.vector + 0x1f0, 'entries');
+    if (ptr == 0 && len != 0)
+        throw new global.Exception('OTA_AS_VM_SOUND_CLEAR_ENTRIES_NULL');
+    var i = 0;
+    while (i < len) {
+        var e = OTAAsVmSoundRead32(world, ptr + i * 4, 'clear-entry');
+        if (e != 0) {
+            // Host delta: native clear does not release per-entry +0x144.
+            OTAAsVmSoundReleaseHost(world, s, e);
+            OTAAsVmSoundFreeEntry(s, e);
+        }
+        i = i + 1;
+    }
+    OTAAsVmSoundWrite32(world, s.vector + 0x1ec, 0, 'clear-length');
+    OTAAsVmSoundWrite32(world, s.vector + 0x1f0, 0, 'clear-entries');
+    s.clear_count = (0 + s.clear_count) + 1;
+    OTAAsVmSoundLastRow = %[action:'clear', length:len];
+    return 1;
+}
+
+function OTAAsVmSoundSetMode(world, index, mode) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 1;
+    var s = OTAAsVmSoundState(world, 0);
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return 1;
+    var m = (0 + mode) & 0xff;
+    if ((m & OTAAsVmSoundModeMask) == 0) return 2;
+    OTAAsVmSoundWrite8(world, e + 0x142, m, 'set-mode');
+    return 0;
+}
+
+function OTAAsVmSoundSetVolume(world, index, volume, balance) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 1;
+    var s = OTAAsVmSoundState(world, 0);
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return 1;
+    var v = 0 + volume;
+    if (v >= 0) {
+        if (v > 100) v = 100;
+        OTAAsVmSoundWrite32(world, e + 0x134, v, 'set-volume');
+    }
+    var b = 0 + balance;
+    if (b >= 0) {
+        if (b > 256) b = 256;
+        OTAAsVmSoundWrite32(world, e + 0x138, b, 'set-balance');
+    }
+    if (OTAAsVmSoundHostSlot(world, e, 0, OTAAsVmSoundRead32(world, e + 0x144,
+            'handle')) == 1)
+        OTAAsVmSoundApplyHostVolume(world, s, e);
+    return 0;
+}
+
+function OTAAsVmSoundSetGain(world, index, gain) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 1;
+    var s = OTAAsVmSoundState(world, 0);
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return 1;
+    OTAAsVmSoundWrite32(world, e + 0x13c, gain, 'set-gain');
+    return 0;
+}
+
+function OTAAsVmSoundSetFlag(world, index, flag) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 0;
+    var s = OTAAsVmSoundState(world, 0);
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return 0;
+    OTAAsVmSoundWrite8(world, e + 0x141, (0 + flag) & 0xff, 'set-flag');
+    return 1;
+}
+
+function OTAAsVmSoundGetFlag(world, index) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 0;
+    var s = OTAAsVmSoundState(world, 0);
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return 0;
+    return (0 + OTAAsVmSoundRead32(world, e + 0x141, 'get-flag')) & 0xff;
+}
+
+function OTAAsVmSoundGetEntry(world, index) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 0;
+    var s = OTAAsVmSoundState(world, 0);
+    return OTAAsVmSoundEntryAt(world, s, index);
+}
+
+function OTAAsVmSoundPrepare(world, index, path, stream) {
+    if (OTAAsVmSoundEnsure(world) != 1)
+        return %[ok:0, value:1, code:'ENSURE_FAILED', entry:0, lane:0, host:0];
+    var s = OTAAsVmSoundState(world, 0);
+    if ((0 + s.adopted_nonempty) == 1)
+        return %[ok:0, value:1, code:'ADOPTED_NONEMPTY', entry:0, lane:0,
+            host:0];
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return %[ok:1, value:1, code:'INDEX_INVALID', entry:0,
+        lane:0, host:0];
+    var p = '';
+    if (typeof path == 'String') p = '' + path;
+    if (p == '') return %[ok:1, value:1, code:'PATH_NULL', entry:e, lane:0,
+        host:0];
+    var child = OTAAsVmSoundRead32(world, e, 'child');
+    var handle = OTAAsVmSoundRead32(world, e + 0x144, 'handle');
+    if (child == 0 && handle != 0) {
+        if (OTAAsVmSoundHostSlot(world, e, child, handle) == 1) {
+            OTAAsVmSoundReleaseHost(world, s, e);
+        } else {
+            return %[ok:0, value:1, code:'UNKNOWN_HANDLE_TYPED', entry:e,
+                lane:0, host:0];
+        }
+    } else if (child != 0) {
+        return %[ok:0, value:1, code:'NATIVE_CHILD_TYPED', entry:e, lane:0,
+            host:0];
+    } else {
+        OTAAsVmSoundWrite8(world, e + 0x140, 0, 'prepare-phase');
+    }
+    var lane = OTAAsVmSoundFindFreeLane(s);
+    if (lane < 0)
+        return %[ok:1, value:2, code:'LANE_EXHAUSTED', entry:e, lane:0,
+            host:0];
+    var ensure = OTAAsVmSoundGlobal('uiAudioSeEnsure');
+    if (OTAAsVmSoundIsFunction(ensure) != 1)
+        return %[ok:0, value:1, code:'UI_AUDIO_SE_ENSURE_MISSING', entry:e,
+            lane:lane, host:0];
+    var buf = void;
+    try { buf = ensure(lane); }
+    catch (eEnsure) {
+        return %[ok:0, value:1, code:'UI_AUDIO_SE_ENSURE_EXCEPTION:'
+            + OTAAsVmSoundErrorText(eEnsure), entry:e, lane:lane, host:0];
+    }
+    if (OTAAsVmSoundMissing(buf))
+        return %[ok:1, value:2, code:'LANE_BUFFER_MISSING', entry:e, lane:lane,
+            host:0];
+    var token = OTAAsVmSoundNextToken(s, lane);
+    var mode = (0 + OTAAsVmSoundRead32(world, e + 0x142, 'mode')) & 0xff;
+    var sel = OTAAsVmSoundSigned32(
+        OTAAsVmSoundRead32(world, s.vector + 0x1f4, 'producer-selected'));
+    if (mode == 2) {
+        var v2 = OTAAsVmSoundSigned32(
+            OTAAsVmSoundRead32(world, s.vector + 0x1f8, 'producer-1f8'));
+        if (v2 != -1) sel = v2;
+    }
+    if (mode == 4) {
+        var v4 = OTAAsVmSoundSigned32(
+            OTAAsVmSoundRead32(world, s.vector + 0x1fc, 'producer-1fc'));
+        if (v4 != -1) sel = v4;
+    }
+    if (sel >= 0) {
+        OTAAsVmSoundWrite32(world, e + 0x134, 0x64, 'prepare-volume');
+        OTAAsVmSoundWrite32(world, e + 0x138, sel, 'prepare-balance');
+    }
+    var streamValue = OTAAsVmSoundInt(stream, 0);
+    OTAAsVmSoundWrite32(world, e, 0, 'host-child-zero');
+    OTAAsVmSoundWrite32(world, e + 0x144, token, 'host-token');
+    s.host['' + e] = %[entry:e, lane:lane, token:token, path:p,
+        stream:streamValue, state:'prepared', starts:0, stops:0,
+        volume:0, balance:0, effective:-1, volume_applied:0,
+        started_path:'', last_error:''];
+    s.lane_owner['' + lane] = '' + e;
+    s.prepare_count = (0 + s.prepare_count) + 1;
+    OTAAsVmSoundLastRow = %[action:'prepare', entry:e, lane:lane,
+        token:token, path:p, stream:streamValue];
+    return %[ok:1, value:0, code:'', entry:e, lane:lane, token:token,
+        host:1];
+}
+
+function OTAAsVmSoundStart(world, entry, loopFlag) {
+    if (OTAAsVmSoundEnsure(world) != 1)
+        return %[ok:0, value:1, code:'ENSURE_FAILED', lane:0, phase:0];
+    var s = OTAAsVmSoundState(world, 0);
+    var e = 0 + entry;
+    if (e == 0 || OTAAsVmSoundEntryInVector(world, s, e) != 1)
+        return %[ok:1, value:1, code:'ENTRY_NOT_IN_VECTOR', lane:0, phase:0];
+    var child = OTAAsVmSoundRead32(world, e, 'child');
+    var handle = OTAAsVmSoundRead32(world, e + 0x144, 'handle');
+    var mode = (0 + OTAAsVmSoundRead32(world, e + 0x142, 'mode')) & 0xff;
+    var sel = OTAAsVmSoundSelected(world, s.vector, mode);
+    if (sel < 0)
+        return %[ok:0, value:1, code:'MODE_UNPROVEN:' + mode, lane:0,
+            phase:0];
+    var loop = ((0 + loopFlag) != 0) ? 1 : 0;
+    var phase = (loop + 1) & 0xff;
+    if (OTAAsVmSoundHostSlot(world, e, child, handle) == 1) {
+        var rec = OTAAsVmSoundHostRecord(s, e);
+        if (OTAAsVmSoundMissing(rec))
+            return %[ok:0, value:1, code:'HOST_RECORD_MISSING', lane:0,
+                phase:0];
+        var ensure = OTAAsVmSoundGlobal('uiAudioSeEnsure');
+        if (OTAAsVmSoundIsFunction(ensure) != 1)
+            return %[ok:0, value:1, code:'UI_AUDIO_SE_ENSURE_MISSING',
+                lane:0 + rec.lane, phase:0];
+        var buf = void;
+        try { buf = ensure(rec.lane); } catch (eBuf) { buf = void; }
+        if (OTAAsVmSoundMissing(buf))
+            return %[ok:1, value:2, code:'LANE_BUFFER_MISSING',
+                lane:0 + rec.lane, phase:0];
+        if (loop == 1) {
+            var loopSet = 0;
+            try { buf.loop = true; loopSet = 1; } catch (eLoop0) { loopSet = 0; }
+            if (loopSet != 1)
+                return %[ok:0, value:1, code:'LOOP_UNPROVEN', lane:0 + rec.lane,
+                    phase:0];
+        } else {
+            try { buf.loop = false; } catch (eLoop1) { }
+        }
+        var play = OTAAsVmSoundGlobal('uiAudioPlaySe');
+        if (OTAAsVmSoundIsFunction(play) != 1)
+            return %[ok:0, value:1, code:'UI_AUDIO_PLAY_SE_MISSING',
+                lane:0 + rec.lane, phase:0];
+        var played = 0;
+        try { played = play(rec.path, rec.lane, void); }
+        catch (ePlay) {
+            rec.last_error = 'uiAudioPlaySe:' + OTAAsVmSoundErrorText(ePlay);
+            return %[ok:1, value:2, code:'UI_AUDIO_PLAY_SE_EXCEPTION',
+                lane:0 + rec.lane, phase:0];
+        }
+        if (!played)
+            return %[ok:1, value:2, code:'UI_AUDIO_PLAY_SE_REJECTED',
+                lane:0 + rec.lane, phase:0];
+        if (loop == 1) {
+            try { buf.loop = true; } catch (eLoop2) {
+                try {
+                    var stopAfter = OTAAsVmSoundGlobal('uiAudioStopSe');
+                    if (OTAAsVmSoundIsFunction(stopAfter) == 1)
+                        stopAfter(rec.lane);
+                } catch (eStop0) { }
+                return %[ok:0, value:1, code:'LOOP_UNPROVEN_AFTER_PLAY',
+                    lane:0 + rec.lane, phase:0];
+            }
+        }
+        OTAAsVmSoundWrite8(world, e + 0x140, phase, 'start-phase');
+        rec.state = 'playing';
+        rec.starts = (0 + rec.starts) + 1;
+        rec.started_path = rec.path;
+        s.start_count = (0 + s.start_count) + 1;
+        OTAAsVmSoundLastRow = %[action:'start', entry:e, lane:rec.lane,
+            phase:phase, selected:sel, value:((sel != 0) ? 0 : -1)];
+        return %[ok:1, value:((sel != 0) ? 0 : -1), code:'',
+            lane:0 + rec.lane, phase:phase, selected:sel, host:1];
+    }
+    if (child == 0 && handle == 0) {
+        OTAAsVmSoundWrite8(world, e + 0x140, phase, 'cleared-start-phase');
+        return %[ok:1, value:((sel != 0) ? 0 : -1), code:'', lane:0,
+            phase:phase, selected:sel, host:0];
+    }
+    return %[ok:0, value:1, code:'NATIVE_CHILD_OR_HANDLE_TYPED', lane:0,
+        phase:0, host:0];
+}
+
+function OTAAsVmSoundDispose(world, entry) {
+    if (OTAAsVmSoundEnsure(world) != 1)
+        return %[ok:0, value:1, code:'ENSURE_FAILED', lane:0, phase:0,
+            host:0];
+    var s = OTAAsVmSoundState(world, 0);
+    var e = 0 + entry;
+    if (e == 0 || OTAAsVmSoundEntryInVector(world, s, e) != 1)
+        return %[ok:1, value:1, code:'ENTRY_NOT_IN_VECTOR', lane:0, phase:0,
+            host:0];
+    var child = OTAAsVmSoundRead32(world, e, 'child');
+    var handle = OTAAsVmSoundRead32(world, e + 0x144, 'handle');
+    if (OTAAsVmSoundHostSlot(world, e, child, handle) == 1) {
+        var rec = OTAAsVmSoundHostRecord(s, e);
+        var lane = OTAAsVmSoundMissing(rec) ? 0 : (0 + rec.lane);
+        OTAAsVmSoundReleaseHost(world, s, e);
+        OTAAsVmSoundWrite8(world, e + 0x140, 0, 'dispose-phase');
+        s.dispose_count = (0 + s.dispose_count) + 1;
+        OTAAsVmSoundLastRow = %[action:'dispose', entry:e, lane:lane];
+        return %[ok:1, value:0, code:'', lane:lane, phase:0, host:1];
+    }
+    if (child == 0 && handle == 0) {
+        OTAAsVmSoundWrite8(world, e + 0x140, 0, 'cleared-dispose-phase');
+        return %[ok:1, value:0, code:'', lane:0, phase:0, host:0];
+    }
+    return %[ok:0, value:1, code:'NATIVE_CHILD_OR_HANDLE_TYPED', lane:0,
+        phase:0, host:0];
+}
+
+function OTAAsVmSoundRemove(world, entry) {
+    if (OTAAsVmSoundEnsure(world) != 1)
+        return %[ok:0, value:1, code:'ENSURE_FAILED', lane:0, host:0];
+    var s = OTAAsVmSoundState(world, 0);
+    var e = 0 + entry;
+    if (e == 0 || OTAAsVmSoundEntryInVector(world, s, e) != 1)
+        return %[ok:1, value:1, code:'ENTRY_NOT_IN_VECTOR', lane:0, host:0];
+    var child = OTAAsVmSoundRead32(world, e, 'child');
+    var handle = OTAAsVmSoundRead32(world, e + 0x144, 'handle');
+    if (OTAAsVmSoundHostSlot(world, e, child, handle) == 1) {
+        var rec = OTAAsVmSoundHostRecord(s, e);
+        var lane = OTAAsVmSoundMissing(rec) ? 0 : (0 + rec.lane);
+        OTAAsVmSoundReleaseHost(world, s, e);
+        OTAAsVmSoundWrite8(world, e + 0x140, 0, 'remove-phase');
+        s.remove_count = (0 + s.remove_count) + 1;
+        OTAAsVmSoundLastRow = %[action:'remove', entry:e, lane:lane];
+        return %[ok:1, value:0, code:'', lane:lane, host:1];
+    }
+    if (child == 0 && handle == 0) {
+        OTAAsVmSoundWrite8(world, e + 0x140, 0, 'cleared-remove-phase');
+        return %[ok:1, value:0, code:'', lane:0, host:0];
+    }
+    return %[ok:0, value:1, code:'NATIVE_CHILD_OR_HANDLE_TYPED', lane:0,
+        host:0];
+}
+
+function OTAAsVmSoundStop(world, index) {
+    if (OTAAsVmSoundEnsure(world) != 1) return 0;
+    var s = OTAAsVmSoundState(world, 0);
+    var e = OTAAsVmSoundEntryAt(world, s, index);
+    if (e == 0) return 0;
+    var child = OTAAsVmSoundRead32(world, e, 'child');
+    var handle = OTAAsVmSoundRead32(world, e + 0x144, 'handle');
+    if (OTAAsVmSoundHostSlot(world, e, child, handle) != 1) return 0;
+    var rec = OTAAsVmSoundHostRecord(s, e);
+    if (OTAAsVmSoundMissing(rec)) return 0;
+    var stop = OTAAsVmSoundGlobal('uiAudioStopSe');
+    if (OTAAsVmSoundIsFunction(stop) != 1) return 0;
+    var ok = 0;
+    try { ok = stop(rec.lane); } catch (eStop) { ok = 0; }
+    rec.state = 'stopped';
+    rec.stops = (0 + rec.stops) + 1;
+    s.stop_count = (0 + s.stop_count) + 1;
+    return (ok) ? 1 : 0;
+}
+
+function OTAAsVmSoundLoadList(world, list) {
+    var isArray = 0;
+    try { if (list instanceof 'Array') isArray = 1; } catch (eArr) { isArray = 0; }
+    if (OTAAsVmSoundMissing(list) || (isArray != 1 && typeof list != 'Object'))
+        return %[ok:0, count:0, prepared:0, started:0, audio_fail:0,
+            typed:1, code:'LIST_MISSING'];
+    var count = 0 + list.count;
+    if (count < 0 || count > OTAAsVmSoundMaxEntries)
+        return %[ok:0, count:count, prepared:0, started:0, audio_fail:0,
+            typed:1, code:'LIST_COUNT_OUT_OF_RANGE'];
+    var r = OTAAsVmSoundResize(world, count);
+    if (r != 0)
+        return %[ok:0, count:count, prepared:0, started:0, audio_fail:0,
+            typed:1, code:'RESIZE_FAILED:' + (0 + r)];
+    var prepared = 0;
+    var started = 0;
+    var audioFail = 0;
+    var i = 0;
+    while (i < count) {
+        var e = list[i];
+        var isEntry = 0;
+        try { if (e instanceof 'Array') isEntry = 1; } catch (eEntryArr) { isEntry = 0; }
+        if (OTAAsVmSoundMissing(e) || (isEntry != 1 && typeof e != 'Object'))
+            return %[ok:0, count:count, prepared:prepared, started:started,
+                audio_fail:audioFail, typed:1, code:'ENTRY_INVALID:' + i];
+        var mode = OTAAsVmSoundIntField(e, 'mode', 1);
+        var mr = OTAAsVmSoundSetMode(world, i, mode);
+        if (mr != 0)
+            return %[ok:0, count:count, prepared:prepared, started:started,
+                audio_fail:audioFail, typed:1,
+                code:'MODE_FAILED:' + i + ':' + (0 + mr)];
+        var vol = OTAAsVmSoundIntField(e, 'volume', -1);
+        var bal = OTAAsVmSoundIntField(e, 'balance', -1);
+        OTAAsVmSoundSetVolume(world, i, vol, bal);
+        var gain = OTAAsVmSoundIntField(e, 'gain', -1);
+        if (gain >= 0) OTAAsVmSoundSetGain(world, i, gain);
+        if (OTAAsVmSoundBoolField(e, 'play', 1) == 1) {
+            var path = OTAAsVmSoundStringField(e, 'path');
+            var stream = OTAAsVmSoundIntField(e, 'stream', 0);
+            var pr = OTAAsVmSoundPrepare(world, i, path, stream);
+            if ((0 + pr.ok) != 1 || (0 + pr.value) != 0)
+                return %[ok:0, count:count, prepared:prepared, started:started,
+                    audio_fail:audioFail, typed:1,
+                    code:'PREPARE_FAILED:' + i + ':' + ('' + pr.code)];
+            prepared = prepared + 1;
+            if (OTAAsVmSoundBoolField(e, 'start', 0) == 1) {
+                var loop = OTAAsVmSoundBoolField(e, 'loop', 0);
+                var sr = OTAAsVmSoundStart(world, pr.entry, loop);
+                if ((0 + sr.ok) != 1)
+                    return %[ok:0, count:count, prepared:prepared,
+                        started:started, audio_fail:audioFail, typed:1,
+                        code:'START_TYPED:' + i + ':' + ('' + sr.code)];
+                if ((0 + sr.value) == 2) audioFail = audioFail + 1;
+                if ((0 + sr.value) == 0 || (0 + sr.value) == -1)
+                    started = started + 1;
+            }
+        } else {
+            var er = OTAAsVmSoundEntryAt(world,
+                OTAAsVmSoundState(world, 0), i);
+            if (er != 0) OTAAsVmSoundRemove(world, er);
+        }
+        i = i + 1;
+    }
+    return %[ok:1, count:count, prepared:prepared, started:started,
+        audio_fail:audioFail, typed:0, code:''];
+}
+
+function OTAAsVmSoundFrameArg(world, frame, index) {
+    if (OTAAsVmSoundMissing(frame)) return 0;
+    try {
+        if (frame instanceof 'Array' && frame.count > (0 + index))
+            return 0 + frame[0 + index];
+    } catch (e0) { }
+    if (!OTAAsVmSoundIsInteger(frame)) return 0;
+    if ((0 + frame) <= 0) return 0;
+    try {
+        return OTAAsVmSoundRead32(world, frame + (0 + index) * 4,
+            'frame-arg');
+    } catch (e1) { return 0; }
+}
+
+function OTAAsVmSoundFrameCount(frame) {
+    if (OTAAsVmSoundMissing(frame)) return 0;
+    try {
+        if (frame instanceof 'Array') return 0 + frame.count;
+    } catch (e0) { }
+    return 0;
+}
+
+function OTAAsVmSoundRow(address, value, handled, code, source) {
+    return %[schema:'ota-as-vm-sound-row/1', address:(0 + address),
+        handler:OTAAsVmSoundHex32(address), value:(0 + value),
+        handled:(0 + handled), code:('' + code), source:('' + source),
+        entry:0, lane:0, phase:0, host:0];
+}
+
+function OTAAsVmSoundHandles(address) {
+    if (!OTAAsVmSoundIsInteger(address)) return 0;
+    var a = 0 + address;
+    var i = 0;
+    while (i < OTAAsVmSoundHandlesList.count) {
+        if ((0 + OTAAsVmSoundHandlesList[i]) == a) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function OTAAsVmSoundInvoke(address, world, paramBase) {
+    var a = 0 + address;
+    var frame = paramBase;
+    var row = OTAAsVmSoundRow(a, 0, 0, '', 'pe-script-vm-subsystem+0x14C');
+    if (OTAAsVmSoundHandles(a) != 1) {
+        row.code = 'OTA_AS_VM_SOUND_NOT_OWNED:' + a;
+        OTAAsVmSoundLastRow = row;
+        throw new global.Exception(row.code);
+    }
+    if (OTAAsVmSoundEnsure(world) != 1) {
+        row.code = 'OTA_AS_VM_SOUND_ENSURE_FAILED';
+        OTAAsVmSoundLastRow = row;
+        return row;
+    }
+    var s = OTAAsVmSoundState(world, 0);
+    var i0 = OTAAsVmSoundFrameArg(world, frame, 0);
+    var i1 = OTAAsVmSoundFrameArg(world, frame, 1);
+    var i2 = OTAAsVmSoundFrameArg(world, frame, 2);
+    if (a == 0x42c760) {
+        row.value = OTAAsVmSoundResize(world, i0);
+        row.handled = ((0 + row.value) == 0 || (0 + row.value) == 1) ? 1 : 0;
+        if ((0 + row.value) == 2) row.code = 'RESIZE_LIMIT_OR_ARENA';
+        row.source = 'PE 0x465B70 resize';
+    } else if (a == 0x42c780) {
+        if (OTAAsVmSoundFrameCount(frame) > 0 && (0 + OTAAsVmSoundFrameCount(frame)) < 3) {
+            row.code = 'FRAME_ARGUMENTS_SHORT';
+        } else {
+            row.value = OTAAsVmSoundSetVolume(world, i0, i1, i2);
+            row.handled = ((0 + row.value) == 0) ? 1 : 0;
+        }
+        row.source = 'PE 0x465DB0 volume/balance';
+    } else if (a == 0x42c7a0) {
+        row.value = OTAAsVmSoundSetGain(world, i0, i1);
+        row.handled = ((0 + row.value) == 0) ? 1 : 0;
+        row.source = 'PE 0x465E50 gain';
+    } else if (a == 0x42c7c0) {
+        row.value = OTAAsVmSoundSetMode(world, i0, i1);
+        row.handled = ((0 + row.value) == 0) ? 1 : 0;
+        row.source = 'PE 0x465EA0 mode';
+    } else if (a == 0x42c7e0 || a == 0x42c800) {
+        var path = '';
+        var pt = typeof i1;
+        if (pt == 'String') path = '' + i1;
+        if (path == '') {
+            row.value = 1;
+            row.code = 'PATH_STRING_OR_POINTER_TYPED';
+            row.source = 'PE 0x465EE0 prepare';
+        } else {
+            var pr = OTAAsVmSoundPrepare(world, i0, path,
+                (a == 0x42c800) ? 1 : 0);
+            row.value = 0 + pr.value;
+            row.handled = ((0 + pr.ok) == 1 && (0 + pr.value) == 0) ? 1 : 0;
+            row.entry = 0 + pr.entry;
+            row.lane = 0 + pr.lane;
+            row.host = (0 + pr.host);
+            row.code = '' + pr.code;
+            row.source = 'PE 0x465EE0 prepare host lane';
+        }
+    } else if (a == 0x42c820) {
+        var e0 = OTAAsVmSoundEntryAt(world, s, i0);
+        var rr = (e0 == 0) ? %[ok:1, value:1, code:'INDEX_INVALID', lane:0,
+            host:0] : OTAAsVmSoundRemove(world, e0);
+        row.value = 0; // wrapper 0x42C832 xor eax,eax
+        row.handled = ((0 + rr.ok) == 1) ? 1 : 0;
+        row.entry = e0;
+        row.lane = 0 + rr.lane;
+        row.host = (0 + rr.host);
+        row.code = ('' + rr.code);
+        row.source = 'PE 0x466010 remove; wrapper returns 0';
+    } else if (a == 0x42c840) {
+        var e1 = OTAAsVmSoundEntryAt(world, s, i0);
+        var sr = (e1 == 0) ? %[ok:1, value:1, code:'INDEX_INVALID', lane:0,
+            phase:0, host:0] : OTAAsVmSoundStart(world, e1,
+                ((0 + i1) != 0) ? 1 : 0);
+        row.value = (0 + sr.value);
+        row.handled = ((0 + sr.ok) == 1) ? 1 : 0;
+        row.entry = e1;
+        row.lane = 0 + sr.lane;
+        row.phase = 0 + sr.phase;
+        row.host = (0 + sr.host);
+        row.code = ('' + sr.code);
+        row.source = 'PE 0x4660D0 start; native child typed, host lane exact';
+    } else if (a == 0x42c860) {
+        var e2 = OTAAsVmSoundEntryAt(world, s, i0);
+        var dr = (e2 == 0) ? %[ok:1, value:1, code:'INDEX_INVALID', lane:0,
+            phase:0, host:0] : OTAAsVmSoundDispose(world, e2);
+        row.value = (0 + dr.value);
+        row.handled = ((0 + dr.ok) == 1) ? 1 : 0;
+        row.entry = e2;
+        row.lane = 0 + dr.lane;
+        row.phase = 0 + dr.phase;
+        row.host = (0 + dr.host);
+        row.code = ('' + dr.code);
+        row.source = 'PE 0x466250 dispose; native child typed, host lane exact';
+    } else if (a == 0x42ca50) {
+        row.value = OTAAsVmSoundStop(world, i0);
+        row.handled = ((0 + row.value) == 1) ? 1 : 0;
+        row.host = ((0 + row.value) == 1) ? 1 : 0;
+        if ((0 + row.value) != 1) row.code = 'STOP_TYPED_OR_EMPTY';
+        row.source = 'PE 0x4662B0 stop';
+    } else if (a == 0x42ca70) {
+        row.value = OTAAsVmSoundGetFlag(world, i0);
+        row.handled = 1;
+        row.host = 0;
+        row.source = 'PE 0x4662E0 flag';
+    } else if (a == 0x42ca90) {
+        // Native returns entry+0x00 or entry+0xE0 (an embedded native child).
+        // A host slot has no native child; do not return zeroed memory as an
+        // object pointer.
+        row.value = 0;
+        row.handled = 0;
+        row.code = 'HOST_SLOT_HAS_NO_NATIVE_CHILD';
+        row.source = 'PE 0x4660A0 child pointer typed';
+    }
+    OTAAsVmSoundLastRow = row;
+    return row;
+}
+
+function OTAAsVmSoundDescribe(world) {
+    var installed = 0;
+    var vector = OTAAsVmSoundVector;
+    var adopted = 0;
+    var st = OTAAsVmSoundState(world, 0);
+    if (!OTAAsVmSoundMissing(st)) {
+        installed = 0 + st.installed;
+        vector = 0 + st.vector;
+        adopted = 0 + st.adopted;
+    }
+    return %[schema:'ota-as-vm-sound/1', version:OTAAsVmSoundVersion,
+        slot:OTAAsVmSoundSlot, vector:vector,
+        subsystem:OTAAsVmSoundSubsystemBase, entry_size:OTAAsVmSoundEntrySize,
+        arena:OTAAsVmSoundArenaBase, arena_size:OTAAsVmSoundArenaSize,
+        lane_count:OTAAsVmSoundLaneCount, handles:OTAAsVmSoundHandlesList,
+        installed:installed, adopted:adopted,
+        last_error:OTAAsVmSoundLastError, last_row:OTAAsVmSoundLastRow,
+        policy:'exact 0x464DC0/0x465B70/0x465AF0/0x465EE0/0x4660D0/0x466250/0x466010 fields; host non-null slots use child=0 and a uiAudio lane token in +0x144; native 0x54/0xEC child and COM handle stay typed; no second player'];
+}
+
+function OTAAsVmSoundCheckAdd(checks, name, ok, detail) {
+    checks.push(%[name:('' + name), ok:(ok ? 1 : 0), detail:('' + detail)]);
+    return (ok ? 0 : 1);
+}
+
+function OTAAsVmSoundSelfCheck() {
+    var checks = [];
+    var failed = 0;
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'version',
+        OTAAsVmSoundVersion == 'ota-as-vm-sound-native/1',
+        OTAAsVmSoundVersion);
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'vector_offset',
+        OTAAsVmSoundVector == OTAAsVmSoundSubsystemBase
+            + OTAAsVmSoundVectorOffset,
+        OTAAsVmSoundVector - OTAAsVmSoundSubsystemBase);
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'entry_size',
+        OTAAsVmSoundEntrySize == 0x148, OTAAsVmSoundEntrySize);
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'lane_count',
+        OTAAsVmSoundLaneCount == 12, OTAAsVmSoundLaneCount);
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'handles_count',
+        OTAAsVmSoundHandlesList.count == 12, OTAAsVmSoundHandlesList.count);
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'handles_840_860',
+        OTAAsVmSoundHandles(0x42c840) == 1
+            && OTAAsVmSoundHandles(0x42c860) == 1, '840/860');
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'handles_820',
+        OTAAsVmSoundHandles(0x42c820) == 1, '820');
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'signed32',
+        OTAAsVmSoundSigned32(0xffffffff) == -1,
+        OTAAsVmSoundSigned32(0xffffffff));
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'mode_mask',
+        OTAAsVmSoundModeMask == 7, OTAAsVmSoundModeMask);
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'token_base',
+        (OTAAsVmSoundHostTokenBase & 0x80000000) != 0,
+        OTAAsVmSoundHostTokenBase);
+    var arr = [7, 9];
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'frame_array',
+        OTAAsVmSoundFrameArg(void, arr, 1) == 9,
+        OTAAsVmSoundFrameArg(void, arr, 1));
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'host_slot_no_world',
+        OTAAsVmSoundHostSlot(void, 1, 0, 1) == 0, 'no-world');
+    failed = failed + OTAAsVmSoundCheckAdd(checks, 'claim_foreign',
+        OTAAsVmSoundHandles(0x424cd0) == 0, '424cd0');
+    var ok = (failed == 0) ? 1 : 0;
+    OTAAsVmSoundLog('selfcheck ' + ((ok == 1) ? 'PASS' : 'FAIL')
+        + ' checks=' + checks.count + ' failed=' + failed);
+    return %[ok:ok, failed:failed, checks:checks];
+}
+
+function OTAAsVmSoundInstall() {
+    global.OTAAsVmSoundEnsure = OTAAsVmSoundEnsure;
+    global.OTAAsVmSoundResize = OTAAsVmSoundResize;
+    global.OTAAsVmSoundClear = OTAAsVmSoundClear;
+    global.OTAAsVmSoundSetMode = OTAAsVmSoundSetMode;
+    global.OTAAsVmSoundSetVolume = OTAAsVmSoundSetVolume;
+    global.OTAAsVmSoundSetGain = OTAAsVmSoundSetGain;
+    global.OTAAsVmSoundSetFlag = OTAAsVmSoundSetFlag;
+    global.OTAAsVmSoundGetFlag = OTAAsVmSoundGetFlag;
+    global.OTAAsVmSoundGetEntry = OTAAsVmSoundGetEntry;
+    global.OTAAsVmSoundPrepare = OTAAsVmSoundPrepare;
+    global.OTAAsVmSoundStart = OTAAsVmSoundStart;
+    global.OTAAsVmSoundDispose = OTAAsVmSoundDispose;
+    global.OTAAsVmSoundRemove = OTAAsVmSoundRemove;
+    global.OTAAsVmSoundStop = OTAAsVmSoundStop;
+    global.OTAAsVmSoundLoadList = OTAAsVmSoundLoadList;
+    global.OTAAsVmSoundHostSlot = OTAAsVmSoundHostSlot;
+    global.OTAAsVmSoundHandles = OTAAsVmSoundHandles;
+    global.OTAAsVmSoundInvoke = OTAAsVmSoundInvoke;
+    global.OTAAsVmSoundDescribe = OTAAsVmSoundDescribe;
+    global.OTAAsVmSoundSelfCheck = OTAAsVmSoundSelfCheck;
+    global.OTAAsVmSoundVersionValue = OTAAsVmSoundVersion;
+    return 1;
+}
+
+// Explicit exports: readable immediately after Scripts.execStorage without a
+// separate Install call, matching the existing app9c0/app ABI family pattern.
+global.OTAAsVmSoundEnsure = OTAAsVmSoundEnsure;
+global.OTAAsVmSoundResize = OTAAsVmSoundResize;
+global.OTAAsVmSoundClear = OTAAsVmSoundClear;
+global.OTAAsVmSoundSetMode = OTAAsVmSoundSetMode;
+global.OTAAsVmSoundSetVolume = OTAAsVmSoundSetVolume;
+global.OTAAsVmSoundSetGain = OTAAsVmSoundSetGain;
+global.OTAAsVmSoundSetFlag = OTAAsVmSoundSetFlag;
+global.OTAAsVmSoundGetFlag = OTAAsVmSoundGetFlag;
+global.OTAAsVmSoundGetEntry = OTAAsVmSoundGetEntry;
+global.OTAAsVmSoundPrepare = OTAAsVmSoundPrepare;
+global.OTAAsVmSoundStart = OTAAsVmSoundStart;
+global.OTAAsVmSoundDispose = OTAAsVmSoundDispose;
+global.OTAAsVmSoundRemove = OTAAsVmSoundRemove;
+global.OTAAsVmSoundStop = OTAAsVmSoundStop;
+global.OTAAsVmSoundLoadList = OTAAsVmSoundLoadList;
+global.OTAAsVmSoundHostSlot = OTAAsVmSoundHostSlot;
+global.OTAAsVmSoundHandles = OTAAsVmSoundHandles;
+global.OTAAsVmSoundInvoke = OTAAsVmSoundInvoke;
+global.OTAAsVmSoundDescribe = OTAAsVmSoundDescribe;
+global.OTAAsVmSoundSelfCheck = OTAAsVmSoundSelfCheck;
+global.OTAAsVmSoundVersionValue = OTAAsVmSoundVersion;

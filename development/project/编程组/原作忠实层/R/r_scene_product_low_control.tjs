@@ -1,0 +1,1082 @@
+// r_scene_product_low_control.tjs
+// 104 target low-control product bootstrap, B118 v2.
+//
+// v2 adds the script-runtime half required by the delivered v3 transition:
+//   * RSceneProductLowControlEnsureScriptRuntime(service, ctx) creates a
+//     target-local ctx+8/ctx+0xC script stack, a self-linked ctx+0x18 named
+//     object list, and a separate script-object arena.  It saves the observed
+//     prior stack/list values instead of claiming a live heap snapshot.
+//   * 4ACD20 -> RScriptPop, 4ACF80 -> RScriptSelect + RScriptSelectPublish,
+//     4AC960 -> RScriptStart-style load when a transition load_hook exists and
+//     a local/fallback load when it does not.  The attached RScript* models are
+//     used directly; no second VM or fake success path is introduced.
+//   * An empty RScriptPop is an explicit empty-cleanup success: the model return
+//     is 1, the caller contract still gets 0, and status reports
+//     script_cleanup_empty.  A real model failure is propagated.
+//   * 0x4ACD20 is cleanup only.  Object selection and target publication belong
+//     to 0x4ACF80, exactly as RRecordCallReturn/RScriptSelect use them.
+//
+// The table below remains a static PE numeric fact.  Unknown slots stay
+// unreadable.  ctx+0 is the target low-dispatch pointer.  Unknown native
+// addresses keep going to the captured world.init.native_invoke fallback.
+
+var RSceneProductLowControlVersion = 'r-scene-product-low-control/2';
+var RSceneProductLowControlKind = 'r-scene-product-low-control-service';
+var RSceneProductLowControlTableBase = 0x518f44;
+var RSceneProductLowControlTableSize = 0x20;
+var RSceneProductLowControlImportBase = 0x5181dc;
+var RSceneProductLowControlImportSize = 4;
+var RSceneProductLowControlImportIdentity = 0x0200e290;
+var RSceneProductLowControlReleaseIdentity = 0x44b6b0;
+var RSceneProductLowControlScratchStart = 0x52000000;
+var RSceneProductLowControlScratchBufferSize = 0x10000;
+var RSceneProductLowControlScratchSize = 0x20000;
+var RSceneProductLowControlDeleteSlot = 0x4ace30;
+var RSceneProductLowControlScriptConstantsBase = 0x518180;
+var RSceneProductLowControlScriptConstantsSize = 0x18;
+var RSceneProductLowControlScriptArenaStart = 0x53000000;
+var RSceneProductLowControlScriptArenaSize = 0x800000;
+var RSceneProductLowControlScriptStackStart = 0x53100000;
+var RSceneProductLowControlScriptStackSize = 0x4000;
+var RSceneProductLowControlScriptObjectSize = 20;
+var RSceneProductLowControlKnownTableSlots = %[
+    slot_0c: 0x430910,
+    slot_10: 0x4ace30,
+    slot_14: 0x4ad010,
+    slot_18: 0x4ad0a0,
+    slot_1c: 0x4ad120
+];
+var RSceneProductLowControlServiceRegistry = [];
+
+function RSceneProductLowControlMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneProductLowControlIsFunction(v)
+{
+    if (RSceneProductLowControlMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+
+function RSceneProductLowControlFail(code, message)
+{
+    throw new global.Exception('' + code + ':' + ('' + message));
+}
+
+function RSceneProductLowControlRequireGlobal(name)
+{
+    var v = void;
+    try { v = global[name]; } catch (e) { v = void; }
+    if (RSceneProductLowControlMissing(v)) RSceneProductLowControlFail('LOW_CONTROL_DEPENDENCY_MISSING', '' + name);
+    return v;
+}
+
+function RSceneProductLowControlWorldMissing(world)
+{
+    var m = [];
+    if (RSceneProductLowControlMissing(world)) { m.push('world'); return m; }
+    if (RSceneProductLowControlMissing(world.memory)) m.push('world.memory');
+    else
+    {
+        if (RSceneProductLowControlMissing(world.memory.regions)) m.push('world.memory.regions');
+        if (RSceneProductLowControlMissing(world.memory.dirty)) m.push('world.memory.dirty');
+    }
+    if (RSceneProductLowControlMissing(world.init)) m.push('world.init');
+    if (typeof world.ctx != 'Integer') m.push('world.ctx:Integer');
+    if (typeof world.source_base != 'Integer') m.push('world.source_base:Integer');
+    if (typeof world.source_end != 'Integer') m.push('world.source_end:Integer');
+    return m;
+}
+
+function RSceneProductLowControlIsScriptTarget(target)
+{
+    if (typeof target != 'Integer') return 0;
+    var t = target & 0xffffffff;
+    if (t == 0x4acd20) return 1;
+    if (t == 0x4acf80) return 1;
+    if (t == 0x4ac960) return 1;
+    return 0;
+}
+
+function RSceneProductLowControlIsCanonical(target)
+{
+    if (typeof target != 'Integer') return 0;
+    var t = target & 0xffffffff;
+    if (t == 0x430910) return 1;
+    if (t == 0x4ad010) return 1;
+    if (t == 0x4ad0a0) return 1;
+    if (t == 0x4ad120) return 1;
+    if (t == 0x4ac190) return 1;
+    if (t == 0x4acd20) return 1;
+    if (t == 0x4acf80) return 1;
+    if (t == 0x4ac960) return 1;
+    return 0;
+}
+
+function RSceneProductLowControlCbRd(q) { var o = this; return o.host.RMemoryRead32(o.memory, q); }
+function RSceneProductLowControlCbWr(q, v) { var o = this; o.host.RMemoryWrite32(o.memory, q, v); }
+function RSceneProductLowControlCbRb(q) { var o = this; return o.host.RMemoryRead8(o.memory, q); }
+function RSceneProductLowControlCbWb(q, v) { var o = this; o.host.RMemoryWrite8(o.memory, q, v); }
+
+function RSceneProductLowControlTableReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size) o.host.RSceneProductLowControlFail('LOW_TABLE_BYTE_RANGE', '' + off);
+    var v = o.bytes[off];
+    if (typeof v != 'Integer') o.host.RSceneProductLowControlFail('LOW_HANDLER_TABLE_UNKNOWN_SLOT', 'table_offset=' + off);
+    if (v < 0 || v > 255) o.host.RSceneProductLowControlFail('LOW_TABLE_BYTE_INVALID', 'table_offset=' + off);
+    return v;
+}
+
+function RSceneProductLowControlImportReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size) o.host.RSceneProductLowControlFail('LOW_IMPORT_BYTE_RANGE', '' + off);
+    var v = o.bytes[off];
+    if (typeof v != 'Integer') o.host.RSceneProductLowControlFail('LOW_IMPORT_BYTE_INVALID', '' + off);
+    return v;
+}
+
+function RSceneProductLowControlScratchReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size) o.host.RSceneProductLowControlFail('LOW_SCRATCH_BYTE_RANGE', '' + off);
+    var v = o.bytes[off];
+    if (typeof v != 'Integer') o.host.RSceneProductLowControlFail('LOW_SCRATCH_BYTE_INVALID', '' + off);
+    return v;
+}
+
+function RSceneProductLowControlScriptConstantReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size) o.host.RSceneProductLowControlFail('LOW_SCRIPT_CONSTANT_RANGE', '' + off);
+    var v = o.bytes[off];
+    if (typeof v != 'Integer') o.host.RSceneProductLowControlFail('LOW_SCRIPT_CONSTANT_INVALID', '' + off);
+    return v;
+}
+
+function RSceneProductLowControlScriptArenaReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size) o.host.RSceneProductLowControlFail('LOW_SCRIPT_ARENA_RANGE', '' + off);
+    var v = o.bytes[off];
+    if (typeof v != 'Integer') o.host.RSceneProductLowControlFail('LOW_SCRIPT_ARENA_INVALID', '' + off);
+    return v;
+}
+
+function RSceneProductLowControlScriptStackReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size) o.host.RSceneProductLowControlFail('LOW_SCRIPT_STACK_RANGE', '' + off);
+    var v = o.bytes[off];
+    if (typeof v != 'Integer') o.host.RSceneProductLowControlFail('LOW_SCRIPT_STACK_INVALID', '' + off);
+    return v;
+}
+
+function RSceneProductLowControlPut32(bytes, off, value)
+{
+    bytes[off] = value & 0xff;
+    bytes[off + 1] = (value >>> 8) & 0xff;
+    bytes[off + 2] = (value >>> 16) & 0xff;
+    bytes[off + 3] = (value >>> 24) & 0xff;
+}
+
+function RSceneProductLowControlMakeTableRegion()
+{
+    var bytes = [];
+    RSceneProductLowControlPut32(bytes, 0x0c, 0x430910);
+    RSceneProductLowControlPut32(bytes, 0x10, 0x4ace30);
+    RSceneProductLowControlPut32(bytes, 0x14, 0x4ad010);
+    RSceneProductLowControlPut32(bytes, 0x18, 0x4ad0a0);
+    RSceneProductLowControlPut32(bytes, 0x1c, 0x4ad120);
+    var o = %[host: global, base: RSceneProductLowControlTableBase, size: RSceneProductLowControlTableSize, writable: 0, bytes: bytes, kind: 'known_pe_low_handler_table'];
+    o.read_byte = RSceneProductLowControlTableReadByte incontextof o;
+    return o;
+}
+
+function RSceneProductLowControlMakeImportRegion()
+{
+    var bytes = [];
+    RSceneProductLowControlPut32(bytes, 0, RSceneProductLowControlImportIdentity);
+    var o = %[host: global, base: RSceneProductLowControlImportBase, size: RSceneProductLowControlImportSize, writable: 0, bytes: bytes, kind: 'target_import_identity'];
+    o.read_byte = RSceneProductLowControlImportReadByte incontextof o;
+    return o;
+}
+
+function RSceneProductLowControlMakeScratchRegion(base)
+{
+    var bytes = [];
+    var i = 0;
+    while (i < RSceneProductLowControlScratchSize) { bytes.push(0); i = i + 1; }
+    var o = %[host: global, base: base, size: RSceneProductLowControlScratchSize, writable: 1, bytes: bytes, kind: 'target_owned_scratch'];
+    o.read_byte = RSceneProductLowControlScratchReadByte incontextof o;
+    return o;
+}
+
+function RSceneProductLowControlMakeScriptConstantsRegion()
+{
+    var bytes = [];
+    var i = 0;
+    while (i < RSceneProductLowControlScriptConstantsSize) { bytes.push(0); i = i + 1; }
+    RSceneProductLowControlPut32(bytes, 0, 0x518180);
+    RSceneProductLowControlPut32(bytes, 0x14, RSceneProductLowControlReleaseIdentity);
+    var o = %[host: global, base: RSceneProductLowControlScriptConstantsBase, size: RSceneProductLowControlScriptConstantsSize, writable: 0, bytes: bytes, kind: 'script_runtime_constants'];
+    o.read_byte = RSceneProductLowControlScriptConstantReadByte incontextof o;
+    return o;
+}
+
+function RSceneProductLowControlMakeScriptArenaRegion(base)
+{
+    var bytes = [];
+    var i = 0;
+    while (i < RSceneProductLowControlScriptArenaSize) { bytes.push(0); i = i + 1; }
+    var o = %[host: global, base: base, size: RSceneProductLowControlScriptArenaSize, writable: 1, bytes: bytes, kind: 'script_runtime_arena'];
+    o.read_byte = RSceneProductLowControlScriptArenaReadByte incontextof o;
+    return o;
+}
+
+function RSceneProductLowControlMakeScriptStackRegion(base)
+{
+    var bytes = [];
+    var i = 0;
+    while (i < RSceneProductLowControlScriptStackSize) { bytes.push(0); i = i + 1; }
+    var o = %[host: global, base: base, size: RSceneProductLowControlScriptStackSize, writable: 1, bytes: bytes, kind: 'script_runtime_stack'];
+    o.read_byte = RSceneProductLowControlScriptStackReadByte incontextof o;
+    return o;
+}
+
+function RSceneProductLowControlAppendRegion(world, region, kind, name)
+{
+    var memory = world.memory;
+    var base = region.base;
+    var size = region.size;
+    if (typeof base != 'Integer' || typeof size != 'Integer' || base < 0 || size <= 0) RSceneProductLowControlFail('LOW_CONTROL_REGION_INVALID', '' + name);
+    var end = base + size;
+    if (end > 0x100000000) RSceneProductLowControlFail('LOW_CONTROL_REGION_OVERFLOW', '' + name);
+    if (base < world.source_end && world.source_base < end) RSceneProductLowControlFail('LOW_CONTROL_REGION_OVERLAPS_SOURCE', '' + name);
+    var i = 0;
+    while (i < memory.regions.count)
+    {
+        var r = memory.regions[i];
+        if (!RSceneProductLowControlMissing(r) && base < r.base + r.size && r.base < end) RSceneProductLowControlFail('LOW_CONTROL_REGION_OVERLAP', '' + name);
+        i = i + 1;
+    }
+    var copyFn = RSceneProductLowControlRequireGlobal('RMemoryRegionCopy');
+    var out = copyFn(region);
+    out.kind = '' + kind;
+    out.owner = '104-low-control';
+    out.region_name = '' + name;
+    memory.regions.push(out);
+    return out;
+}
+
+function RSceneProductLowControlFindScratchBase(memory, size, start)
+{
+    var base = start;
+    var guard = 0;
+    while (guard < 0x1000)
+    {
+        if (typeof base != 'Integer' || base < 0 || base + size > 0x100000000) RSceneProductLowControlFail('LOW_CONTROL_SCRATCH_RANGE', '' + base);
+        var badEnd = -1;
+        var i = 0;
+        while (i < memory.regions.count)
+        {
+            var r = memory.regions[i];
+            if (!RSceneProductLowControlMissing(r) && base < r.base + r.size && r.base < base + size)
+            {
+                var e = r.base + r.size;
+                if (e > badEnd) badEnd = e;
+            }
+            i = i + 1;
+        }
+        if (badEnd < 0) return base;
+        var next = badEnd;
+        var rem = next % 0x10000;
+        if (rem != 0) next = next + (0x10000 - rem);
+        if (next <= base) RSceneProductLowControlFail('LOW_CONTROL_SCRATCH_NO_PROGRESS', '' + next);
+        base = next;
+        guard = guard + 1;
+    }
+    RSceneProductLowControlFail('LOW_CONTROL_SCRATCH_EXHAUSTED', '' + start);
+    return 0;
+}
+
+function RSceneProductLowControlAsciiCode(ch)
+{
+    var s = '0123456789';
+    var i = s.indexOf(ch); if (i >= 0) return 48 + i;
+    s = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'; i = s.indexOf(ch); if (i >= 0) return 65 + i;
+    s = 'abcdefghijklmnopqrstuvwxyz'; i = s.indexOf(ch); if (i >= 0) return 97 + i;
+    if (ch == ' ') return 32; if (ch == '_') return 95; if (ch == '-') return 45;
+    if (ch == '.') return 46; if (ch == '/') return 47; if (ch == ':') return 58;
+    return -1;
+}
+
+function RSceneProductLowControlScriptWriteString(service, addr, text)
+{
+    if (RSceneProductLowControlMissing(service) || RSceneProductLowControlMissing(service.callbacks)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'write_string');
+    if (typeof addr != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_STRING_ADDR_INVALID', 'write_string');
+    var wb = service.callbacks.wb;
+    if (RSceneProductLowControlIsFunction(wb) != 1) RSceneProductLowControlFail('LOW_CONTROL_BYTE_WRITER_MISSING', 'write_string');
+    var s = '' + text;
+    var i = 0;
+    while (i < s.length)
+    {
+        var c = RSceneProductLowControlAsciiCode(s.substr(i, 1));
+        if (c < 0) c = 63;
+        wb((addr + i) & 0xffffffff, c & 255);
+        i = i + 1;
+    }
+    wb((addr + s.length) & 0xffffffff, 0);
+    return s.length + 1;
+}
+
+function RSceneProductLowControlReadCStringStrict(service, addr, maxBytes)
+{
+    if (RSceneProductLowControlMissing(service) || RSceneProductLowControlMissing(service.callbacks)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'read_string');
+    if (typeof addr != 'Integer' || addr == 0) return '';
+    var rb = service.callbacks.rb;
+    if (RSceneProductLowControlIsFunction(rb) != 1) RSceneProductLowControlFail('LOW_CONTROL_BYTE_READER_MISSING', 'read_string');
+    var out = '';
+    var i = 0;
+    while (i < maxBytes)
+    {
+        var b = rb((addr + i) & 0xffffffff);
+        if (typeof b != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_NAME_BYTE_INVALID', '' + i);
+        b = b & 255;
+        if (b == 0) return out;
+        if (b < 32 || b > 126) RSceneProductLowControlFail('LOW_SCRIPT_NAME_BYTE_RANGE', '' + i);
+        out = out + ($b);
+        i = i + 1;
+    }
+    RSceneProductLowControlFail('LOW_SCRIPT_NAME_TOO_LONG', '' + addr);
+    return '';
+}
+
+function RSceneProductLowControlReadCString(service, addr, maxBytes)
+{
+    try { return RSceneProductLowControlReadCStringStrict(service, addr, maxBytes); }
+    catch (e) { return ''; }
+}
+
+function RSceneProductLowControlScriptEnsureArena(service, need)
+{
+    if (typeof need != 'Integer' || need <= 0) need = 4;
+    if (!RSceneProductLowControlMissing(service.script_arena) && service.script_next + need <= service.script_end) return service.script_arena;
+    var world = service.world;
+    if (RSceneProductLowControlMissing(world) || RSceneProductLowControlMissing(world.memory)) RSceneProductLowControlFail('LOW_CONTROL_WORLD_INVALID', 'script_arena');
+    var base = RSceneProductLowControlFindScratchBase(world.memory, RSceneProductLowControlScriptArenaSize, RSceneProductLowControlScriptArenaStart);
+    var region = RSceneProductLowControlMakeScriptArenaRegion(base);
+    var out = RSceneProductLowControlAppendRegion(world, region, 'script_runtime_arena', 'script_runtime_arena');
+    service.script_arena = out;
+    service.script_arena_base = out.base;
+    service.script_arena_size = out.size;
+    service.script_next = out.base;
+    service.script_end = out.base + out.size;
+    return out;
+}
+
+function RSceneProductLowControlScriptAlloc(service, size)
+{
+    var need = 0 + size;
+    if (need <= 0) RSceneProductLowControlFail('LOW_SCRIPT_ALLOC_SIZE', '' + size);
+    var rem = need % 4;
+    if (rem != 0) need = need + (4 - rem);
+    RSceneProductLowControlScriptEnsureArena(service, need);
+    var addr = service.script_next;
+    rem = addr % 4;
+    if (rem != 0) addr = addr + (4 - rem);
+    if (addr + need > service.script_end) RSceneProductLowControlFail('LOW_SCRIPT_RUNTIME_ARENA_FULL', '' + service.script_next);
+    service.script_next = addr + need;
+    return addr;
+}
+
+function RSceneProductLowControlScriptEnsureStack(service)
+{
+    if (!RSceneProductLowControlMissing(service.script_stack) && service.script_stack_next + 4 <= service.script_stack_end) return service.script_stack;
+    if (!RSceneProductLowControlMissing(service.script_stack) && service.script_stack_next > service.script_stack_base) RSceneProductLowControlFail('LOW_SCRIPT_STACK_FULL', '' + service.script_stack_next);
+    var world = service.world;
+    if (RSceneProductLowControlMissing(world) || RSceneProductLowControlMissing(world.memory)) RSceneProductLowControlFail('LOW_CONTROL_WORLD_INVALID', 'script_stack');
+    var base = RSceneProductLowControlFindScratchBase(world.memory, RSceneProductLowControlScriptStackSize, RSceneProductLowControlScriptStackStart);
+    var region = RSceneProductLowControlMakeScriptStackRegion(base);
+    var out = RSceneProductLowControlAppendRegion(world, region, 'script_runtime_stack', 'script_runtime_stack');
+    service.script_stack = out;
+    service.script_stack_base = out.base;
+    service.script_stack_size = out.size;
+    service.script_stack_next = out.base;
+    service.script_stack_end = out.base + out.size;
+    return out;
+}
+
+function RSceneProductLowControlScriptRuntimeStatus(service)
+{
+    var sb = -1, se = -1, head = -1, pc = -1;
+    if (!RSceneProductLowControlMissing(service) && !RSceneProductLowControlMissing(service.memory) && typeof service.ctx == 'Integer')
+    {
+        try { sb = global.RMemoryRead32(service.memory, (service.ctx + 8) & 0xffffffff) & 0xffffffff; } catch (e1) { sb = -1; }
+        try { se = global.RMemoryRead32(service.memory, (service.ctx + 12) & 0xffffffff) & 0xffffffff; } catch (e2) { se = -1; }
+        try { head = global.RMemoryRead32(service.memory, (service.ctx + 0x18) & 0xffffffff) & 0xffffffff; } catch (e3) { head = -1; }
+        try { pc = global.RMemoryRead32(service.memory, (service.ctx + 0x42c) & 0xffffffff) & 0xffffffff; } catch (e4) { pc = -1; }
+    }
+    var depth = 0;
+    if (sb >= 0 && se >= sb) depth = (se - sb) / 4;
+    return %[installed: (service.script_runtime == 1 ? 1 : 0), ctx: service.script_ctx, arena_base: service.script_arena_base, arena_size: service.script_arena_size, arena_next: service.script_next, stack_base: service.script_stack_base, stack_size: service.script_stack_size, stack_next: service.script_stack_next, head: head, stack_begin: sb, stack_end: se, stack_depth: depth, named_count: service.script_named_count, object_count: service.script_objects, frame_count: service.script_frames, stack_reset: service.script_stack_reset, stack_begin_before: service.script_stack_begin_before, stack_end_before: service.script_stack_end_before, list_before: service.script_list_before, table_before: service.script_table_before, table_preserved: service.script_table_preserved, pc: pc];
+}
+
+function RSceneProductLowControlEnsureScriptRuntime(service, ctx)
+{
+    if (RSceneProductLowControlMissing(service)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'ensure_script_runtime');
+    if (typeof ctx != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_CTX_INVALID', 'ensure_script_runtime');
+    if (typeof service.ctx == 'Integer' && service.ctx != ctx) RSceneProductLowControlFail('LOW_SCRIPT_CTX_MISMATCH', '' + ctx);
+    if (RSceneProductLowControlMissing(service.world) || RSceneProductLowControlMissing(service.memory)) RSceneProductLowControlFail('LOW_CONTROL_WORLD_INVALID', 'ensure_script_runtime');
+    if (service.script_runtime == 1)
+    {
+        if (service.script_ctx == ctx) return RSceneProductLowControlScriptRuntimeStatus(service);
+        RSceneProductLowControlFail('LOW_SCRIPT_RUNTIME_ALREADY_OTHER_CTX', '' + service.script_ctx);
+    }
+    var rd = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+    var wr = RSceneProductLowControlRequireGlobal('RMemoryWrite32');
+    var beforeBegin = void, beforeEnd = void, beforeHead = void, beforeTable = void;
+    try { beforeBegin = rd(service.memory, (ctx + 8) & 0xffffffff); } catch (e1) { beforeBegin = void; }
+    try { beforeEnd = rd(service.memory, (ctx + 12) & 0xffffffff); } catch (e2) { beforeEnd = void; }
+    try { beforeHead = rd(service.memory, (ctx + 0x18) & 0xffffffff); } catch (e3) { beforeHead = void; }
+    try { beforeTable = rd(service.memory, (ctx + 0x440) & 0xffffffff); } catch (e4) { beforeTable = void; }
+    if (RSceneProductLowControlMissing(service.script_constants)) service.script_constants = RSceneProductLowControlAppendRegion(service.world, RSceneProductLowControlMakeScriptConstantsRegion(), 'script_runtime_constants', 'script_constants');
+    RSceneProductLowControlScriptEnsureArena(service, 8);
+    var haveStack = 0;
+    if (typeof beforeBegin == 'Integer' && typeof beforeEnd == 'Integer')
+    {
+        var priorBegin = beforeBegin & 0xffffffff;
+        var priorEnd = beforeEnd & 0xffffffff;
+        if (priorBegin != 0 && priorEnd >= priorBegin && (priorEnd - priorBegin) <= 0x1000000) haveStack = 1;
+    }
+    var haveList = 0;
+    if (typeof beforeHead == 'Integer' && (beforeHead & 0xffffffff) != 0)
+    {
+        try
+        {
+            var priorHead = beforeHead & 0xffffffff;
+            var priorNext = rd(service.memory, priorHead) & 0xffffffff;
+            if (priorNext != 0) haveList = 1;
+        }
+        catch (eList) { haveList = 0; }
+    }
+    if (haveStack == 1)
+    {
+        var stackBegin = beforeBegin & 0xffffffff;
+        var stackEnd = beforeEnd & 0xffffffff;
+        service.script_stack_base = stackBegin;
+        service.script_stack_next = stackEnd;
+        service.script_stack_size = stackEnd - stackBegin;
+        service.script_stack = void;
+        service.script_stack_end = stackEnd;
+        var ri = 0;
+        while (ri < service.memory.regions.count)
+        {
+            var rr = service.memory.regions[ri];
+            if (!RSceneProductLowControlMissing(rr) && typeof rr.base == 'Integer' && typeof rr.size == 'Integer'
+                && stackBegin >= (rr.base & 0xffffffff) && stackBegin < ((rr.base + rr.size) & 0xffffffff))
+            {
+                service.script_stack = rr;
+                service.script_stack_size = (rr.base + rr.size) - stackBegin;
+                service.script_stack_end = (rr.base + rr.size) & 0xffffffff;
+                break;
+            }
+            ri = ri + 1;
+        }
+        service.script_depth = (stackEnd - stackBegin) / 4;
+    }
+    else
+    {
+        RSceneProductLowControlScriptEnsureStack(service);
+        wr(service.memory, (ctx + 8) & 0xffffffff, 0);
+        wr(service.memory, (ctx + 12) & 0xffffffff, 0);
+        service.script_stack_next = service.script_stack_base;
+        service.script_depth = 0;
+    }
+    var head = 0;
+    if (haveList == 1)
+    {
+        head = beforeHead & 0xffffffff;
+        service.script_named_count = 0;
+        var countNode = rd(service.memory, head) & 0xffffffff;
+        var countGuard = 0;
+        while (countNode != head && countGuard < 4096)
+        {
+            service.script_named_count = (0 + service.script_named_count) + 1;
+            countNode = rd(service.memory, countNode) & 0xffffffff;
+            countGuard = countGuard + 1;
+        }
+    }
+    else
+    {
+        head = RSceneProductLowControlScriptAlloc(service, 8);
+        wr(service.memory, head & 0xffffffff, head & 0xffffffff);
+        wr(service.memory, (head + 4) & 0xffffffff, head & 0xffffffff);
+        wr(service.memory, (ctx + 0x18) & 0xffffffff, head & 0xffffffff);
+        service.script_named_count = 0;
+    }
+    if (haveStack == 0 && haveList == 0)
+    {
+        wr(service.memory, (ctx + 0x20) & 0xffffffff, 0);
+        wr(service.memory, (ctx + 0x24) & 0xffffffff, 0xffffffff);
+        wr(service.memory, (ctx + 0x42c) & 0xffffffff, 0);
+        wr(service.memory, (ctx + 0x444) & 0xffffffff, 0);
+    }
+    var table = beforeTable;
+    if (RSceneProductLowControlMissing(table) || typeof table != 'Integer')
+    {
+        wr(service.memory, (ctx + 0x440) & 0xffffffff, 0);
+        service.script_table_preserved = 0;
+    }
+    else service.script_table_preserved = table & 0xffffffff;
+    service.script_runtime = 1;
+    service.script_ctx = ctx;
+    service.script_head = head & 0xffffffff;
+    service.script_stack_begin_before = beforeBegin;
+    service.script_stack_end_before = beforeEnd;
+    service.script_list_before = beforeHead;
+    service.script_table_before = beforeTable;
+    service.script_stack_reset = (((!RSceneProductLowControlMissing(beforeBegin) && typeof beforeBegin == 'Integer' && (beforeBegin & 0xffffffff) != 0) || (!RSceneProductLowControlMissing(beforeEnd) && typeof beforeEnd == 'Integer' && (beforeEnd & 0xffffffff) != 0)) ? 1 : 0);
+    service.script_last_result = %[ok: 1, op: 'ensure_script_runtime', ctx: ctx, head: service.script_head, preserved_stack: haveStack, preserved_list: haveList];
+    return RSceneProductLowControlScriptRuntimeStatus(service);
+}
+
+function RSceneProductLowControlReleaseMark(service, ptr)
+{
+    if (RSceneProductLowControlMissing(service)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'release_mark');
+    if (typeof ptr != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_RELEASE_POINTER_INVALID', 'release_mark');
+    var p = ptr & 0xffffffff;
+    if (p == 0) return 0;
+    if (RSceneProductLowControlMissing(service.script_release_marks)) service.script_release_marks = [];
+    if (typeof service.script_release_repeats != 'Integer') service.script_release_repeats = 0;
+    var i = 0;
+    while (i < service.script_release_marks.count)
+    {
+        var m = service.script_release_marks[i];
+        if (!RSceneProductLowControlMissing(m) && m.addr == p)
+        {
+            service.script_release_repeats = (0 + service.script_release_repeats) + 1;
+            return 0;
+        }
+        i = i + 1;
+    }
+    service.script_release_marks.push(%[addr: p, seq: service.script_release_calls]);
+    return 1;
+}
+
+function RSceneProductLowControlScriptForeign(addr, args)
+{
+    var o = this;
+    var s = o.service;
+    if (RSceneProductLowControlMissing(s)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'script_foreign');
+    var a = addr & 0xffffffff;
+    if (a == 0x518180)
+    {
+        if (RSceneProductLowControlMissing(args) || RSceneProductLowControlMissing(args.count) || args.count < 2) RSceneProductLowControlFail('LOW_SCRIPT_COMPARE_ARGS', 'script_foreign');
+        var sa = RSceneProductLowControlReadCStringStrict(s, args[0], 512);
+        var sb = RSceneProductLowControlReadCStringStrict(s, args[1], 512);
+        s.script_compare_calls = (0 + s.script_compare_calls) + 1;
+        return (sa == sb) ? 0 : 1;
+    }
+    if (a == global.RSceneProductLowControlReleaseIdentity)
+    {
+        if (RSceneProductLowControlMissing(args) || RSceneProductLowControlMissing(args.count) || args.count < 1 || typeof args[0] != 'Integer')
+            RSceneProductLowControlFail('LOW_SCRIPT_RELEASE_ARGS', 'script_foreign');
+        var released = args[0] & 0xffffffff;
+        s.script_release_calls = (0 + s.script_release_calls) + 1;
+        RSceneProductLowControlReleaseMark(s, released);
+        s.script_release_deferred = (0 + s.script_release_deferred) + 1;
+        return 0;
+    }
+    if (a == 0x50577f)
+    {
+        var n = global.RSceneProductLowControlScriptObjectSize;
+        if (!RSceneProductLowControlMissing(args) && !RSceneProductLowControlMissing(args.count) && args.count > 0 && typeof args[0] == 'Integer') n = 0 + args[0];
+        return RSceneProductLowControlScriptAlloc(s, n);
+    }
+    RSceneProductLowControlFail('LOW_SCRIPT_FOREIGN_UNKNOWN', '' + a);
+    return 0;
+}
+
+function RSceneProductLowControlScriptNameAddr(service, value)
+{
+    if (RSceneProductLowControlMissing(value)) return 0;
+    if (typeof value == 'String')
+    {
+        var s = '' + value;
+        if (s == '') return 0;
+        var addr = RSceneProductLowControlScriptAlloc(service, s.length + 1);
+        RSceneProductLowControlScriptWriteString(service, addr, s);
+        return addr & 0xffffffff;
+    }
+    if (typeof value == 'Integer' && (value & 0xffffffff) != 0) return value & 0xffffffff;
+    return 0;
+}
+
+function RSceneProductLowControlScriptNameText(service, value)
+{
+    if (RSceneProductLowControlMissing(value)) return '';
+    if (typeof value == 'String') return '' + value;
+    return RSceneProductLowControlReadCString(service, value, 512);
+}
+
+function RSceneProductLowControlScriptFindNamed(service, ctx, nameAddr)
+{
+    var fn = RSceneProductLowControlRequireGlobal('RScriptFindNamed');
+    var owner = %[service: service];
+    var foreign = RSceneProductLowControlScriptForeign incontextof owner;
+    return fn(service.callbacks.rd, ctx & 0xffffffff, nameAddr & 0xffffffff, foreign);
+}
+
+function RSceneProductLowControlScriptPublish(service, ctx, obj)
+{
+    var fn = RSceneProductLowControlRequireGlobal('RScriptSelectPublish');
+    return fn(service.callbacks.rd, service.callbacks.wr, ctx & 0xffffffff, obj & 0xffffffff) & 0xffffffff;
+}
+
+function RSceneProductLowControlScriptSetPc(service, ctx, obj)
+{
+    var rd = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+    var wr = RSceneProductLowControlRequireGlobal('RMemoryWrite32');
+    var o = obj & 0xffffffff;
+    var c = ctx & 0xffffffff;
+    var raw = rd(service.memory, o) & 0xffffffff;
+    var off = rd(service.memory, (o + 12) & 0xffffffff) & 0xffffffff;
+    wr(service.memory, (c + 0x42c) & 0xffffffff, (raw + off) & 0xffffffff);
+    var table = rd(service.memory, (c + 0x440) & 0xffffffff) & 0xffffffff;
+    if (table != 0)
+    {
+        var index = rd(service.memory, (o + 8) & 0xffffffff) & 0xffffffff;
+        wr(service.memory, (c + 0x444) & 0xffffffff, (table + index * 40) & 0xffffffff);
+    }
+    return 1;
+}
+
+function RSceneProductLowControlScriptPushObject(service, ctx, obj)
+{
+    if (RSceneProductLowControlMissing(service) || typeof ctx != 'Integer' || typeof obj != 'Integer' || (obj & 0xffffffff) == 0) RSceneProductLowControlFail('LOW_SCRIPT_PUSH_INVALID', 'push_object');
+    if (service.script_runtime != 1) RSceneProductLowControlEnsureScriptRuntime(service, ctx);
+    if (service.script_ctx != ctx) RSceneProductLowControlFail('LOW_SCRIPT_CTX_MISMATCH', '' + ctx);
+    var wr = RSceneProductLowControlRequireGlobal('RMemoryWrite32');
+    var rd = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+    var begin = rd(service.memory, (ctx + 8) & 0xffffffff) & 0xffffffff;
+    var end = rd(service.memory, (ctx + 12) & 0xffffffff) & 0xffffffff;
+    var frame = 0;
+    if (begin == 0 || end <= begin)
+    {
+        service.script_stack_next = service.script_stack_base;
+        frame = service.script_stack_base;
+        begin = frame;
+    }
+    else frame = end;
+    if (frame < service.script_stack_base || frame + 4 > service.script_stack_end) RSceneProductLowControlFail('LOW_SCRIPT_STACK_POINTER_INVALID', '' + frame);
+    wr(service.memory, frame & 0xffffffff, obj & 0xffffffff);
+    wr(service.memory, (ctx + 8) & 0xffffffff, begin & 0xffffffff);
+    wr(service.memory, (ctx + 12) & 0xffffffff, (frame + 4) & 0xffffffff);
+    service.script_stack_next = frame + 4;
+    service.script_depth = (frame + 4 - begin) / 4;
+    service.script_frames = (0 + service.script_frames) + 1;
+    return %[ok: 1, slot: frame & 0xffffffff, frame: frame & 0xffffffff, object: obj & 0xffffffff, depth: service.script_depth];
+}
+
+function RSceneProductLowControlScriptLinkObject(service, ctx, obj)
+{
+    if (RSceneProductLowControlMissing(service) || typeof ctx != 'Integer' || typeof obj != 'Integer' || (obj & 0xffffffff) == 0) RSceneProductLowControlFail('LOW_SCRIPT_LINK_INVALID', 'link_object');
+    if (service.script_runtime != 1) RSceneProductLowControlEnsureScriptRuntime(service, ctx);
+    var rd = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+    var wr = RSceneProductLowControlRequireGlobal('RMemoryWrite32');
+    var head = rd(service.memory, (ctx + 0x18) & 0xffffffff) & 0xffffffff;
+    if (head == 0) RSceneProductLowControlFail('LOW_SCRIPT_LIST_MISSING', '' + ctx);
+    var count = 0;
+    var node = rd(service.memory, head) & 0xffffffff;
+    while (node != head)
+    {
+        count = count + 1;
+        if (count > 4096) RSceneProductLowControlFail('LOW_SCRIPT_LIST_CORRUPT', '' + head);
+        node = rd(service.memory, node) & 0xffffffff;
+    }
+    var newNode = RSceneProductLowControlScriptAlloc(service, 12);
+    wr(service.memory, newNode & 0xffffffff, rd(service.memory, head) & 0xffffffff);
+    wr(service.memory, (newNode + 4) & 0xffffffff, rd(service.memory, (obj + 4) & 0xffffffff) & 0xffffffff);
+    wr(service.memory, (newNode + 8) & 0xffffffff, obj & 0xffffffff);
+    wr(service.memory, head, newNode & 0xffffffff);
+    wr(service.memory, (obj + 8) & 0xffffffff, 0);
+    node = newNode;
+    var idx = 1;
+    node = rd(service.memory, node) & 0xffffffff;
+    while (node != head)
+    {
+        var oldObj = rd(service.memory, (node + 8) & 0xffffffff) & 0xffffffff;
+        if (oldObj != 0) wr(service.memory, (oldObj + 8) & 0xffffffff, idx & 0xffffffff);
+        idx = idx + 1;
+        node = rd(service.memory, node) & 0xffffffff;
+    }
+    service.script_named_count = (0 + service.script_named_count) + 1;
+    service.script_objects = (0 + service.script_objects) + 1;
+    return %[ok: 1, node: newNode & 0xffffffff, index: 0, count: count + 1];
+}
+
+function RSceneProductLowControlScriptSelectValue(service, ctx, value, payload)
+{
+    if (RSceneProductLowControlMissing(service) || typeof ctx != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_SELECT_INVALID', 'select');
+    if (service.script_runtime != 1) RSceneProductLowControlEnsureScriptRuntime(service, ctx);
+    var addr = RSceneProductLowControlScriptNameAddr(service, value);
+    if (addr == 0)
+    {
+        var rd0 = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+        var begin = rd0(service.memory, (ctx + 8) & 0xffffffff) & 0xffffffff;
+        var end = rd0(service.memory, (ctx + 12) & 0xffffffff) & 0xffffffff;
+        if (begin == 0 || end <= begin) { service.script_select_failures = (0 + service.script_select_failures) + 1; service.script_last_error = 'LOW_SCRIPT_SELECT_EMPTY_STACK'; return 0; }
+        var top = rd0(service.memory, (end - 4) & 0xffffffff) & 0xffffffff;
+        if (top == 0) { service.script_select_failures = (0 + service.script_select_failures) + 1; service.script_last_error = 'LOW_SCRIPT_SELECT_TOP_NULL'; return 0; }
+        var pub = RSceneProductLowControlScriptPublish(service, ctx, top);
+        service.script_select_calls = (0 + service.script_select_calls) + 1;
+        service.script_last_result = %[ok: 1, op: 'select_top', object: pub, empty: 0];
+        return pub;
+    }
+    var fn = RSceneProductLowControlRequireGlobal('RScriptSelect');
+    var owner = %[service: service];
+    var foreign = RSceneProductLowControlScriptForeign incontextof owner;
+    service.wrapper_owner.payload = payload;
+    var obj = fn(service.callbacks.rd, service.callbacks.wr, ctx & 0xffffffff, addr & 0xffffffff, service.nested, foreign);
+    if (typeof obj != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_SELECT_MODEL_INVALID', 'select');
+    obj = obj & 0xffffffff;
+    if (obj == 0)
+    {
+        service.script_select_failures = (0 + service.script_select_failures) + 1;
+        service.script_last_error = 'LOW_SCRIPT_SELECT_FAILED';
+        service.script_last_result = %[ok: 0, op: 'select', name: RSceneProductLowControlScriptNameText(service, addr), error: service.script_last_error];
+        return 0;
+    }
+    service.script_select_calls = (0 + service.script_select_calls) + 1;
+    service.script_last_result = %[ok: 1, op: 'select', name: RSceneProductLowControlScriptNameText(service, addr), object: obj];
+    return obj;
+}
+
+function RSceneProductLowControlScriptCleanup(service, ctx, args, payload)
+{
+    if (RSceneProductLowControlMissing(service) || typeof ctx != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_CLEANUP_INVALID', 'cleanup');
+    if (service.script_runtime != 1) RSceneProductLowControlFail('LOW_SCRIPT_RUNTIME_NOT_BUILT', 'cleanup');
+    var fn = RSceneProductLowControlRequireGlobal('RScriptPop');
+    var owner = %[service: service];
+    var foreign = RSceneProductLowControlScriptForeign incontextof owner;
+    service.script_cleanup_calls = (0 + service.script_cleanup_calls) + 1;
+    var r = fn(service.callbacks.rd, service.callbacks.wr, ctx & 0xffffffff, foreign);
+    if (typeof r != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_POP_MODEL_INVALID', 'cleanup');
+    var empty = 0;
+    if (r == 1) { empty = 1; service.script_cleanup_empty = (0 + service.script_cleanup_empty) + 1; }
+    else if (r != 0) RSceneProductLowControlFail('LOW_SCRIPT_POP_FAILED', '' + r);
+    var rd = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+    var wr = RSceneProductLowControlRequireGlobal('RMemoryWrite32');
+    var begin = rd(service.memory, (ctx + 8) & 0xffffffff) & 0xffffffff;
+    var end = rd(service.memory, (ctx + 12) & 0xffffffff) & 0xffffffff;
+    if (begin == end)
+    {
+        wr(service.memory, (ctx + 8) & 0xffffffff, 0);
+        wr(service.memory, (ctx + 12) & 0xffffffff, 0);
+        service.script_stack_next = service.script_stack_base;
+        service.script_depth = 0;
+    }
+    else
+    {
+        service.script_stack_next = end;
+        service.script_depth = (end - begin) / 4;
+    }
+    service.script_last_result = %[ok: 1, op: 'cleanup', empty: empty, model_return: r];
+    return 0;
+}
+
+function RSceneProductLowControlScriptLoad(service, ctx, args, payload)
+{
+    if (RSceneProductLowControlMissing(service) || typeof ctx != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_LOAD_INVALID', 'load');
+    if (RSceneProductLowControlMissing(args) || RSceneProductLowControlMissing(args.count) || args.count <= 0) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_ARGS', 'load');
+    var flag = 0;
+    if (args.count > 1)
+    {
+        if (typeof args[1] != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_LOAD_FLAG', 'load');
+        flag = 0 + args[1];
+    }
+    if (flag != 0 && flag != 1) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_FLAG_RANGE', '' + flag);
+    var addr = RSceneProductLowControlScriptNameAddr(service, args[0]);
+    if (addr == 0) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_NAME_REQUIRED', 'load');
+    var nameText = RSceneProductLowControlReadCString(service, addr, 512);
+    if (nameText == '') RSceneProductLowControlFail('LOW_SCRIPT_LOAD_NAME_UNREADABLE', '' + addr);
+    service.script_load_calls = (0 + service.script_load_calls) + 1;
+    if (service.script_runtime != 1) RSceneProductLowControlEnsureScriptRuntime(service, ctx);
+    if (RSceneProductLowControlIsFunction(service.load_hook) == 1)
+    {
+        service.wrapper_owner.payload = payload;
+        var lr = service.load_hook(service, ctx, args, payload);
+        if (typeof lr != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_LOAD_HOOK_INVALID', nameText);
+        lr = lr & 0xffffffff;
+        if (flag == 0 && lr == 0) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_ENTRY_ZERO', nameText);
+        service.script_last_result = %[ok: 1, op: 'load_hook', flag: flag, name: nameText, result: lr];
+        return lr;
+    }
+    var found = RSceneProductLowControlScriptFindNamed(service, ctx, addr);
+    if (!RSceneProductLowControlMissing(found) && found.found == 1)
+    {
+        var rd = RSceneProductLowControlRequireGlobal('RMemoryRead32');
+        var wr = RSceneProductLowControlRequireGlobal('RMemoryWrite32');
+        var obj = rd(service.memory, (found.node + 8) & 0xffffffff) & 0xffffffff;
+        if (obj == 0) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_OBJECT_NULL', nameText);
+        if (flag == 1)
+        {
+            wr(service.memory, (ctx + 0x24) & 0xffffffff, 0xffffffff);
+            var pushed = RSceneProductLowControlScriptPushObject(service, ctx, obj);
+            wr(service.memory, (ctx + 0x20) & 0xffffffff, obj);
+            RSceneProductLowControlScriptSetPc(service, ctx, obj);
+            service.script_load_pushes = (0 + service.script_load_pushes) + 1;
+            service.script_last_result = %[ok: 1, op: 'load_local_push', flag: flag, name: nameText, object: obj, slot: pushed.slot];
+            return 0;
+        }
+        var raw = rd(service.memory, obj) & 0xffffffff;
+        var off = rd(service.memory, (obj + 12) & 0xffffffff) & 0xffffffff;
+        var entry = (raw + off) & 0xffffffff;
+        if (entry == 0) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_ENTRY_ZERO', nameText);
+        service.script_load_entries = (0 + service.script_load_entries) + 1;
+        service.script_last_result = %[ok: 1, op: 'load_local_entry', flag: flag, name: nameText, entry: entry];
+        return entry;
+    }
+    var f = service.fallback;
+    if (RSceneProductLowControlMissing(f)) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_FALLBACK_MISSING', nameText);
+    service.script_load_fallback_calls = (0 + service.script_load_fallback_calls) + 1;
+    service.wrapper_owner.payload = payload;
+    var r = f(0x4ac960 & 0xffffffff, ctx, args, payload);
+    if (typeof r != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_LOAD_FALLBACK_INVALID', nameText);
+    r = r & 0xffffffff;
+    if (flag == 0 && r == 0) RSceneProductLowControlFail('LOW_SCRIPT_LOAD_FALLBACK_ENTRY_ZERO', nameText);
+    service.script_last_result = %[ok: 1, op: 'load_fallback', flag: flag, name: nameText, result: r];
+    return r;
+}
+
+function RSceneProductLowControlScriptSelectDispatch(service, ctx, args, payload)
+{
+    var value = 0;
+    if (!RSceneProductLowControlMissing(args) && !RSceneProductLowControlMissing(args.count) && args.count > 0) value = args[0];
+    var obj = RSceneProductLowControlScriptSelectValue(service, ctx, value, payload);
+    if (obj == 0) return 0;
+    service.script_last_result = %[ok: 1, op: 'select_dispatch', object: obj];
+    return obj;
+}
+
+function RSceneProductLowControlDispatchScriptModel(service, target, ctx, args, payload)
+{
+    var a = target & 0xffffffff;
+    if (a == 0x4acd20) return RSceneProductLowControlScriptCleanup(service, ctx, args, payload);
+    if (a == 0x4acf80) return RSceneProductLowControlScriptSelectDispatch(service, ctx, args, payload);
+    if (a == 0x4ac960) return RSceneProductLowControlScriptLoad(service, ctx, args, payload);
+    RSceneProductLowControlFail('LOW_SCRIPT_TARGET_UNKNOWN', '' + a);
+    return 0;
+}
+
+function RSceneProductLowControlDispatchScript(service, target, ctx, args, payload)
+{
+    if (RSceneProductLowControlMissing(service)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'script_dispatch');
+    if (typeof target != 'Integer' || typeof ctx != 'Integer') RSceneProductLowControlFail('LOW_SCRIPT_DISPATCH_ARGS', 'script_dispatch');
+    var a = target & 0xffffffff;
+    if (RSceneProductLowControlMissing(service.control_before_calls)) service.control_before_calls = 0;
+    if (RSceneProductLowControlMissing(service.control_after_calls)) service.control_after_calls = 0;
+    service.control_before_calls = (0 + service.control_before_calls) + 1;
+    var before = void;
+    if (RSceneProductLowControlIsFunction(service.control_before) == 1)
+    {
+        before = service.control_before(service, 'before', a, ctx & 0xffffffff, args, payload, void);
+        if (!RSceneProductLowControlMissing(before) && !RSceneProductLowControlMissing(before.override) && (0 + before.override) == 1) return before.value;
+    }
+    var result = RSceneProductLowControlDispatchScriptModel(service, a, ctx, args, payload);
+    service.control_after_calls = (0 + service.control_after_calls) + 1;
+    var after = void;
+    if (RSceneProductLowControlIsFunction(service.control_after) == 1)
+    {
+        after = service.control_after(service, 'after', a, ctx & 0xffffffff, args, payload, result);
+        if (!RSceneProductLowControlMissing(after) && !RSceneProductLowControlMissing(after.override) && (0 + after.override) == 1) return after.value;
+    }
+    return result;
+}
+
+function RSceneProductLowControlDispatchCanonical(service, target, ctx, args, payload)
+{
+    if (RSceneProductLowControlMissing(service)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'dispatch');
+    if (typeof target != 'Integer') RSceneProductLowControlFail('LOW_CONTROL_TARGET_INVALID', 'dispatch');
+    if (typeof ctx != 'Integer') RSceneProductLowControlFail('LOW_CONTROL_CTX_INVALID', 'dispatch');
+    var a = args;
+    if (RSceneProductLowControlMissing(a)) a = [];
+    if (typeof a != 'Object') RSceneProductLowControlFail('LOW_CONTROL_ARGS_INVALID', 'dispatch');
+    if (RSceneProductLowControlMissing(service.control_before_calls)) service.control_before_calls = 0;
+    if (RSceneProductLowControlMissing(service.control_after_calls)) service.control_after_calls = 0;
+    service.control_before_calls = (0 + service.control_before_calls) + 1;
+    var before = void;
+    if (RSceneProductLowControlIsFunction(service.control_before) == 1)
+    {
+        before = service.control_before(service, 'before', target & 0xffffffff, ctx & 0xffffffff, a, payload, void);
+        if (!RSceneProductLowControlMissing(before) && !RSceneProductLowControlMissing(before.override) && (0 + before.override) == 1) return before.value;
+    }
+    var fn = RSceneProductLowControlRequireGlobal('RRecordControlInvoke');
+    var result = fn(service.callbacks.rd, service.callbacks.wr, service.callbacks.rb, service.callbacks.wb, target & 0xffffffff, ctx & 0xffffffff, a, service.nested);
+    service.control_after_calls = (0 + service.control_after_calls) + 1;
+    var after = void;
+    if (RSceneProductLowControlIsFunction(service.control_after) == 1)
+    {
+        after = service.control_after(service, 'after', target & 0xffffffff, ctx & 0xffffffff, a, payload, result);
+        if (!RSceneProductLowControlMissing(after) && !RSceneProductLowControlMissing(after.override) && (0 + after.override) == 1) return after.value;
+    }
+    return result;
+}
+
+function RSceneProductLowControlCallFallback(service, target, ctx, args, payload)
+{
+    if (RSceneProductLowControlMissing(service)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'fallback');
+    var f = service.fallback;
+    if (RSceneProductLowControlMissing(f)) RSceneProductLowControlFail('LOW_CONTROL_FALLBACK_MISSING', 'world.init.native_invoke');
+    return f(target, ctx, args, payload);
+}
+
+function RSceneProductLowControlNative(addr, ctx, args, payload)
+{
+    var o = this;
+    var h = o.host;
+    var s = o.service;
+    if (RSceneProductLowControlMissing(s)) h.RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'native');
+    s.calls = (0 + s.calls) + 1;
+    s.last_address = addr;
+    o.payload = payload;
+    var a = addr & 0xffffffff;
+    if (h.RSceneProductLowControlIsScriptTarget(a)) { s.script_native_calls = (0 + s.script_native_calls) + 1; return h.RSceneProductLowControlDispatchScript(s, a, ctx, args, payload); }
+    if (h.RSceneProductLowControlIsCanonical(a)) { s.canonical_calls = (0 + s.canonical_calls) + 1; return h.RSceneProductLowControlDispatchCanonical(s, a, ctx, args, payload); }
+    s.fallback_calls = (0 + s.fallback_calls) + 1;
+    return h.RSceneProductLowControlCallFallback(s, a, ctx, args, payload);
+}
+
+function RSceneProductLowControlNested(target, ctx, args)
+{
+    var o = this;
+    var h = o.host;
+    var s = o.service;
+    if (RSceneProductLowControlMissing(s)) h.RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'nested');
+    s.nested_calls = (0 + s.nested_calls) + 1;
+    var a = target & 0xffffffff;
+    if (h.RSceneProductLowControlIsScriptTarget(a)) { s.script_native_calls = (0 + s.script_native_calls) + 1; return h.RSceneProductLowControlDispatchScript(s, a, ctx, args, o.payload); }
+    if (h.RSceneProductLowControlIsCanonical(a)) return h.RSceneProductLowControlDispatchCanonical(s, a, ctx, args, o.payload);
+    s.nested_fallback_calls = (0 + s.nested_fallback_calls) + 1;
+    return h.RSceneProductLowControlCallFallback(s, a, ctx, args, o.payload);
+}
+
+function RSceneProductLowControlRegisterService(service)
+{
+    if (RSceneProductLowControlMissing(service)) return 0;
+    var i = 0;
+    while (i < RSceneProductLowControlServiceRegistry.count)
+    {
+        if (RSceneProductLowControlServiceRegistry[i] === service) return 1;
+        i = i + 1;
+    }
+    RSceneProductLowControlServiceRegistry.push(service);
+    return 1;
+}
+
+function RSceneProductLowControlFindService(world)
+{
+    if (RSceneProductLowControlMissing(world)) return void;
+    var i = RSceneProductLowControlServiceRegistry.count - 1;
+    while (i >= 0)
+    {
+        var s = RSceneProductLowControlServiceRegistry[i];
+        if (!RSceneProductLowControlMissing(s) && s.world === world) return s;
+        i = i - 1;
+    }
+    return void;
+}
+
+function RSceneProductLowControlCreate(world, options)
+{
+    var m = RSceneProductLowControlWorldMissing(world);
+    if (m.count > 0) RSceneProductLowControlFail('LOW_CONTROL_WORLD_INVALID', '' + m[0]);
+    var memory = world.memory;
+    var fallback = world.init.native_invoke;
+    if (RSceneProductLowControlMissing(fallback)) RSceneProductLowControlFail('LOW_CONTROL_FALLBACK_MISSING', 'world.init.native_invoke');
+    var deps = ['RMemoryRead8', 'RMemoryRead32', 'RMemoryWrite8', 'RMemoryWrite32', 'RMemoryFind', 'RMemoryRegionCopy', 'RRecordControlInvoke', 'RRecordCallLoad', 'RRecordCallPush', 'RRecordCallJump', 'RRecordCallReturn', 'RRecordLabelOffset'];
+    var i = 0;
+    while (i < deps.count) { RSceneProductLowControlRequireGlobal(deps[i]); i = i + 1; }
+    var cbOwner = %[host: global, memory: memory];
+    var rd = RSceneProductLowControlCbRd incontextof cbOwner;
+    var wr = RSceneProductLowControlCbWr incontextof cbOwner;
+    var rb = RSceneProductLowControlCbRb incontextof cbOwner;
+    var wb = RSceneProductLowControlCbWb incontextof cbOwner;
+    var callbacks = %[rd: rd, wr: wr, rb: rb, wb: wb];
+    var service = %[kind: RSceneProductLowControlKind, version: RSceneProductLowControlVersion, world: world, memory: memory, ctx: world.ctx, source_base: world.source_base, source_end: world.source_end, fallback: fallback, callbacks: callbacks, installed: 0, calls: 0, canonical_calls: 0, fallback_calls: 0, nested_calls: 0, nested_fallback_calls: 0, last_address: void, table_region: void, import_region: void, scratch_region: void, scratch_source: void, scratch_buffers: void, scratch_base: -1, ctx0_before: void, ctx0_after: void, wrapper_owner: void, invoke: void, nested: void, load_hook: void, control_before: void, control_after: void, load_calls: 0, control_before_calls: 0, control_after_calls: 0, label: '', script_runtime: 0, script_ctx: -1, script_constants: void, script_arena: void, script_arena_base: -1, script_arena_size: 0, script_next: 0, script_end: 0, script_stack: void, script_stack_base: -1, script_stack_size: 0, script_stack_next: 0, script_stack_end: 0, script_head: -1, script_depth: 0, script_named_count: 0, script_objects: 0, script_frames: 0, script_stack_reset: 0, script_stack_begin_before: void, script_stack_end_before: void, script_list_before: void, script_table_before: void, script_table_preserved: void, script_load_calls: 0, script_load_pushes: 0, script_load_entries: 0, script_load_fallback_calls: 0, script_cleanup_calls: 0, script_cleanup_empty: 0, script_select_calls: 0, script_select_failures: 0, script_compare_calls: 0, script_release_calls: 0, script_release_deferred: 0, script_native_calls: 0, script_last_result: void, script_last_error: void];
+    var wrapperOwner = %[host: global, service: service, payload: void];
+    service.wrapper_owner = wrapperOwner;
+    service.invoke = RSceneProductLowControlNative incontextof wrapperOwner;
+    service.nested = RSceneProductLowControlNested incontextof wrapperOwner;
+    if (!RSceneProductLowControlMissing(options) && !RSceneProductLowControlMissing(options.label) && typeof options.label == 'String') service.label = '' + options.label;
+    RSceneProductLowControlRegisterService(service);
+    return service;
+}
+
+function RSceneProductLowControlStatus(service)
+{
+    if (RSceneProductLowControlMissing(service)) return %[ok: 0, code: 'LOW_CONTROL_SERVICE_REQUIRED', installed: 0];
+    var ctx0 = void;
+    try { ctx0 = global.RMemoryRead32(service.memory, service.ctx); } catch (e) { ctx0 = void; }
+    var b0 = -1, b1 = -1;
+    var sb = service.scratch_buffers;
+    if (!RSceneProductLowControlMissing(sb))
+    {
+        if (typeof sb.buffer0 == 'Integer') b0 = 0 + sb.buffer0;
+        if (typeof sb.buffer1 == 'Integer') b1 = 0 + sb.buffer1;
+    }
+    var rt = RSceneProductLowControlScriptRuntimeStatus(service);
+    return %[ok: 1, kind: RSceneProductLowControlKind, version: RSceneProductLowControlVersion, installed: service.installed, ctx: service.ctx, ctx0: ctx0, ctx0_after: ctx0, expected_ctx0: RSceneProductLowControlTableBase, table_base: RSceneProductLowControlTableBase, table_size: RSceneProductLowControlTableSize, table_installed: (RSceneProductLowControlMissing(service.table_region) ? 0 : 1), table_origin: 'static_pe_numeric_fact_not_runtime_ctx_snapshot', table_unknown_slots: 'unreadable_by_design', known_slots: RSceneProductLowControlKnownTableSlots, delete_slot: RSceneProductLowControlDeleteSlot, delete_implementation: 'pending', import_base: RSceneProductLowControlImportBase, import_identity: RSceneProductLowControlImportIdentity, import_identity_origin: 'target_opaque_identity_not_original_capture', import_installed: (RSceneProductLowControlMissing(service.import_region) ? 0 : 1), external_binary_executed: 0, scratch_region_installed: (RSceneProductLowControlMissing(service.scratch_region) ? 0 : 1), scratch_source: service.scratch_source, scratch_base: service.scratch_base, scratch_buffers: %[buffer0: b0, buffer1: b1], scratch_available: ((b0 >= 0 && b1 >= 0) ? 1 : 0), canonical_targets: [0x430910, 0x4ad010, 0x4ad0a0, 0x4ad120, 0x4ac190, 0x4acd20, 0x4acf80, 0x4ac960], calls: service.calls, canonical_calls: service.canonical_calls, fallback_calls: service.fallback_calls, nested_calls: service.nested_calls, nested_fallback_calls: service.nested_fallback_calls, load_calls: service.load_calls, control_before_calls: service.control_before_calls, control_after_calls: service.control_after_calls, load_hook_installed: (RSceneProductLowControlIsFunction(service.load_hook) == 1 ? 1 : 0), control_before_installed: (RSceneProductLowControlIsFunction(service.control_before) == 1 ? 1 : 0), control_after_installed: (RSceneProductLowControlIsFunction(service.control_after) == 1 ? 1 : 0), last_address: service.last_address, ctx0_before: service.ctx0_before, unknown_fallback_preserved: 1, script_runtime: rt, script_ops: %[load_calls: service.script_load_calls, load_pushes: service.script_load_pushes, load_entries: service.script_load_entries, load_fallback_calls: service.script_load_fallback_calls, cleanup_calls: service.script_cleanup_calls, cleanup_empty: service.script_cleanup_empty, select_calls: service.script_select_calls, select_failures: service.script_select_failures, compare_calls: service.script_compare_calls, release_calls: service.script_release_calls, release_deferred: service.script_release_deferred, native_calls: service.script_native_calls, new_objects: service.script_objects, linked: service.script_named_count, last_result: service.script_last_result, last_error: service.script_last_error], claims: %[fresh_newgame: 0, full_scene: 0, cross_file: 0, delete_lifecycle: 0, save_load: 0, av_human_verified: 0], pending: ['4ace30_delete', 'save_load', 'full_cross_file_coverage', 'av_human_verification']];
+}
+
+function RSceneProductLowControlInstall(service)
+{
+    if (RSceneProductLowControlMissing(service)) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_REQUIRED', 'install');
+    if (service.kind != RSceneProductLowControlKind) RSceneProductLowControlFail('LOW_CONTROL_SERVICE_KIND', '' + service.kind);
+    RSceneProductLowControlRegisterService(service);
+    if (service.installed == 1) return RSceneProductLowControlStatus(service);
+    var world = service.world;
+    var memory = world.memory;
+    if (RSceneProductLowControlMissing(world) || RSceneProductLowControlMissing(memory)) RSceneProductLowControlFail('LOW_CONTROL_WORLD_INVALID', 'install');
+    if (memory !== service.memory) RSceneProductLowControlFail('LOW_CONTROL_MEMORY_REPLACED', 'install cannot rebuild or replace canonical memory');
+    service.table_region = RSceneProductLowControlAppendRegion(world, RSceneProductLowControlMakeTableRegion(), 'low_handler_table', 'known_static_slots');
+    service.import_region = RSceneProductLowControlAppendRegion(world, RSceneProductLowControlMakeImportRegion(), 'native_import_identity', 'lstrcpyA_target_identity');
+    var oldScratch = world.init.scratch;
+    var haveScratch = 0;
+    if (!RSceneProductLowControlMissing(oldScratch) && !RSceneProductLowControlMissing(oldScratch.count) && typeof oldScratch.count == 'Integer' && (0 + oldScratch.count) >= 2) haveScratch = 1;
+    if (haveScratch == 1)
+    {
+        service.scratch_source = 'existing';
+        service.scratch_buffers = %[buffer0: oldScratch[0], buffer1: oldScratch[1]];
+        if (typeof oldScratch[0] == 'Integer') service.scratch_base = 0 + oldScratch[0];
+    }
+    else
+    {
+        var scratchBase = RSceneProductLowControlFindScratchBase(memory, RSceneProductLowControlScratchSize, RSceneProductLowControlScratchStart);
+        service.scratch_region = RSceneProductLowControlAppendRegion(world, RSceneProductLowControlMakeScratchRegion(scratchBase), 'target_owned_scratch', 'low_control_scratch');
+        service.scratch_base = scratchBase;
+        service.scratch_buffers = %[buffer0: scratchBase, buffer1: scratchBase + RSceneProductLowControlScratchBufferSize];
+        service.scratch_source = 'target_owned_allocated';
+        world.init.scratch = [scratchBase, scratchBase + RSceneProductLowControlScratchBufferSize];
+    }
+    var before = void;
+    try { before = global.RMemoryRead32(memory, service.ctx); } catch (e) { before = void; }
+    global.RMemoryWrite32(memory, service.ctx, RSceneProductLowControlTableBase);
+    var after = global.RMemoryRead32(memory, service.ctx);
+    if (after != RSceneProductLowControlTableBase) RSceneProductLowControlFail('LOW_CONTROL_CTX0_WRITE_FAILED', '' + after);
+    service.ctx0_before = before;
+    service.ctx0_after = after;
+    var current = world.init.native_invoke;
+    if (RSceneProductLowControlMissing(current)) RSceneProductLowControlFail('LOW_CONTROL_FALLBACK_MISSING', 'install');
+    service.fallback = current;
+    service.wrapper_owner.payload = void;
+    world.init.native_invoke = service.invoke;
+    world.init.low_control_service = service;
+    world.low_control_service = service;
+    service.installed = 1;
+    return RSceneProductLowControlStatus(service);
+}

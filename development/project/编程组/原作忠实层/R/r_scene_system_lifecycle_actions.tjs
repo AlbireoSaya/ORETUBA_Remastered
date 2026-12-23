@@ -1,0 +1,657 @@
+// r_scene_system_lifecycle_actions.tjs
+// -----------------------------------------------------------------------------
+// R system SOB timer-group action/lifecycle family: 0x413DB0..0x413E80.
+//
+// Original semantics proven from ORETUBAR.EXE (SHA-256 b26795b1...):
+//   * receiver is the global singleton at 0x530E90, vtable 0x51B04C.
+//     Constructor 0x4A8650 sets vtable, +4=0 (entry array), +8=0 (count),
+//     +0xA=0 (all-active flag).  Destructor 0x4A8670.
+//   * 0x4A86A0(count) clears the old vector and allocates a count*16 vector of
+//     16-byte timer entries (constructor 0x452470, destructor 0x4525F0);
+//     returns 0 success, 1 count==0, 2 allocation failure.  It is reachable
+//     from native 0x413DB0 and from one embedded instance (`esi+0x474`,
+//     count=2 at 0x430DE2); no direct Init on the global 0x530E90 was found.
+//   * timer entry vtable 0x519690:
+//       +0  deleting destructor
+//       +4  0x4524C0 Reset: start=now, depth=0
+//       +8  0x4524F0 GetElapsed: depth>0 ? stop-start : now-start
+//       +C  0x452530 SetElapsed: depth>0 ? start=stop-value : start=now-value
+//       +10 0x452580 Start: depth++; if old depth==0, stop=now
+//       +14 0x4525B0 Stop: depth--; if new depth==0, start += now-stop
+//     +4 start, +8 stop, +C signed depth (16-byte object).
+//   * container dispatch:
+//       0x4A87C0 Reset(index)       1 valid / 0 invalid
+//       0x4A87F0 GetElapsed(index)  elapsed or 0
+//       0x4A8820 SetElapsed(index,value) 1/0
+//       0x4A8850 Start(index)       1/0
+//       0x4A8880 Stop(index)        1/0
+//       0x4A88B0 StartAll()         1 if array exists else 0; active=1
+//       0x4A88F0 StopAll()          1 if array exists else 0; active=0
+//   * native wrappers:
+//       0x413DB0 Init(count)        returns 0/1/2
+//       0x413DD0 Reset(index)       returns 1/0
+//       0x413DF0 GetElapsed(index)  returns elapsed
+//       0x413E10 SetElapsed(index,value) returns 0 (method result discarded)
+//       0x413E30 Start(index)       returns 0
+//       0x413E50 Stop(index)        returns 0
+//       0x413E70 StartAll()         returns 0
+//       0x413E80 StopAll()          returns 0
+//   * clock: [0x535649] selects WINMM.timeGetTime (0x518468) when nonzero,
+//     otherwise KERNEL32.GetTickCount (0x5181EC); both millisecond clocks.
+//
+// Target owns an equivalent timer group in `world.system_lifecycle_actions`.
+// It does not fabricate the original 0x530E90 instance/vtable.  The group starts
+// with count 0, exactly like the original constructor; only a real 0x413DB0
+// call (or an explicit Install count) creates entries.  No initial timer state
+// is invented.  The target clock is System.getTickCount (ms) unless the caller
+// injects a clock for deterministic tests.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemLifecycleActionsVersion = 'r-scene-system-lifecycle-actions/2-startup';
+var RSLASchema = 'r-scene-system-lifecycle-actions/1';
+
+var RSLAInit = 0x413db0;
+var RSLAReset = 0x413dd0;
+var RSLAGetElapsed = 0x413df0;
+var RSLASetElapsed = 0x413e10;
+var RSLAStart = 0x413e30;
+var RSLAStop = 0x413e50;
+var RSLAStartAll = 0x413e70;
+var RSLAStopAll = 0x413e80;
+
+var RSLAFamilyAddresses = [
+    RSLAInit, RSLAReset, RSLAGetElapsed, RSLASetElapsed,
+    RSLAStart, RSLAStop, RSLAStartAll, RSLAStopAll
+];
+
+function RSLAU32(v) { return (0 + v) & 0xffffffff; }
+function RSLAMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RSLAIsFunction(v)
+{
+    if (RSLAMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RSLAText(e)
+{
+    if (RSLAMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RSLALog(code, detail)
+{
+    try { Debug.message('[R][SYSTEM-SOB][LIFECYCLE-ACTIONS] ' + ('' + code) + ' ' + ('' + detail)); }
+    catch (e) { }
+}
+function RSLAGlobal(name)
+{
+    try { return global[name]; }
+    catch (e) { return void; }
+}
+
+function RSLAMemoryRead8(world, addr, code)
+{
+    if (RSLAMissing(world) || RSLAMissing(world.memory))
+        throw new global.Exception('LIFECYCLE_MEMORY_MISSING');
+    var fn = RSLAGlobal('RMemoryRead8');
+    if (RSLAIsFunction(fn) != 1) throw new global.Exception('LIFECYCLE_MEMORY_READ_MISSING');
+    try { return (0 + fn(world.memory, RSLAU32(addr))) & 0xff; }
+    catch (e) { throw new global.Exception(code + ':' + RSLAU32(addr) + ':' + RSLAText(e)); }
+}
+function RSLAMemoryRead16(world, addr, code)
+{
+    var lo = RSLAMemoryRead8(world, addr, code);
+    var hi = RSLAMemoryRead8(world, RSLAU32(addr + 1), code);
+    return (lo | (hi << 8)) & 0xffff;
+}
+function RSLAMemoryRead32(world, addr, code)
+{
+    var fn = RSLAGlobal('RMemoryRead32');
+    if (RSLAIsFunction(fn) == 1)
+    {
+        try { return RSLAU32(fn(world.memory, RSLAU32(addr))); }
+        catch (e) { throw new global.Exception(code + ':' + RSLAU32(addr) + ':' + RSLAText(e)); }
+    }
+    var b0 = RSLAMemoryRead8(world, addr, code);
+    var b1 = RSLAMemoryRead8(world, RSLAU32(addr + 1), code);
+    var b2 = RSLAMemoryRead8(world, RSLAU32(addr + 2), code);
+    var b3 = RSLAMemoryRead8(world, RSLAU32(addr + 3), code);
+    return RSLAU32(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+function RSLADefaultClock()
+{
+    try { return RSLAU32(System.getTickCount()); } catch (e1) { }
+    try
+    {
+        var sys = RSLAGlobal('System');
+        if (!RSLAMissing(sys) && RSLAIsFunction(sys.getTickCount) == 1)
+            return RSLAU32(sys.getTickCount());
+    }
+    catch (e2) { }
+    throw new global.Exception('LIFECYCLE_CLOCK_MISSING');
+}
+
+function RSLANow(state)
+{
+    if (!RSLAMissing(state.clock) && RSLAIsFunction(state.clock) == 1)
+        return RSLAU32(state.clock());
+    return RSLADefaultClock();
+}
+
+function RSLAState(world, create)
+{
+    if (RSLAMissing(world) || typeof world != 'Object') return void;
+    var s = void;
+    try { s = world.system_lifecycle_actions; } catch (e0) { s = void; }
+    if (RSLAMissing(s))
+    {
+        if (create != 1) return void;
+        s = %[
+            schema:RSLASchema,
+            version:RSceneSystemLifecycleActionsVersion,
+            world:world,
+            group:%[
+                kind:'timer-group',
+                entries:[],
+                count:0,
+                active:0,
+                init_calls:0,
+                last_init_count:0
+            ],
+            clock:void,
+            clock_source:'default',
+            installed:1,
+            source:'lazy',
+            startup:void,
+            startup_applied:0,
+            startup_frame_source:'none',
+            lazy_installs:1,
+            native_calls:0,
+            resets:0,
+            get_elapsed_calls:0,
+            set_elapsed_calls:0,
+            start_calls:0,
+            stop_calls:0,
+            start_all_calls:0,
+            stop_all_calls:0,
+            last_addr:0,
+            last_index:-1,
+            last_result:0,
+            last_method_result:-1,
+            last_error:''
+        ];
+        world.system_lifecycle_actions = s;
+        return s;
+    }
+    if (typeof s != 'Object' || s.schema != RSLASchema)
+        throw new global.Exception('LIFECYCLE_STATE_INVALID');
+    return s;
+}
+
+function RSLAEntry(s, index)
+{
+    if (RSLAMissing(s)) return void;
+    var g = s.group;
+    if (RSLAMissing(g) || g.count <= 0) return void;
+    var idx = RSLAU32(index);
+    if (idx >= g.count) return void;
+    var e = g.entries[idx];
+    if (RSLAMissing(e)) return void;
+    return e;
+}
+
+function RSLAInitGroup(world, s, count)
+{
+    var g = s.group;
+    var n = 0 + count;
+    if (n < 0 || n > 0xffff)
+    {
+        s.last_error = 'LIFECYCLE_COUNT_RANGE';
+        return 2;
+    }
+    g.entries = [];
+    g.count = 0;
+    g.active = 0;
+    g.init_calls = (0 + g.init_calls) + 1;
+    g.last_init_count = n;
+    if (n == 0)
+        return 1;
+    try
+    {
+        var i = 0;
+        while (i < n)
+        {
+            g.entries.push(%[start:RSLANow(s), stop:0, depth:0]);
+            i = i + 1;
+        }
+    }
+    catch (eAlloc)
+    {
+        g.entries = [];
+        g.count = 0;
+        g.active = 0;
+        s.last_error = 'LIFECYCLE_INIT_ALLOC_FAILED:' + RSLAText(eAlloc);
+        return 2;
+    }
+    g.count = n;
+    return 0;
+}
+
+function RSceneSystemLifecycleActionsBindStartup(world, spec)
+{
+    if (RSLAMissing(world) || typeof world != 'Object')
+        return %[ok:0, code:'LIFECYCLE_WORLD_MISSING'];
+    if (RSLAMissing(spec) || typeof spec != 'Object'
+        || typeof spec.count != 'Integer' || spec.count < 0 || spec.count > 0xffff)
+        return %[ok:0, code:'LIFECYCLE_STARTUP_SPEC_INVALID'];
+    if (RSLAMissing(spec.source) || ('' + spec.source) == '')
+        return %[ok:0, code:'LIFECYCLE_STARTUP_SOURCE_MISSING'];
+    if (RSLAMissing(spec.evidence) || ('' + spec.evidence) == '')
+        return %[ok:0, code:'LIFECYCLE_STARTUP_EVIDENCE_MISSING'];
+    var s = RSLAState(world, 1);
+    s.startup = %[
+        count:(0 + spec.count),
+        source:('' + spec.source),
+        evidence:('' + spec.evidence),
+        site:(RSLAMissing(spec.site) ? -1 : (0 + spec.site)),
+        slot:(RSLAMissing(spec.slot) ? -1 : (0 + spec.slot)),
+        frame0:(RSLAMissing(spec.frame0) ? -1 : (0 + spec.frame0)),
+        return_value:(RSLAMissing(spec.return_value) ? -1 : (0 + spec.return_value))
+    ];
+    s.startup_applied = 0;
+    s.startup_frame_source = 'none';
+    return %[ok:1, startup:s.startup, applied:0];
+}
+
+function RSceneSystemLifecycleActionsApplyStartup(world)
+{
+    var s = RSLAState(world, 1);
+    if (RSLAMissing(s.startup))
+        throw new global.Exception('LIFECYCLE_STARTUP_UNBOUND');
+    if (s.startup_applied == 1)
+        return %[ok:1, applied:1, already_applied:1,
+            count:s.group.count, startup:s.startup];
+    var result = RSLAInitGroup(world, s, s.startup.count);
+    if (result == 2)
+        return %[ok:0, code:'LIFECYCLE_STARTUP_INIT_FAILED', init_result:result,
+            startup:s.startup];
+    s.startup_applied = 1;
+    s.source = 'startup';
+    s.startup_frame_source = 'bound_startup';
+    return %[ok:1, applied:1, already_applied:0, init_result:result,
+        count:s.group.count, startup:s.startup];
+}
+
+function RSceneSystemLifecycleActionsStartup(world)
+{
+    var s = RSLAState(world, 0);
+    if (RSLAMissing(s)) return %[ok:0, code:'LIFECYCLE_STATE_MISSING'];
+    return %[ok:1, startup:s.startup, applied:s.startup_applied,
+        frame_source:s.startup_frame_source, count:s.group.count];
+}
+
+function RSLAResetEntry(s, index)
+{
+    var e = RSLAEntry(s, index);
+    if (RSLAMissing(e)) return 0;
+    e.start = RSLANow(s);
+    e.depth = 0;
+    s.resets = (0 + s.resets) + 1;
+    return 1;
+}
+
+function RSLAGetElapsedValue(s, index)
+{
+    var e = RSLAEntry(s, index);
+    if (RSLAMissing(e)) return 0;
+    s.get_elapsed_calls = (0 + s.get_elapsed_calls) + 1;
+    if (e.depth > 0)
+        return RSLAU32(e.stop - e.start);
+    return RSLAU32(RSLANow(s) - e.start);
+}
+
+function RSLASetElapsedValue(s, index, value)
+{
+    var e = RSLAEntry(s, index);
+    if (RSLAMissing(e)) return 0;
+    var v = RSLAU32(value);
+    s.set_elapsed_calls = (0 + s.set_elapsed_calls) + 1;
+    if (e.depth > 0)
+        e.start = RSLAU32(e.stop - v);
+    else
+        e.start = RSLAU32(RSLANow(s) - v);
+    return 1;
+}
+
+function RSLAStartEntry(s, index)
+{
+    var e = RSLAEntry(s, index);
+    if (RSLAMissing(e)) return 0;
+    var oldDepth = 0 + e.depth;
+    e.depth = oldDepth + 1;
+    if (oldDepth == 0)
+        e.stop = RSLANow(s);
+    s.start_calls = (0 + s.start_calls) + 1;
+    return 1;
+}
+
+function RSLAStopEntry(s, index)
+{
+    var e = RSLAEntry(s, index);
+    if (RSLAMissing(e)) return 0;
+    e.depth = e.depth - 1;
+    if (e.depth == 0)
+        e.start = RSLAU32(e.start + (RSLANow(s) - e.stop));
+    s.stop_calls = (0 + s.stop_calls) + 1;
+    return 1;
+}
+
+function RSLAStartAllEntries(s)
+{
+    var g = s.group;
+    if (RSLAMissing(g) || g.count <= 0) return 0;
+    var i = 0;
+    while (i < g.count)
+    {
+        RSLAStartEntry(s, i);
+        i = i + 1;
+    }
+    g.active = 1;
+    s.start_all_calls = (0 + s.start_all_calls) + 1;
+    return 1;
+}
+
+function RSLAStopAllEntries(s)
+{
+    var g = s.group;
+    if (RSLAMissing(g) || g.count <= 0) return 0;
+    var i = 0;
+    while (i < g.count)
+    {
+        RSLAStopEntry(s, i);
+        i = i + 1;
+    }
+    g.active = 0;
+    s.stop_all_calls = (0 + s.stop_all_calls) + 1;
+    return 1;
+}
+
+function RSceneSystemLifecycleActionsNativeHandles(addr)
+{
+    if (typeof addr != 'Integer') return 0;
+    var a = RSLAU32(addr);
+    var i = 0;
+    while (i < RSLAFamilyAddresses.count)
+    {
+        if (a == RSLAFamilyAddresses[i]) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function RSceneSystemLifecycleActionsNativeInvoke(world, address, frame)
+{
+    var s = RSLAState(world, 1);
+    var a = RSLAU32(address);
+    var idx = -1;
+    var result = 0;
+    var method = -1;
+    s.native_calls = (0 + s.native_calls) + 1;
+    s.last_addr = a;
+    s.last_index = -1;
+    s.last_result = 0;
+    s.last_method_result = -1;
+    s.last_error = '';
+    try
+    {
+        if (a == RSLAInit)
+        {
+            var count = -1;
+            if (RSLAMissing(frame) || (0 + frame) == 0)
+            {
+                if (RSLAMissing(s.startup))
+                    throw new global.Exception('LIFECYCLE_STARTUP_FRAME_MISSING');
+                count = s.startup.count;
+                s.startup_frame_source = 'bound_startup';
+            }
+            else
+            {
+                count = RSLAMemoryRead16(world, frame, 'LIFECYCLE_FRAME_UNREADABLE');
+                s.startup_frame_source = 'native_frame';
+            }
+            result = RSLAInitGroup(world, s, count);
+            if (!RSLAMissing(s.startup) && count == s.startup.count)
+                s.startup_applied = 1;
+            s.last_result = result;
+            RSLALog('INIT', 'count=' + count + ' result=' + result
+                + ' frame_source=' + s.startup_frame_source);
+            return result;
+        }
+        if (a == RSLAReset)
+        {
+            idx = RSLAMemoryRead16(world, frame, 'LIFECYCLE_FRAME_UNREADABLE');
+            method = RSLAResetEntry(s, idx);
+            s.last_index = idx;
+            s.last_method_result = method;
+            s.last_result = method;
+            RSLALog('RESET', 'index=' + idx + ' result=' + method);
+            return method;
+        }
+        if (a == RSLAGetElapsed)
+        {
+            idx = RSLAMemoryRead16(world, frame, 'LIFECYCLE_FRAME_UNREADABLE');
+            result = RSLAGetElapsedValue(s, idx);
+            s.last_index = idx;
+            s.last_method_result = result;
+            s.last_result = result;
+            RSLALog('GET-ELAPSED', 'index=' + idx + ' value=' + result);
+            return result;
+        }
+        if (a == RSLASetElapsed)
+        {
+            idx = RSLAMemoryRead16(world, frame, 'LIFECYCLE_FRAME_UNREADABLE');
+            var value = RSLAMemoryRead32(world, RSLAU32(frame + 4), 'LIFECYCLE_FRAME_UNREADABLE');
+            method = RSLASetElapsedValue(s, idx, value);
+            s.last_index = idx;
+            s.last_method_result = method;
+            s.last_result = 0;
+            RSLALog('SET-ELAPSED', 'index=' + idx + ' value=' + value
+                + ' method=' + method + ' result=0');
+            return 0;
+        }
+        if (a == RSLAStart)
+        {
+            idx = RSLAMemoryRead16(world, frame, 'LIFECYCLE_FRAME_UNREADABLE');
+            method = RSLAStartEntry(s, idx);
+            s.last_index = idx;
+            s.last_method_result = method;
+            s.last_result = 0;
+            RSLALog('START', 'index=' + idx + ' method=' + method + ' result=0');
+            return 0;
+        }
+        if (a == RSLAStop)
+        {
+            idx = RSLAMemoryRead16(world, frame, 'LIFECYCLE_FRAME_UNREADABLE');
+            method = RSLAStopEntry(s, idx);
+            s.last_index = idx;
+            s.last_method_result = method;
+            s.last_result = 0;
+            RSLALog('STOP', 'index=' + idx + ' method=' + method + ' result=0');
+            return 0;
+        }
+        if (a == RSLAStartAll)
+        {
+            method = RSLAStartAllEntries(s);
+            s.last_method_result = method;
+            s.last_result = 0;
+            RSLALog('START-ALL', 'method=' + method + ' result=0');
+            return 0;
+        }
+        if (a == RSLAStopAll)
+        {
+            method = RSLAStopAllEntries(s);
+            s.last_method_result = method;
+            s.last_result = 0;
+            RSLALog('STOP-ALL', 'method=' + method + ' result=0');
+            return 0;
+        }
+    }
+    catch (eInvoke)
+    {
+        s.last_error = RSLAText(eInvoke);
+        throw eInvoke;
+    }
+    throw new global.Exception('LIFECYCLE_NATIVE_UNSUPPORTED:' + a);
+}
+
+function RSceneSystemLifecycleActionsFamilyEntry(addr)
+{
+    if (typeof addr != 'Integer') return %[ok:0, code:'LIFECYCLE_ADDRESS_NOT_INTEGER'];
+    var a = RSLAU32(addr);
+    if (a == RSLAInit)
+        return %[ok:1, addr:a, kind:'timer-init', receiver:'0x530e90 timer group',
+            frame:'frame[0]=u16 count', returns:'0 success, 1 count==0, 2 allocation failure',
+            semantics:'clear group and construct count 16-byte timers at now'];
+    if (a == RSLAReset)
+        return %[ok:1, addr:a, kind:'timer-reset', receiver:'0x530e90 timer group',
+            frame:'frame[0]=u16 index', returns:'1 valid, 0 invalid',
+            semantics:'entry start=now, depth=0'];
+    if (a == RSLAGetElapsed)
+        return %[ok:1, addr:a, kind:'timer-get-elapsed', receiver:'0x530e90 timer group',
+            frame:'frame[0]=u16 index', returns:'u32 elapsed milliseconds',
+            semantics:'depth>0 ? stop-start : now-start'];
+    if (a == RSLASetElapsed)
+        return %[ok:1, addr:a, kind:'timer-set-elapsed', receiver:'0x530e90 timer group',
+            frame:'frame[0]=u16 index, frame[4]=u32 value',
+            returns:'0 (wrapper discards the method result)',
+            semantics:'depth>0 ? start=stop-value : start=now-value'];
+    if (a == RSLAStart)
+        return %[ok:1, addr:a, kind:'timer-start', receiver:'0x530e90 timer group',
+            frame:'frame[0]=u16 index', returns:'0 (wrapper discards the method result)',
+            semantics:'depth++; if old depth==0, stop=now'];
+    if (a == RSLAStop)
+        return %[ok:1, addr:a, kind:'timer-stop', receiver:'0x530e90 timer group',
+            frame:'frame[0]=u16 index', returns:'0 (wrapper discards the method result)',
+            semantics:'depth--; if new depth==0, start += now-stop'];
+    if (a == RSLAStartAll)
+        return %[ok:1, addr:a, kind:'timer-start-all', receiver:'0x530e90 timer group',
+            frame:'none', returns:'0 (wrapper always returns zero)',
+            semantics:'start all entries if the array exists; active=1'];
+    if (a == RSLAStopAll)
+        return %[ok:1, addr:a, kind:'timer-stop-all', receiver:'0x530e90 timer group',
+            frame:'none', returns:'0 (wrapper always returns zero)',
+            semantics:'stop all entries if the array exists; active=0'];
+    return %[ok:0, addr:a, code:'LIFECYCLE_FAMILY_UNKNOWN'];
+}
+
+function RSceneSystemLifecycleActionsInstall(world, options)
+{
+    if (RSLAMissing(world) || typeof world != 'Object')
+        return %[ok:0, code:'LIFECYCLE_WORLD_MISSING'];
+    var s = RSLAState(world, 1);
+    s.installed = 1;
+    s.source = 'install';
+    if (!RSLAMissing(options))
+    {
+        try
+        {
+            if (!RSLAMissing(options.clock) && RSLAIsFunction(options.clock) == 1)
+            {
+                s.clock = options.clock;
+                s.clock_source = 'injected';
+            }
+            if (!RSLAMissing(options.count))
+            {
+                var initResult = RSLAInitGroup(world, s, options.count);
+                return %[ok:1, init_result:initResult,
+                    count:s.group.count, clock_source:s.clock_source];
+            }
+        }
+        catch (eInstall)
+        {
+            return %[ok:0, code:'LIFECYCLE_INSTALL_EXCEPTION', detail:RSLAText(eInstall)];
+        }
+    }
+    return %[ok:1, init_result:-1, count:s.group.count, clock_source:s.clock_source];
+}
+
+function RSceneSystemLifecycleActionsReset(world)
+{
+    var s = RSLAState(world, 0);
+    if (RSLAMissing(s)) return %[ok:0, code:'LIFECYCLE_STATE_MISSING'];
+    s.group.entries = [];
+    s.group.count = 0;
+    s.group.active = 0;
+    s.group.init_calls = (0 + s.group.init_calls) + 1;
+    s.group.last_init_count = 0;
+    s.startup_applied = 0;
+    return %[ok:1, count:0, active:0];
+}
+
+function RSceneSystemLifecycleActionsDestroy(world)
+{
+    if (RSLAMissing(world) || typeof world != 'Object')
+        return %[ok:0, code:'LIFECYCLE_WORLD_MISSING'];
+    try { world.system_lifecycle_actions = void; } catch (e) { return %[ok:0, code:'LIFECYCLE_DESTROY_FAILED']; }
+    return %[ok:1, destroyed:1];
+}
+
+function RSceneSystemLifecycleActionsStatus(world)
+{
+    var s = RSLAState(world, 0);
+    if (RSLAMissing(s)) return %[ok:0, code:'LIFECYCLE_STATE_MISSING'];
+    var g = s.group;
+    var entries = [];
+    var i = 0;
+    while (i < g.count)
+    {
+        var e = g.entries[i];
+        entries.push(%[index:i, start:e.start, stop:e.stop, depth:e.depth]);
+        i = i + 1;
+    }
+    return %[ok:1, version:RSceneSystemLifecycleActionsVersion,
+        schema:RSLASchema, count:g.count, active:g.active,
+        init_calls:g.init_calls, last_init_count:g.last_init_count,
+        installed:s.installed, source:s.source, lazy_installs:s.lazy_installs,
+        startup:s.startup, startup_applied:s.startup_applied,
+        startup_frame_source:s.startup_frame_source,
+        clock_source:s.clock_source, native_calls:s.native_calls,
+        resets:s.resets, get_elapsed_calls:s.get_elapsed_calls,
+        set_elapsed_calls:s.set_elapsed_calls,
+        start_calls:s.start_calls, stop_calls:s.stop_calls,
+        start_all_calls:s.start_all_calls, stop_all_calls:s.stop_all_calls,
+        last_addr:s.last_addr, last_index:s.last_index,
+        last_result:s.last_result, last_method_result:s.last_method_result,
+        last_error:s.last_error, entries:entries,
+        claims:%[original_singleton_instance:0, original_vtable:0,
+            original_clock_flag:0]
+    ];
+}
+
+function RSceneSystemLifecycleActionsFacts(world)
+{
+    var s = RSLAState(world, 0);
+    if (RSLAMissing(s)) return %[ok:0, code:'LIFECYCLE_STATE_MISSING'];
+    var g = s.group;
+    var rows = [];
+    var i = 0;
+    while (i < g.count)
+    {
+        var e = g.entries[i];
+        var elapsed = 0;
+        if (e.depth > 0)
+            elapsed = RSLAU32(e.stop - e.start);
+        else
+            elapsed = RSLAU32(RSLANow(s) - e.start);
+        rows.push(%[index:i, start:e.start, stop:e.stop, depth:e.depth, elapsed:elapsed]);
+        i = i + 1;
+    }
+    return %[ok:1, count:g.count, active:g.active,
+        startup:s.startup, startup_applied:s.startup_applied,
+        startup_frame_source:s.startup_frame_source,
+        clock_source:s.clock_source, entries:rows];
+}

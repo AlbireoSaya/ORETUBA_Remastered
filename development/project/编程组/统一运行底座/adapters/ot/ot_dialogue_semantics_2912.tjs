@@ -1,0 +1,239 @@
+// S2910 target dialogue state, development r02. Source rules: S2910-source-r02.
+// One existing body/record/manager owner, common sampled clock and text service.
+// No Window, Layer, font, audio buffer, timer, VM or source-PC owner is created.
+// Supports ordinary CP932 glyphs and $ wait controls. Unproven rich/layout
+// commands fail explicitly; this module does not print markup as body text.
+
+function OTDialogue2912U32(value)
+{
+    var v = Math.floor(value) % 4294967296;
+    if (v < 0) v += 4294967296;
+    return v;
+}
+
+function OTDialogue2912Create(io)
+{
+    var names = ["read8", "write8", "write32", "present", "config", "readBit", "markRead", "log"];
+    for (var i = 0; i < names.count; i++)
+        if (!(io[names[i]] instanceof "Function"))
+            throw new Exception("OT_DIALOGUE2912_IO_MISSING:" + names[i]);
+    return %[io:io, body:io.body, record:io.record, manager:io.manager,
+             submitted:0, starts:0, ticks:0, renders:0, inputs:0,
+             ptr:0, key:"", text:"", tokens:[], next:0, cursor:0,
+             status:0, kind:0, seen:0, managerSeen:0, delay:0, burst:0, eligible:0,
+             deadline:0, registered:0, stopped:0, enabled:1, visible:1,
+             completionInput:1, skipReadOnly:0, skipControl:0,
+             shown:"", presented:"", glyphs:0, last:"create"];
+}
+
+function OTDialogue2912Mirror(s)
+{
+    var w8 = s.io.write8, w32 = s.io.write32;
+    w8(s.record + 0x24, s.status); w8(s.record + 0x25, s.kind);
+    w8(s.record + 0x27, s.seen); w8(s.record + 0x28, s.eligible);
+    w8(s.record + 0x29, s.delay); w8(s.record + 0x2A, s.burst);
+    w32(s.record + 0x2C, s.deadline);
+    if (s.ptr != 0)
+        w32(s.manager + 0x58, OTDialogue2912U32(s.ptr + 3 + s.cursor));
+}
+
+function OTDialogue2912Render(s)
+{
+    if (s.presented == s.shown) return;
+    s.io.present(s.shown);
+    s.presented = s.shown; s.renders++;
+}
+
+function OTDialogue2912Log(s, stage)
+{
+    s.last = stage;
+    s.io.log("OT_DIALOGUE2912_STATE", "stage=" + stage + " submit=" + s.submitted +
+        " starts=" + s.starts + " status=" + s.status + " kind=" + s.kind +
+        " cursor=" + s.cursor + " glyphs=" + s.glyphs +
+        " shown_chars=" + s.shown.length + " deadline=" + s.deadline +
+        " delay=" + s.delay + " burst=" + s.burst + " inputs=" + s.inputs);
+}
+
+function OTDialogue2912Submit(s, pointer, text, moduleKey)
+{
+    if (s.stopped == 1) throw new Exception("OT_DIALOGUE2912_STOPPED");
+    if ((s.io.read8(s.manager + 0x20) & 255) == 0) return -1;
+    var rd = s.io.read8, rawBytes = 0;
+    while (rawBytes < 65536 && (rd(pointer + 3 + rawBytes) & 255) != 0) rawBytes++;
+    if (rawBytes >= 65536) throw new Exception("OT_DIALOGUE2912_UNTERMINATED");
+    var src = "" + text, prefix = 0;
+    if (src.indexOf("#") == 0)
+    {
+        prefix = src.indexOf("$");
+        if (prefix < 0) throw new Exception("OT_DIALOGUE2912_NAME_TERMINATOR");
+        prefix++;
+        // Original 0x455B52..0x455B5F skips name-delimiter padding before
+        // binding manager+8/+58. These bytes never enter the body consumer.
+        while (prefix < src.length &&
+               (src.substr(prefix, 1) == "$" || src.substr(prefix, 1) == "&")) prefix++;
+    }
+    var tokens = [], byteCursor = 0, startCursor = 0;
+    for (var i = 0; i < src.length; i++)
+    {
+        var ch = src.substr(i, 1), b = rd(pointer + 3 + byteCursor) & 255;
+        var width = ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) ? 2 : 1;
+        if (b == 0 || byteCursor + width > rawBytes)
+            throw new Exception("OT_DIALOGUE2912_DECODED_SOURCE_MISMATCH");
+        byteCursor += width;
+        if (i < prefix) { startCursor = byteCursor; continue; }
+        if (ch == "$")
+        {
+            var next = (i + 1 < src.length) ? src.substr(i + 1, 1) : "";
+            tokens.push(%[type:1, kind:(next == "" ? 3 : (next == "&" ? 2 : 1)), end:byteCursor]);
+        }
+        else
+        {
+            if (ch == "&" || ch == "<" || ch == "[" || ch == "\\" || ch == "@" || ch == "%")
+                throw new Exception("OT_DIALOGUE2912_LAYOUT_CONTROL_UNPROVEN:" + (#ch));
+            tokens.push(%[type:0, glyph:ch, end:byteCursor]);
+        }
+    }
+    if (byteCursor != rawBytes) throw new Exception("OT_DIALOGUE2912_SOURCE_LENGTH_MISMATCH");
+    var scope = rd(pointer) & 255, id = (rd(pointer + 1) & 255) | ((rd(pointer + 2) & 255) << 8);
+    if (scope != 0) throw new Exception("OT_DIALOGUE2912_SCOPE_BINDING_REQUIRED:" + scope);
+    s.ptr = pointer; s.key = "" + moduleKey + ":" + scope + ":" + id;
+    s.managerSeen = s.io.readBit(s.key) != 0 ? 1 : 0;
+    s.text = src; s.tokens = tokens; s.next = 0; s.cursor = startCursor;
+    s.submitted++;
+    s.io.write8(s.manager + 0x1C, s.managerSeen);
+    s.io.write8(s.manager + 0x1D, scope);
+    s.io.write8(s.manager + 0x1E, id & 255); s.io.write8(s.manager + 0x1F, (id >> 8) & 255);
+    s.io.write32(s.manager + 8, pointer + 3 + startCursor);
+    s.io.write8(s.manager + 0x38, 1);
+    // Submission deliberately does not clear/draw, start, wait or change status.
+    OTDialogue2912Mirror(s); OTDialogue2912Log(s, "submit");
+    return 0;
+}
+
+function OTDialogue2912Mark(s)
+{
+    if (s.managerSeen == 0) s.io.markRead(s.key);
+}
+
+function OTDialogue2912Step(s, burst)
+{
+    while (s.next < s.tokens.count)
+    {
+        var t = s.tokens[s.next]; s.next++; s.cursor = t.end;
+        if (t.type == 1)
+        {
+            s.status = 2; s.kind = t.kind;
+            if (t.kind == 2 || t.kind == 3) OTDialogue2912Mark(s);
+            return;
+        }
+        s.shown += t.glyph; s.glyphs++; s.kind = 0;
+        if (burst == 0) return;
+    }
+    OTDialogue2912Mark(s); s.status = 3; s.kind = 5;
+}
+
+function OTDialogue2912Consume(s)
+{
+    while (s.next < s.tokens.count)
+    {
+        OTDialogue2912Step(s, 1);
+        if (s.status == 2) s.status = 1;
+    }
+    OTDialogue2912Step(s, 1);
+}
+
+function OTDialogue2912Start(s, callerFlag)
+{
+    if (s.ptr == 0) throw new Exception("OT_DIALOGUE2912_START_WITHOUT_SUBMIT");
+    var c = s.io.config();
+    s.seen = s.managerSeen;
+    s.enabled = c.enabled != 0 ? 1 : 0; s.visible = c.visible != 0 ? 1 : 0;
+    s.completionInput = c.completionInput != 0 ? 1 : 0;
+    s.burst = (s.seen != 0 ? c.readBurst : c.unreadBurst) != 0 ? 1 : 0;
+    s.delay = (s.seen != 0 ? c.readDelay : c.unreadDelay) & 255;
+    s.skipReadOnly = c.skipReadOnly != 0 ? 1 : 0;
+    s.skipControl = c.skipControl != 0 ? 1 : 0;
+    s.eligible = (s.seen != 0 && callerFlag != 0 && c.seenAutomatic != 0) ? 1 : 0;
+    if (s.eligible != 0)
+    {
+        if (c.automaticSuppressed === void)
+            throw new Exception("OT_DIALOGUE2912_AUTOMATIC_GATE_REQUIRED");
+        if (c.automaticSuppressed != 0) s.eligible = 0;
+    }
+    s.status = 0; s.kind = 0; s.deadline = 0;
+    s.shown = ""; s.glyphs = 0;
+    s.registered = 1; s.starts++;
+    // Clearing at H762 uses the existing common text layer.
+    s.io.present(""); s.presented = ""; s.renders++;
+    if (s.eligible != 0)
+    {
+        OTDialogue2912Consume(s); s.status = 4;
+    }
+    OTDialogue2912Render(s); OTDialogue2912Mirror(s); OTDialogue2912Log(s, "start");
+    return 0;
+}
+
+function OTDialogue2912Tick(s, sampledMs, trigger, heldSkip)
+{
+    if (s.stopped == 1 || s.registered == 0) return s.status;
+    var current = s.io.config();
+    s.enabled = current.enabled != 0 ? 1 : 0; s.visible = current.visible != 0 ? 1 : 0;
+    s.completionInput = current.completionInput != 0 ? 1 : 0;
+    s.skipReadOnly = current.skipReadOnly != 0 ? 1 : 0;
+    if (s.enabled == 0) return s.status;
+    var now = OTDialogue2912U32(sampledMs); s.ticks++;
+    var accepted = (trigger != 0 && s.visible != 0) ? 1 : 0;
+    if (heldSkip != 0 && (s.skipReadOnly == 0 || s.seen != 0))
+    {
+        OTDialogue2912Consume(s); s.status = 4;
+        OTDialogue2912Render(s); OTDialogue2912Mirror(s); OTDialogue2912Log(s, "skip");
+        return s.status;
+    }
+    if (s.status == 1 && s.completionInput != 0 && accepted != 0)
+    {
+        s.inputs++; OTDialogue2912Step(s, 1);
+        OTDialogue2912Render(s); OTDialogue2912Mirror(s); OTDialogue2912Log(s, "input-complete");
+        return s.status;
+    }
+    if (s.status == 2)
+    {
+        if (accepted == 0) return s.status;
+        s.inputs++; s.status = 1;
+    }
+    if (now >= s.deadline)
+    {
+        s.status = 1; OTDialogue2912Step(s, s.burst);
+        s.deadline = OTDialogue2912U32(now + s.delay);
+        OTDialogue2912Render(s);
+    }
+    OTDialogue2912Mirror(s); OTDialogue2912Log(s, accepted != 0 ? "input-tick" : "tick");
+    return s.status;
+}
+
+function OTDialogue2912Advance(s, mode)
+{
+    mode = mode & 255;
+    if (mode == 0) OTDialogue2912Step(s, 1);
+    else if (mode == 1)
+    {
+        var guard = 0;
+        do { OTDialogue2912Step(s, 1); guard++; }
+        while (s.kind <= 1 && guard <= s.tokens.count + 1);
+        if (guard > s.tokens.count + 1) throw new Exception("OT_DIALOGUE2912_ADVANCE_LIMIT");
+    }
+    else if (mode == 2) OTDialogue2912Consume(s);
+    else if (mode == 3) { if (s.status == 2) s.status = 1; }
+    else return 2;
+    OTDialogue2912Render(s); OTDialogue2912Mirror(s); OTDialogue2912Log(s, "advance:" + mode);
+    return 0;
+}
+
+function OTDialogue2912Snapshot(s)
+{
+    return %[submitted:s.submitted, starts:s.starts, status:s.status, kind:s.kind,
+        cursor:s.cursor, glyphs:s.glyphs, shownChars:s.shown.length,
+        deadline:s.deadline, delay:s.delay, burst:s.burst, seen:s.seen,
+        inputs:s.inputs, ticks:s.ticks, renders:s.renders];
+}
+
+function OTDialogue2912Stop(s) { s.stopped = 1; s.registered = 0; }

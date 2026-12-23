@@ -1,0 +1,899 @@
+extends Control
+const PortraitHooks := preload("res://motion/actors/hooks.gd")
+const StoryEvents := preload("res://motion/events/hooks.gd")
+const Pictures := preload("res://formal/ot_picture_calls.gd")
+const NpWave := preload("res://formal/np_wave_background.gd")
+const FivePcEffects := preload("res://formal/five_pc_effects.gd")
+
+const Chapter01 = preload("res://formal/chapter01_visual.gd")
+const RouteCrossGuard = preload("res://formal/ot_route_cross_guard.gd")
+const ApproxStageHost = preload("res://formal/ot_approx_stage_host.gd")
+const DESIGN_SIZE := Vector2(1920, 1080)
+const TRANSITION_SLOT := "transition"
+const FADE_SLOT := "fade"
+const EYE_SLOT := "eye"
+const CANVAS_CLIP_SHADER := """
+shader_type canvas_item;
+uniform vec4 clip_bounds;
+uniform bool clip_on = true;
+uniform int pc_color_word = 0;
+varying vec2 scene_position;
+varying vec4 draw_tint;
+
+void vertex() {
+	scene_position = (MODEL_MATRIX * vec4(VERTEX, 0.0, 1.0)).xy;
+	draw_tint = COLOR;
+}
+
+void fragment() {
+	if (clip_on && (any(lessThan(scene_position, clip_bounds.xy))
+			|| any(greaterThanEqual(scene_position, clip_bounds.zw)))) {
+		discard;
+	}
+	if (pc_color_word != 0) {
+		vec4 pixel = texture(TEXTURE, UV);
+		vec3 q = floor(pixel.rgb * 255.0 + 0.5);
+		float luma = floor(dot(q, vec3(0.299, 0.587, 0.114)) + 0.5);
+		if (pc_color_word == 1) {
+			q = vec3(luma);
+		} else if (pc_color_word == 2) {
+			q = vec3(floor(luma * 152.0 / 128.0 + 24.5), luma, floor(luma * 107.0 / 128.0 - 3.5));
+		} else if (pc_color_word == 3) {
+			q = 255.0 - q;
+		} else if (pc_color_word == 4) {
+			q = floor(q * 128.0 / 255.0 + 0.5);
+		} else if (pc_color_word == 5) {
+			q = vec3(floor(q.r * 129.0 / 128.0 + 15.5), q.g, floor(q.b * 120.0 / 128.0 + 0.5));
+		} else if (pc_color_word == 6) {
+			q = vec3(floor(q.r * 126.0 / 128.0 - 6.5), q.g - 7.0, floor(q.b * 115.0 / 128.0 + 25.5));
+		}
+		COLOR = vec4(clamp(q, vec3(0.0), vec3(255.0)) / 255.0, pixel.a) * draw_tint;
+	}
+}
+"""
+
+var _background: TextureRect
+var _previous: TextureRect
+var _fade: ColorRect
+var _layers: Control
+var _eye_top: TextureRect
+var _eye_bottom: TextureRect
+var _eye_amount := 0.0
+var _eye_asset: Dictionary
+var _background_data: Dictionary
+var _previous_data: Dictionary
+var _pending_background: Dictionary
+var _sprite_data: Dictionary
+var _sprite_nodes: Dictionary
+var _tweens: Dictionary
+var _motion_specs: Dictionary
+var _tweens_waiting_for_draw: Dictionary
+var _canvas_clip_shader: Shader
+var _paused := false
+var _np_legacy_wave: Dictionary = {}
+var _np_legacy_clock := 0.0
+var _chapter01: Chapter01
+var _ot_visual_scope: Dictionary = {}
+var _ot_approx_host
+
+
+func _ready() -> void:
+	mouse_filter = MOUSE_FILTER_IGNORE
+	var black := ColorRect.new()
+	black.color = Color.BLACK
+	black.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(black)
+	black.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_background = _texture_node(self)
+	_previous = _texture_node(self)
+	_layers = Control.new()
+	_layers.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(_layers)
+	_layers.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_eye_top = _texture_node(self)
+	_eye_bottom = _texture_node(self)
+	_fade = ColorRect.new()
+	_fade.color = Color(0, 0, 0, 0)
+	_fade.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(_fade)
+	_fade.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	resized.connect(_layout)
+
+
+func apply(command: String, args: Dictionary, asset: Dictionary, catalog, wait_for_end: bool) -> Dictionary:
+	# Legacy stage work carries no verified phase-2 spare ownership. A later
+	# phase-2 scene must establish its own independent context explicitly.
+	if command in ["stage.background","background.draw"] and args.get("if_background_blank",false) and not _background_data.is_empty():
+		# A fallback no-op has not changed a page; keep exact predecessor owner
+		# until any real legacy visual write takes over.
+		return _ok("retained")
+	if _ot_approx_host != null and _ot_approx_host.active():
+		# A missing legacy texture must not destroy a visible approximate owner.
+		if command in ["stage.background","background.draw","background.prepare"] and _background_texture(asset,catalog) == null:
+			_ot_approx_host.abandon_pair()
+			return _failed("background_decode_failed")
+		if command in ["stage.sprite_show","stage.layer_show","stage.cutin"] and catalog.texture(asset) == null:
+			_ot_approx_host.abandon_pair()
+			return _failed("sprite_decode_failed")
+		_ot_approx_host.release_for_legacy()
+	if not _ot_visual_scope.is_empty():
+		_ot_visual_scope = {}
+	match command:
+		"stage.background", "background.draw":
+			if args.get("if_background_blank", false) and not _background_data.is_empty():
+				return _ok("retained")
+			if not _set_background(asset, args, catalog):
+				return _failed("background_decode_failed")
+		"background.prepare":
+			if catalog.texture(asset) == null:
+				return _failed("background_decode_failed")
+			_pending_background = {"asset": asset, "args": args}
+		"transition.cross":
+			if not _cross(args, catalog):
+				return _failed("transition_missing_prepared_background")
+			if wait_for_end:
+				await wait_transition()
+		"stage.sprite_show", "stage.layer_show", "stage.cutin":
+			if not _show_sprite(command, args, asset, catalog):
+				return _failed("sprite_decode_failed")
+		"stage.sprite_place", "stage.sprite_move":
+			var name := str(args.get("slot", 0))
+			_move_sprite(name, args, command == "stage.sprite_move")
+			if wait_for_end:
+				await _wait_tween(name)
+		"stage.sprite_z":
+			var name := str(args.get("slot", 0))
+			if _sprite_data.has(name):
+				_sprite_data[name]["z"] = args.get("z", 0)
+				_sort_layers()
+		"stage.sprite_remove", "stage.layer_remove":
+			var slots: Array = _sprite_data.keys() if args.get("all", false) else [str(args.get("slot", 0))]
+			for name: String in slots:
+				_remove_sprite(name, float(args.get("duration_ms", 0)) / 1000.0)
+			if wait_for_end:
+				for name: String in slots:
+					await _wait_tween(name)
+		"stage.fade":
+			_fade_black(args)
+			if wait_for_end:
+				await _wait_tween(FADE_SLOT)
+		_:
+			return _failed("visual_action_unsupported")
+	return _ok("complete" if wait_for_end else "submitted")
+
+
+func _process(delta: float) -> void:
+	# Advance source background tasks independently from one-shot cross tweens;
+	# freezing the stage also freezes the serializable local phase.
+	if not _paused and _chapter01 != null:
+		_chapter01.tick(delta)
+		_chapter01.advance_opening_haze(delta)
+	if not _paused and _ot_approx_host != null:
+		_ot_approx_host.tick(delta)
+
+	if not _paused:
+		var step := maxf(0.0, delta * 1000.0)
+		_np_legacy_clock += step
+		if not _np_legacy_wave.is_empty():
+			NpWave.tick(_np_legacy_wave, _background.material, step)
+
+
+func bind_np_legacy_wave() -> void:
+	_np_legacy_wave = {"phase": 0, "fraction_ms": 0.0, "speed": 1}
+	_background_data.args["np_legacy_wave"] = true
+	_background.material = NpWave.material_for(_background.texture, 0)
+
+
+func set_np_legacy_film_clear() -> void:
+	_kill(FADE_SLOT)
+	_fade.color.a = 0.0
+
+
+func animate_np_legacy_film(alpha: float, duration_ms: float, active: Callable) -> bool:
+	_kill(FADE_SLOT)
+	await get_tree().process_frame
+	var started := _np_legacy_clock
+	var from := _fade.color.a
+	while active.call() and _np_legacy_clock - started < duration_ms:
+		await get_tree().process_frame
+		if active.call():
+			var progress := clampf((_np_legacy_clock - started) / duration_ms, 0.0, 1.0)
+			_fade.color.a = roundf(lerpf(from, alpha, progress) * 256.0) / 256.0
+	return active.call()
+
+
+func retire_np_legacy_wave() -> void:
+	if _np_legacy_wave.is_empty():
+		return
+	_np_legacy_wave.clear()
+	_background_data.get("args", {}).erase("np_legacy_wave")
+	_background.material = null
+
+
+func _texture_node(parent: Node) -> TextureRect:
+	var node := TextureRect.new()
+	node.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	node.stretch_mode = TextureRect.STRETCH_SCALE
+	node.mouse_filter = MOUSE_FILTER_IGNORE
+	parent.add_child(node)
+	return node
+
+
+func transition_raster_size(native_size: Vector2i) -> Vector2i:
+	if not is_inside_tree():
+		return native_size
+	var canvas := Vector2(native_size)
+	var box := _scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
+	var density := get_global_transform_with_canvas().get_scale().abs()
+	var window := get_viewport() as Window
+	if window != null and window.content_scale_size.x > 0 and window.content_scale_size.y > 0:
+		# The root uses canvas_items / keep. Keep the source geometry and only increase samples.
+		var proportions := Vector2(window.size) / Vector2(window.content_scale_size)
+		density = get_global_transform().get_scale().abs() * minf(proportions.x, proportions.y)
+	var physical := box.size * density / canvas
+	# Bound the two page renders even when the player uses a large display.
+	var factor := clampf(minf(physical.x, physical.y), 1.0, 2.4)
+	return Vector2i((canvas * factor).round())
+
+
+func _set_background(asset: Dictionary, args: Dictionary, catalog) -> bool:
+	var texture := _background_texture(asset, catalog)
+	if texture == null:
+		return false
+	retire_np_legacy_wave()
+	_event_target(_background)
+	_background.texture = texture
+	_background_data = {"asset": asset, "args": args.duplicate(true)}
+	_layout_background(_background, _background_data)
+	if _chapter01 != null or args.has("source_noise") or args.has("source_haze"):
+		_chapter_visual().paint_noise(_background, args, catalog)
+	if args.get("source_native_background_clip")==true:
+		_update_sprite_clip(_background,_canvas(args))
+	if _ot_approx_host != null:
+		_ot_approx_host.background_relaid()
+	_event_target(_background,asset,args)
+	return true
+
+
+func _background_texture(asset: Dictionary, catalog) -> Texture2D:
+	return _chapter_visual().solid(asset) if asset.has("solid_color") else catalog.texture(asset)
+
+
+func apply_chapter01(args: Dictionary, catalog, picture_scope: Dictionary = {}) -> Dictionary:
+	if _ot_approx_host != null:
+		_ot_approx_host.release_for_legacy()
+	_ot_visual_scope = {}
+	return await _chapter_visual().apply(args, catalog, {}, false, picture_scope)
+
+
+func apply_ot_visual(args: Dictionary, catalog, bindings: Dictionary, location: Dictionary = {}) -> Dictionary:
+	if _ot_approx_host != null:
+		_ot_approx_host.release_for_legacy()
+	# Authorization is established in Presentation's exact per-action capability
+	# lookup. This is the second, stateful guard against unresolved predecessor
+	# group inheritance. Do not use implicit capture for a late pending edit.
+	var scope := {"source": location.get("source"), "scene": location.get("scene"), "visit_id": location.get("visit_id")}
+	if scope.source != "OT" or not scope.scene is String or not scope.visit_id is String or scope.visit_id.is_empty():
+		return _failed("ot_stage_scope_reference_missing")
+	if scope != _ot_visual_scope:
+		var op: String = args.get("op", "")
+		var independent: bool = op == "copy" or (op in ["shot", "prepare"] and args.get("clear") == true)
+		if not independent:
+			return _failed("ot_stage_scope_inherited_spare_unproved")
+		if not _chapter_visual().new_common_scope():
+			return _failed("ot_stage_scope_inherited_motion_unproved")
+	# Only the two exact source white wrappers carry proof of the live
+	# opening cross replacement; every other unresolved overlap is rejected.
+	RouteCrossGuard.complete_before_white(self,args,location)
+	var receipt: Dictionary = await _chapter_visual().apply(args, catalog, bindings, true)
+	if receipt.get("ok") == true:
+		_ot_visual_scope = scope
+		RouteCrossGuard.mark_opening_transition(self,args,location)
+	return receipt
+
+
+func ot_post_choice_admission(location:Dictionary)->Dictionary:
+	return {} if _ot_approx_host==null else _ot_approx_host.post_choice_admission(location)
+
+func await_ot_post_choice_background(catalog,location:Dictionary,source_flags:Dictionary,admission:Dictionary)->Dictionary:
+	if _ot_approx_host==null:
+		return {"ok":false,"status":"ot_post_choice_live_background_owner_unbound"}
+	return await _ot_approx_host.await_post_choice_background(location,source_flags,catalog,admission)
+
+
+func apply_ot_approx(row: Dictionary, catalog, location: Dictionary, source_flags: Dictionary) -> Dictionary:
+	# Snapshot only the current visual state; game/control/profile state stays
+	# in Session. A failed compound visual row cannot suppress legacy fallback.
+	var before: Dictionary = snapshot()
+	if _ot_approx_host == null:
+		if row.has("paired_shot_id"):
+			return {"ok":true,"status":"ot_stage_approx_fallback","program_id":row.id,"reason":"approx_pair_shot_receipt_missing"}
+		if row.has("_paired_wait_id") and not ApproxStageHost.prior_ok(self,row,location,catalog):
+			return {"ok":true,"status":"ot_stage_approx_fallback","program_id":row.id,"reason":"approx_pair_prior_unproved"}
+		_ot_approx_host = ApproxStageHost.new(self)
+	var result: Dictionary = await _ot_approx_host.run(row,location,source_flags,catalog)
+	if result.get("status") == "ot_stage_approx_fallback" and snapshot() != before:
+		# Keep the source receipt chain incomplete and restore the last visible
+		# Stage checkpoint; the baseline action can then take over. Clock/raster
+		# restoration is explicitly approximate where native parity is unknown.
+		clear()
+		restore(before,catalog)
+		result["rollback_grade"] = "visible_stage_checkpoint_restored" if snapshot() == before else "visible_stage_restored_approximate_metadata"
+	return result
+
+
+func chapter01_tween(name: String, after_first_draw := false) -> Tween:
+	return _tween(name, {}, after_first_draw)
+
+
+func _chapter_visual() -> Chapter01:
+	if _chapter01 == null:
+		_chapter01 = Chapter01.new(self)
+	return _chapter01
+
+
+func _layout_background(node: TextureRect, entry: Dictionary) -> void:
+	if node.texture == null:
+		return
+	var args: Dictionary = entry.get("args", {})
+	if args.get("source_native_background_clip")==true:
+		_update_sprite_clip(node,_canvas(args))
+	elif node.material is ShaderMaterial and node.material.shader==_canvas_clip_shader:
+		node.material=null
+	if args.has("rect"):
+		var rect := _scaled_rect(_decode_rect(args.rect), _canvas(args))
+		node.position = rect.position
+		node.size = rect.size
+		return
+	var declared := _vector(entry.get("asset", {}).get("geometry", {}).get("native_size"), node.texture.get_size())
+	var ratio := minf(size.x / maxf(declared.x, 1), size.y / maxf(declared.y, 1))
+	node.size = declared * ratio
+	node.position = (size - node.size) * 0.5
+
+
+func _cross(args: Dictionary, catalog) -> bool:
+	if _pending_background.is_empty():
+		return false
+	_kill(TRANSITION_SLOT)
+	var incoming := _pending_background
+	_pending_background = {}
+	_previous.texture = _background.texture
+	_previous_data = _background_data
+	_previous.position = _background.position
+	_previous.size = _background.size
+	_previous.modulate.a = 1.0
+	if not _set_background(incoming.asset, incoming.args, catalog):
+		_previous.texture = null
+		return false
+	var duration := float(args.get("duration_ms", 0)) / 1000.0
+	if _previous.texture != null and duration > 0.0:
+		_fade_previous(duration)
+	else:
+		_drop_previous()
+	return true
+
+
+func _fade_previous(duration: float) -> void:
+	var tween := _tween(TRANSITION_SLOT, {"duration": duration})
+	tween.tween_property(_previous, "modulate:a", 0.0, duration)
+	tween.tween_callback(_drop_previous)
+
+
+func _show_sprite(command: String, args: Dictionary, asset: Dictionary, catalog) -> bool:
+	var color_word := FivePcEffects.canvas_word(asset)
+	var texture: Texture2D = catalog.texture(asset, {"pc_five_canvas_filter":true}) if color_word > 0 else catalog.texture(asset)
+	if texture == null:
+		return false
+	var key := str(args.get("slot", 0))
+	var canvas := _canvas(args)
+	var rect := _decode_rect(args.get("rect", []))
+	if rect.size == Vector2.ZERO:
+		var geometry: Dictionary = asset.get("geometry", {})
+		var origin := _vector(geometry.get("native_origin"), Vector2.ZERO)
+		var logical_size := _vector(geometry.get("native_size"), texture.get_size())
+		rect = Rect2(origin, logical_size)
+	# An expression swaps the texture of an existing sprite in the same slot.
+	if args.get("operation") == "chr_expr" and _sprite_nodes.has(key):
+		var current: Dictionary = _sprite_data[key]
+		if args.get("preserve_position", true):
+			rect.position = _sprite_nodes[key].position * canvas / size.max(Vector2.ONE)
+			if not args.has("rect"):
+				rect.size = _decode_rect(current.rect).size
+	var node: TextureRect = _sprite_nodes.get(key)
+	_kill(key)
+	if node == null:
+		node = _texture_node(_layers)
+		_sprite_nodes[key] = node
+	_event_target(node)
+	node.texture = texture
+	node.modulate.a = clampf(float(args.get("opacity", 1.0)), 0.0, 1.0)
+	var depth := int(args.get("z", 10 if command != "stage.cutin" else 30))
+	_sprite_data[key] = {
+		"asset": asset, "rect": _encode_rect(rect), "canvas": [canvas.x, canvas.y], "z": depth,
+	}
+	if args.get("clip_to_canvas", false):
+		_sprite_data[key]["clip_to_canvas"] = true
+	elif node.material is ShaderMaterial and node.material.shader == _canvas_clip_shader:
+		node.material = null
+	_sort_layers()
+	_layout_sprite(key)
+	_actor_target(node,asset,key)
+	_event_target(node,asset,args)
+	var duration := float(args.get("duration_ms", 0)) / 1000.0
+	if duration > 0 and args.get("fade_in", false):
+		var target := node.modulate.a
+		node.modulate.a = 0.0
+		_fade_sprite(key, target, duration)
+	return true
+
+
+func _sort_layers() -> void:
+	# Keep draw order local to this stage so story controls and movies stay above it.
+	var keys := _sprite_nodes.keys()
+	keys.sort_custom(func(left: String, right: String) -> bool:
+		var a: int = int(_sprite_data[left].z)
+		var b: int = int(_sprite_data[right].z)
+		return a < b if a != b else _sprite_nodes[left].get_index() < _sprite_nodes[right].get_index()
+	)
+	for index in keys.size():
+		_layers.move_child(_sprite_nodes[keys[index]], index)
+
+
+func _move_sprite(key: String, args: Dictionary, animated: bool) -> void:
+	if not _sprite_data.has(key):
+		return
+	var node: TextureRect = _sprite_nodes[key]
+	var data: Dictionary = _sprite_data[key]
+	var canvas := _vector(data.get("canvas"), DESIGN_SIZE)
+	var target := _vector(args.get("position"), Vector2.ZERO) * canvas / _canvas(args)
+	var rect := _decode_rect(data.rect)
+	var from: Vector2 = data.get("source_position", rect.position)
+	rect.position = target
+	data.rect = _encode_rect(rect)
+	_kill(key)
+	var duration := float(args.get("duration_ms", 0)) / 1000.0
+	if animated and duration > 0.0:
+		var spec := {"kind": "move", "target": [target.x, target.y], "duration": duration}
+		var tween := _tween(key, spec)
+		if data.get("clip_to_canvas", false):
+			data["source_position"] = from
+			tween.tween_method(_set_source_position.bind(key), from, target, duration)
+			tween.tween_callback(func() -> void: data.erase("source_position"))
+		else:
+			tween.tween_property(node, "position", _scaled_rect(rect, canvas).position, duration)
+	else:
+		data.erase("source_position")
+		_layout_sprite(key)
+
+
+func _set_source_position(point: Vector2, key: String) -> void:
+	_sprite_data[key]["source_position"] = point
+	_layout_sprite(key)
+
+
+func _remove_sprite(key: String, duration: float) -> void:
+	if not _sprite_nodes.has(key):
+		return
+	_kill(key)
+	if duration > 0.0:
+		_fade_sprite(key, 0.0, duration, true)
+	else:
+		_destroy_sprite(key)
+
+
+func _fade_sprite(key: String, alpha: float, duration: float, remove := false) -> void:
+	var node: TextureRect = _sprite_nodes[key]
+	var spec := {"kind": "alpha", "target": alpha, "remove": remove, "duration": duration}
+	var tween := _tween(key, spec)
+	tween.tween_property(node, "modulate:a", alpha, duration)
+	if remove:
+		tween.tween_callback(_destroy_sprite.bind(key))
+
+
+func _destroy_sprite(key: String) -> void:
+	var node: TextureRect = _sprite_nodes.get(key)
+	if node != null:
+		PortraitHooks.drop(node)
+		_event_target(node)
+		node.hide()
+		node.queue_free()
+	_sprite_nodes.erase(key)
+	_sprite_data.erase(key)
+
+
+func _fade_black(args: Dictionary) -> void:
+	_kill(FADE_SLOT)
+	var times: Array = args.get("phase_ms", [])
+	var duration := float(args.get("duration_ms", 0)) / 1000.0
+	if args.get("mode") == "black_pulse":
+		var first := float(times[0]) / 1000.0 if times.size() > 0 else duration * 0.5
+		var second := float(times[1]) / 1000.0 if times.size() > 1 else duration * 0.5
+		_fade_timeline([{"alpha": 1.0, "duration": first}, {"alpha": 0.0, "duration": second}])
+	else:
+		_fade_timeline([{"alpha": 0.0 if args.get("direction") == "in" else 1.0, "duration": duration}])
+
+
+func _fade_timeline(phases: Array) -> void:
+	var tween := _tween(FADE_SLOT, {"phases": phases})
+	for phase: Dictionary in phases:
+		tween.tween_property(_fade, "color:a", float(phase.alpha), float(phase.duration))
+
+
+func wait_transition() -> void:
+	await _wait_tween(TRANSITION_SLOT)
+
+
+func settle_transition() -> void:
+	_kill(TRANSITION_SLOT)
+	_drop_previous()
+	_pending_background = {}
+
+
+func show_eyecatch(texture: Texture2D, asset: Dictionary, duration := 9.0 / 60.0, from := 0.0) -> bool:
+	if texture == null:
+		return false
+	_kill(EYE_SLOT)
+	_eye_asset = asset
+	var split := texture.get_height() * 0.5
+	for node: TextureRect in [_eye_top, _eye_bottom]:
+		var atlas := AtlasTexture.new()
+		atlas.atlas = texture
+		atlas.region = Rect2(0, 0 if node == _eye_top else split, texture.get_width(), split)
+		atlas.filter_clip = true
+		node.texture = atlas
+	_layout_eye(from)
+	if duration > 0.0 and from < 1.0:
+		_tween(EYE_SLOT, {"duration": duration}).tween_method(_layout_eye, from, 1.0, duration)
+	return true
+
+
+func wait_eyecatch() -> void:
+	await _wait_tween(EYE_SLOT)
+
+
+func close_eyecatch() -> void:
+	_kill(EYE_SLOT)
+	_eye_top.texture = null
+	_eye_bottom.texture = null
+	_eye_asset = {}
+
+
+func _layout_eye(amount: float) -> void:
+	_eye_amount = amount
+	if _eye_top.texture == null:
+		return
+	var canvas := Vector2(960, 544)
+	var top := _scaled_rect(Rect2(0, lerpf(-272.0, 0.0, amount), 960, 272), canvas)
+	var bottom := _scaled_rect(Rect2(0, lerpf(544.0, 272.0, amount), 960, 272), canvas)
+	_eye_top.position = top.position
+	_eye_top.size = top.size
+	_eye_bottom.position = bottom.position
+	_eye_bottom.size = bottom.size
+
+
+func _drop_previous() -> void:
+	_previous.texture = null
+	_previous_data = {}
+
+
+func _wait_tween(name: String) -> void:
+	var tween: Tween = _tweens.get(name)
+	while tween != null and tween.is_valid():
+		await get_tree().process_frame
+
+
+func _tween(name: String, spec: Dictionary, after_first_draw := false) -> Tween:
+	var result := create_tween()
+	_tweens[name] = result
+	_motion_specs[name] = spec
+	if after_first_draw:
+		_tweens_waiting_for_draw[result] = true
+		transition_draw_signal().connect(_start_drawn_tween.bind(result), CONNECT_ONE_SHOT)
+	if _paused or after_first_draw:
+		result.pause()
+	return result
+
+
+func transition_draw_signal() -> Signal:
+	if DisplayServer.get_name() == "headless":
+		return get_tree().process_frame
+	return RenderingServer.frame_post_draw
+
+
+func _start_drawn_tween(tween: Tween) -> void:
+	_tweens_waiting_for_draw.erase(tween)
+	if tween.is_valid() and not _paused:
+		tween.play()
+
+
+func _kill(name: String) -> void:
+	var tween: Tween = _tweens.get(name)
+	if tween != null:
+		_tweens_waiting_for_draw.erase(tween)
+		tween.kill()
+	_tweens.erase(name)
+	_motion_specs.erase(name)
+
+
+func set_paused(paused: bool) -> void:
+	if paused == _paused:
+		return
+	_paused = paused
+	for tween: Tween in _tweens.values():
+		if tween.is_valid():
+			if paused:
+				tween.pause()
+			elif not _tweens_waiting_for_draw.has(tween):
+				tween.play()
+
+
+func _layout() -> void:
+	_layout_background(_background, _background_data)
+	_layout_background(_previous, _previous_data)
+	_layout_eye(_eye_amount)
+	for key: String in _sprite_nodes:
+		_layout_sprite(key)
+	if _chapter01 != null:
+		_chapter01.layout()
+	if _ot_approx_host != null:
+		_ot_approx_host.layout_reset()
+
+
+func _layout_sprite(key: String) -> void:
+	var data: Dictionary = _sprite_data[key]
+	var canvas := _vector(data.canvas, DESIGN_SIZE)
+	var native_rect := _decode_rect(data.rect)
+	native_rect.position = data.get("source_position", native_rect.position)
+	var box := _scaled_rect(native_rect, canvas)
+	var node: TextureRect = _sprite_nodes[key]
+	node.position = box.position
+	node.size = box.size
+	var asset: Dictionary = data.get("asset", {})
+	_layout_otr_actor_transform(node, asset, native_rect.size, box.size)
+	var color_word := FivePcEffects.canvas_word(asset)
+	if data.get("clip_to_canvas", false) or color_word > 0:
+		_update_sprite_clip(node, canvas, data.get("clip_to_canvas", false), color_word)
+	elif node.material is ShaderMaterial and node.material.shader == _canvas_clip_shader:
+		node.material = null
+
+
+func _layout_otr_actor_transform(node: TextureRect, asset: Dictionary, native_size: Vector2, drawn_size: Vector2) -> void:
+	var motion: Variant = asset.get("otr_actor_transform")
+	if motion is Dictionary and str(asset.get("asset_key", "")).begins_with("OTR:chr.lpk:") \
+			and native_size.x > 0.0 and native_size.y > 0.0:
+		var pivot: Variant = motion.get("pivot")
+		var zoom: Variant = motion.get("zoom")
+		var tick: Variant = motion.get("rotation_tick")
+		if pivot is Array and pivot.size() == 2 and _finite_motion_number(pivot[0]) and _finite_motion_number(pivot[1]) \
+				and _finite_motion_number(zoom) and zoom > 0.0 and _finite_motion_number(tick) and tick == floorf(float(tick)):
+			node.pivot_offset = (_vector(pivot, Vector2.ZERO) / native_size) * drawn_size
+			node.scale = Vector2.ONE * float(zoom)
+			node.rotation = -TAU * fmod(float(tick), 512.0) / 512.0
+			node.set_meta(&"otr_actor_transform", true)
+			return
+	if node.has_meta(&"otr_actor_transform"):
+		node.pivot_offset = Vector2.ZERO
+		node.scale = Vector2.ONE
+		node.rotation = 0.0
+		node.remove_meta(&"otr_actor_transform")
+
+
+func _finite_motion_number(value: Variant) -> bool:
+	return (value is int or value is float) and is_finite(float(value))
+
+
+func _update_sprite_clip(node: TextureRect, canvas: Vector2, clip_on := true, color_word := 0) -> void:
+	var material := node.material as ShaderMaterial
+	if material == null or material.shader != _canvas_clip_shader:
+		if _canvas_clip_shader == null:
+			_canvas_clip_shader = Shader.new()
+			_canvas_clip_shader.code = CANVAS_CLIP_SHADER
+		material = ShaderMaterial.new()
+		material.shader = _canvas_clip_shader
+		node.material = material
+	var bounds := _scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
+	var transform := get_global_transform()
+	var first := transform * bounds.position
+	var last := transform * bounds.end
+	material.set_shader_parameter("clip_bounds", Vector4(first.x, first.y, last.x, last.y))
+	material.set_shader_parameter("clip_on", clip_on)
+	material.set_shader_parameter("pc_color_word", color_word)
+
+
+func snapshot() -> Dictionary:
+	var layers := {}
+	for key: String in _sprite_data:
+		var entry: Dictionary = _sprite_data[key].duplicate(true)
+		entry.erase("source_position")
+		var node: TextureRect = _sprite_nodes[key]
+		var canvas := _vector(entry.canvas, DESIGN_SIZE)
+		var factor := minf(size.x / canvas.x, size.y / canvas.y)
+		if factor > 0.0:
+			var offset := (size - canvas * factor) * 0.5
+			entry.rect = _encode_rect(Rect2((node.position - offset) / factor, node.size / factor))
+		entry["opacity"] = node.modulate.a
+		var motion := _remaining_motion(key)
+		if not motion.is_empty():
+			entry["motion"] = motion
+		layers[key] = entry
+	var state := {
+		"background": _background_data.duplicate(true), "pending_background": _pending_background.duplicate(true),
+		"previous_background": _previous_data.duplicate(true), "previous_alpha": _previous.modulate.a,
+		"previous_motion": _remaining_motion(TRANSITION_SLOT), "fade_motion": _remaining_motion(FADE_SLOT),
+		"layers": layers, "black_alpha": _fade.color.a, "eye_asset": _eye_asset.duplicate(true),
+		"eye_amount": _eye_amount, "eye_motion": _remaining_motion(EYE_SLOT),
+	}
+	if _chapter01 != null:
+		state["chapter01"] = _chapter01.snapshot()
+	if not _ot_visual_scope.is_empty():
+		state["ot_stage_scope"] = _ot_visual_scope.duplicate(true)
+	if _ot_approx_host != null and _ot_approx_host.active() and _ot_approx_host.scope == _ot_visual_scope:
+		state["ot_approx_stage"] = _ot_approx_host.snapshot()
+	elif _ot_approx_host != null:
+		var selector: Dictionary = _ot_approx_host.dynamic_selector.snapshot()
+		if not selector.get("choices",{}).is_empty():
+			state["ot_dynamic_selector"] = selector
+	return state
+
+
+func _remaining_motion(name: String) -> Dictionary:
+	var tween: Tween = _tweens.get(name)
+	if tween == null or not tween.is_valid() or not _motion_specs.has(name):
+		return {}
+	var time := tween.get_total_elapsed_time()
+	var result: Dictionary = _motion_specs[name].duplicate(true)
+	if result.has("phases"):
+		var remaining := []
+		for phase: Dictionary in result.phases:
+			var duration := float(phase.duration)
+			if duration > time:
+				phase.duration = duration - time
+				remaining.append(phase)
+			time = maxf(0.0, time - duration)
+		return {"phases": remaining} if not remaining.is_empty() else {}
+	result.duration = maxf(0.0, float(result.duration) - time)
+	return result if result.duration > 0.0 else {}
+
+
+func restore(value: Dictionary, catalog, source_reference: Dictionary = {}) -> void:
+	value = catalog.restore_miy_stage(value, source_reference)
+	value = catalog.prepare_platform_stage_restore(value, source_reference.get("source", ""))
+	_ot_visual_scope = value.get("ot_stage_scope", {}).duplicate(true)
+	var background: Dictionary = value.get("background", {})
+	var ot_saved: bool = _ot_visual_scope.get("source") == "OT"
+	if not background.is_empty():
+		var asset: Dictionary = Pictures.restore_legacy(catalog, background.asset, ["background_image"]) if ot_saved else background.asset
+		if _set_background(asset, background.args, catalog) and background.args.get("np_legacy_wave") == true:
+			bind_np_legacy_wave()
+	_pending_background = value.get("pending_background", {}).duplicate(true)
+	_previous_data = value.get("previous_background", {}).duplicate(true)
+	if not _previous_data.is_empty():
+		_previous.texture = _background_texture(_previous_data.asset, catalog)
+		_previous.modulate.a = float(value.get("previous_alpha", 0.0))
+		_layout_background(_previous, _previous_data)
+		var previous_motion: Dictionary = value.get("previous_motion", {})
+		if not previous_motion.is_empty():
+			_fade_previous(float(previous_motion.duration))
+	var layers: Dictionary = value.get("layers", {})
+	for key: String in layers:
+		var layer: Dictionary = layers[key]
+		var args := {"rect": layer.rect, "canvas": layer.canvas, "z": layer.z, "slot": key, "opacity": layer.get("opacity", 1.0)}
+		if layer.get("clip_to_canvas", false):
+			args["clip_to_canvas"] = true
+		var asset: Dictionary = Pictures.restore_legacy(catalog, layer.asset, ["character_image"]) if ot_saved \
+			else catalog.restore_scoped_actor_layer(layer.asset, layer, source_reference)
+		var portrait_source: String = "OT" if ot_saved else source_reference.get("source", "")
+		asset = catalog.restore_retired_portrait_recipe(asset, portrait_source)
+		asset = catalog.restore_product_actor(asset, layer, source_reference, key)
+		if _show_sprite("stage.sprite_show", args, asset, catalog):
+			_restore_sprite_motion(key, layer)
+	var eye: Dictionary = value.get("eye_asset", {})
+	if not eye.is_empty():
+		var eye_motion: Dictionary = value.get("eye_motion", {})
+		show_eyecatch(catalog.texture(eye), eye, float(eye_motion.get("duration", 0.0)), float(value.get("eye_amount", 1.0)))
+	_fade.color.a = float(value.get("black_alpha", 0.0))
+	var fade_motion: Dictionary = value.get("fade_motion", {})
+	if not fade_motion.is_empty():
+		_fade_timeline(fade_motion.phases)
+	if value.has("chapter01"):
+		_chapter_visual().restore(value["chapter01"], catalog)
+	var saved_approx: Dictionary = value.get("ot_approx_stage", {})
+	var approx_scope: Dictionary = saved_approx.get("scope", {})
+	var selector: Dictionary = value.get("ot_dynamic_selector", {})
+	# Older bookmarks can retain a previous approximate owner after a strict
+	# entry has taken its physical pages. Restore the current strict pages
+	# and keep the source's chooser history without reviving the old renderer.
+	var retired_approx: bool = ot_saved and saved_approx.get("schema") == "wingless-ot-approx-stage-state/1" \
+		and approx_scope.get("source") == "OT" \
+		and approx_scope != _ot_visual_scope and value.has("chapter01") \
+		and source_reference.get("source") == "OT" and source_reference.get("scene") == _ot_visual_scope.get("scene") \
+		and source_reference.get("visit_id") == _ot_visual_scope.get("visit_id")
+	if retired_approx:
+		selector = saved_approx.get("dynamic_selector", selector)
+	elif value.has("ot_approx_stage"):
+		if _ot_approx_host == null:
+			_ot_approx_host = ApproxStageHost.new(self)
+		if not _ot_approx_host.restore(saved_approx,catalog):
+			_ot_approx_host.reset()
+			_ot_visual_scope = {}
+		else:
+			_ot_approx_host.repair_amulet_bookmark(source_reference)
+	if not selector.is_empty():
+		if _ot_approx_host == null:
+			_ot_approx_host = ApproxStageHost.new(self)
+		if not _ot_approx_host.dynamic_selector.restore(selector):
+			_ot_approx_host.dynamic_selector.reset()
+
+
+func _restore_sprite_motion(key: String, layer: Dictionary) -> void:
+	var motion: Dictionary = layer.get("motion", {})
+	match motion.get("kind"):
+		"move":
+			_move_sprite(key, {"canvas": layer.canvas, "position": motion.target, "duration_ms": float(motion.duration) * 1000.0}, true)
+		"alpha":
+			_fade_sprite(key, float(motion.target), float(motion.duration), motion.remove)
+
+
+func clear() -> void:
+	retire_np_legacy_wave()
+	if _ot_approx_host != null:
+		_ot_approx_host.reset()
+	_ot_visual_scope = {}
+	close_eyecatch()
+	if _chapter01 != null:
+		_chapter01.clear()
+	for key: String in _tweens.keys():
+		_kill(key)
+	for key: String in _sprite_nodes.keys():
+		_destroy_sprite(key)
+	_background_data = {}
+	_pending_background = {}
+	_event_target(_background)
+	_background.texture = null
+	_background.material = null
+	if _background.has_meta("source_haze"):
+		_background.remove_meta("source_haze")
+	_drop_previous()
+	_fade.color.a = 0.0
+
+
+func _canvas(args: Dictionary) -> Vector2:
+	return _vector(args.get("canvas"), DESIGN_SIZE).max(Vector2.ONE)
+
+
+func _vector(value: Variant, fallback: Vector2) -> Vector2:
+	if value is Array and value.size() == 2 and value[0] != null and value[1] != null:
+		return Vector2(float(value[0]), float(value[1]))
+	return fallback
+
+
+func _decode_rect(value: Variant) -> Rect2:
+	if value is Array and value.size() == 4:
+		return Rect2(float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+	return Rect2()
+
+
+func _encode_rect(value: Rect2) -> Array:
+	return [value.position.x, value.position.y, value.size.x, value.size.y]
+
+
+func _scaled_rect(value: Rect2, canvas: Vector2) -> Rect2:
+	# Fit the source canvas first, then apply its local coordinates to every layer.
+	var factor := minf(size.x / canvas.x, size.y / canvas.y)
+	var offset := (size - canvas * factor) * 0.5
+	return Rect2(offset + value.position * factor, value.size * factor)
+
+
+func _ok(status: String) -> Dictionary:
+	return {"ok": true, "status": status}
+
+
+func _failed(status: String) -> Dictionary:
+	return {"ok": false, "status": status}
+
+func _event_target(node: TextureRect, asset: Dictionary = {}, args: Dictionary = {}) -> void:
+	StoryEvents.display(self,node,asset,args)
+
+
+func _actor_target(node: TextureRect, asset: Dictionary, key: String) -> void:
+	PortraitHooks.offer(self,node,asset,key,"stage",_canvas_clip_shader)

@@ -1,0 +1,109 @@
+# A packet can only enter this reader after its full wire hash and byte count
+# have been checked. Each VP8L member contains complete scanlines. The workers
+# never see a canvas, a texture, a game cache or each other's Image instances.
+class Scanlines extends RefCounted:
+	var width:=0
+	var height:=0
+	var format:=Image.FORMAT_RGB8
+	var payload:=PackedByteArray()
+	var result:Image
+	var id:=-1
+
+	func unpack()->void:
+		var im:=Image.new()
+		if im.load_webp_from_buffer(payload)!=OK or im.is_empty() or im.get_width()!=width or im.get_height()!=height:return
+		if im.get_format()!=format:im.convert(format)
+		if im.get_format()==format:result=im
+		payload.clear()
+
+	func group(parts:Array[Scanlines],start:int,step:int)->void:
+		for i in range(start,parts.size(),step):parts[i].unpack()
+
+	static func decode(buf:PackedByteArray,expected:Vector2i,channels:int,parallel:bool,max_lanes:=8,demand:Variant=null,path:="")->Image:
+		var size:=buf.size()
+		if size<20 or buf.decode_u32(0)!=0x31424657:return null
+		var w:=buf.decode_u16(4)
+		var h:=buf.decode_u16(6)
+		var c:=buf.decode_u16(8)
+		var count:=buf.decode_u16(10)
+		if count<2 or count>8 or c!=channels or c not in [3,4] or expected!=Vector2i(w,h) \
+				or w<1 or w>16383 or h<=count or h>16383 or w*h>16000000:return null
+		var pos:=12+count*4
+		if pos>=size:return null
+		var parts:Array[Scanlines]=[]
+		for i in count:
+			var length:=buf.decode_u32(12+4*i)
+			if length<26 or length>size-pos or buf.decode_u32(pos)!=0x46464952 \
+					or buf.decode_u32(pos+4)!=length-8 or buf.decode_u32(pos+8)!=0x50424557 \
+					or buf.decode_u32(pos+12)!=0x4c385056 or buf[pos+20]!=47:return null
+			var dims:=buf.decode_u32(pos+21)
+			var band:=Scanlines.new()
+			band.width=w
+			band.height=floori(float(h*(i+1))/count)-floori(float(h*i)/count)
+			if (dims&16383)+1!=w or ((dims>>14)&16383)+1!=band.height:return null
+			band.format=Image.FORMAT_RGBA8 if channels==4 else Image.FORMAT_RGB8
+			band.payload=buf.slice(pos,pos+length)
+			pos+=length
+			parts.append(band)
+		if pos!=size:return null
+		if demand!=null and max_lanes>1 and not Thread.is_main_thread():
+			for i in count:
+				if demand.wanted():
+					demand.leaf=path
+					demand.first=i
+					demand.pending=parts
+					return null
+				parts[i].unpack()
+				if parts[i].result==null:return null
+			return assemble(parts,count,1)
+		return assemble(parts,0,max_lanes if parallel else 1)
+
+	static func assemble(parts:Array[Scanlines],first:int,capacity:int)->Image:
+		var w:=parts[0].width
+		var h:=0
+		for band:Scanlines in parts:h+=band.height
+		var count:=parts.size()
+		if first<count:
+			var parallel:=capacity>1 and Thread.is_main_thread() and not OS.has_feature("nothreads") and OS.get_processor_count()>=4
+			var lanes:=clampi(capacity,1,count-first) if parallel else 1
+			for i in lanes-1:
+				var at:=first+i
+				parts[at].id=WorkerThreadPool.add_task(parts[at].group.bind(parts,at,lanes),true,"Background image band")
+			# One group stays on the caller. All tasks are joined on the
+			# main thread, never by another worker from the same pool.
+			for i in lanes:
+				var at:=first+i
+				if parts[at].id<0:parts[at].group(parts,at,lanes)
+		var image:=Image.create_empty(w,h,false,parts[0].format)
+		var offset:=0
+		var valid:=image!=null and not image.is_empty()
+		for part:Scanlines in parts:
+			if part.id>=0 and WorkerThreadPool.wait_for_task_completion(part.id)!=OK:valid=false
+			if part.result==null:valid=false
+			if valid:
+				image.blit_rect(part.result,Rect2i(0,0,w,part.height),Vector2i(0,offset))
+				offset+=part.height
+			part.result=null
+		return image if valid and offset==h else null
+
+
+class Demand extends RefCounted:
+	# Only the request bit is shared while a job runs. The worker owns all
+	# partial results until the caller has joined it, even on cancellation.
+	var _mutex:=Mutex.new()
+	var _requested:=false
+	var first:=-1
+	var leaf:=""
+	var pending:Array[Scanlines]=[]
+	var patch:Image
+
+	func request()->void:
+		_mutex.lock()
+		_requested=true
+		_mutex.unlock()
+
+	func wanted()->bool:
+		_mutex.lock()
+		var requested:=_requested
+		_mutex.unlock()
+		return requested

@@ -1,0 +1,230 @@
+# Prelude real title Continue, quick storage and navigation. Only one explicitly marked locked-bridge probe.
+var _bp
+var _phase:=""
+var _gates:=[]
+var _finishes:=[]
+var _swaps:=[]
+var _published:=[]
+var _signals:=[]
+var _cancelled_request:=-1
+
+func _current_pre_stage()->String:
+	if not game._prelude_active() or not is_instance_valid(game._prelude_opening._stage):return ""
+	return str(game._prelude_opening._stage.get_instance_id())
+
+func _gate()->Dictionary:
+	var snapshot:Dictionary=_bp.snapshot()
+	return {"time":Time.get_ticks_msec(),"frame":Engine.get_process_frames(),"phase":_phase,
+		"owner":game._quick_load_owner,"pending":game._ui.pending_quick_load,"domain":_bp._domain(),
+		"live":_bp._story_live(),"stock":_bp._stock_context().duplicate(),"tracked":_bp._row.duplicate(),
+		"transition":_bp._transition,"where":_location(),"kind":game._state.get("kind",""),
+		"operation":game._state.get("prelude_operation",""),"visit":_ref().get("visit_id"),
+		"stage":_current_pre_stage(),"snapshot":snapshot}
+
+func _sample_pending()->void:
+	if game._quick_load_owner==0:return
+	var ticket:=_gate()
+	_gates.append(ticket)
+	if _phase=="cancel" and _cancelled_request<0:
+		_cancelled_request=game._quick_load_owner
+		ticket.cancelled=game.cancel_quick_storage(_cancelled_request)
+
+func _finish_quick(id:int,mode:String,status:String,_note:String)->void:
+	_finishes.append({"request":id,"mode":mode,"status":status,"state":_gate()})
+
+func _on_replacement(node:Node)->void:
+	if _phase=="" or not node is Control or node.get_parent()!=game._stage_canvas:return
+	var script=node.get_script()
+	if script==null or not str(script.resource_path).begins_with("res://candidate_stage_"):return
+	var state:=_gate()
+	state.mount=str(node.get_instance_id())
+	state.script=script.resource_path
+	state.visible=node.is_visible_in_tree()
+	_swaps.append(state)
+
+func _on_publication(_state:Dictionary)->void:
+	if _phase.is_empty():return
+	var state:=_gate()
+	_published.append(state)
+
+func _set_observation()->void:
+	_bp=game.get_node_or_null("MotionBridge")
+	data.pending=_gates
+	data.endings=_finishes
+	data.mounts=_swaps
+	data.published=_published
+	data.signals=_signals
+	get_tree().process_frame.connect(_sample_pending)
+	game.quick_storage_finished.connect(_finish_quick)
+	get_tree().node_added.connect(_on_replacement)
+	game.state_changed.connect(_on_publication)
+
+func _positive()->bool:
+	var evidence:=_gate()
+	_signals.append(evidence)
+	var where:=_ref()
+	if not evidence.live or not evidence.transition.is_empty() or evidence.domain!="cleared" \
+			or evidence.snapshot.recovery_blocked or evidence.snapshot.scope!="story":return false
+	for key:String in ["source","scene","step","epoch","visit_id"]:
+		if where.has(key) and (where[key]!=evidence.tracked.get(key) or where[key]!=evidence.stock.get(key)):return false
+	return not game.age_reference_locked(where) and not game._age_rating.scene_locked(where)
+
+func _pre_next()->bool:
+	var before:=_location()
+	var stop:=Time.get_ticks_msec()+12000
+	while Time.get_ticks_msec()<stop:
+		if _live_pre():
+			if _location()!=before:
+				await wait_s(.25)
+				return _scene()=="Prelude:02_01a.sob" and not game.age_reference_locked(_ref())
+			game._advance()
+		await get_tree().process_frame
+	return false
+
+func _quick_title(cancel:bool)->bool:
+	var nav=game._ui
+	var button:Button=nav.artwork.get_node("Menu/Button2")
+	if not button.is_visible_in_tree() or button.disabled or nav.system_hub.latest_slot()!="quick":return false
+	var total:=_finishes.size()
+	_phase="cancel" if cancel else "continue"
+	await press(button)
+	var arrived:=await wait_until(func()->bool:return _finishes.size()>total,40000)
+	await wait_s(.58)
+	if not arrived or _finishes.size()!=total+1 or game._quick_load_owner!=0 or nav.pending_quick_load!=null:return false
+	var ending:Dictionary=_finishes.back()
+	if cancel:
+		var state:=_gate()
+		_signals.append(state)
+		return ending.request==_cancelled_request and ending.status=="failed" and not game._playing and not state.snapshot.paused \
+			and state.domain=="cleared" and state.snapshot.scope=="title" and game._title.is_visible_in_tree()
+	return ending.status=="loaded" and _live_pre() and _step()=="pc:940" and _positive()
+
+func _jump_pre(wire:bool)->bool:
+	var owner=game._prelude_opening
+	var nav=game._navigation
+	var stage:=_current_pre_stage()
+	var anchor:Dictionary=owner.capture_read_checkpoint() if wire else owner.capture_chapter_bookmark()
+	if anchor.is_empty() or not anchor.has("reference") or anchor.reference.step!=_step():return false
+	var expected:=_location()
+	data[("wire" if wire else "live")+"_type"]=anchor.get("schema","")
+	_phase=""
+	if not await _pre_next():return false
+	game._open_navigation(false)
+	await wait_s(.27)
+	if game._overlay!=nav or not nav.visible:return false
+	_phase="checkpoint" if wire else "live"
+	# Existing read-log confirmation is preferred when this row is already stored.
+	if wire and nav._prelude_log_view:
+		for i in nav._history.prelude_log_size():
+			var row:Dictionary=nav._history.prelude_log_entry(i,false)
+			if row.get("step")!=expected[2] or not row.has("id"):continue
+			var ticket:Dictionary=nav._history.prelude_stored_line(row.id)
+			if ticket.is_empty() or ticket.get("reference")!=anchor.reference:continue
+			nav._choose_line(row.id)
+			break
+	if nav.has_confirmation():
+		data.verify_path="native_log_confirmation"
+		nav._confirm_jump()
+	else:
+		if wire:data.verify_path="formal_checkpoint_from_live_page"
+		nav._begin_restore()
+		await game._restore_prelude_flow(anchor,true)
+	var restored:=await wait_until(func()->bool:return _live_pre() and _location()==expected,6500)
+	await wait_s(.26)
+	return restored and stage!=_current_pre_stage() and _positive()
+
+func restore_prelude()->void:
+	_set_observation()
+	if not check(_bp!=null and _bp.has_method("_stock_context"),"bridge"):return
+	var stored:Dictionary=game._read_slot("quick").get("payload",{})
+	if not check(stored.get("reference",{}).get("step")=="pc:940" and not game._age_rating.prelude_bookmark_locked(stored),"donor"):return
+	if not check(await _quick_title(true),"cancelled"):return
+	if not check(await _quick_title(false),"resumed"):return
+	var pages=game._ui.reader.pages
+	var body:String=pages.full().sha256_text()
+	var cursor:int=pages.cursor()
+	data.anchor={"where":_location(),"body":body,"cursor":cursor,"saved_cursor":stored.get("h12_cursor",-1)}
+	if not check(_scene()=="Prelude:02_01a.sob" and body==stored.get("h12_body_sha256") and cursor>0,"body"):return
+	if not await mark("resumed"):return
+	_phase=""
+	if not check(await _pre_next(),"next"):return
+	var stage:=_current_pre_stage()
+	_phase="quick"
+	var result:Dictionary=game.request_quick_storage("load")
+	await wait_s(.32)
+	data.status=result.get("status","")
+	if not check(data.status=="loaded" and _live_pre() and stage!=_current_pre_stage() and _step()=="pc:940" \
+			and _positive() and pages.cursor()==cursor and pages.full().sha256_text()==body,"same-quick"):return
+	if not await mark("quick"):return
+	if not check(await _jump_pre(true),"same-wire"):return
+	if not await mark("checkpoint"):return
+	if not check(await _jump_pre(false),"same-live"):return
+	if not await mark("live"):return
+	_phase=""
+	await home()
+
+func _find_choice()->bool:
+	var until:=Time.get_ticks_msec()+193000
+	var prior:=""
+	data.steps=[]
+	while Time.get_ticks_msec()<until:
+		if game._state.get("kind")=="choice":
+			if game._ui.reader.pending_choice():game._advance()
+			elif game._choice.is_visible_in_tree():
+				await wait_s(.32)
+				return _scene()=="Prelude:02_03b.sob" and game._choice_rows.get_child_count()==2 and not game.age_reference_locked(_ref())
+		elif _live_pre():
+			if _scene()!="Prelude:02_03b.sob" or game.age_reference_locked(_ref()):return false
+			if prior!=_step():
+				prior=_step()
+				data.steps.append(prior)
+			game._advance()
+		elif game._state.get("kind") in ["age_intermission","blocked"]:return false
+		await get_tree().process_frame
+	return false
+
+func _revisit_choice(locked:bool)->bool:
+	var expected:=_location()
+	var previous_visit:Variant=_ref().get("visit_id")
+	var row:Button=game._choice_rows.get_child(0)
+	if not row.is_visible_in_tree() or row.disabled:return false
+	_phase=""
+	await press(row)
+	var sent:=await wait_until(_live_pre,22000)
+	await wait_s(.3)
+	if not sent or game.age_reference_locked(_ref()) or _scene() not in ["Prelude:02_03d.sob","Prelude:02_03c.sob","Prelude:02_03b.sob"]:return false
+	var back:Button=game._ui.actions._choice_jumps[0]
+	if not game._navigation.reached_choices.can_jump(-1) or not back.is_visible_in_tree() or back.disabled:return false
+	var stage:=_current_pre_stage()
+	var previous_operation:String=game._state.get("prelude_operation","")
+	_phase="locked" if locked else "ordinary"
+	_signals.append(_gate())
+	if locked:
+		# A deliberate bridge-only fault. Never alter Player, epoch, session, marks, grade, stage or cursor.
+		_bp.reject_recovery()
+		var blocked:=_gate()
+		data.diagnostic_only=blocked
+		if not blocked.snapshot.recovery_blocked or blocked.live or not blocked.stock.is_empty() or blocked.domain!="":return false
+	await press(back)
+	if game._confirm.visible:await press(game._confirm.get_ok_button())
+	var accepted:=await wait_until(func()->bool:return game._state.get("kind")=="choice" and _location()==expected,9000)
+	if accepted and game._ui.reader.pending_choice():game._advance()
+	await wait_s(.34)
+	var cursor:Dictionary=game._navigation.reached_choices.cursor()
+	data[_phase+"_cursor"]=cursor
+	return accepted and _positive() and stage!=_current_pre_stage() and game._choice.is_visible_in_tree() \
+		and previous_visit!=_ref().get("visit_id") and previous_operation!=game._state.get("prelude_operation") \
+		and cursor.get("on_choice")==true and game._choice_rows.get_child_count()==2
+
+func choice_prelude()->void:
+	_set_observation()
+	if not check(_bp!=null and _bp.has_method("begin_reached_choice"),"bridge-r03"):return
+	if not check(await _to_chapter("Prelude:02_03b.sob") and _step()=="pc:320","entry"):return
+	if not check(await _find_choice(),"offered"):return
+	if not await mark("offer"):return
+	if not check(await _revisit_choice(false),"genuine"):return
+	if not await mark("return"):return
+	if not check(await _revisit_choice(true),"diagnostic-only"):return
+	if not await mark("guarded"):return
+	_phase=""
+	await home()

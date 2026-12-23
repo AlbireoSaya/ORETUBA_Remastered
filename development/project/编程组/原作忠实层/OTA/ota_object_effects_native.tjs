@@ -1,0 +1,788 @@
+// ota_object_effects_native.tjs
+// OTA op49 bg_blur effect + op56 completion consumer (47th thread, pure code).
+//
+// Native anchors (OT_AFTER_CN.EXE SHA-256
+// 92fce0231fcbceeb00d13544dcea6c7ac2a1d66c1819d7a6216edf3cfb3d25f5):
+//
+//   op49 handler 0x4408A0 reads 11 parameter rows (stride 8):
+//     row0 +0x04  width, default 0x190 (400)
+//     row1 +0x0C  height, default 0x12C (300)
+//     row2 +0x14  mode/amount (source strings "2"/"3"/"4")
+//     row3 +0x1C  strength/aux (source strings "0"/"0.3"/"0.5"/"0.7"/"1"/"-1")
+//     row4 +0x24  flag/value
+//     row5 +0x2C  flag/value
+//     row6 +0x34  duration, default 0x3E8 (1000)
+//     row7 +0x3C  quality/value (source constant 128)
+//     row8 +0x44  flag/value
+//     row9 +0x4C  byte flag
+//     row10+0x54  low byte = effect slot
+//   It calls 0x436080(ctx, ...).  The helper:
+//     * calls 0x435B50(ctx, slot, 0) (pre-refresh),
+//     * picks ctx+0x464+slot*4 (object Layer) and ctx+0x6A84+slot*4+0x150
+//       (native effect object),
+//     * creates/updates the named effect "bg_blur" (string 0x5228CC),
+//     * on release calls 0x435A80(ctx+0x6A84+slot*4+0x150, flag).
+//   The effect registry at 0x4112E5 maps:
+//     "bg_blur" -> parser 0x4A26A0, factory 0x413A50, class 0x4A13E0.
+//   Parser 0x4A26A0 consumes the source object at +0x44 / its image dimensions,
+//   computes a destination rectangle via 0x4A24E0, and draws at 0x44FC50
+//   (opaque) or 0x450040 (alpha).  The destination screen is 800x600.
+//
+//   op56 handler 0x440BD0 reads row0 +0x04 (slot selector) and row1 +0x0C
+//   (flag), calls 0x435A80(effect_object, flag) and returns -1 while the
+//   query is >= 0, else 0.  This is the native completion consumer for the
+//   op49 effect family.  It is implemented here.
+//
+//   op91 0x441160 queries the renderer transition at 0x438280, not the
+//   ctx+0x6A84 effect object.  Existing OTA code already maps that boolean
+//   shape to the bg object effect; this module only adds a target-equivalent
+//   bridge in the adapter, explicitly marked native_target=renderer_transition.
+//
+// Filter/visual policy:
+//   The native bg_blur pixel rule is not decoded.  This module uses the
+//   KiriKiri Z Layer.doBoxBlur API that exists in the local engine source
+//   (visual/LayerIntf.cpp: TJS native method doBoxBlur(xblur,yblur), 1.4.0r2).
+//   It snapshots the existing object Layer/patch into an 800x600 effect Layer,
+//   applies doBoxBlur(mode, mode), holds it for the native duration, then
+//   restores the source.  This is an explicit target-equivalent box blur, not
+//   a claim of native bg_blur pixel equality.  If doBoxBlur is unavailable the
+//   action throws OTA_EFFECT_BLUR_API_MISSING instead of returning an empty
+//   success.  No easing/filter identity is guessed.
+//
+// Reused owner surfaces only:
+//   OTAObjectManagerForWorld / OTAObjectAcquire / OTAObjMem32
+//   OTAObjectLayerEffectObject / OTAObjectLayerEffectSource /
+//   OTAObjectLayerEffectHost (from ota_object_layer_native.tjs v2)
+//   new Layer(win,host), operateStretch/affineCopy/copyRect, doBoxBlur,
+//   Timer/System.getTickCount.
+// No new manager, VM, IR, player, renderer, menu or audio object is created.
+
+var OTAEffectsVersion = 'ota-object-effects-native/1';
+var OTAEffectsScreenW = 800;
+var OTAEffectsScreenH = 600;
+var OTAEffectsFrameMs = 25;
+var OTAEffectsDefaultDurationMs = 1000;
+var OTAEffectsInstalled = 0;
+var OTAEffectsInstallError = '';
+var OTAEffectsTimer = void;
+var OTAEffectsStates = [];
+var OTAEffectsStartCount = 0;
+var OTAEffectsCompleteCount = 0;
+var OTAEffectsFailCount = 0;
+var OTAEffectsQueryCount = 0;
+var OTAEffectsLastError = '';
+var OTAEffectsLastStart = '';
+
+function OTAEffectsMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAEffectsText(v) {
+    if (OTAEffectsMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAEffectsErrorText(e) {
+    if (OTAEffectsMissing(e)) return 'void';
+    try { if (!OTAEffectsMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAEffectsLog(line) {
+    try { Debug.message('[OTA][EFFECTS] ' + line); } catch (eLog) {}
+}
+
+function OTAEffectsNow() {
+    try { return 0 + System.getTickCount(); } catch (e) { return 0; }
+}
+
+function OTAEffectsIsFunc(v) {
+    if (OTAEffectsMissing(v)) return 0;
+    try { return (typeof v == 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+
+function OTAEffectsInt(v, fallback) {
+    if (OTAEffectsMissing(v)) return 0 + fallback;
+    try { return (0 + v); } catch (e) { return 0 + fallback; }
+}
+
+function OTAEffectsClamp(v, lo, hi) {
+    var n = OTAEffectsInt(v, lo);
+    if (n < lo) n = lo;
+    if (n > hi) n = hi;
+    return n;
+}
+
+function OTAEffectsAbsInt(v) {
+    var n = OTAEffectsInt(v, 0);
+    return (n < 0) ? -n : n;
+}
+
+function OTAEffectsRound(v) {
+    var n = 0 + v;
+    if (n >= 0) return Math.floor(n + 0.5);
+    return -Math.floor(-n + 0.5);
+}
+
+function OTAEffectsRead8(world, address) {
+    var a = address & 0xffffffff;
+    try {
+        var fn = global.RSceneMemRead8;
+        if (!OTAEffectsMissing(fn))
+            return fn(world.memory, a) & 0xff;
+    } catch (e0) {}
+    var word = OTAObjMem32(world, (a & 0xfffffffc)) & 0xffffffff;
+    var shift = (a & 3) * 8;
+    return (word >> shift) & 0xff;
+}
+
+function OTAEffectsRead32(world, address) {
+    return OTAObjMem32(world, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAEffectsByteChar(b) {
+    var fn = void;
+    try { fn = global.OTAObjByteChar; } catch (e0) { fn = void; }
+    if (!OTAEffectsMissing(fn)) return fn(b);
+    if (b >= 32 && b <= 126)
+        return " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~".charAt(b - 32);
+    return '?';
+}
+
+function OTAEffectsReadString(world, address, limit) {
+    var out = '';
+    if (address == 0) return out;
+    for (var i = 0; i < limit; i = i + 1) {
+        var b = OTAEffectsRead8(world, (address + i) & 0xffffffff);
+        if (b == 0) break;
+        out = out + OTAEffectsByteChar(b);
+    }
+    return out;
+}
+
+function OTAEffectsTrim(s) {
+    var t = OTAEffectsText(s);
+    while (t.length > 0 && (t.charAt(0) == ' ' || t.charAt(0) == '\t')) t = t.substring(1);
+    while (t.length > 0 && (t.charAt(t.length - 1) == ' ' ||
+           t.charAt(t.length - 1) == '\t')) t = t.substring(0, t.length - 1);
+    return t;
+}
+
+// Parse the numeric ASCII forms used by op49 rows 2/3/4/5/8.  Returns void when
+// the text is not a plain decimal (no exponent, no locale suffix).
+function OTAEffectsNumberFromText(s) {
+    var t = OTAEffectsTrim(s);
+    if (t.length == 0) return void;
+    var p = 0;
+    var sign = 1;
+    if (t.charAt(0) == '-') { sign = -1; p = 1; }
+    else if (t.charAt(0) == '+') { p = 1; }
+    var value = 0;
+    var seen = 0;
+    var frac = 0;
+    var scale = 1;
+    for (; p < t.length; p = p + 1) {
+        var c = t.charAt(p);
+        if (c == '.') {
+            if (frac == 1) return void;
+            frac = 1;
+            continue;
+        }
+        var d = '0123456789'.indexOf(c);
+        if (d < 0) return void;
+        seen = seen + 1;
+        value = value * 10 + d;
+        if (frac == 1) scale = scale * 10;
+    }
+    if (seen == 0) return void;
+    return (sign * value) / scale;
+}
+
+// Native op49 rows are 8 bytes: type flag at +0, payload at +4.  Integer rows
+// carry a small value; string rows carry a process pointer to an ASCII numeric
+// literal.  Dereference only pointers that are clearly heap addresses.
+function OTAEffectsRowPresent(world, paramBase, row) {
+    return (OTAEffectsRead32(world, (paramBase + row * 8) & 0xffffffff) != 0) ? 1 : 0;
+}
+
+function OTAEffectsParamNumber(world, paramBase, row, fallback, zeroIsFallback) {
+    if (OTAEffectsRowPresent(world, paramBase, row) != 1)
+        return 0 + fallback;
+    var raw = OTAEffectsRead32(world, (paramBase + row * 8 + 4) & 0xffffffff);
+    if (raw == 0) return zeroIsFallback ? (0 + fallback) : 0;
+    if (raw <= 0x10000) return raw;
+    var text = OTAEffectsReadString(world, raw, 24);
+    var n = OTAEffectsNumberFromText(text);
+    if (OTAEffectsMissing(n)) return 0 + fallback;
+    return n;
+}
+
+function OTAEffectsFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTAEffectsMissing(frame) &&
+        !OTAEffectsMissing(frame.param_base) &&
+        !OTAEffectsMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTAEffectsMissing(fn))
+        throw new global.Exception('OTA_EFFECT_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTAEffectsCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTAEffectsMissing(cx) && !OTAEffectsMissing(cx.frame)) {
+        try {
+            if (!OTAEffectsMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_EFFECT_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTAEffectsStateFor(manager, index) {
+    for (var i = 0; i < OTAEffectsStates.count; i = i + 1) {
+        var s = OTAEffectsStates[i];
+        if (s.manager == manager && s.index == (0 + index)) return s;
+    }
+    return void;
+}
+
+function OTAEffectsStateForSlot(index) {
+    for (var i = 0; i < OTAEffectsStates.count; i = i + 1) {
+        var s = OTAEffectsStates[i];
+        if (s.index == (0 + index)) return s;
+    }
+    return void;
+}
+
+function OTAEffectsAnyActive() {
+    for (var i = 0; i < OTAEffectsStates.count; i = i + 1)
+        if (OTAEffectsStates[i].active == 1) return 1;
+    return 0;
+}
+
+function OTAEffectsLayerState(layer) {
+    var vis = 1;
+    var opa = 255;
+    try { vis = (layer.visible == 1) ? 1 : 0; } catch (eV) { vis = 1; }
+    try { opa = OTAEffectsClamp(layer.opacity, 0, 255); } catch (eO) { opa = 255; }
+    return %[layer: layer, visible: vis, opacity: opa];
+}
+
+function OTAEffectsRestoreLayers(state) {
+    var rows = state.hidden_layers;
+    if (OTAEffectsMissing(rows)) return;
+    for (var i = 0; i < rows.count; i = i + 1) {
+        var r = rows[i];
+        try { r.layer.visible = (r.visible == 1); } catch (eV) {}
+        try { r.layer.opacity = r.opacity; } catch (eO) {}
+    }
+}
+
+function OTAEffectsHideLayers(state, obj) {
+    var rows = [];
+    if (!OTAEffectsMissing(obj.layer)) rows.push(OTAEffectsLayerState(obj.layer));
+    if (!OTAEffectsMissing(obj.layer_patch) && obj.layer_patch != obj.layer)
+        rows.push(OTAEffectsLayerState(obj.layer_patch));
+    for (var i = 0; i < rows.count; i = i + 1) {
+        try { rows[i].layer.visible = false; } catch (eV) {}
+    }
+    state.hidden_layers = rows;
+    return rows.count;
+}
+
+function OTAEffectsStopTimerIfIdle() {
+    if (OTAEffectsAnyActive() == 0 && !OTAEffectsMissing(OTAEffectsTimer)) {
+        try { OTAEffectsTimer.enabled = false; } catch (e) {}
+        OTAEffectsLog('timer stop idle');
+    }
+}
+
+function OTAEffectsEnsureTimer() {
+    if (!OTAEffectsMissing(OTAEffectsTimer)) return 1;
+    try {
+        OTAEffectsTimer = new Timer(OTAEffectsTimerTick, '');
+        OTAEffectsTimer.interval = OTAEffectsFrameMs;
+        OTAEffectsTimer.enabled = true;
+        OTAEffectsLog('timer start interval=' + OTAEffectsFrameMs);
+        return 1;
+    } catch (e) {
+        OTAEffectsTimer = void;
+        OTAEffectsLastError = OTAEffectsErrorText(e);
+        OTAEffectsLog('timer_fail detail=' + OTAEffectsLastError);
+        return 0;
+    }
+}
+
+function OTAEffectsDropLayer(state) {
+    if (OTAEffectsMissing(state)) return;
+    var layer = state.effect_layer;
+    if (!OTAEffectsMissing(layer)) {
+        try { layer.visible = false; } catch (eV) {}
+        try { layer.parent = null; } catch (eP) {}
+    }
+    state.effect_layer = void;
+}
+
+function OTAEffectsReleaseState(state, reason, keepComplete, restoreSource) {
+    if (OTAEffectsMissing(state)) return 0;
+    var was = state.active;
+    OTAEffectsDropLayer(state);
+    if (restoreSource == 1) OTAEffectsRestoreLayers(state);
+    state.hidden_layers = [];
+    state.source_layer = void;
+    state.source_obj = void;
+    state.active = 0;
+    state.complete = (keepComplete == 1) ? 1 : 0;
+    state.release_reason = OTAEffectsText(reason);
+    OTAEffectsLog('release index=' + (0 + state.index) +
+        ' reason=' + state.release_reason + ' was_active=' + was);
+    OTAEffectsStopTimerIfIdle();
+    return 1;
+}
+
+function OTAEffectsRelease(manager, index, releasing) {
+    var state = OTAEffectsStateFor(manager, index);
+    if (OTAEffectsMissing(state)) return 0;
+    if (releasing == 1) {
+        // The owner is releasing the object Layer; do not touch it afterwards.
+        if (!OTAEffectsMissing(state.effect_layer)) {
+            try { state.effect_layer.visible = false; } catch (eV) {}
+            try { state.effect_layer.parent = null; } catch (eP) {}
+        }
+        state.effect_layer = void;
+        state.hidden_layers = [];
+        state.source_layer = void;
+        state.source_obj = void;
+        state.active = 0;
+        state.complete = 0;
+        state.release_reason = 'owner_release';
+        OTAEffectsLog('release index=' + (0 + index) + ' reason=owner_release');
+        OTAEffectsStopTimerIfIdle();
+        return 1;
+    }
+    return OTAEffectsReleaseState(state, 'release', 0, 1);
+}
+
+function OTAEffectsComplete(state, reason, now) {
+    if (OTAEffectsMissing(state) || state.active != 1) return 0;
+    var elapsed = (0 + now) - (0 + state.start_ms);
+    if (elapsed < 0) elapsed = 0;
+    OTAEffectsDropLayer(state);
+    OTAEffectsRestoreLayers(state);
+    state.hidden_layers = [];
+    state.source_layer = void;
+    state.source_obj = void;
+    state.active = 0;
+    state.complete = 1;
+    state.complete_ms = 0 + now;
+    state.elapsed_ms = elapsed;
+    state.release_reason = OTAEffectsText(reason);
+    OTAEffectsCompleteCount = OTAEffectsCompleteCount + 1;
+    OTAEffectsLog('complete index=' + (0 + state.index) +
+        ' mode=' + state.mode +
+        ' blur=' + state.blur_x + 'x' + state.blur_y +
+        ' elapsed_ms=' + elapsed +
+        ' duration_ms=' + state.duration_ms +
+        ' copy=' + state.copy_mode +
+        ' full=' + state.full_presentation +
+        ' reason=' + state.release_reason);
+    OTAEffectsStopTimerIfIdle();
+    return 1;
+}
+
+function OTAEffectsTick(now) {
+    var t = OTAEffectsMissing(now) ? OTAEffectsNow() : (0 + now);
+    var updated = 0;
+    for (var i = 0; i < OTAEffectsStates.count; i = i + 1) {
+        var s = OTAEffectsStates[i];
+        if (s.active != 1) continue;
+        var elapsed = t - s.start_ms;
+        if (elapsed < 0) elapsed = 0;
+        s.elapsed_ms = elapsed;
+        updated = updated + 1;
+        if (s.duration_ms <= 0 || elapsed >= s.duration_ms)
+            OTAEffectsComplete(s, 'duration', t);
+    }
+    return updated;
+}
+
+function OTAEffectsTimerTick() {
+    try { OTAEffectsTick(OTAEffectsNow()); }
+    catch (e) {
+        OTAEffectsLastError = OTAEffectsErrorText(e);
+        OTAEffectsLog('timer_tick_fail detail=' + OTAEffectsLastError);
+    }
+}
+
+function OTAEffectsSync(manager, obj) {
+    if (OTAEffectsMissing(manager) || OTAEffectsMissing(obj)) return 0;
+    var state = OTAEffectsStateFor(manager, obj.index);
+    if (OTAEffectsMissing(state) || state.active != 1) return 0;
+    // The owner may have released the patch Layer through OTAObjectLayerRelease;
+    // in that case the captured source is no longer safe to touch.
+    if (OTAEffectsMissing(state.source_layer)) {
+        OTAEffectsComplete(state, 'source_lost', OTAEffectsNow());
+        return 0;
+    }
+    var vis = (obj.visible == 1) ? 1 : 0;
+    if (!OTAEffectsMissing(state.effect_layer)) {
+        try { state.effect_layer.visible = (vis == 1); } catch (eV) {}
+    }
+    for (var i = 0; i < state.hidden_layers.count; i = i + 1) {
+        try { state.hidden_layers[i].layer.visible = false; } catch (eH) {}
+    }
+    return 1;
+}
+
+function OTAEffectsStart(manager, index, p) {
+    var obj = OTAObjectLayerEffectObject(manager, index);
+    if (OTAEffectsMissing(obj))
+        throw new global.Exception('OTA_EFFECT_OBJECT_MISSING');
+    var source = OTAObjectLayerEffectSource(manager, index);
+    if (OTAEffectsMissing(source))
+        throw new global.Exception('OTA_EFFECT_SOURCE_LAYER_MISSING');
+    var host = OTAObjectLayerEffectHost(manager, index);
+    if (OTAEffectsMissing(host.win) || OTAEffectsMissing(host.host))
+        throw new global.Exception('OTA_EFFECT_HOST_MISSING');
+
+    var regionW = OTAEffectsClamp(p.width, 1, OTAEffectsScreenW);
+    var regionH = OTAEffectsClamp(p.height, 1, OTAEffectsScreenH);
+    var mode = OTAEffectsAbsInt(OTAEffectsRound(OTAEffectsInt(p.mode, 2)));
+    if (mode < 1 || mode > 8)
+        throw new global.Exception('OTA_EFFECT_MODE_UNSUPPORTED:' + p.mode);
+    var duration = OTAEffectsInt(p.duration, OTAEffectsDefaultDurationMs);
+    if (duration <= 0) duration = OTAEffectsDefaultDurationMs;
+    if (duration > 60000) duration = 60000;
+
+    var old = OTAEffectsStateFor(manager, index);
+    if (!OTAEffectsMissing(old)) OTAEffectsReleaseState(old, 'restart', 0, 1);
+
+    var eff = void;
+    try {
+        eff = new Layer(host.win, host.host);
+        eff.visible = false;
+        try { eff.type = ltAlpha; } catch (eType) {}
+        eff.setImageSize(OTAEffectsScreenW, OTAEffectsScreenH);
+        eff.setSizeToImageSize();
+        eff.left = 0;
+        eff.top = 0;
+        eff.opacity = 255;
+        eff.fillRect(0, 0, OTAEffectsScreenW, OTAEffectsScreenH, 0x00000000);
+    } catch (eMake) {
+        OTAEffectsFailCount = OTAEffectsFailCount + 1;
+        OTAEffectsLastError = OTAEffectsErrorText(eMake);
+        throw new global.Exception('OTA_EFFECT_LAYER_CREATE_FAILED:' +
+            OTAEffectsLastError);
+    }
+
+    var sw = OTAEffectsScreenW;
+    var sh = OTAEffectsScreenH;
+    try { if (!OTAEffectsMissing(source.imageWidth) && (0 + source.imageWidth) > 0) sw = 0 + source.imageWidth; }
+    catch (eW) { sw = OTAEffectsScreenW; }
+    try { if (!OTAEffectsMissing(source.imageHeight) && (0 + source.imageHeight) > 0) sh = 0 + source.imageHeight; }
+    catch (eH) { sh = OTAEffectsScreenH; }
+    var rw = (regionW < sw) ? regionW : sw;
+    var rh = (regionH < sh) ? regionH : sh;
+    if (rw <= 0) rw = 1;
+    if (rh <= 0) rh = 1;
+
+    var copyMode = 'none';
+    var full = 0;
+    var detail = '';
+    if (OTAEffectsIsFunc(eff.operateStretch) == 1) {
+        try {
+            eff.operateStretch(0, 0, OTAEffectsScreenW, OTAEffectsScreenH,
+                source, 0, 0, rw, rh, 2, 255, 0);
+            copyMode = 'operateStretch';
+            full = 1;
+        } catch (eStretch) {
+            detail = OTAEffectsErrorText(eStretch);
+        }
+    }
+    if (copyMode == 'none' && OTAEffectsIsFunc(eff.affineCopy) == 1) {
+        try {
+            eff.affineCopy(source, 0, 0, rw, rh, true,
+                OTAEffectsScreenW * 1.0 / rw, 0, 0,
+                OTAEffectsScreenH * 1.0 / rh, 0, 0, 0);
+            copyMode = 'affineCopy';
+            full = 1;
+        } catch (eAffine) {
+            detail = OTAEffectsErrorText(eAffine);
+        }
+    }
+    if (copyMode == 'none') {
+        try {
+            eff.setImageSize(rw, rh);
+            eff.setSizeToImageSize();
+            eff.copyRect(0, 0, source, 0, 0, rw, rh, 255);
+            copyMode = 'copyRect_1to1';
+            full = 0;
+        } catch (eCopy) {
+            OTAEffectsFailCount = OTAEffectsFailCount + 1;
+            OTAEffectsLastError = OTAEffectsErrorText(eCopy);
+            OTAEffectsDropLayer(%[effect_layer: eff]);
+            throw new global.Exception('OTA_EFFECT_COPY_FAILED:' +
+                OTAEffectsLastError);
+        }
+    }
+
+    var blurFn = void;
+    try { blurFn = eff.doBoxBlur; } catch (eBlur0) { blurFn = void; }
+    if (OTAEffectsIsFunc(blurFn) != 1) {
+        OTAEffectsFailCount = OTAEffectsFailCount + 1;
+        OTAEffectsLastError = 'OTA_EFFECT_BLUR_API_MISSING';
+        OTAEffectsDropLayer(%[effect_layer: eff]);
+        throw new global.Exception('OTA_EFFECT_BLUR_API_MISSING');
+    }
+    try {
+        eff.doBoxBlur(mode, mode);
+    } catch (eBlur) {
+        OTAEffectsFailCount = OTAEffectsFailCount + 1;
+        OTAEffectsLastError = OTAEffectsErrorText(eBlur);
+        OTAEffectsDropLayer(%[effect_layer: eff]);
+        throw new global.Exception('OTA_EFFECT_BLUR_FAILED:' +
+            OTAEffectsLastError);
+    }
+
+    var state = old;
+    if (OTAEffectsMissing(state)) {
+        state = %[
+            manager: manager, index: 0 + index,
+            active: 0, complete: 0,
+            start_ms: 0, complete_ms: 0, elapsed_ms: 0,
+            duration_ms: duration,
+            region_w: regionW, region_h: regionH,
+            mode: mode, strength: OTAEffectsInt(p.strength, 0),
+            flag4: OTAEffectsInt(p.flag4, 0), flag5: OTAEffectsInt(p.flag5, 0),
+            quality: OTAEffectsInt(p.quality, 0), flag8: OTAEffectsInt(p.flag8, 0),
+            slot: 0 + index,
+            blur_x: mode, blur_y: mode,
+            copy_mode: copyMode, full_presentation: full,
+            source_obj: void, source_layer: void, hidden_layers: [],
+            effect_layer: void, release_reason: ''
+        ];
+        OTAEffectsStates.push(state);
+    }
+    state.duration_ms = duration;
+    state.region_w = regionW;
+    state.region_h = regionH;
+    state.mode = mode;
+    state.strength = OTAEffectsInt(p.strength, 0);
+    state.flag4 = OTAEffectsInt(p.flag4, 0);
+    state.flag5 = OTAEffectsInt(p.flag5, 0);
+    state.quality = OTAEffectsInt(p.quality, 0);
+    state.flag8 = OTAEffectsInt(p.flag8, 0);
+    state.slot = 0 + index;
+    state.blur_x = mode;
+    state.blur_y = mode;
+    state.copy_mode = copyMode;
+    state.full_presentation = full;
+    state.detail = detail;
+    state.source_obj = obj;
+    state.source_layer = source;
+    state.effect_layer = eff;
+    state.release_reason = '';
+    state.complete = 0;
+    state.active = 1;
+    state.start_ms = OTAEffectsNow();
+    state.complete_ms = 0;
+    state.elapsed_ms = 0;
+    OTAEffectsHideLayers(state, obj);
+    try {
+        eff.visible = true;
+        eff.opacity = 255;
+    } catch (eShow) {
+        OTAEffectsFailCount = OTAEffectsFailCount + 1;
+        OTAEffectsLastError = OTAEffectsErrorText(eShow);
+        OTAEffectsReleaseState(state, 'show_failed', 0, 1);
+        throw new global.Exception('OTA_EFFECT_SHOW_FAILED:' +
+            OTAEffectsLastError);
+    }
+    if (OTAEffectsEnsureTimer() != 1) {
+        OTAEffectsReleaseState(state, 'timer_failed', 0, 1);
+        throw new global.Exception('OTA_EFFECT_TIMER_FAILED');
+    }
+    OTAEffectsStartCount = OTAEffectsStartCount + 1;
+    OTAEffectsLastStart = 'index=' + (0 + index) + ' w=' + regionW +
+        ' h=' + regionH + ' mode=' + mode + ' duration=' + duration +
+        ' quality=' + state.quality + ' copy=' + copyMode + ' full=' + full;
+    OTAEffectsLog('start ' + OTAEffectsLastStart +
+        ' source=' + (OTAEffectsMissing(source.imageWidth) ? '?' : ('' + source.imageWidth)) +
+        'x' + (OTAEffectsMissing(source.imageHeight) ? '?' : ('' + source.imageHeight)) +
+        ' filter=doBoxBlur exact_native_filter=0');
+    return %[
+        ok: 1, index: 0 + index, active: 1,
+        width: regionW, height: regionH, mode: mode,
+        duration_ms: duration, quality: state.quality,
+        blur_x: mode, blur_y: mode,
+        copy_mode: copyMode, full_presentation: full,
+        filter: 'Layer.doBoxBlur', exact_native_filter: 0,
+        native_effect: 'bg_blur', native_handler: '0x4408a0',
+        detail: detail
+    ];
+}
+
+function OTAEffectsAction49(a, b, c, d, e) {
+    var cx = OTAEffectsFrameContext(a, b, c, d, e);
+    OTAEffectsCheckOpcode(cx, 49);
+    var world = cx.world;
+    if (OTAEffectsMissing(world) || OTAEffectsMissing(world.memory))
+        throw new global.Exception('OTA_EFFECT_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    // The native handler falls back to 400x300 only when the row type flag is
+    // zero; use the same test instead of treating a present zero as missing.
+    var width = (OTAEffectsRowPresent(world, pb, 0) == 1)
+        ? OTAEffectsRead32(world, (pb + 4) & 0xffffffff) : 400;
+    var height = (OTAEffectsRowPresent(world, pb, 1) == 1)
+        ? OTAEffectsRead32(world, (pb + 0x0c) & 0xffffffff) : 300;
+    var mode = OTAEffectsParamNumber(world, pb, 2, 2, 1);
+    var strength = OTAEffectsParamNumber(world, pb, 3, 0, 0);
+    var flag4 = OTAEffectsParamNumber(world, pb, 4, 0, 0);
+    var flag5 = OTAEffectsParamNumber(world, pb, 5, 0, 0);
+    var duration = OTAEffectsRead32(world, (pb + 0x34) & 0xffffffff);
+    var quality = OTAEffectsRead32(world, (pb + 0x3c) & 0xffffffff);
+    var flag8 = OTAEffectsParamNumber(world, pb, 8, 0, 0);
+    var flag9 = OTAEffectsRead32(world, (pb + 0x4c) & 0xffffffff) & 0xff;
+    var slot = OTAEffectsRead32(world, (pb + 0x54) & 0xffffffff) & 0xff;
+    var mgr = OTAObjectManagerForWorld(world);
+    if (OTAEffectsMissing(mgr) || OTAEffectsMissing(mgr.objects))
+        throw new global.Exception('OTA_EFFECT_MANAGER_MISSING');
+    var result = OTAEffectsStart(mgr, slot, %[
+        width: width, height: height, mode: mode, strength: strength,
+        flag4: flag4, flag5: flag5, duration: duration,
+        quality: quality, flag8: flag8, flag9: flag9
+    ]);
+    OTAEffectsLog('dispatch op49 slot=' + slot +
+        ' width=' + width + ' height=' + height +
+        ' mode=' + mode + ' strength=' + strength +
+        ' duration=' + duration + ' quality=' + quality +
+        ' flag4=' + flag4 + ' flag5=' + flag5 +
+        ' flag8=' + flag8 + ' flag9=' + flag9 +
+        ' filter=doBoxBlur full=' + result.full_presentation);
+    return 0;
+}
+
+function OTAEffectsAction56(a, b, c, d, e) {
+    var cx = OTAEffectsFrameContext(a, b, c, d, e);
+    OTAEffectsCheckOpcode(cx, 56);
+    var world = cx.world;
+    if (OTAEffectsMissing(world) || OTAEffectsMissing(world.memory))
+        throw new global.Exception('OTA_EFFECT_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var selector = OTAEffectsRead32(world, (pb + 4) & 0xffffffff);
+    var flag = OTAEffectsRead32(world, (pb + 0x0c) & 0xffffffff);
+    var slot = (selector != 0) ? 1 : 0;
+    var mgr = OTAObjectManagerForWorld(world);
+    var state = OTAEffectsStateFor(mgr, slot);
+    if (OTAEffectsMissing(state)) state = OTAEffectsStateForSlot(slot);
+    var active = 0;
+    if (!OTAEffectsMissing(state) && state.active == 1) active = 1;
+    OTAEffectsQueryCount = OTAEffectsQueryCount + 1;
+    var ret = (active == 1) ? -1 : 0;
+    OTAEffectsLog('query op56 slot=' + slot +
+        ' selector=' + selector + ' flag=' + flag +
+        ' active=' + active + ' ret=' + ret +
+        ' native=0x440bd0->0x435a80');
+    return ret;
+}
+
+function OTAEffectsQuery(manager, index) {
+    OTAEffectsQueryCount = OTAEffectsQueryCount + 1;
+    var state = OTAEffectsStateFor(manager, index);
+    if (OTAEffectsMissing(state))
+        return %[ok: 1, index: 0 + index, state: 'idle', active: 0,
+                  complete: 0, native_ret: 0];
+    return %[
+        ok: 1, index: 0 + index,
+        state: (state.active == 1) ? 'active' :
+            ((state.complete == 1) ? 'complete' : 'idle'),
+        active: state.active, complete: state.complete,
+        native_ret: (state.active == 1) ? -1 : 0,
+        duration_ms: state.duration_ms, elapsed_ms: state.elapsed_ms,
+        mode: state.mode, strength: state.strength,
+        quality: state.quality, slot: state.slot,
+        blur_x: state.blur_x, blur_y: state.blur_y,
+        copy_mode: state.copy_mode,
+        full_presentation: state.full_presentation,
+        release_reason: state.release_reason,
+        filter: 'Layer.doBoxBlur', exact_native_filter: 0
+    ];
+}
+
+function OTAEffectsActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 49) return OTAEffectsAction49;
+    if (code == 56) return OTAEffectsAction56;
+    return void;
+}
+
+function OTAEffectsInstall() {
+    if (OTAEffectsInstalled == 1) return 1;
+    var names = ['OTAActionForOpcode', 'OTAObjectManagerForWorld',
+                 'OTAObjectAcquire', 'OTAObjMem32',
+                 'OTAObjectLayerEffectObject', 'OTAObjectLayerEffectSource',
+                 'OTAObjectLayerEffectHost'];
+    for (var i = 0; i < names.count; i = i + 1) {
+        var v = void;
+        try { v = global[names[i]]; } catch (e0) { v = void; }
+        if (OTAEffectsMissing(v)) {
+            OTAEffectsInstallError = 'MISSING:' + names[i];
+            throw new global.Exception('OTA_EFFECTS_INSTALL_MISSING:' +
+                names[i]);
+        }
+    }
+    OTAEffectsInstalled = 1;
+    OTAEffectsLog('install=1 version=' + OTAEffectsVersion +
+        ' frame_ms=' + OTAEffectsFrameMs +
+        ' filter=Layer.doBoxBlur effect=bg_blur');
+    return 1;
+}
+
+function OTAEffectsDescribe() {
+    var rows = [];
+    for (var i = 0; i < OTAEffectsStates.count; i = i + 1) {
+        var s = OTAEffectsStates[i];
+        rows.push(%[
+            index: 0 + s.index, slot: 0 + s.slot,
+            state: (s.active == 1) ? 'active' :
+                ((s.complete == 1) ? 'complete' : 'idle'),
+            active: s.active, complete: s.complete,
+            duration_ms: s.duration_ms, elapsed_ms: s.elapsed_ms,
+            region_w: s.region_w, region_h: s.region_h,
+            mode: s.mode, strength: s.strength,
+            flag4: s.flag4, flag5: s.flag5,
+            quality: s.quality, flag8: s.flag8,
+            blur_x: s.blur_x, blur_y: s.blur_y,
+            copy_mode: s.copy_mode,
+            full_presentation: s.full_presentation,
+            release_reason: s.release_reason
+        ]);
+    }
+    return %[
+        schema: 'ota-object-effects/1', version: OTAEffectsVersion,
+        installed: OTAEffectsInstalled, install_error: OTAEffectsInstallError,
+        starts: OTAEffectsStartCount, completes: OTAEffectsCompleteCount,
+        failures: OTAEffectsFailCount, queries: OTAEffectsQueryCount,
+        timer: OTAEffectsMissing(OTAEffectsTimer) ? 0 : 1,
+        frame_ms: OTAEffectsFrameMs,
+        screen: OTAEffectsScreenW + 'x' + OTAEffectsScreenH,
+        effect: 'bg_blur',
+        native_handler: '0x4408a0',
+        native_parser: '0x4a26a0',
+        native_factory: '0x413a50',
+        native_class: '0x4a13e0',
+        native_completion: '0x440bd0->0x435a80',
+        native_draw: '0x44fc50|0x450040 dest 800x600',
+        filter: 'Layer.doBoxBlur(mode,mode)',
+        exact_native_filter: 0,
+        parameter_map: 'width=row0 height=row1 mode=row2 strength=row3 flag4=row4 flag5=row5 duration=row6 quality=row7 flag8=row8 flag9=row9 slot=row10',
+        last_start: OTAEffectsLastStart,
+        last_error: OTAEffectsLastError,
+        states: rows
+    ];
+}

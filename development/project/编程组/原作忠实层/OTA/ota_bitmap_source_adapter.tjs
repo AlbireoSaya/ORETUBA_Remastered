@@ -1,0 +1,260 @@
+// ota_bitmap_source_adapter.tjs
+// Installs op38 (TVPDoBoxBlur) and op43 (bg_zoom) on the existing OTA action
+// chain.  The previous chain is preserved as the fallback for every other
+// opcode; op38/op43 are single-owner in this module because the native
+// handlers have no other host implementation.
+//
+// Native handler contracts (OT_AFTER_CN.EXE SHA-256 92fce023...d25f5):
+//   op38 0x440660: al = byte [param+4] (radius), dl = byte [param+0xc]
+//                  (object index); returns 0 always.
+//   op43 0x440710: row0 string pointer, row1 tag+value (default 400),
+//                  row2 tag+value (default 300), row3 byte flag; returns 0.
+//
+// This adapter does not call a base op38/op43 handler (none is authoritative);
+// it never returns a fake success and it never writes +0x4f itself.  The
+// source consumer records the apply/skip/fail code in its own Describe.
+//
+// No new manager, VM, IR, player, renderer, menu, audio object or launcher.
+
+var OTABitmapSourceAdapterVersion = 'ota-bitmap-source-adapter/1';
+var OTABitmapSourceAdapterReady = 0;
+var OTABitmapSourceAdapterError = '';
+var OTABitmapSourceAdapterBaseError = '';
+var OTABitmapSourceAdapterOriginalFor = void;
+var OTABitmapSourceAdapter38Count = 0;
+var OTABitmapSourceAdapter43Count = 0;
+var OTABitmapSourceAdapterFallbackCount = 0;
+var OTABitmapSourceAdapterLastOpcode = -1;
+
+function OTABitmapSourceAdapterMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTABitmapSourceAdapterText(v) {
+    if (OTABitmapSourceAdapterMissing(v)) return '';
+    return '' + v;
+}
+
+function OTABitmapSourceAdapterErrorText(e) {
+    if (OTABitmapSourceAdapterMissing(e)) return 'void';
+    try { if (!OTABitmapSourceAdapterMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTABitmapSourceAdapterLog(line) {
+    try { Debug.message('[OTA][BITMAP_SOURCE][ADAPTER] ' + line); } catch (eLog) {}
+}
+
+function OTABitmapSourceAdapterRead8(world, address) {
+    return global.RSceneMemRead8(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTABitmapSourceAdapterRead32(world, address) {
+    return global.RSceneMemRead32(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+// The op43 scale string is an atof token.  Only the ASCII subset that the
+// native atof consumes is accepted; any other byte invalidates the token
+// instead of silently dropping it.  Empty/invalid text becomes '' and the
+// source consumer records OTA_BITMAP_ZOOM_SCALE_INVALID (native core 1).
+function OTABitmapSourceAdapterDigitChar(b) {
+    if (b >= 48 && b <= 57) return '0123456789'.charAt(b - 48);
+    if (b == 46) return '.';
+    if (b == 43) return '+';
+    if (b == 45) return '-';
+    return '';
+}
+
+function OTABitmapSourceAdapterReadNumberText(world, address, limit) {
+    var out = '';
+    if (address == 0) return out;
+    for (var i = 0; i < limit; i = i + 1) {
+        var b = OTABitmapSourceAdapterRead8(world, (address + i) & 0xffffffff);
+        if (b == 0) break;
+        var c = OTABitmapSourceAdapterDigitChar(b);
+        if (c == '') return '';
+        out = out + c;
+    }
+    return out;
+}
+
+function OTABitmapSourceAdapterFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTABitmapSourceAdapterMissing(frame) &&
+        !OTABitmapSourceAdapterMissing(frame.param_base) &&
+        !OTABitmapSourceAdapterMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTABitmapSourceAdapterMissing(fn))
+        throw new global.Exception('OTA_BITMAP_SOURCE_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTABitmapSourceAdapterCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTABitmapSourceAdapterMissing(cx) && !OTABitmapSourceAdapterMissing(cx.frame)) {
+        try {
+            if (!OTABitmapSourceAdapterMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_BITMAP_SOURCE_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTABitmapSourceAdapterContext(a, b, c, d, e, expected) {
+    var cx = OTABitmapSourceAdapterFrameContext(a, b, c, d, e);
+    if (OTABitmapSourceAdapterMissing(cx) ||
+        OTABitmapSourceAdapterMissing(cx.world) ||
+        OTABitmapSourceAdapterMissing(cx.param_base))
+        throw new global.Exception('OTA_BITMAP_SOURCE_CALL_CONTEXT_INVALID');
+    OTABitmapSourceAdapterCheckOpcode(cx, expected);
+    if (OTABitmapSourceAdapterMissing(cx.world.memory))
+        throw new global.Exception('OTA_BITMAP_SOURCE_WORLD_MEMORY_MISSING');
+    return cx;
+}
+
+// op38: radius = byte [param+4], index = byte [param+0xc].
+// The native handler returns 0 even when the helper skips/fails; the result is
+// observable through OTABitmapSourceDescribe().last_code.
+function OTABitmapSourceAction38(a, b, c, d, e) {
+    var cx = OTABitmapSourceAdapterContext(a, b, c, d, e, 38);
+    var pb = cx.param_base & 0xffffffff;
+    var radius = OTABitmapSourceAdapterRead8(cx.world, (pb + 4) & 0xffffffff);
+    var index = OTABitmapSourceAdapterRead8(cx.world, (pb + 0xc) & 0xffffffff);
+    var mgr = OTAObjectManagerForWorld(cx.world);
+    if (OTABitmapSourceAdapterMissing(mgr))
+        throw new global.Exception('OTA_BITMAP_SOURCE_MANAGER_MISSING');
+    var res = void;
+    try { res = OTABitmapSourceBoxBlur(mgr, index, radius); }
+    catch (eBlur) {
+        OTABitmapSourceAdapterLog('op38 exception index=' + index +
+            ' radius=' + radius + ' detail=' +
+            OTABitmapSourceAdapterErrorText(eBlur));
+        throw eBlur;
+    }
+    OTABitmapSourceAdapter38Count = OTABitmapSourceAdapter38Count + 1;
+    OTABitmapSourceAdapterLastOpcode = 38;
+    OTABitmapSourceAdapterLog('op38 index=' + index +
+        ' radius=' + radius +
+        ' ok=' + (0 + res.ok) +
+        ' code=' + OTABitmapSourceAdapterText(res.code) +
+        ' filter=' + OTABitmapSourceAdapterText(res.filter) +
+        ' native_ret=0');
+    return 0;
+}
+
+// op43: string [param+4], width value [param+0xc] if tag [param+8] != 0 else
+// 400, height value [param+0x14] if tag [param+0x10] != 0 else 300, flag byte
+// [param+0x1c].  The flag is the object index and the effect enable byte.
+function OTABitmapSourceAction43(a, b, c, d, e) {
+    var cx = OTABitmapSourceAdapterContext(a, b, c, d, e, 43);
+    var pb = cx.param_base & 0xffffffff;
+    var textPtr = OTABitmapSourceAdapterRead32(cx.world, (pb + 4) & 0xffffffff);
+    var widthTag = OTABitmapSourceAdapterRead32(cx.world, (pb + 8) & 0xffffffff);
+    var width = 400;
+    if (widthTag != 0)
+        width = OTABitmapSourceAdapterRead32(cx.world, (pb + 0xc) & 0xffffffff);
+    var heightTag = OTABitmapSourceAdapterRead32(cx.world, (pb + 0x10) & 0xffffffff);
+    var height = 300;
+    if (heightTag != 0)
+        height = OTABitmapSourceAdapterRead32(cx.world, (pb + 0x14) & 0xffffffff);
+    var flag = OTABitmapSourceAdapterRead8(cx.world, (pb + 0x1c) & 0xffffffff);
+    var text = OTABitmapSourceAdapterReadNumberText(cx.world, textPtr, 16);
+    var mgr = OTAObjectManagerForWorld(cx.world);
+    if (OTABitmapSourceAdapterMissing(mgr))
+        throw new global.Exception('OTA_BITMAP_SOURCE_MANAGER_MISSING');
+    var index = flag & 0xff;
+    var res = void;
+    try { res = OTABitmapSourceZoom(mgr, index, text, width, height, flag); }
+    catch (eZoom) {
+        OTABitmapSourceAdapterLog('op43 exception index=' + index +
+            ' center=' + width + ',' + height +
+            ' text_length=' + text.length + ' detail=' +
+            OTABitmapSourceAdapterErrorText(eZoom));
+        throw eZoom;
+    }
+    OTABitmapSourceAdapter43Count = OTABitmapSourceAdapter43Count + 1;
+    OTABitmapSourceAdapterLastOpcode = 43;
+    OTABitmapSourceAdapterLog('op43 index=' + index +
+        ' center=' + width + ',' + height +
+        ' scale=' + OTABitmapSourceAdapterText(res.scale) +
+        ' flag=' + flag +
+        ' ok=' + (0 + res.ok) +
+        ' code=' + OTABitmapSourceAdapterText(res.code) +
+        ' effect=' + OTABitmapSourceAdapterText(res.effect) +
+        ' native_ret=0');
+    return 0;
+}
+
+function OTABitmapSourceAdapterForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 38) return OTABitmapSourceAction38;
+    if (code == 43) return OTABitmapSourceAction43;
+    OTABitmapSourceAdapterFallbackCount = OTABitmapSourceAdapterFallbackCount + 1;
+    if (OTABitmapSourceAdapterMissing(OTABitmapSourceAdapterOriginalFor))
+        throw new global.Exception('OTA_BITMAP_SOURCE_ADAPTER_FALLBACK_MISSING');
+    return OTABitmapSourceAdapterOriginalFor(0 + op);
+}
+
+function OTABitmapSourceAdapterInstall() {
+    if (OTABitmapSourceAdapterReady == 1) return 1;
+    var names = ['OTAActionForOpcode', 'OTAObjectManagerForWorld',
+                 'OTAObjectAcquire', 'OTAObjMemWrite32',
+                 'OTAResourceDescribe', 'OTABitmapSourceInstall',
+                 'OTABitmapSourceBoxBlur', 'OTABitmapSourceZoom',
+                 'OTABitmapSourceDescribe', 'OTABitmapSourceSync',
+                 'OTABitmapSourceRelease'];
+    for (var i = 0; i < names.count; i = i + 1) {
+        var v = void;
+        try { v = global[names[i]]; } catch (e0) { v = void; }
+        if (OTABitmapSourceAdapterMissing(v)) {
+            OTABitmapSourceAdapterError = 'MISSING:' + names[i];
+            throw new global.Exception('OTA_BITMAP_SOURCE_ADAPTER_MISSING:' +
+                names[i]);
+        }
+    }
+    global.OTABitmapSourceInstall();
+    if (OTABitmapSourceAdapterMissing(OTABitmapSourceAdapterOriginalFor)) {
+        OTABitmapSourceAdapterOriginalFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTABitmapSourceAdapterForOpcode;
+    }
+    // The A v1 boundary module stays loaded; its static "blocked" flag is now
+    // superseded by this source consumer.  Only the status fields are updated,
+    // no A file is edited and no +0x4f-only success is claimed.
+    try {
+        if (!OTABitmapSourceAdapterMissing(global.OTABitmapEffectCanConsume))
+            global.OTABitmapEffectCanConsume = 1;
+        if (!OTABitmapSourceAdapterMissing(global.OTABitmapEffectStatus))
+            global.OTABitmapEffectStatus = 'implemented_by_bitmap_source_consumer';
+    } catch (eFlag) {}
+    OTABitmapSourceAdapterReady = 1;
+    OTABitmapSourceAdapterLog('install=1 actions=38/43 ' +
+        'op38=TVPDoBoxBlur op43=bg_zoom ' +
+        'consumer=real_obj_layer fallback=existing_chain');
+    return 1;
+}
+
+function OTABitmapSourceAdapterDescribe() {
+    return %[
+        schema: 'ota-bitmap-source-adapter/1',
+        version: OTABitmapSourceAdapterVersion,
+        ready: 0 + OTABitmapSourceAdapterReady,
+        error: OTABitmapSourceAdapterError,
+        base_error: OTABitmapSourceAdapterBaseError,
+        action38_dispatches: 0 + OTABitmapSourceAdapter38Count,
+        action43_dispatches: 0 + OTABitmapSourceAdapter43Count,
+        fallback_dispatches: 0 + OTABitmapSourceAdapterFallbackCount,
+        last_opcode: 0 + OTABitmapSourceAdapterLastOpcode,
+        native_handlers: %[op38: '0x440660', op43: '0x440710'],
+        source: (OTABitmapSourceAdapterMissing(global.OTABitmapSourceDescribe)
+                 ? void : global.OTABitmapSourceDescribe()),
+        layer_source: (OTABitmapSourceAdapterMissing(
+                       global.OTAObjectLayerSourceDescribe)
+                       ? void : global.OTAObjectLayerSourceDescribe())
+    ];
+}
+
+OTABitmapSourceAdapterInstall();

@@ -1,0 +1,4045 @@
+// r_nearpoint_retest.tjs
+// thread214 private R83 near-point retest module.
+//
+// Scope is deliberately narrow:
+//   * one already-committed text wait (bundle-relative offset configured by the
+//     private startup wrapper) is the only legal checkpoint;
+//   * capture comes from the live RScenePlayer/ProductSession after a real run
+//     reached that wait; logs/summaries are never used as state;
+//   * restore uses the existing RSceneSaveRestore* source identity/offset +
+//     worlds/views/frames/route + guest dirty-write payload, then re-binds the
+//     existing session/wait and reconstructs the real frame/text/BGM projection;
+//   * no source cursor is moved to the fault offset, no effect completion is
+//     synthesized, no legal_initial_state/payload bytes are authored here.
+//
+// The module is inert unless global.RNPConfig is supplied by a private startup
+// wrapper. It is not a general save-game or engine snapshot facility.
+
+var RNPModuleVersion = 'r-nearpoint-retest/1';
+var RNPState = %[
+    mode:'', stage:'idle', boot_done:0, tick_wrapped:0, capture_attempted:0,
+    capture_defer_ticks:0, capture_defer_log_ticks:0,
+    captured:0, restored:0, fault_logged:0, frontier_logged:0,
+    last_frontier:-1, last_frontier_terminal:'', last_frontier_waiting:-1,
+    restore_tick_logged:0, capture_result:void, restore_result:void,
+    last_capture_gate_key:'',
+    original_tick:void
+];
+
+function RNPGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+function RNPMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RNPIsFunction(v)
+{
+    if (RNPMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch(e1) { }
+    try { return (typeof v == 'Function') ? 1 : 0; } catch(e2) { }
+    return 0;
+}
+function RNPText(v)
+{
+    if (RNPMissing(v)) return '';
+    try { return '' + v; } catch(e) { return ''; }
+}
+function RNPInt(v)
+{
+    if (RNPMissing(v)) return 0;
+    if (typeof v == 'Integer') return 0 + v;
+    if (typeof v == 'Real') return 0 + v;
+    return 0;
+}
+function RNPBoolInt(v)
+{
+    if (v === true) return 1;
+    if (RNPMissing(v)) return 0;
+    return (RNPInt(v) != 0) ? 1 : 0;
+}
+function RNPExceptionText(e)
+{
+    if (RNPMissing(e)) return 'void';
+    try { if (!RNPMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+function RNPDigit(c)
+{
+    return '0123456789'.indexOf(c);
+}
+function RNPIntToken(s)
+{
+    var t = '' + s;
+    var i = 0;
+    var neg = 0;
+    if (t.length > 0 && t.charAt(0) == '-') { neg = 1; i = 1; }
+    var n = 0;
+    var seen = 0;
+    while (i < t.length)
+    {
+        var d = RNPDigit(t.charAt(i));
+        if (d < 0) break;
+        n = n * 10 + d;
+        seen = 1;
+        i = i + 1;
+    }
+    if (seen != 1) return 0;
+    return neg ? -n : n;
+}
+function RNPLower(s)
+{
+    try { return ('' + s).toLowerCase(); } catch(e) { return ''; }
+}
+function RNPEscape(s)
+{
+    var x = RNPText(s);
+    x = x.split('%').join('%25');
+    x = x.split('|').join('%7C');
+    x = x.split('=').join('%3D');
+    x = x.split('\r').join('%0D');
+    x = x.split('\n').join('%0A');
+    return x;
+}
+function RNPUnescape(s)
+{
+    // Decode the %XX escapes with a character scan.  The previous split/join
+    // implementation produced NUL bytes between decoded fields on this TJS
+    // build, which broke the nested ext_line frame/text/audio tags even though
+    // the checkpoint file itself was correct.
+    var x = RNPText(s);
+    var out = '';
+    var i = 0;
+    while (i < x.length)
+    {
+        var c = x.charAt(i);
+        if (c == '%' && (i + 2) < x.length)
+        {
+            var h = x.substring(i + 1, 2);
+            if (h == '0A') { out = out + '\n'; i = i + 3; continue; }
+            if (h == '0D') { out = out + '\r'; i = i + 3; continue; }
+            if (h == '3D') { out = out + '='; i = i + 3; continue; }
+            if (h == '7C') { out = out + '|'; i = i + 3; continue; }
+            if (h == '25') { out = out + '%'; i = i + 3; continue; }
+        }
+        out = out + c;
+        i = i + 1;
+    }
+    return out;
+}
+function RNPKV(key, value)
+{
+    return '' + key + '=' + RNPEscape(value);
+}
+function RNPLine(tag, kv)
+{
+    var out = '' + tag;
+    var i = 0;
+    while (i < kv.count) { out = out + '|' + kv[i]; i = i + 1; }
+    return out;
+}
+function RNPParseKV(parts)
+{
+    var d = %[];
+    var i = 1;
+    while (i < parts.count)
+    {
+        var s = '' + parts[i];
+        var eq = s.indexOf('=');
+        if (eq > 0)
+        {
+            var k = s.substring(0, eq);
+            // TJS String.substring(start, length): the second argument is a
+            // length, not an end index.  Only call RNPUnescape when the raw
+            // value actually contains the '%' escape marker; plain values such
+            // as format=r-nearpoint-checkpoint/3 must round-trip unchanged.
+            var raw = s.substring(eq + 1, s.length - (eq + 1));
+            var v = (raw.indexOf('%') >= 0) ? RNPUnescape(raw) : raw;
+            d[k] = v;
+        }
+        i = i + 1;
+    }
+    return d;
+}
+function RNPGet(d, key)
+{
+    if (RNPMissing(d)) return '';
+    try { if (!RNPMissing(d[key])) return '' + d[key]; } catch(e) { }
+    return '';
+}
+function RNPAttachMemoryReadSampleRanges(cfg, captureOptions)
+{
+    var sampleRanges = void;
+    try { sampleRanges = cfg.memory_read_sample_ranges; } catch(e) { }
+    if (!RNPMissing(sampleRanges))
+        captureOptions.memory_read_sample_ranges = sampleRanges;
+    return captureOptions;
+}
+function RNPGetInt(d, key)
+{
+    return RNPIntToken(RNPGet(d, key));
+}
+function RNPInfo(code, message)
+{
+    try { Debug.message('[RNP][' + code + '] ' + message); } catch(e) { }
+}
+function RNPWarn(code, message)
+{
+    try { Debug.message('[RNP][' + code + '] ' + message); } catch(e) { }
+}
+function RNPFailure(code, detail)
+{
+    var out = %[ok:0, code:'' + code];
+    if (!RNPMissing(detail)) out.detail = '' + detail;
+    return out;
+}
+function RNPCheckpointPaths(cfg)
+{
+    var paths = [];
+    var a = RNPGet(cfg, 'checkpoint_storage');
+    var b = RNPGet(cfg, 'checkpoint_native');
+    if (a != '') paths.push(a);
+    if (b != '' && b != a) paths.push(b);
+    return paths;
+}
+function RNPWriteLines(paths, lines)
+{
+    var i = 0;
+    var last = '';
+    while (i < paths.count)
+    {
+        var p = '' + paths[i];
+        i = i + 1;
+        if (p == '') continue;
+        try
+        {
+            var a = new Array();
+            var j = 0;
+            while (j < lines.count) { a.push('' + lines[j]); j = j + 1; }
+            a.save(p, 'w');
+            return %[ok:1, path:p, lines:lines.count];
+        }
+        catch(e)
+        {
+            last = RNPExceptionText(e);
+            RNPWarn('WRITE_RETRY', 'path=' + p + ' error=' + last);
+        }
+    }
+    return RNPFailure('RNP_CHECKPOINT_WRITE_FAILED', last);
+}
+function RNPLoadLines(paths)
+{
+    var i = 0;
+    var last = '';
+    while (i < paths.count)
+    {
+        var p = '' + paths[i];
+        i = i + 1;
+        if (p == '') continue;
+        try
+        {
+            var a = new Array();
+            a.load(p);
+            if (!RNPMissing(a) && !RNPMissing(a.count) && a.count > 0)
+                return %[ok:1, path:p, lines:a];
+        }
+        catch(e)
+        {
+            last = RNPExceptionText(e);
+        }
+    }
+    return RNPFailure('RNP_CHECKPOINT_READ_FAILED', last);
+}
+function RNPFindActiveView(snap, sourceKey)
+{
+    if (RNPMissing(snap) || RNPMissing(snap.views)) return void;
+    var i = 0;
+    while (i < snap.views.count)
+    {
+        if (('' + snap.views[i].source_key) == ('' + sourceKey)) return snap.views[i];
+        i = i + 1;
+    }
+    return void;
+}
+function RNPAdapterProbe()
+{
+    var a = RNPGlobal('RSceneFrameRuntimeEffectsAdapter');
+    var b = RNPGlobal('RSceneTransitionEffectsAdapterCurrent');
+    var runtime = RNPGlobal('RSceneFrameRuntimeCurrent');
+    var aPresent = RNPMissing(a) ? 0 : 1;
+    var bPresent = RNPMissing(b) ? 0 : 1;
+    var aActive = 0;
+    var bActive = 0;
+    var bFrameActive = 0;
+    if (aPresent == 1)
+    {
+        try { if (!RNPMissing(a.active)) aActive = 1; } catch(e1) { aActive = 1; }
+    }
+    if (bPresent == 1)
+    {
+        try { if (!RNPMissing(b.active)) bActive = 1; } catch(e2) { bActive = 1; }
+        try { if (!RNPMissing(b.frame_adapter) && !RNPMissing(b.frame_adapter.active)) bFrameActive = 1; } catch(e3) { bFrameActive = 1; }
+    }
+    var aIsB = -1;
+    if (aPresent == 1 && bPresent == 1) aIsB = (a === b) ? 1 : 0;
+    var effectPending = 0;
+    var previousHandle = 0;
+    if (!RNPMissing(runtime))
+    {
+        effectPending = RNPBoolInt(runtime.effect_pending);
+        previousHandle = RNPInt(runtime.previous_handle);
+    }
+    return %[ok:1, a:a, b:b, runtime:runtime, a_present:aPresent, b_present:bPresent,
+        a_is_b:aIsB, a_active:aActive, b_active:bActive, b_frame_active:bFrameActive,
+        effect_pending:effectPending, previous_handle:previousHandle];
+}
+function RNPUiStoryElement()
+{
+    var screen = void;
+    var findScreen = RNPGlobal('uiStoryDialogScreen');
+    if (RNPIsFunction(findScreen) == 1)
+    {
+        try { screen = findScreen(); } catch(eS) { screen = void; }
+    }
+    if (RNPMissing(screen)) return void;
+    var findEl = RNPGlobal('uiStoryFindEl');
+    if (RNPIsFunction(findEl) != 1) return void;
+    var el = void;
+    try { el = findEl(screen, 'dlg.content'); } catch(eE) { el = void; }
+    return el;
+}
+function RNPUiStoryFrame()
+{
+    // Early R text waits do not install the framebank runtime (that runtime is
+    // created by frame-bank 100/101/102 effects).  The real visible frame at
+    // 6371 is the UI story background: UIStoryLastBgAsset + dlg.content.  This
+    // is a real runtime projection, not a synthetic key or a zero-filled frame.
+    var out = %[ok:0, source:'ui_story', active_key:'', active_bank:0,
+        active_handle:0, active_width:0, active_height:0, previous_handle:0,
+        effect_pending:0, layer_ok:0, visible:0, opacity:0, left:0, top:0,
+        width:0, height:0];
+    var asset = '';
+    try { asset = RNPText(global.UIStoryLastBgAsset); } catch(eA) { asset = ''; }
+    if (asset == '') return out;
+    var el = RNPUiStoryElement();
+    if (RNPMissing(el)) return out;
+    var elAsset = '';
+    try { elAsset = RNPText(el.asset); } catch(eEA) { elAsset = ''; }
+    if (elAsset != asset) return out;
+    out.ok = 1;
+    out.active_key = asset;
+    try { out.active_width = RNPInt(global.UIStoryLastBgW); } catch(eW) { out.active_width = 0; }
+    try { out.active_height = RNPInt(global.UIStoryLastBgH); } catch(eH) { out.active_height = 0; }
+    out.layer_ok = 1;
+    try { out.visible = RNPBoolInt(el.visible_default); } catch(eV) { out.visible = 0; }
+    try { out.opacity = RNPInt(el.opacity); } catch(eO) { out.opacity = 255; }
+    try { out.left = RNPInt(el.x); } catch(eL) { out.left = 0; }
+    try { out.top = RNPInt(el.y); } catch(eT) { out.top = 0; }
+    try { out.width = RNPInt(el.w); } catch(eWD) { out.width = 0; }
+    try { out.height = RNPInt(el.h); } catch(eHT) { out.height = 0; }
+    return out;
+}
+function RNPCaptureFrameProjection()
+{
+    var runtime = RNPGlobal('RSceneFrameRuntimeCurrent');
+    var out = %[ok:0, source:'none', active_key:'', active_bank:-1, active_handle:0,
+        active_width:0, active_height:0, previous_handle:0, effect_pending:0,
+        layer_ok:0, visible:0, opacity:0, left:0, top:0, width:0, height:0];
+    if (RNPMissing(runtime))
+    {
+        var ui = RNPUiStoryFrame();
+        if (RNPBoolInt(ui.ok) == 1) return ui;
+        return out;
+    }
+    out.source = 'framebank';
+    out.ok = 1;
+    out.active_key = RNPText(runtime.active_key);
+    out.active_bank = RNPInt(runtime.active_bank);
+    out.active_handle = RNPInt(runtime.active_handle);
+    out.active_width = RNPInt(runtime.active_width);
+    out.active_height = RNPInt(runtime.active_height);
+    out.previous_handle = RNPInt(runtime.previous_handle);
+    out.effect_pending = RNPBoolInt(runtime.effect_pending);
+    var layerFn = RNPGlobal('RSceneSystemResourceLayerForHandle');
+    if (RNPIsFunction(layerFn) == 1 && out.active_handle != 0)
+    {
+        var bind = void;
+        try { bind = layerFn(runtime.world, out.active_handle); } catch(e) { bind = void; }
+        if (!RNPMissing(bind) && RNPBoolInt(bind.ok) == 1 && !RNPMissing(bind.layer))
+        {
+            var layer = bind.layer;
+            out.layer_ok = 1;
+            try { out.visible = RNPBoolInt(layer.visible); } catch(eV) { out.visible = 0; }
+            try { out.opacity = RNPInt(layer.opacity); } catch(eO) { out.opacity = 0; }
+            try { out.left = RNPInt(layer.left); } catch(eL) { out.left = 0; }
+            try { out.top = RNPInt(layer.top); } catch(eT) { out.top = 0; }
+            try { out.width = RNPInt(layer.width); } catch(eW) { out.width = 0; }
+            try { out.height = RNPInt(layer.height); } catch(eH) { out.height = 0; }
+        }
+    }
+    return out;
+}
+function RNPCaptureTextProjection()
+{
+    var out = %[ok:1, text:'', speaker:'', scene:'', lineno:-1,
+        line:0, line_count:0, typed:0, typing:0, choices_open:0];
+    var text = '';
+    var speaker = '';
+    var scene = '';
+    var lineno = -1;
+    var lineCount = 0;
+    var line = 0;
+    try { lineCount = RNPInt(global.UIDemoLineCount); } catch(eC) { lineCount = 0; }
+    try { line = RNPInt(global.UIDlgLine); } catch(eL) { line = 0; }
+    try
+    {
+        var texts = global.UIDemoText;
+        if (!RNPMissing(texts) && !RNPMissing(texts.count) && texts.count > 0)
+        {
+            var idx = (line >= 0 && line < texts.count) ? line : 0;
+            text = RNPText(texts[idx]);
+            lineno = -1;
+            var speakers = global.UIDemoSpeaker;
+            if (!RNPMissing(speakers) && !RNPMissing(speakers.count) && speakers.count > idx)
+                speaker = RNPText(speakers[idx]);
+            var scenes = global.UIDemoSceneId;
+            if (!RNPMissing(scenes) && !RNPMissing(scenes.count) && scenes.count > idx)
+                scene = RNPText(scenes[idx]);
+            var linenos = global.UIDemoLineno;
+            if (!RNPMissing(linenos) && !RNPMissing(linenos.count) && linenos.count > idx)
+                lineno = RNPInt(linenos[idx]);
+        }
+    }
+    catch(eT) { }
+    out.text = text;
+    out.speaker = speaker;
+    out.scene = scene;
+    out.lineno = lineno;
+    out.line = line;
+    out.line_count = lineCount;
+    try { out.typed = RNPInt(global.UIDlgTyped); } catch(eD) { out.typed = 0; }
+    try { out.typing = RNPBoolInt(global.UIDlgTyping); } catch(eY) { out.typing = 0; }
+    try { out.choices_open = RNPBoolInt(global.UIDlgChoicesOpen); } catch(eH) { out.choices_open = 0; }
+    return out;
+}
+function RNPCaptureAudioProjection(session)
+{
+    var out = %[ok:1, bgm_cur:'', last_voice:'', bgm_ok:0, voice_ok:0,
+        bgm_position:-1, bgm_loop:-1, media_ok:0, media_rows:[]];
+    try { out.bgm_cur = RNPText(global.UIAudioBgmCur); } catch(eB) { out.bgm_cur = ''; }
+    try { out.last_voice = RNPText(global.UIAudioLastVoice); } catch(eV) { out.last_voice = ''; }
+    try { out.bgm_ok = RNPBoolInt(global.UIAudioBgmOk); } catch(eO) { out.bgm_ok = 0; }
+    try { out.voice_ok = RNPBoolInt(global.UIAudioVoiceOk); } catch(eY) { out.voice_ok = 0; }
+    try { out.bgm_position = RNPInt(global.UIAudioBgm.position); } catch(eP) { out.bgm_position = -1; }
+    try
+    {
+        var loopValue = global.UIAudioBgm.looping;
+        out.bgm_loop = RNPMissing(loopValue) ? -1 : RNPBoolInt(loopValue);
+    }
+    catch(eL) { out.bgm_loop = -1; }
+    if (RNPMissing(session) || RNPMissing(session.media_state)) return out;
+    var snapFn = RNPGlobal('RSceneMediaEventsSnapshot');
+    if (RNPIsFunction(snapFn) != 1) return out;
+    var ms = void;
+    try { ms = snapFn(session.media_state); } catch(eM) { ms = void; }
+    if (RNPMissing(ms) || RNPBoolInt(ms.ok) != 1 || RNPMissing(ms.channels)) return out;
+    out.media_ok = 1;
+    var i = 0;
+    while (i < ms.channels.count)
+    {
+        var ch = ms.channels[i];
+        i = i + 1;
+        if (RNPMissing(ch) || RNPBoolInt(ch.active) != 1) continue;
+        var kind = RNPText(ch.kind);
+        if (kind != 'bgm' && kind != 'voice' && kind != 'se') continue;
+        if (out.media_rows.count >= 16) continue;
+        var pos = -1;
+        var posSource = 'none';
+        if (!RNPMissing(ch.replay))
+        {
+            pos = RNPInt(ch.replay.position_ms);
+            posSource = RNPText(ch.replay.position_source);
+        }
+        out.media_rows.push(%[kind:kind, channel:RNPText(ch.id),
+            path:RNPText(ch.path), volume:RNPInt(ch.volume),
+            loop:RNPInt(ch.loop), position_ms:pos, position_source:posSource]);
+    }
+    return out;
+}
+function RNPCaptureExtension(state, context)
+{
+    var probe = RNPAdapterProbe();
+    var frame = RNPCaptureFrameProjection();
+    var text = RNPCaptureTextProjection();
+    var captureSession = RNPState.capture_session;
+    if (RNPMissing(captureSession)) captureSession = RNPGlobal('K09ProductSession');
+    var audio = RNPCaptureAudioProjection(captureSession);
+    RNPState.capture_probe = probe;
+    RNPState.capture_frame = frame;
+    RNPState.capture_text = text;
+    RNPState.capture_audio = audio;
+    var lines = [];
+    lines.push(RNPLine('frame', [
+        RNPKV('frame_source', frame.source),
+        RNPKV('frame_key', frame.active_key),
+        RNPKV('frame_bank', frame.active_bank),
+        RNPKV('frame_width', frame.active_width),
+        RNPKV('frame_height', frame.active_height),
+        RNPKV('layer_ok', frame.layer_ok),
+        RNPKV('visible', frame.visible),
+        RNPKV('opacity', frame.opacity),
+        RNPKV('left', frame.left),
+        RNPKV('top', frame.top),
+        RNPKV('width', frame.width),
+        RNPKV('height', frame.height),
+        RNPKV('a_present', probe.a_present),
+        RNPKV('b_present', probe.b_present),
+        RNPKV('a_is_b', probe.a_is_b),
+        RNPKV('a_active', probe.a_active),
+        RNPKV('b_active', probe.b_active),
+        RNPKV('b_frame_active', probe.b_frame_active),
+        RNPKV('effect_pending', probe.effect_pending),
+        RNPKV('previous_handle_present', (probe.previous_handle != 0) ? 1 : 0)]));
+    lines.push(RNPLine('text', [
+        RNPKV('text', text.text), RNPKV('speaker', text.speaker),
+        RNPKV('scene', text.scene), RNPKV('lineno', text.lineno),
+        RNPKV('line', text.line), RNPKV('line_count', text.line_count),
+        RNPKV('typed', text.typed), RNPKV('typing', text.typing),
+        RNPKV('choices_open', text.choices_open)]));
+    lines.push(RNPLine('audio', [
+        RNPKV('bgm_cur', audio.bgm_cur),
+        RNPKV('bgm_position', audio.bgm_position),
+        RNPKV('bgm_loop', audio.bgm_loop),
+        RNPKV('last_voice', audio.last_voice),
+        RNPKV('bgm_ok', audio.bgm_ok), RNPKV('voice_ok', audio.voice_ok),
+        RNPKV('media_ok', audio.media_ok)]));
+    var i = 0;
+    while (i < audio.media_rows.count)
+    {
+        var ch = audio.media_rows[i];
+        i = i + 1;
+        lines.push(RNPLine('media', [
+            RNPKV('kind', ch.kind), RNPKV('channel', ch.channel),
+            RNPKV('path', ch.path), RNPKV('volume', ch.volume),
+            RNPKV('loop', ch.loop), RNPKV('position_ms', ch.position_ms),
+            RNPKV('position_source', ch.position_source)]));
+    }
+    return %[schema:'r-nearpoint-presentation/2', version:'2', lines:lines];
+}
+function RNPTotalRegionCount(memory)
+{
+    var n = 0;
+    var i = 0;
+    while (i < memory.domains.count)
+    {
+        n = n + memory.domains[i].regions.count;
+        i = i + 1;
+    }
+    return n;
+}
+function RNPTotalRegionBytes(memory)
+{
+    if (RNPMissing(memory) || RNPMissing(memory.domains) || RNPMissing(memory.domains.count)) return -1;
+    var bytes = 0;
+    for (var i = 0; i < memory.domains.count; i++)
+    {
+        var regions = memory.domains[i].regions;
+        if (RNPMissing(regions) || RNPMissing(regions.count)) return -1;
+        for (var j = 0; j < regions.count; j++)
+        {
+            if (RNPMissing(regions[j]) || RNPMissing(regions[j].size)) return -1;
+            bytes = bytes + RNPInt(regions[j].size);
+        }
+    }
+    return bytes;
+}
+function RNPTotalWriteCount(memory)
+{
+    var n = 0;
+    var i = 0;
+    while (i < memory.domains.count)
+    {
+        n = n + memory.domains[i].writes.count;
+        i = i + 1;
+    }
+    return n;
+}
+function RNPTotalReadSampleCount(memory)
+{
+    var n = 0;
+    if (RNPMissing(memory) || RNPMissing(memory.domains)
+        || RNPMissing(memory.domains.count)) return -1;
+    var i = 0;
+    while (i < memory.domains.count)
+    {
+        if (!RNPMissing(memory.domains[i].read_samples)
+            && !RNPMissing(memory.domains[i].read_samples.count))
+            n = n + memory.domains[i].read_samples.count;
+        i = i + 1;
+    }
+    return n;
+}
+function RNPCaptureSnapshotLines(snap, lines)
+{
+    var root = snap.root;
+    var active = snap.active;
+    lines.push(RNPLine('root', [
+        RNPKV('bundle_id', root.bundle_id), RNPKV('source_sha256', root.source_sha256),
+        RNPKV('source_key', root.source_key)]));
+    lines.push(RNPLine('active', [
+        RNPKV('world_id', active.world_id), RNPKV('source_key', active.source_key),
+        RNPKV('source_id', active.source_id), RNPKV('bundle_id', active.bundle_id),
+        RNPKV('source_sha256', active.source_sha256),
+        RNPKV('cursor_offset', active.cursor_offset)]));
+    var route = snap.route;
+    lines.push(RNPLine('route', [
+        RNPKV('version', route.version), RNPKV('root_bundle_id', route.root_bundle_id),
+        RNPKV('root_view_key', route.root_view_key),
+        RNPKV('root_source_sha256', route.root_source_sha256),
+        RNPKV('active_view_key', route.active_view_key),
+        RNPKV('active_source_sha256', route.active_source_sha256),
+        RNPKV('switches', route.switches), RNPKV('retargets', route.retargets),
+        RNPKV('calls', route.calls), RNPKV('returns', route.returns),
+        RNPKV('jumps', route.jumps), RNPKV('load_switches', route.load_switches),
+        RNPKV('load_requests', route.load_requests)]));
+    var i = 0;
+    while (i < route.events.count)
+    {
+        var re = route.events[i];
+        i = i + 1;
+        lines.push(RNPLine('route_event', [
+            RNPKV('sequence', re.sequence), RNPKV('from_key', re.from_source_key),
+            RNPKV('from_offset', re.from_offset), RNPKV('to_key', re.to_source_key),
+            RNPKV('to_offset', re.to_offset), RNPKV('kind', re.kind)]));
+    }
+    i = 0;
+    while (i < snap.worlds.count)
+    {
+        var w = snap.worlds[i];
+        i = i + 1;
+        lines.push(RNPLine('world', [
+            RNPKV('world_id', w.world_id), RNPKV('world_index', w.world_index),
+            RNPKV('source_key', w.source_key), RNPKV('source_id', w.source_id),
+            RNPKV('bundle_id', w.bundle_id), RNPKV('source_sha256', w.source_sha256),
+            RNPKV('source_offset', w.source_offset), RNPKV('terminal', w.terminal),
+            RNPKV('steps', w.steps), RNPKV('texts', w.texts),
+            RNPKV('dispatched', w.dispatched), RNPKV('wait_seq', w.wait_seq),
+            RNPKV('standalone_seq', w.standalone_seq),
+            RNPKV('init_origin', w.init_origin),
+            RNPKV('init_source_match', w.init_source_match)]));
+    }
+    i = 0;
+    while (i < snap.views.count)
+    {
+        var v = snap.views[i];
+        i = i + 1;
+        var pw = v.pending_wait;
+        lines.push(RNPLine('view', [
+            RNPKV('source_key', v.source_key), RNPKV('source_id', v.source_id),
+            RNPKV('bundle_id', v.bundle_id), RNPKV('source_sha256', v.source_sha256),
+            RNPKV('cursor_offset', v.cursor_offset), RNPKV('entry_offset', v.entry_offset),
+            RNPKV('terminal', v.terminal), RNPKV('completed', v.completed),
+            RNPKV('blocked', v.blocked), RNPKV('waiting', v.waiting),
+            RNPKV('partial', v.partial), RNPKV('steps', v.steps),
+            RNPKV('texts', v.texts), RNPKV('dispatched', v.dispatched),
+            RNPKV('wait_seq', v.wait_seq), RNPKV('standalone_seq', v.standalone_seq),
+            RNPKV('init_origin', v.init_origin),
+            RNPKV('init_source_match', v.init_source_match),
+            RNPKV('wait_present', pw.present),
+            RNPKV('wait_ms', pw.ms), RNPKV('wait_source_offset', pw.source_offset),
+            RNPKV('wait_resume_offset', pw.resume_offset)]));
+    }
+    i = 0;
+    while (i < snap.frames.count)
+    {
+        var f = snap.frames[i];
+        i = i + 1;
+        lines.push(RNPLine('frame', [
+            RNPKV('caller_world_id', f.caller_world_id),
+            RNPKV('caller_source_key', f.caller_source_key),
+            RNPKV('caller_bundle_id', f.caller_bundle_id),
+            RNPKV('caller_sha256', f.caller_sha256),
+            RNPKV('caller_cursor_offset', f.caller_cursor_offset),
+            RNPKV('callee_world_id', f.callee_world_id),
+            RNPKV('callee_source_key', f.callee_source_key),
+            RNPKV('callee_bundle_id', f.callee_bundle_id),
+            RNPKV('callee_sha256', f.callee_sha256),
+            RNPKV('has_return_target', f.has_return_target),
+            RNPKV('return_target_offset', f.return_target_offset),
+            RNPKV('kind', f.kind)]));
+    }
+    i = 0;
+    while (i < snap.memory.domains.count)
+    {
+        var dom = snap.memory.domains[i];
+        i = i + 1;
+        lines.push(RNPLine('mem_domain', [
+            RNPKV('id', dom.id), RNPKV('canonical', dom.canonical)]));
+        var ri = 0;
+        while (ri < dom.regions.count)
+        {
+            var r = dom.regions[ri];
+            ri = ri + 1;
+            lines.push(RNPLine('mem_region', [
+                RNPKV('domain', dom.id),
+                RNPKV('guest_base', r.guest_base), RNPKV('size', r.size),
+                RNPKV('writable', r.writable),
+                RNPKV('kind', r.kind), RNPKV('source_sha256', r.source_sha256)]));
+        }
+        var wi = 0;
+        while (wi < dom.writes.count)
+        {
+            var mw = dom.writes[wi];
+            wi = wi + 1;
+            lines.push(RNPLine('mem_write', [
+                RNPKV('domain', dom.id),
+                RNPKV('guest_address', mw.guest_address),
+                RNPKV('byte_value', mw.byte_value)]));
+        }
+        var si = 0;
+        while (si < dom.read_samples.count)
+        {
+            var sample = dom.read_samples[si];
+            si = si + 1;
+            lines.push(RNPLine('mem_sample', [
+                RNPKV('domain', dom.id),
+                RNPKV('guest_address', sample.guest_address),
+                RNPKV('byte_value', sample.byte_value)]));
+        }
+        var sampleStats = dom.read_sample_stats;
+        lines.push(RNPLine('mem_sample_stats', [
+            RNPKV('domain', dom.id),
+            RNPKV('requested', RNPInt(sampleStats.requested)),
+            RNPKV('attempted', RNPInt(sampleStats.attempted)),
+            RNPKV('succeeded', RNPInt(sampleStats.succeeded)),
+            RNPKV('failed', RNPInt(sampleStats.failed)),
+            RNPKV('dirty_covered', RNPInt(sampleStats.dirty_covered)),
+            RNPKV('unmapped', RNPInt(sampleStats.unmapped))]));
+    }
+    i = 0;
+    while (i < snap.memory.world_domains.count)
+    {
+        var wd = snap.memory.world_domains[i];
+        i = i + 1;
+        lines.push(RNPLine('mem_world', [
+            RNPKV('domain', wd.domain), RNPKV('world_id', wd.world_id),
+            RNPKV('world_index', wd.world_index),
+            RNPKV('source_key', wd.source_key)]));
+    }
+    return lines;
+}
+function RNPCaptureCheckpoint(session, status)
+{
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(cfg)) return RNPFailure('RNP_CONFIG_MISSING');
+    var state = session.player_state;
+    if (RNPMissing(state)) return RNPFailure('RNP_PLAYER_STATE_MISSING');
+    if (RNPGet(cfg, 'capture_summary') == '1')
+        return RNPWriteLiveSummary(session, status, cfg);
+    var captureFn = RNPGlobal('RSceneSaveRestoreCaptureSession');
+    if (RNPIsFunction(captureFn) != 1)
+        return RNPFailure('RNP_SAVE_RESTORE_NOT_LOADED', 'RSceneSaveRestoreCaptureSession');
+    RNPState.capture_session = session;
+    var snap = void;
+    var captureOptions = %[capture_extensions:RNPCaptureExtension];
+    captureOptions = RNPAttachMemoryReadSampleRanges(cfg, captureOptions);
+    var restoreReference = RNPState.restore_snap;
+    if(!RNPMissing(restoreReference) && !RNPMissing(restoreReference.memory))
+        captureOptions.memory_write_reference = restoreReference.memory;
+    RNPInfo('CAPTURE_INTERNAL', 'phase=save_restore_begin');
+    try { snap = captureFn(session, captureOptions); }
+    catch(e) { return RNPFailure('RNP_CAPTURE_EXCEPTION', RNPExceptionText(e)); }
+    RNPInfo('CAPTURE_INTERNAL', 'phase=save_restore_return missing=' + RNPBoolInt(RNPMissing(snap))
+        + ' ok=' + (RNPMissing(snap) ? -1 : RNPBoolInt(snap.ok))
+        + ' code=' + (RNPMissing(snap) ? '' : RNPText(snap.code))
+        + ' domains=' + (RNPMissing(snap) || RNPMissing(snap.memory) || RNPMissing(snap.memory.domains) ? -1 : snap.memory.domains.count)
+        + ' writes=' + (RNPMissing(snap) || RNPMissing(snap.memory) ? -1 : RNPTotalWriteCount(snap.memory))
+        + ' samples=' + (RNPMissing(snap) || RNPMissing(snap.memory) ? -1 : RNPTotalReadSampleCount(snap.memory)));
+    if (RNPMissing(snap) || RNPBoolInt(snap.ok) != 1)
+        return RNPFailure('RNP_CAPTURE_LEGALITY_FAILED',
+            RNPMissing(snap) ? 'void' : (RNPText(snap.code) + ':' + RNPText(snap.detail)));
+    // Same-writer r3 integration.  The base capture callback is already the
+    // authority; append the real media/object lines directly to the same
+    // extensions.lines array instead of relying on a global function-name
+    // reassignment that the TJS module loader does not guarantee across
+    // execStorage scopes.  No second checkpoint/schema is created.
+    if (R2MediaObjectAvailable == 1 && RNPIsFunction(RMediaObjectAppendCaptureLines) == 1)
+    {
+        var r3cap = void;
+        R2CaptureDirectDone = 1;
+        RNPInfo('CAPTURE_INTERNAL', 'phase=media_append_begin');
+        try { r3cap = RMediaObjectAppendCaptureLines(snap.extensions.lines, state,
+            RNPGlobal('K09ProductSession'), %[]); }
+        catch (eR3Cap) { return RNPFailure('RNP_R3_MEDIA_CAPTURE_EXCEPTION', RNPExceptionText(eR3Cap)); }
+        if (RNPMissing(r3cap) || RNPBoolInt(r3cap.ok) != 1)
+            return RNPFailure('RNP_R3_MEDIA_CAPTURE_FAILED',
+                RNPMissing(r3cap) ? 'void' : (RNPText(r3cap.code) + ':' + RNPText(r3cap.detail)));
+        snap.extensions.r3 = r3cap;
+        RNPInfo('CAPTURE_INTERNAL', 'phase=media_append_return lines=' + RNPInt(r3cap.lines_added));
+        RNPInfo('R3_CAPTURE', 'lines_added=' + RNPInt(r3cap.lines_added)
+            + ' bgm=' + RNPInt(r3cap.audio.bgm.count)
+            + ' voice=' + (RNPMissing(r3cap.audio.voice) ? 0 : 1)
+            + ' se=' + RNPInt(r3cap.audio.se.count)
+            + ' channels=' + RNPInt(r3cap.audio.channels.count)
+            + ' warnings=' + RNPInt(r3cap.audio.warnings.count)
+            + ' w0=' + (r3cap.audio.warnings.count > 0 ? RNPText(r3cap.audio.warnings[0]) : '')
+            + ' w1=' + (r3cap.audio.warnings.count > 1 ? RNPText(r3cap.audio.warnings[1]) : '')
+            + ' identity_unknown=' + RNPInt(r3cap.audio.identity_unknown)
+            + ' audio_errors=' + RNPInt(r3cap.audio.errors.count));
+    }
+    var targetBundle = RNPGet(cfg, 'target_bundle_id');
+    if (targetBundle != '' && RNPText(snap.active.bundle_id) != targetBundle)
+        return RNPFailure('RNP_TARGET_BUNDLE_MISMATCH',
+            RNPText(snap.active.bundle_id) + ' != ' + targetBundle);
+    var targetSha = RNPGet(cfg, 'target_source_sha256');
+    if (targetSha != '' && RNPLower(snap.active.source_sha256) != RNPLower(targetSha))
+        return RNPFailure('RNP_TARGET_SOURCE_SHA_MISMATCH',
+            RNPText(snap.active.source_sha256));
+    var targetSourceKey = RNPGet(cfg, 'target_source_key');
+    if (targetSourceKey != '' && RNPText(snap.active.source_key) != targetSourceKey)
+        return RNPFailure('RNP_TARGET_SOURCE_KEY_MISMATCH',
+            RNPText(snap.active.source_key) + ' != ' + targetSourceKey);
+    var targetOffset = RNPGetInt(cfg, 'target_wait_offset');
+    if (RNPInt(snap.active.cursor_offset) != targetOffset)
+        return RNPFailure('RNP_TARGET_OFFSET_MISMATCH', RNPText(snap.active.cursor_offset));
+    if (RNPMissing(snap.memory) || RNPMissing(snap.memory.domains)
+        || snap.memory.domains.count <= 0 || RNPMissing(snap.memory.world_domains)
+        || snap.memory.world_domains.count != snap.worlds.count)
+        return RNPFailure('RNP_MEMORY_DOMAIN_CAPTURE_INCOMPLETE');
+    var probe = RNPState.capture_probe;
+    var frame = RNPState.capture_frame;
+    if (RNPMissing(probe)) return RNPFailure('RNP_CAPTURE_PROBE_MISSING');
+    if (probe.a_present == 0 || RNPMissing(probe.runtime))
+    {
+        if (RNPMissing(frame) || frame.source != 'ui_story'
+            || frame.active_key == '' || frame.layer_ok != 1)
+            return RNPFailure('RNP_STABLE_FRAME_RUNTIME_MISSING');
+    }
+    if (probe.a_active != 0 || probe.b_active != 0 || probe.b_frame_active != 0
+        || probe.effect_pending != 0 || probe.previous_handle != 0)
+        return RNPFailure('RNP_STABLE_ACTIVE_EFFECT',
+            'a=' + probe.a_active + ' b=' + probe.b_active
+            + ' bf=' + probe.b_frame_active + ' pending=' + probe.effect_pending
+            + ' prev=' + probe.previous_handle);
+    if (RNPMissing(frame) || frame.ok != 1 || frame.active_key == '')
+        return RNPFailure('RNP_STABLE_FRAME_MISSING',
+            'key=' + RNPText(frame.active_key) + ' handle=' + RNPInt(frame.active_handle)
+            + ' bank=' + RNPInt(frame.active_bank));
+    if (frame.source != 'ui_story'
+        && (frame.active_handle == 0 || frame.active_bank < 0))
+        return RNPFailure('RNP_STABLE_FRAME_MISSING',
+            'key=' + RNPText(frame.active_key) + ' handle=' + RNPInt(frame.active_handle)
+            + ' bank=' + RNPInt(frame.active_bank));
+    if (frame.layer_ok != 1)
+        return RNPFailure('RNP_STABLE_FRAME_LAYER_MISSING',
+            'handle=' + frame.active_handle);
+    var text = RNPState.capture_text;
+    var audio = RNPState.capture_audio;
+    if (RNPMissing(text) || RNPMissing(audio))
+        return RNPFailure('RNP_CAPTURE_PRESENTATION_MISSING');
+    var activeView = RNPFindActiveView(snap, snap.active.source_key);
+    if (RNPMissing(activeView)) return RNPFailure('RNP_ACTIVE_WAIT_MISSING');
+    var targetResume = RNPGetInt(cfg, 'target_wait_resume_offset');
+    var sessionWait = snap.session.wait;
+    if (RNPMissing(sessionWait)
+        || RNPInt(sessionWait.source_offset) != targetOffset
+        || (targetResume > 0 && RNPInt(sessionWait.resume_offset) != targetResume))
+        return RNPFailure('RNP_SESSION_WAIT_BINDING_MISMATCH');
+    // At an ordinary same-source text wait the view-level pending_wait can be
+    // absent (present=0); the authoritative wait is the session/world binding.
+    // Use it for the checkpoint and only cross-check the view wait when present.
+    var viewWait = activeView.pending_wait;
+    var viewWaitPresent = (!RNPMissing(viewWait) && RNPInt(viewWait.present) == 1) ? 1 : 0;
+    // The view-level wait can be a stale root-view copy (source 6371) while the
+    // active world/session is already at the real wait (e.g. 9236).  The
+    // session/world wait was authoritative above; only use a view wait that
+    // actually names the same source offset.  A stale view wait is ignored, not
+    // allowed to overwrite the real resume.
+    var viewWaitMatches = (viewWaitPresent == 1
+        && RNPInt(viewWait.source_offset) == targetOffset) ? 1 : 0;
+    if (viewWaitMatches == 1 && targetResume > 0
+        && RNPInt(viewWait.resume_offset) != targetResume)
+        return RNPFailure('RNP_TARGET_RESUME_OFFSET_MISMATCH',
+            RNPText(viewWait.resume_offset));
+    var waitResume = (viewWaitMatches == 1) ? RNPInt(viewWait.resume_offset)
+        : RNPInt(sessionWait.resume_offset);
+    if (snap.future.rows.count <= 0)
+        return RNPFailure('RNP_FUTURE_PLAN_EMPTY');
+    var lines = [];
+    var guard = snap.session.callback_guard;
+    var meta = [
+        RNPKV('format', 'r-nearpoint-checkpoint/3'),
+        RNPKV('save_restore_format', snap.format),
+        RNPKV('state_version', snap.state_version),
+        RNPKV('source_player_version', snap.source_player_version),
+        RNPKV('transition_version', snap.transition_version),
+        RNPKV('session_schema', snap.session.schema),
+        RNPKV('extension_schema', snap.extensions.schema),
+        RNPKV('extension_version', snap.extensions.version),
+        RNPKV('extension_line_count', snap.extensions.lines.count),
+        RNPKV('future_plan_count', snap.future.rows.count),
+        RNPKV('future_plan_start', snap.future.start_offset),
+        RNPKV('callback_tokens_total', guard.tokens_total),
+        RNPKV('callback_tokens_active', guard.tokens_active),
+        RNPKV('callback_non_wait_active', guard.non_wait_active),
+        RNPKV('callback_events_pending', guard.events_pending),
+        RNPKV('callback_visual_pending', guard.visual_pending),
+        RNPKV('callback_media_pending', guard.media_pending),
+        RNPKV('session_generation', snap.session.generation),
+        RNPKV('capture_run', RNPGet(cfg, 'capture_run')),
+        RNPKV('target_wait_offset', targetOffset),
+        RNPKV('target_fault_offset', RNPGetInt(cfg, 'target_fault_offset')),
+        RNPKV('bundle_id', snap.active.bundle_id),
+        RNPKV('source_sha256', snap.active.source_sha256),
+        RNPKV('root_bundle_id', snap.root.bundle_id),
+        RNPKV('root_source_sha256', snap.root.source_sha256),
+        RNPKV('root_source_key', snap.root.source_key),
+        RNPKV('active_world_id', snap.active.world_id),
+        RNPKV('active_source_key', snap.active.source_key),
+        RNPKV('active_source_id', snap.active.source_id),
+        RNPKV('active_bundle_id', snap.active.bundle_id),
+        RNPKV('active_source_sha256', snap.active.source_sha256),
+        RNPKV('cursor_offset', RNPInt(snap.active.cursor_offset)),
+        RNPKV('wait_token', RNPText(status.pending_wait_token)),
+        RNPKV('wait_tag', RNPText(status.pending_wait_tag)),
+        RNPKV('wait_ms', RNPInt(status.pending_wait_ms)),
+        RNPKV('wait_source_offset', RNPInt(status.pending_wait_offset)),
+        RNPKV('wait_resume_offset', waitResume),
+        RNPKV('steps', RNPInt(status.player.steps)),
+        RNPKV('dispatched', RNPInt(status.player.dispatched)),
+        RNPKV('texts', RNPInt(status.player.texts)),
+        RNPKV('world_count', snap.worlds.count),
+        RNPKV('view_count', snap.views.count),
+        RNPKV('frame_count', snap.frames.count),
+        RNPKV('memory_domain_count', snap.memory.domains.count),
+        RNPKV('memory_state_domain', snap.memory.state_domain),
+        RNPKV('memory_world_count', snap.memory.world_domains.count),
+        RNPKV('memory_region_count', RNPTotalRegionCount(snap.memory)),
+        RNPKV('memory_write_count', RNPTotalWriteCount(snap.memory)),
+        RNPKV('route_event_count', snap.route.events.count),
+        RNPKV('a_present', probe.a_present),
+        RNPKV('b_present', probe.b_present),
+        RNPKV('a_is_b', probe.a_is_b),
+        RNPKV('a_active', probe.a_active),
+        RNPKV('b_active', probe.b_active),
+        RNPKV('b_frame_active', probe.b_frame_active),
+        RNPKV('effect_pending', probe.effect_pending),
+        RNPKV('previous_handle_present', (probe.previous_handle != 0) ? 1 : 0),
+        RNPKV('frame_source', frame.source),
+        RNPKV('frame_key', frame.active_key),
+        RNPKV('frame_bank', frame.active_bank),
+        RNPKV('frame_layer_ok', frame.layer_ok),
+        RNPKV('frame_visible', frame.visible),
+        RNPKV('frame_opacity', frame.opacity),
+        RNPKV('frame_left', frame.left),
+        RNPKV('frame_top', frame.top),
+        RNPKV('frame_width', frame.width),
+        RNPKV('frame_height', frame.height),
+        RNPKV('text_len', RNPText(text.text).length),
+        RNPKV('bgm_cur', audio.bgm_cur),
+        RNPKV('bgm_position', audio.bgm_position),
+        RNPKV('stable_capture', 1)
+    ];
+    var nativeOutput = RNPGet(cfg, 'checkpoint_portable_state_output');
+    if(nativeOutput != '')
+    {
+        var nativeSave = RNPGlobal('RSceneSaveRestoreNativeStateSave');
+        if(RNPIsFunction(nativeSave) != 1)
+            return RNPFailure('RNP_NATIVE_CHECKPOINT_SAVE_CODEC_MISSING');
+        var portable = %[meta_line:RNPLine('meta', meta), snap:snap];
+        var nativeSaved = void;
+        RNPInfo('CAPTURE_INTERNAL', 'phase=native_write_begin path=' + nativeOutput);
+        try { nativeSaved = nativeSave(nativeOutput, portable); }
+        catch(eNativeSave)
+        { return RNPFailure('RNP_NATIVE_CHECKPOINT_SAVE_EXCEPTION', RNPExceptionText(eNativeSave)); }
+        if(RNPMissing(nativeSaved) || RNPBoolInt(nativeSaved) != 1)
+            return RNPFailure('RNP_NATIVE_CHECKPOINT_SAVE_FAILED', RNPText(nativeSaved));
+        RNPInfo('CAPTURE_INTERNAL', 'phase=native_write_return ok=1 path=' + nativeOutput);
+        return %[ok:1, path:nativeOutput, lines:0, native_struct:1,
+            offset:targetOffset, bundle_id:snap.active.bundle_id,
+            source_sha256:snap.active.source_sha256,
+            worlds:snap.worlds.count, views:snap.views.count, frames:snap.frames.count,
+            domains:snap.memory.domains.count,
+            regions:RNPTotalRegionCount(snap.memory), writes:RNPTotalWriteCount(snap.memory),
+            read_samples:RNPTotalReadSampleCount(snap.memory),
+            route_events:snap.route.events.count, future_rows:snap.future.rows.count,
+            extension_lines:snap.extensions.lines.count,
+            frame_source:frame.source,
+            active_key:frame.active_key, active_bank:frame.active_bank,
+            a_is_b:probe.a_is_b, wait_token:RNPText(status.pending_wait_token),
+            wait_source_offset:targetOffset, wait_resume_offset:waitResume,
+            bgm_cur:audio.bgm_cur, bgm_position:audio.bgm_position,
+            text_len:RNPText(text.text).length,
+            callback_non_wait_active:guard.non_wait_active,
+            callback_media_pending:guard.media_pending];
+    }
+    lines.push('# r-nearpoint-checkpoint/3');
+    lines.push(RNPLine('meta', meta));
+    lines.push(RNPLine('session', [
+        RNPKV('schema', snap.session.schema),
+        RNPKV('version', snap.session.version),
+        RNPKV('source_profile', snap.session.source_profile),
+        RNPKV('task_id', snap.session.task_id),
+        RNPKV('generation', snap.session.generation),
+        RNPKV('bundle_sha256', snap.session.bundle_sha256),
+        RNPKV('active_world_id', snap.session.active_world_id),
+        RNPKV('active_source_key', snap.session.active_source_key),
+        RNPKV('wait_tag', snap.session.wait.tag),
+        RNPKV('wait_ms', snap.session.wait.ms),
+        RNPKV('wait_source_offset', snap.session.wait.source_offset),
+        RNPKV('wait_resume_offset', snap.session.wait.resume_offset),
+        RNPKV('wait_token', snap.session.wait.token_id),
+        RNPKV('guard_tokens_total', guard.tokens_total),
+        RNPKV('guard_tokens_active', guard.tokens_active),
+        RNPKV('guard_non_wait_active', guard.non_wait_active),
+        RNPKV('guard_events_pending', guard.events_pending),
+        RNPKV('guard_visual_pending', guard.visual_pending),
+        RNPKV('guard_media_pending', guard.media_pending)]));
+    lines.push(RNPLine('text', [
+        RNPKV('text', text.text), RNPKV('speaker', text.speaker),
+        RNPKV('scene', text.scene), RNPKV('lineno', text.lineno),
+        RNPKV('line', text.line), RNPKV('line_count', text.line_count),
+        RNPKV('typed', text.typed), RNPKV('typing', text.typing),
+        RNPKV('choices_open', text.choices_open)]));
+    lines.push(RNPLine('audio', [
+        RNPKV('bgm_cur', audio.bgm_cur),
+        RNPKV('bgm_position', audio.bgm_position),
+        RNPKV('bgm_loop', audio.bgm_loop),
+        RNPKV('last_voice', audio.last_voice),
+        RNPKV('bgm_ok', audio.bgm_ok), RNPKV('voice_ok', audio.voice_ok),
+        RNPKV('media_ok', audio.media_ok)]));
+    lines.push(RNPLine('layer', [
+        RNPKV('ok', frame.layer_ok), RNPKV('visible', frame.visible),
+        RNPKV('opacity', frame.opacity), RNPKV('left', frame.left),
+        RNPKV('top', frame.top), RNPKV('width', frame.width),
+        RNPKV('height', frame.height)]));
+    var mr = 0;
+    while (mr < audio.media_rows.count)
+    {
+        var ch = audio.media_rows[mr];
+        mr = mr + 1;
+        lines.push(RNPLine('media', [
+            RNPKV('kind', ch.kind), RNPKV('channel', ch.channel),
+            RNPKV('path', ch.path), RNPKV('volume', ch.volume),
+            RNPKV('loop', ch.loop), RNPKV('position_ms', ch.position_ms),
+            RNPKV('position_source', ch.position_source)]));
+    }
+    var fi = 0;
+    while (fi < snap.future.rows.count)
+    {
+        var fr = snap.future.rows[fi];
+        fi = fi + 1;
+        lines.push(RNPLine('future', [
+            RNPKV('offset', fr.offset), RNPKV('start', fr.start),
+            RNPKV('end', fr.end), RNPKV('kind', fr.kind),
+            RNPKV('opcode', fr.opcode), RNPKV('raw_sha256', fr.raw_sha256),
+            RNPKV('payload_sha256', fr.payload_sha256),
+            RNPKV('text_len', fr.text_len)]));
+    }
+    var ei = 0;
+    while (ei < snap.extensions.lines.count)
+    {
+        var eline = snap.extensions.lines[ei];
+        ei = ei + 1;
+        lines.push(RNPLine('ext_line', [RNPKV('line', eline)]));
+    }
+    RNPInfo('CAPTURE_INTERNAL', 'phase=snapshot_lines_begin writes=' + RNPTotalWriteCount(snap.memory) + ' samples=' + RNPTotalReadSampleCount(snap.memory));
+    RNPCaptureSnapshotLines(snap, lines);
+    RNPInfo('CAPTURE_INTERNAL', 'phase=snapshot_lines_return lines=' + lines.count);
+    lines.push(RNPLine('end', [
+        RNPKV('worlds', snap.worlds.count), RNPKV('views', snap.views.count),
+        RNPKV('frames', snap.frames.count),
+        RNPKV('domains', snap.memory.domains.count),
+        RNPKV('regions', RNPTotalRegionCount(snap.memory)),
+        RNPKV('writes', RNPTotalWriteCount(snap.memory)),
+        RNPKV('route_events', snap.route.events.count),
+        RNPKV('future_rows', snap.future.rows.count),
+        RNPKV('extension_lines', snap.extensions.lines.count)]));
+    RNPInfo('CAPTURE_INTERNAL', 'phase=write_begin lines=' + lines.count);
+    var write = RNPWriteLines(RNPCheckpointPaths(cfg), lines);
+    RNPInfo('CAPTURE_INTERNAL', 'phase=write_return ok=' + RNPBoolInt(write.ok)
+        + ' lines=' + RNPInt(write.lines) + ' path=' + RNPText(write.path));
+    if (RNPBoolInt(write.ok) != 1) return write;
+    return %[ok:1, path:write.path, lines:write.lines,
+        offset:targetOffset, bundle_id:snap.active.bundle_id,
+        source_sha256:snap.active.source_sha256,
+        worlds:snap.worlds.count, views:snap.views.count, frames:snap.frames.count,
+        domains:snap.memory.domains.count,
+        regions:RNPTotalRegionCount(snap.memory), writes:RNPTotalWriteCount(snap.memory),
+        read_samples:RNPTotalReadSampleCount(snap.memory),
+        route_events:snap.route.events.count, future_rows:snap.future.rows.count,
+        extension_lines:snap.extensions.lines.count,
+        frame_source:frame.source,
+        active_key:frame.active_key, active_bank:frame.active_bank,
+        a_is_b:probe.a_is_b, wait_token:RNPText(status.pending_wait_token),
+        wait_source_offset:targetOffset,
+        wait_resume_offset:waitResume,
+        bgm_cur:audio.bgm_cur, bgm_position:audio.bgm_position,
+        text_len:RNPText(text.text).length,
+        callback_non_wait_active:guard.non_wait_active,
+        callback_media_pending:guard.media_pending];
+}
+function RNPConfigureContinueCapture(off)
+{
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(cfg)) return 0;
+    var prefix = RNPGet(cfg, 'continue_checkpoint_prefix');
+    if (prefix == '') return 0;
+    var label = RNPGet(cfg, 'continue_capture_prefix');
+    if (label == '') label = RNPGet(cfg, 'run_label') + '-chain';
+    var path = prefix + '-' + off + '.txt';
+    cfg.mode = 'capture';
+    cfg.target_wait_offset = 0 + off;
+    cfg.target_wait_resume_offset = RNPGetInt(cfg, 'continue_wait_resume_offset');
+    cfg.checkpoint_storage = path;
+    cfg.checkpoint_native = 'file:///' + path.split('\\').join('/');
+    cfg.capture_run = label + '-' + off;
+    cfg.expected_capture_run = '';
+    cfg.run_label = label + '-' + off;
+    var continueSummary = RNPGet(cfg, 'continue_capture_summary');
+    cfg.capture_summary = continueSummary == '' ? '1' : continueSummary;
+    // A continue checkpoint is written for the source that is active at that
+    // real chain point.  Do not carry the restore checkpoint's source bundle/
+    // sha/key into the next source (14614 is already s01_02a in the actual
+    // transition); derive it from the live snapshot at capture time.
+    cfg.target_bundle_id = '';
+    cfg.target_source_sha256 = '';
+    cfg.target_source_key = '';
+    // Deferred readiness belongs to this target only.  A later target in
+    // the same capture chain starts with a fresh bounded-log cadence.
+    RNPState.capture_defer_ticks = 0;
+    RNPState.capture_defer_log_ticks = 0;
+    return 1;
+}
+function RNPContinueChainStart()
+{
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(cfg)) return 0;
+    var chain = RNPGet(cfg, 'continue_chain');
+    var offsets = [];
+    if (chain != '')
+    {
+        var parts = chain.split(',');
+        for (var i = 0; i < parts.count; i++)
+        {
+            var n = 0 + parts[i];
+            if (n > 0) offsets.push(n);
+        }
+    }
+    if (offsets.count == 0)
+    {
+        var one = RNPGetInt(cfg, 'continue_to_offset');
+        if (one > 0) offsets.push(one);
+    }
+    if (offsets.count == 0) return 0;
+    RNPState.chain_offsets = offsets;
+    RNPState.chain_index = 0;
+    RNPState.chain_active = 1;
+    RNPState.continue_inputs = 0;
+    RNPState.continue_logged = 0;
+    RNPState.continue_active = 1;
+    RNPState.continue_token = '';
+    RNPState.continue_offset = -1;
+    RNPState.continue_sent = 0;
+    RNPState.continue_ticks = 0;
+    RNPState.op81_observe_once = 0;
+    RNPState.op81_observe_marker_emitted = 0;
+    RNPState.continue_observe_ticks = 0;
+    RNPState.continue_observe_start_ms = 0;
+    RNPState.continue_observe_offset = -1;
+    RNPState.continue_observe_token = '';
+    RNPState.mode = 'capture';
+    RNPState.captured = 0;
+    RNPState.capture_attempted = 0;
+    RNPState.capture_defer_ticks = 0;
+    RNPState.capture_defer_log_ticks = 0;
+    RNPState.stage = 'continue_armed';
+    return RNPConfigureContinueCapture(offsets[0]);
+}
+function RNPDeferCapture(code, detail)
+{
+    // A typed in-flight frame is transient.  Keep the same target wait armed
+    // so the ordinary session tick can retry without consuming input or
+    // writing a partial checkpoint.
+    RNPState.capture_attempted = 0;
+    RNPState.captured = 0;
+    RNPState.stage = 'capture_deferred';
+    RNPState.capture_result = void;
+    RNPState.capture_defer_ticks = RNPState.capture_defer_ticks + 1;
+    if (RNPState.capture_defer_ticks >= RNPState.capture_defer_log_ticks)
+    {
+        RNPInfo('CAPTURE_DEFERRED', 'code=' + code
+            + ' detail=' + RNPText(detail)
+            + ' ticks=' + RNPState.capture_defer_ticks);
+        RNPState.capture_defer_log_ticks = RNPState.capture_defer_ticks + 100;
+    }
+}
+function RNPCaptureOnce(session, status)
+{
+    if (RNPState.capture_attempted == 1) return void;
+    // Do not spend the full checkpoint snapshot cost while an owned frame
+    // transition is still pending.  The media module remains the authority
+    // for the async-state contract; retry at the next existing session tick
+    // without consuming the saved wait or attempting a partial checkpoint.
+    if (R2MediaObjectAvailable == 1)
+    {
+        var readinessFn = RNPGlobal('RMediaObjectCaptureReadiness');
+        if (RNPIsFunction(readinessFn) != 1)
+        {
+            RNPState.capture_attempted = 1;
+            RNPState.stage = 'capture_failed';
+            RNPState.capture_result = RNPFailure('RNP_MEDIA_CAPTURE_READINESS_MISSING');
+            RNPWarn('CAPTURE_FAIL', 'ok=0 code=RNP_MEDIA_CAPTURE_READINESS_MISSING');
+            return void;
+        }
+        var readiness = void;
+        try { readiness = readinessFn(); }
+        catch (eReadiness) { readiness = RNPFailure('RNP_MEDIA_CAPTURE_READINESS_EXCEPTION', RNPExceptionText(eReadiness)); }
+        if (RNPMissing(readiness) || RNPBoolInt(readiness.ok) != 1)
+        {
+            var readinessCode = RNPMissing(readiness) ? 'void' : RNPText(readiness.code);
+            var readinessDetail = RNPMissing(readiness) ? '' : RNPText(readiness.detail);
+            if (readinessCode == 'RMO_ASYNC_FRAME_PENDING')
+            {
+                RNPDeferCapture(readinessCode, readinessDetail);
+                return void;
+            }
+            RNPState.capture_attempted = 1;
+            RNPState.stage = 'capture_failed';
+            RNPState.capture_result = RNPFailure('RNP_MEDIA_CAPTURE_READINESS_FAILED',
+                readinessCode + ':' + readinessDetail);
+            RNPWarn('CAPTURE_FAIL', 'ok=0 code=RNP_MEDIA_CAPTURE_READINESS_FAILED'
+                + ' detail=' + readinessCode + ':' + readinessDetail);
+            return void;
+        }
+        if (RNPState.capture_defer_ticks > 0)
+            RNPInfo('CAPTURE_READY', 'deferred_ticks=' + RNPState.capture_defer_ticks
+                + ' async=1');
+    }
+    RNPState.capture_attempted = 1;
+    RNPState.stage = 'capture';
+    RNPInfo('CONTINUE_CAPTURE_BEGIN', 'mode=' + RNPText(RNPState.mode)
+        + ' chain_active=' + RNPInt(RNPState.chain_active)
+        + ' captured=' + RNPInt(RNPState.captured)
+        + ' capture_attempted=' + RNPInt(RNPState.capture_attempted)
+        + ' waiting=' + RNPBoolInt(status.waiting)
+        + ' pending_wait_tag=' + RNPText(status.pending_wait_tag)
+        + ' pending_wait_offset=' + RNPInt(status.pending_wait_offset)
+        + ' target_wait_offset=' + RNPGetInt(RNPGlobal('RNPConfig'), 'target_wait_offset')
+        + ' steps=' + RNPInt(status.player.steps));
+    var r = RNPCaptureCheckpoint(session, status);
+    RNPInfo('CONTINUE_CAPTURE_RETURN', 'ok=' + RNPBoolInt(r.ok)
+        + ' code=' + RNPText(r.code)
+        + ' capture_attempted=' + RNPInt(RNPState.capture_attempted)
+        + ' captured=' + RNPInt(RNPState.captured)
+        + ' path=' + RNPText(r.path)
+        + ' lines=' + RNPInt(r.lines)
+        + ' writes=' + RNPInt(r.writes)
+        + ' read_samples=' + RNPInt(r.read_samples));
+    RNPState.capture_result = r;
+    if (RNPBoolInt(r.ok) == 1)
+    {
+        RNPState.captured = 1;
+        var chainNext = (RNPState.chain_active == 1
+            && (RNPState.chain_index + 1) < RNPState.chain_offsets.count) ? 1 : 0;
+        if (chainNext == 1)
+        {
+            RNPInfo('CHAIN_CAPTURE',
+                'ok=1 offset=' + r.offset + ' bundle=' + r.bundle_id
+                + ' wait_token=' + r.wait_token + ' worlds=' + r.worlds
+                + ' views=' + r.views + ' frames=' + r.frames
+                + ' domains=' + r.domains
+                + ' regions=' + r.regions + ' writes=' + r.writes
+                + ' read_samples=' + r.read_samples
+                + ' route_events=' + r.route_events + ' frame_source=' + r.frame_source
+                + ' active_key=' + r.active_key
+                + ' a_is_b=' + r.a_is_b + ' text_len=' + r.text_len
+                + ' bgm=' + r.bgm_cur + ' lines=' + r.lines
+                + ' next=' + RNPState.chain_offsets[RNPState.chain_index + 1]
+                + ' path=' + r.path);
+            RNPState.chain_index = RNPState.chain_index + 1;
+            RNPConfigureContinueCapture(RNPState.chain_offsets[RNPState.chain_index]);
+            RNPState.captured = 0;
+            RNPState.capture_attempted = 0;
+        }
+        else
+        {
+            RNPInfo('CAPTURE',
+                'ok=1 offset=' + r.offset + ' bundle=' + r.bundle_id
+                + ' wait_token=' + r.wait_token + ' worlds=' + r.worlds
+                + ' views=' + r.views + ' frames=' + r.frames
+                + ' domains=' + r.domains
+                + ' regions=' + r.regions + ' writes=' + r.writes
+                + ' route_events=' + r.route_events + ' frame_source=' + r.frame_source
+                + ' active_key=' + r.active_key
+                + ' a_is_b=' + r.a_is_b + ' text_len=' + r.text_len
+                + ' bgm=' + r.bgm_cur + ' lines=' + r.lines + ' path=' + r.path);
+        }
+    }
+    else
+    {
+        // The authoritative append-time guard can still observe a transition
+        // that began after the cheap readiness preflight.  It has rejected
+        // this checkpoint before any write; defer only that same typed case.
+        var captureCode = RNPText(r.code);
+        var captureDetail = RNPText(r.detail);
+        if (captureCode == 'RNP_R3_MEDIA_CAPTURE_FAILED'
+            && captureDetail.indexOf('RMO_ASYNC_FRAME_PENDING:') == 0)
+        {
+            RNPDeferCapture('RMO_ASYNC_FRAME_PENDING', captureDetail);
+            return void;
+        }
+        RNPWarn('CAPTURE_FAIL', 'ok=0 code=' + RNPText(r.code)
+            + ' detail=' + RNPText(r.detail));
+    }
+}
+
+function RNPFindMemoryDomain(domains, id)
+{
+    var i = 0;
+    while (i < domains.count)
+    {
+        if (RNPText(domains[i].id) == RNPText(id)) return domains[i];
+        i = i + 1;
+    }
+    return void;
+}
+function RNPParseSnapshot(lines)
+{
+    var meta = %[];
+    var session = %[];
+    var text = void;
+    var audio = void;
+    var layer = void;
+    var route = %[];
+    var root = %[];
+    var active = %[];
+    var worlds = [];
+    var views = [];
+    var frames = [];
+    var memDomains = [];
+    var memWorlds = [];
+    var routeEvents = [];
+    var futureRows = [];
+    var extLines = [];
+    var media = [];
+    var i = 0;
+    while (i < lines.count)
+    {
+        var line = '' + lines[i];
+        i = i + 1;
+        if (line == '' || line.charAt(0) == '#') continue;
+        var p = line.split('|');
+        if (p.count < 1) continue;
+        var tag = '' + p[0];
+        if (tag == 'meta') meta = RNPParseKV(p);
+        else if (tag == 'session') session = RNPParseKV(p);
+        else if (tag == 'text') text = RNPParseKV(p);
+        else if (tag == 'audio') audio = RNPParseKV(p);
+        else if (tag == 'layer') layer = RNPParseKV(p);
+        else if (tag == 'root') root = RNPParseKV(p);
+        else if (tag == 'active') active = RNPParseKV(p);
+        else if (tag == 'route') route = RNPParseKV(p);
+        else if (tag == 'media') media.push(RNPParseKV(p));
+        else if (tag == 'route_event')
+        {
+            var re = RNPParseKV(p);
+            routeEvents.push(%[sequence:RNPGetInt(re, 'sequence'),
+                from_source_key:RNPGet(re, 'from_key'),
+                from_offset:RNPGetInt(re, 'from_offset'),
+                to_source_key:RNPGet(re, 'to_key'),
+                to_offset:RNPGetInt(re, 'to_offset'),
+                kind:RNPGet(re, 'kind')]);
+        }
+        else if (tag == 'world')
+        {
+            var w = RNPParseKV(p);
+            worlds.push(%[world_id:RNPGet(w, 'world_id'),
+                world_index:RNPGetInt(w, 'world_index'),
+                source_key:RNPGet(w, 'source_key'),
+                source_id:RNPGet(w, 'source_id'),
+                bundle_id:RNPGet(w, 'bundle_id'),
+                source_sha256:RNPGet(w, 'source_sha256'),
+                source_offset:RNPGetInt(w, 'source_offset'),
+                terminal:RNPGet(w, 'terminal'),
+                steps:RNPGetInt(w, 'steps'),
+                texts:RNPGetInt(w, 'texts'),
+                dispatched:RNPGetInt(w, 'dispatched'),
+                wait_seq:RNPGetInt(w, 'wait_seq'),
+                standalone_seq:RNPGetInt(w, 'standalone_seq'),
+                init_origin:RNPGet(w, 'init_origin'),
+                init_source_match:RNPGetInt(w, 'init_source_match')]);
+        }
+        else if (tag == 'view')
+        {
+            var v = RNPParseKV(p);
+            views.push(%[source_key:RNPGet(v, 'source_key'),
+                source_id:RNPGet(v, 'source_id'),
+                bundle_id:RNPGet(v, 'bundle_id'),
+                source_sha256:RNPGet(v, 'source_sha256'),
+                cursor_offset:RNPGetInt(v, 'cursor_offset'),
+                entry_offset:RNPGetInt(v, 'entry_offset'),
+                terminal:RNPGet(v, 'terminal'),
+                completed:RNPGetInt(v, 'completed'),
+                blocked:RNPGetInt(v, 'blocked'),
+                waiting:RNPGetInt(v, 'waiting'),
+                partial:RNPGetInt(v, 'partial'),
+                steps:RNPGetInt(v, 'steps'),
+                texts:RNPGetInt(v, 'texts'),
+                dispatched:RNPGetInt(v, 'dispatched'),
+                wait_seq:RNPGetInt(v, 'wait_seq'),
+                standalone_seq:RNPGetInt(v, 'standalone_seq'),
+                init_origin:RNPGet(v, 'init_origin'),
+                init_source_match:RNPGetInt(v, 'init_source_match'),
+                pending_wait:%[present:RNPGetInt(v, 'wait_present'),
+                    tag:'text', ms:RNPGetInt(v, 'wait_ms'),
+                    source_offset:RNPGetInt(v, 'wait_source_offset'),
+                    resume_offset:RNPGetInt(v, 'wait_resume_offset')]]);
+        }
+        else if (tag == 'frame')
+        {
+            var f = RNPParseKV(p);
+            frames.push(%[caller_world_id:RNPGet(f, 'caller_world_id'),
+                caller_source_key:RNPGet(f, 'caller_source_key'),
+                caller_bundle_id:RNPGet(f, 'caller_bundle_id'),
+                caller_sha256:RNPGet(f, 'caller_sha256'),
+                caller_cursor_offset:RNPGetInt(f, 'caller_cursor_offset'),
+                callee_world_id:RNPGet(f, 'callee_world_id'),
+                callee_source_key:RNPGet(f, 'callee_source_key'),
+                callee_bundle_id:RNPGet(f, 'callee_bundle_id'),
+                callee_sha256:RNPGet(f, 'callee_sha256'),
+                has_return_target:RNPGetInt(f, 'has_return_target'),
+                return_target_offset:RNPGetInt(f, 'return_target_offset'),
+                kind:RNPGet(f, 'kind')]);
+        }
+        else if (tag == 'mem_domain')
+        {
+            var md = RNPParseKV(p);
+            memDomains.push(%[id:RNPGet(md, 'id'),
+                canonical:RNPGetInt(md, 'canonical'),
+                regions:[], writes:[], read_samples:[],
+                read_sample_stats:%[requested:0, attempted:0, succeeded:0,
+                    failed:0, dirty_covered:0, unmapped:0]]);
+        }
+        else if (tag == 'mem_region')
+        {
+            var r = RNPParseKV(p);
+            var rdom = RNPFindMemoryDomain(memDomains, RNPGet(r, 'domain'));
+            if (RNPMissing(rdom)) continue;
+            rdom.regions.push(%[guest_base:RNPGetInt(r, 'guest_base'),
+                size:RNPGetInt(r, 'size'), writable:RNPGetInt(r, 'writable'),
+                kind:RNPGet(r, 'kind'),
+                source_sha256:RNPGet(r, 'source_sha256')]);
+        }
+        else if (tag == 'mem_write')
+        {
+            var mw = RNPParseKV(p);
+            var wdom = RNPFindMemoryDomain(memDomains, RNPGet(mw, 'domain'));
+            if (RNPMissing(wdom)) continue;
+            wdom.writes.push(%[guest_address:RNPGetInt(mw, 'guest_address'),
+                byte_value:RNPGetInt(mw, 'byte_value')]);
+        }
+        else if (tag == 'mem_sample')
+        {
+            var ms = RNPParseKV(p);
+            var sdom = RNPFindMemoryDomain(memDomains, RNPGet(ms, 'domain'));
+            if (RNPMissing(sdom)) continue;
+            sdom.read_samples.push(%[guest_address:RNPGetInt(ms, 'guest_address'),
+                byte_value:RNPGetInt(ms, 'byte_value')]);
+        }
+        else if (tag == 'mem_sample_stats')
+        {
+            var mss = RNPParseKV(p);
+            var sdom2 = RNPFindMemoryDomain(memDomains, RNPGet(mss, 'domain'));
+            if (RNPMissing(sdom2)) continue;
+            sdom2.read_sample_stats = %[requested:RNPGetInt(mss, 'requested'),
+                attempted:RNPGetInt(mss, 'attempted'),
+                succeeded:RNPGetInt(mss, 'succeeded'),
+                failed:RNPGetInt(mss, 'failed'),
+                dirty_covered:RNPGetInt(mss, 'dirty_covered'),
+                unmapped:RNPGetInt(mss, 'unmapped')];
+        }
+        else if (tag == 'mem_world')
+        {
+            var mwd = RNPParseKV(p);
+            memWorlds.push(%[domain:RNPGet(mwd, 'domain'),
+                world_id:RNPGet(mwd, 'world_id'),
+                world_index:RNPGetInt(mwd, 'world_index'),
+                source_key:RNPGet(mwd, 'source_key')]);
+        }
+        else if (tag == 'future')
+        {
+            var fu = RNPParseKV(p);
+            futureRows.push(%[offset:RNPGetInt(fu, 'offset'),
+                start:RNPGetInt(fu, 'start'), end:RNPGetInt(fu, 'end'),
+                kind:RNPGet(fu, 'kind'), opcode:RNPGetInt(fu, 'opcode'),
+                raw_sha256:RNPGet(fu, 'raw_sha256'),
+                payload_sha256:RNPGet(fu, 'payload_sha256'),
+                text_len:RNPGetInt(fu, 'text_len')]);
+        }
+        else if (tag == 'ext_line')
+        {
+            var ex = RNPParseKV(p);
+            extLines.push(RNPGet(ex, 'line'));
+        }
+    }
+    route.version = RNPGet(route, 'version');
+    route.root_bundle_id = RNPGet(route, 'root_bundle_id');
+    route.root_view_key = RNPGet(route, 'root_view_key');
+    route.root_source_sha256 = RNPGet(route, 'root_source_sha256');
+    route.active_view_key = RNPGet(route, 'active_view_key');
+    route.active_source_sha256 = RNPGet(route, 'active_source_sha256');
+    route.switches = RNPGetInt(route, 'switches');
+    route.retargets = RNPGetInt(route, 'retargets');
+    route.calls = RNPGetInt(route, 'calls');
+    route.returns = RNPGetInt(route, 'returns');
+    route.jumps = RNPGetInt(route, 'jumps');
+    route.load_switches = RNPGetInt(route, 'load_switches');
+    route.load_requests = RNPGetInt(route, 'load_requests');
+    route.events = routeEvents;
+    var sessionSnap = %[schema:RNPGet(session, 'schema'),
+        version:RNPGet(session, 'version'),
+        source_profile:RNPGet(session, 'source_profile'),
+        task_id:RNPGet(session, 'task_id'),
+        generation:RNPGetInt(session, 'generation'),
+        bundle_sha256:RNPGet(session, 'bundle_sha256'),
+        active_world_id:RNPGet(session, 'active_world_id'),
+        active_source_key:RNPGet(session, 'active_source_key'),
+        wait:%[tag:RNPGet(session, 'wait_tag'),
+            ms:RNPGetInt(session, 'wait_ms'),
+            source_offset:RNPGetInt(session, 'wait_source_offset'),
+            resume_offset:RNPGetInt(session, 'wait_resume_offset'),
+            token_id:RNPGet(session, 'wait_token')],
+        callback_guard:%[ok:1,
+            tokens_total:RNPGetInt(session, 'guard_tokens_total'),
+            tokens_active:RNPGetInt(session, 'guard_tokens_active'),
+            non_wait_active:RNPGetInt(session, 'guard_non_wait_active'),
+            events_pending:RNPGetInt(session, 'guard_events_pending'),
+            visual_pending:RNPGetInt(session, 'guard_visual_pending'),
+            media_pending:RNPGetInt(session, 'guard_media_pending')]];
+    var future = %[ok:1, start_offset:RNPGetInt(meta, 'future_plan_start'),
+        rows:futureRows];
+    var extensions = %[schema:RNPGet(meta, 'extension_schema'),
+        version:RNPGet(meta, 'extension_version'), lines:extLines];
+    var snap = %[ok:1, format:RNPGet(meta, 'save_restore_format'),
+        schema_version:RNPGet(meta, 'save_restore_format'),
+        state_version:RNPGet(meta, 'state_version'),
+        source_player_version:RNPGet(meta, 'source_player_version'),
+        transition_version:RNPGet(meta, 'transition_version'),
+        root:%[bundle_id:RNPGet(root, 'bundle_id'),
+            source_sha256:RNPGet(root, 'source_sha256'),
+            source_key:RNPGet(root, 'source_key')],
+        active:%[world_id:RNPGet(active, 'world_id'),
+            source_key:RNPGet(active, 'source_key'),
+            source_id:RNPGet(active, 'source_id'),
+            bundle_id:RNPGet(active, 'bundle_id'),
+            source_sha256:RNPGet(active, 'source_sha256'),
+            cursor_offset:RNPGetInt(active, 'cursor_offset')],
+        // The checkpoint persists this wait binding in its session row and
+        // active view; rebuild the capture API's top-level wait record here.
+        wait:%[present:1, tag:sessionSnap.wait.tag, ms:sessionSnap.wait.ms,
+            source_offset:sessionSnap.wait.source_offset,
+            resume_offset:sessionSnap.wait.resume_offset,
+            source_key:sessionSnap.active_source_key],
+        route:route, worlds:worlds, views:views, frames:frames,
+        memory:%[domains:memDomains, world_domains:memWorlds,
+            state_domain:RNPGet(meta, 'memory_state_domain')],
+        session:sessionSnap, future:future, extensions:extensions];
+    return %[ok:1, meta:meta, session:session, text:text, audio:audio,
+        layer:layer, media:media, session_snap:sessionSnap,
+        future:future, extensions:extensions, snap:snap];
+}
+function RNPLoadCheckpoint(cfg)
+{
+    var nativeInput = RNPGet(cfg, 'checkpoint_portable_state_input');
+    if(nativeInput != '')
+    {
+        var nativeLoad = RNPGlobal('RSceneSaveRestoreNativeStateLoad');
+        if(RNPIsFunction(nativeLoad) != 1)
+            return RNPFailure('RNP_NATIVE_CHECKPOINT_LOAD_CODEC_MISSING');
+        var portable = void;
+        try { portable = nativeLoad(nativeInput); }
+        catch(eNativeLoad)
+        { return RNPFailure('RNP_NATIVE_CHECKPOINT_LOAD_EXCEPTION', RNPExceptionText(eNativeLoad)); }
+        if(RNPMissing(portable) || RNPMissing(portable.meta_line) || RNPMissing(portable.snap))
+            return RNPFailure('RNP_NATIVE_CHECKPOINT_ENVELOPE_INCOMPLETE');
+        var metaParts = RNPText(portable.meta_line).split('|');
+        if(metaParts.count <= 0 || metaParts[0] != 'meta')
+            return RNPFailure('RNP_NATIVE_CHECKPOINT_META_LINE_INVALID');
+        var nativeMeta = void;
+        try { nativeMeta = RNPParseKV(metaParts); }
+        catch(eNativeMeta) { return RNPFailure('RNP_NATIVE_CHECKPOINT_META_PARSE_FAILED', RNPExceptionText(eNativeMeta)); }
+        return %[ok:1, path:nativeInput, meta:nativeMeta, snap:portable.snap];
+    }
+    var load = RNPLoadLines(RNPCheckpointPaths(cfg));
+    if (RNPBoolInt(load.ok) != 1) return load;
+    if (!RNPMissing(load.lines) && RNPInt(load.lines.count) > 1)
+        RNPInfo('CHECKPOINT_LOAD', 'path=' + RNPText(load.path)
+            + ' count=' + RNPInt(load.lines.count)
+            + ' line1len=' + RNPText(load.lines[1]).length
+            + ' line1head=' + RNPText(load.lines[1]).substring(0, 96));
+    var parsed = void;
+    try { parsed = RNPParseSnapshot(load.lines); }
+    catch(e) { return RNPFailure('RNP_CHECKPOINT_PARSE_EXCEPTION', RNPExceptionText(e)); }
+    if (RNPMissing(parsed) || RNPBoolInt(parsed.ok) != 1)
+        return RNPFailure('RNP_CHECKPOINT_PARSE_FAILED');
+    parsed.path = load.path;
+    return parsed;
+}
+function RNPValidateRestore(parsed, cfg)
+{
+    var meta = parsed.meta;
+    var snap = parsed.snap;
+    var fmt = RNPGet(meta, 'format');
+    RNPInfo('CHECKPOINT_META', 'format=[' + fmt + '] len=' + fmt.length);
+    if (fmt != 'r-nearpoint-checkpoint/3')
+        return RNPFailure('RNP_CHECKPOINT_FORMAT_MISMATCH', fmt);
+    var targetOffset = RNPGetInt(cfg, 'target_wait_offset');
+    if (RNPGetInt(meta, 'target_wait_offset') != targetOffset)
+        return RNPFailure('RNP_CHECKPOINT_OFFSET_MISMATCH', RNPGet(meta, 'target_wait_offset'));
+    if (RNPGetInt(meta, 'target_fault_offset') != RNPGetInt(cfg, 'target_fault_offset'))
+        return RNPFailure('RNP_CHECKPOINT_FAULT_OFFSET_MISMATCH',
+            RNPGet(meta, 'target_fault_offset'));
+    var wantedBundle = RNPGet(cfg, 'target_bundle_id');
+    if (wantedBundle != '' && RNPGet(meta, 'bundle_id') != wantedBundle)
+        return RNPFailure('RNP_CHECKPOINT_BUNDLE_MISMATCH', RNPGet(meta, 'bundle_id'));
+    var wantedSha = RNPGet(cfg, 'target_source_sha256');
+    if (wantedSha != '' && RNPLower(RNPGet(meta, 'source_sha256')) != RNPLower(wantedSha))
+        return RNPFailure('RNP_CHECKPOINT_SOURCE_SHA_MISMATCH', RNPGet(meta, 'source_sha256'));
+    var wantedSourceKey = RNPGet(cfg, 'target_source_key');
+    if (wantedSourceKey != '' && RNPGet(meta, 'active_source_key') != wantedSourceKey)
+        return RNPFailure('RNP_CHECKPOINT_SOURCE_KEY_MISMATCH', RNPGet(meta, 'active_source_key'));
+    if (RNPGetInt(meta, 'stable_capture') != 1)
+        return RNPFailure('RNP_CHECKPOINT_NOT_STABLE_CAPTURE');
+    if (RNPGet(meta, 'save_restore_format') != 'r-scene-save-restore/3'
+        || RNPGet(meta, 'state_version') != 'r-scene-source-state/3')
+        return RNPFailure('RNP_CHECKPOINT_STATE_VERSION_MISMATCH',
+            RNPGet(meta, 'state_version'));
+    if (RNPGetInt(meta, 'a_active') != 0 || RNPGetInt(meta, 'b_active') != 0
+        || RNPGetInt(meta, 'b_frame_active') != 0
+        || RNPGetInt(meta, 'effect_pending') != 0
+        || RNPGetInt(meta, 'previous_handle_present') != 0)
+        return RNPFailure('RNP_CHECKPOINT_NOT_STABLE');
+    var frameSource = RNPGet(meta, 'frame_source');
+    if (frameSource == '') frameSource = 'framebank';
+    if (frameSource != 'framebank' && frameSource != 'ui_story')
+        return RNPFailure('RNP_CHECKPOINT_FRAME_SOURCE_UNKNOWN', frameSource);
+    if (RNPGet(meta, 'frame_key') == '' || RNPGetInt(meta, 'frame_layer_ok') != 1)
+        return RNPFailure('RNP_CHECKPOINT_FRAME_MISSING');
+    if (frameSource != 'ui_story' && RNPGetInt(meta, 'frame_bank') < 0)
+        return RNPFailure('RNP_CHECKPOINT_FRAME_MISSING');
+    if (RNPGetInt(meta, 'callback_non_wait_active') != 0
+        || RNPGetInt(meta, 'callback_events_pending') != 0
+        || RNPGetInt(meta, 'callback_visual_pending') != 0
+        || RNPGetInt(meta, 'callback_media_pending') != 0)
+        return RNPFailure('RNP_CHECKPOINT_CALLBACKS_NOT_QUIESCENT');
+    if (RNPGetInt(meta, 'cursor_offset') != targetOffset)
+        return RNPFailure('RNP_CHECKPOINT_CURSOR_MISMATCH', RNPGet(meta, 'cursor_offset'));
+    if (RNPGetInt(meta, 'wait_source_offset') != targetOffset)
+        return RNPFailure('RNP_CHECKPOINT_WAIT_OFFSET_MISMATCH',
+            RNPGet(meta, 'wait_source_offset'));
+    var targetResume = RNPGetInt(cfg, 'target_wait_resume_offset');
+    if (targetResume > 0 && RNPGetInt(meta, 'wait_resume_offset') != targetResume)
+        return RNPFailure('RNP_CHECKPOINT_RESUME_OFFSET_MISMATCH',
+            RNPGet(meta, 'wait_resume_offset'));
+    if (RNPGet(meta, 'wait_tag') != 'text')
+        return RNPFailure('RNP_CHECKPOINT_WAIT_TAG_MISMATCH', RNPGet(meta, 'wait_tag'));
+    var expectedRun = RNPGet(cfg, 'expected_capture_run');
+    if (expectedRun != '' && RNPGet(meta, 'capture_run') != expectedRun)
+        return RNPFailure('RNP_CHECKPOINT_CAPTURE_RUN_MISMATCH', RNPGet(meta, 'capture_run'));
+    if (RNPMissing(snap) || RNPMissing(snap.worlds) || RNPMissing(snap.views)
+        || RNPMissing(snap.frames) || RNPMissing(snap.memory)
+        || RNPMissing(snap.session) || RNPMissing(snap.future)
+        || RNPMissing(snap.extensions))
+        return RNPFailure('RNP_CHECKPOINT_SNAPSHOT_INCOMPLETE');
+    if (snap.format != 'r-scene-save-restore/3' || snap.state_version != 'r-scene-source-state/3')
+        return RNPFailure('RNP_CHECKPOINT_SAVE_RESTORE_FORMAT_MISMATCH', snap.format);
+    if (RNPMissing(snap.session.schema) || snap.session.schema != 'r-scene-session-binding/2')
+        return RNPFailure('RNP_CHECKPOINT_SESSION_SCHEMA_MISMATCH');
+    if (RNPMissing(snap.extensions.schema) || snap.extensions.schema == ''
+        || RNPMissing(snap.extensions.lines))
+        return RNPFailure('RNP_CHECKPOINT_EXTENSION_MISMATCH');
+    if (RNPGetInt(meta, 'future_plan_count') <= 0
+        || snap.future.rows.count != RNPGetInt(meta, 'future_plan_count')
+        || snap.extensions.lines.count != RNPGetInt(meta, 'extension_line_count'))
+        return RNPFailure('RNP_CHECKPOINT_EXTENSION_OR_FUTURE_COUNT_MISMATCH');
+    if (RNPInt(snap.session.wait.source_offset) != targetOffset
+        || (targetResume > 0 && RNPInt(snap.session.wait.resume_offset) != targetResume)
+        || RNPInt(snap.session.generation) != RNPGetInt(meta, 'session_generation'))
+        return RNPFailure('RNP_CHECKPOINT_SESSION_WAIT_MISMATCH');
+    if (RNPText(snap.active.source_key) != RNPGet(meta, 'active_source_key'))
+        return RNPFailure('RNP_CHECKPOINT_ACTIVE_SOURCE_MISMATCH');
+    if (RNPMissing(snap.memory.domains) || RNPMissing(snap.memory.world_domains)
+        || RNPMissing(snap.memory.state_domain))
+        return RNPFailure('RNP_CHECKPOINT_MEMORY_DOMAINS_MISSING');
+    if (snap.worlds.count != RNPGetInt(meta, 'world_count')
+        || snap.views.count != RNPGetInt(meta, 'view_count')
+        || snap.frames.count != RNPGetInt(meta, 'frame_count')
+        || snap.memory.domains.count != RNPGetInt(meta, 'memory_domain_count')
+        || snap.memory.domains.count <= 0
+        || snap.memory.world_domains.count != RNPGetInt(meta, 'memory_world_count')
+        || snap.memory.state_domain != RNPGet(meta, 'memory_state_domain')
+        || RNPTotalRegionCount(snap.memory) != RNPGetInt(meta, 'memory_region_count')
+        || RNPTotalWriteCount(snap.memory) != RNPGetInt(meta, 'memory_write_count')
+        || snap.route.events.count != RNPGetInt(meta, 'route_event_count'))
+        return RNPFailure('RNP_CHECKPOINT_COUNT_MISMATCH');
+    var activeView = RNPFindActiveView(snap, snap.active.source_key);
+    if (RNPMissing(activeView))
+        return RNPFailure('RNP_CHECKPOINT_ACTIVE_WAIT_MISSING');
+    if (RNPInt(snap.session.wait.source_offset) != targetOffset
+        || (targetResume > 0 && RNPInt(snap.session.wait.resume_offset) != targetResume))
+        return RNPFailure('RNP_CHECKPOINT_VIEW_WAIT_OFFSET_MISMATCH');
+    var viewWait = activeView.pending_wait;
+    if (!RNPMissing(viewWait) && RNPInt(viewWait.present) == 1
+        && RNPInt(viewWait.source_offset) == targetOffset)
+    {
+        if (targetResume > 0 && RNPInt(viewWait.resume_offset) != targetResume)
+            return RNPFailure('RNP_CHECKPOINT_VIEW_WAIT_OFFSET_MISMATCH');
+    }
+    return %[ok:1];
+}
+function RNPCompareAndAlignMemory(stateMemory, savedRegions)
+{
+    // The existing restore materializes the other source views first and only
+    // then calls RSSRCompareMemoryRegions.  Align by real base/size at that
+    // point; this is not a new memory layout and never invents a region.
+    if (RNPMissing(stateMemory) || RNPMissing(stateMemory.regions)
+        || RNPMissing(savedRegions))
+        return 0;
+    var actual = stateMemory.regions;
+    if (RNPMissing(actual.count) || actual.count != savedRegions.count) return 0;
+    var out = [];
+    var i = 0;
+    while (i < savedRegions.count)
+    {
+        var s = savedRegions[i];
+        i = i + 1;
+        var found = void;
+        var j = 0;
+        while (j < actual.count)
+        {
+            var a = actual[j];
+            j = j + 1;
+            if (RNPInt(a.base) == RNPInt(s.guest_base) && RNPInt(a.size) == RNPInt(s.size))
+            {
+                found = a;
+                break;
+            }
+        }
+        if (RNPMissing(found)) return 0;
+        out.push(found);
+    }
+    stateMemory.regions = out;
+    return 1;
+}
+function RNPRestoreAdapterTopology(meta)
+{
+    var A = RNPGlobal('RSceneFrameRuntimeEffectsAdapter');
+    var B = RNPGlobal('RSceneTransitionEffectsAdapterCurrent');
+    var runtime = RNPGlobal('RSceneFrameRuntimeCurrent');
+    if (RNPMissing(A) || RNPMissing(runtime))
+    {
+        var install = RNPGlobal('RSceneFrameRuntimeInstall');
+        if (RNPIsFunction(install) != 1)
+            return RNPFailure('RNP_RESTORE_FRAME_INSTALL_MISSING');
+        var installed = void;
+        try { installed = install(%[]); } catch(e) { installed = void; }
+        A = RNPGlobal('RSceneFrameRuntimeEffectsAdapter');
+        runtime = RNPGlobal('RSceneFrameRuntimeCurrent');
+        if (RNPMissing(A) || RNPMissing(runtime))
+            return RNPFailure('RNP_RESTORE_FRAME_INSTALL_FAILED',
+                RNPMissing(installed) ? 'void' : RNPText(installed.code));
+    }
+    var aVersion = RNPText(A.version);
+    if (aVersion.indexOf('transition-effects') < 0)
+        return RNPFailure('RNP_RESTORE_FRAME_ADAPTER_KIND', aVersion);
+    var aIsB = RNPGetInt(meta, 'a_is_b');
+    if (aIsB < 0) aIsB = 0;
+    B = RNPGlobal('RSceneTransitionEffectsAdapterCurrent');
+    var needNewB = 0;
+    if (aIsB == 0)
+    {
+        if (RNPMissing(B) || B === A) needNewB = 1;
+        else
+        {
+            try { if (!RNPMissing(B.active)) needNewB = 1; } catch(eBA) { needNewB = 1; }
+            try
+            {
+                if (!RNPMissing(B.frame_adapter) && !RNPMissing(B.frame_adapter.active))
+                    needNewB = 1;
+            }
+            catch(eBF) { needNewB = 1; }
+            try
+            {
+                if (!RNPMissing(B.driver) && !RNPMissing(B.driver.active))
+                    needNewB = 1;
+            }
+            catch(eBD) { needNewB = 1; }
+        }
+        if (needNewB == 1)
+        {
+            var create = RNPGlobal('RSceneTransitionEffectsAdapterCreate');
+            if (RNPIsFunction(create) != 1)
+                return RNPFailure('RNP_RESTORE_ADAPTER_CREATE_MISSING');
+            var nb = void;
+            try { nb = create(%[ok:1, world:void], %[]); } catch(eC) { nb = void; }
+            if (RNPMissing(nb) || RNPBoolInt(nb.ok) != 1)
+                return RNPFailure('RNP_RESTORE_ADAPTER_CREATE_FAILED',
+                    RNPMissing(nb) ? 'void' : RNPText(nb.code));
+            B = nb;
+            global.RSceneTransitionEffectsAdapterCurrent = B;
+        }
+        if (RNPMissing(B) || B === A)
+            return RNPFailure('RNP_RESTORE_ADAPTER_SPLIT_FAILED');
+        global.RSceneTransitionEffectsAdapterCurrent = B;
+    }
+    else
+    {
+        global.RSceneTransitionEffectsAdapterCurrent = A;
+        B = A;
+    }
+    global.RSceneFrameRuntimeEffectsAdapter = A;
+    global.RSceneFrameRuntimeSourceAdapter = A;
+    try { if (!RNPMissing(A.active)) return RNPFailure('RNP_RESTORE_ADAPTER_A_ACTIVE'); }
+    catch(eAA) { return RNPFailure('RNP_RESTORE_ADAPTER_A_ACTIVE'); }
+    if (!RNPMissing(B))
+    {
+        try { if (!RNPMissing(B.active)) return RNPFailure('RNP_RESTORE_ADAPTER_B_ACTIVE'); }
+        catch(eBB) { return RNPFailure('RNP_RESTORE_ADAPTER_B_ACTIVE'); }
+        try
+        {
+            if (!RNPMissing(B.frame_adapter) && !RNPMissing(B.frame_adapter.active))
+                return RNPFailure('RNP_RESTORE_ADAPTER_B_FRAME_ACTIVE');
+        }
+        catch(eBF2) { return RNPFailure('RNP_RESTORE_ADAPTER_B_FRAME_ACTIVE'); }
+    }
+    return %[ok:1, a:A, b:B, runtime:runtime, a_is_b:aIsB, new_b:needNewB];
+}
+function RNPRestoreFrame(meta, layerRow)
+{
+    var runtime = RNPGlobal('RSceneFrameRuntimeCurrent');
+    if (RNPMissing(runtime)) return RNPFailure('RNP_RESTORE_FRAME_RUNTIME_MISSING');
+    var key = RNPGet(meta, 'active_key');
+    var bank = RNPGetInt(meta, 'active_bank');
+    if (key == '') return RNPFailure('RNP_RESTORE_FRAME_KEY_MISSING');
+    try
+    {
+        if (RNPInt(runtime.previous_handle) != 0 || RNPBoolInt(runtime.effect_pending) == 1)
+            runtime.releasePrevious();
+    }
+    catch(eR) { return RNPFailure('RNP_RESTORE_FRAME_PENDING_RELEASE_FAILED', RNPExceptionText(eR)); }
+    var applied = void;
+    try { applied = runtime.apply(key, bank, 100); }
+    catch(eA) { return RNPFailure('RNP_RESTORE_FRAME_APPLY_EXCEPTION', RNPExceptionText(eA)); }
+    if (RNPMissing(applied) || RNPBoolInt(applied.ok) != 1)
+        return RNPFailure('RNP_RESTORE_FRAME_APPLY_FAILED',
+            RNPMissing(applied) ? 'void' : RNPText(applied.code));
+    try { runtime.releasePrevious(); }
+    catch(eRel) { return RNPFailure('RNP_RESTORE_FRAME_RELEASE_FAILED', RNPExceptionText(eRel)); }
+    var handle = RNPInt(applied.handle);
+    if (handle == 0) handle = RNPInt(applied.active_handle);
+    if (handle == 0) return RNPFailure('RNP_RESTORE_FRAME_HANDLE_MISSING');
+    var bindFn = RNPGlobal('RSceneSystemResourceLayerForHandle');
+    if (RNPIsFunction(bindFn) != 1)
+        return RNPFailure('RNP_RESTORE_FRAME_LAYER_BIND_MISSING');
+    var bind = void;
+    try { bind = bindFn(runtime.world, handle); } catch(eB) { bind = void; }
+    if (RNPMissing(bind) || RNPBoolInt(bind.ok) != 1 || RNPMissing(bind.layer))
+        return RNPFailure('RNP_RESTORE_FRAME_LAYER_BIND_FAILED',
+            RNPMissing(bind) ? 'void' : RNPText(bind.code));
+    var layer = bind.layer;
+    var layerOk = 0;
+    if (!RNPMissing(layerRow) && RNPGetInt(layerRow, 'ok') == 1) layerOk = 1;
+    var visible = (layerOk == 1) ? RNPGetInt(layerRow, 'visible') : 1;
+    var opacity = (layerOk == 1) ? RNPGetInt(layerRow, 'opacity') : 255;
+    var left = (layerOk == 1) ? RNPGetInt(layerRow, 'left') : 0;
+    var top = (layerOk == 1) ? RNPGetInt(layerRow, 'top') : 0;
+    try { layer.visible = (visible == 1); } catch(eV) { }
+    try { layer.opacity = opacity; } catch(eO) { }
+    try { layer.left = left; } catch(eL) { }
+    try { layer.top = top; } catch(eT) { }
+    return %[ok:1, code:RNPText(applied.code), handle:handle, key:key, bank:bank,
+        layer_ok:layerOk, layer_visible:visible, layer_opacity:opacity];
+}
+function RNPRestoreText(textRow)
+{
+    if (RNPMissing(textRow)) return %[ok:1, restored:0];
+    var text = RNPGet(textRow, 'text');
+    var speaker = RNPGet(textRow, 'speaker');
+    var scene = RNPGet(textRow, 'scene');
+    var lineno = RNPGetInt(textRow, 'lineno');
+    var typed = RNPGetInt(textRow, 'typed');
+    var typing = RNPGetInt(textRow, 'typing');
+    if (typed > text.length) typed = text.length;
+    if (typing == 0 && typed < text.length) typed = text.length;
+    try
+    {
+        global.UIDemoLineCount = 1;
+        global.UIDemoSpeaker = [speaker];
+        global.UIDemoText = [text];
+        global.UIDemoSceneId = [scene];
+        global.UIDemoLineno = [lineno];
+        global.UIDlgLine = 0;
+        global.UIDlgTyped = typed;
+        global.UIDlgTyping = (typing == 1) ? true : false;
+        global.UIDlgChoicesOpen = false;
+        global.UIDlgChoiceFocus = 0;
+    }
+    catch(e) { return RNPFailure('RNP_RESTORE_TEXT_EXCEPTION', RNPExceptionText(e)); }
+    var redraw = RNPGlobal('K09Redraw');
+    if (RNPIsFunction(redraw) == 1) { try { redraw(1); } catch(eR) { } }
+    return %[ok:1, restored:1, len:text.length, typed:typed, typing:typing];
+}
+function RNPRestoreAudio(audioRow)
+{
+    if (RNPMissing(audioRow)) return %[ok:1, restored:0, position_restored:0];
+    var bgm = RNPGet(audioRow, 'bgm_cur');
+    if (bgm == '') return %[ok:1, restored:0, bgm:'', position_restored:0];
+    var play = RNPGlobal('uiAudioPlayBgm');
+    if (RNPIsFunction(play) != 1)
+        return RNPFailure('RNP_RESTORE_AUDIO_PLAY_MISSING');
+    var ok = 0;
+    try { ok = play(bgm) ? 1 : 0; } catch(e) { return RNPFailure('RNP_RESTORE_AUDIO_EXCEPTION', RNPExceptionText(e)); }
+    var wantLoop = RNPGetInt(audioRow, 'bgm_loop');
+    var loopApplied = 0;
+    if (ok == 1 && (wantLoop == 0 || wantLoop == 1))
+    {
+        try { var lb = RNPGlobal('UIAudioBgm'); if (!RNPMissing(lb)) { lb.looping = (wantLoop == 1); loopApplied = 1; } }
+        catch(eLoop) { loopApplied = 0; }
+    }
+    var wantPos = RNPGetInt(audioRow, 'bgm_position');
+    var beforePos = -1;
+    var afterPos = -1;
+    var positionRestored = 0;
+    if (ok == 1 && wantPos >= 0)
+    {
+        try
+        {
+            var buf = RNPGlobal('UIAudioBgm');
+            if (!RNPMissing(buf))
+            {
+                try { beforePos = RNPInt(buf.position); } catch(eBP) { beforePos = -1; }
+                buf.position = wantPos;
+                try { afterPos = RNPInt(buf.position); } catch(eAP) { afterPos = -1; }
+                if (afterPos == wantPos) positionRestored = 1;
+            }
+        }
+        catch(eSeek) { positionRestored = 0; }
+    }
+    return %[ok:1, restored:ok, bgm:bgm, position_requested:wantPos,
+        position_before:beforePos, position_after:afterPos,
+        position_seek_accepted:(afterPos >= 0) ? 1 : 0,
+        position_restored:positionRestored, loop_applied:loopApplied,
+        voice_se_replayed:0];
+}
+function RNPParseExtension(ext)
+{
+    if (RNPMissing(ext) || RNPMissing(ext.lines) || RNPMissing(ext.lines.count))
+        return RNPFailure('RNP_RESTORE_EXTENSION_LINES_MISSING');
+    var out = %[ok:1, frame:void, text:void, audio:void, media:[]];
+    RNPInfo('EXT_PARSE', 'count=' + ext.lines.count);
+    var i = 0;
+    while (i < ext.lines.count)
+    {
+        var line = '' + ext.lines[i];
+        i = i + 1;
+        RNPInfo('EXT_LINE', 'len=' + line.length + ' head=' + line.substring(0, 96));
+        var p = line.split('|');
+        if (p.count < 2) continue;
+        var tag = '' + p[0];
+        RNPInfo('EXT_TAG', 'tag=' + tag + ' parts=' + p.count);
+        var kv = RNPParseKV(p);
+        if (tag == 'frame')
+        {
+            var frameSource = RNPGet(kv, 'frame_source');
+            if (frameSource == '') frameSource = 'framebank';
+            out.frame = %[source:frameSource,
+                active_key:RNPGet(kv, 'frame_key'),
+                active_bank:RNPGetInt(kv, 'frame_bank'),
+                active_width:RNPGetInt(kv, 'frame_width'),
+                active_height:RNPGetInt(kv, 'frame_height'),
+                a_present:RNPGetInt(kv, 'a_present'),
+                b_present:RNPGetInt(kv, 'b_present'),
+                a_is_b:RNPGetInt(kv, 'a_is_b'),
+                a_active:RNPGetInt(kv, 'a_active'),
+                b_active:RNPGetInt(kv, 'b_active'),
+                b_frame_active:RNPGetInt(kv, 'b_frame_active'),
+                effect_pending:RNPGetInt(kv, 'effect_pending'),
+                previous_handle_present:RNPGetInt(kv, 'previous_handle_present'),
+                layer_ok:RNPGetInt(kv, 'layer_ok'),
+                visible:RNPGetInt(kv, 'visible'), opacity:RNPGetInt(kv, 'opacity'),
+                left:RNPGetInt(kv, 'left'), top:RNPGetInt(kv, 'top'),
+                width:RNPGetInt(kv, 'width'), height:RNPGetInt(kv, 'height')];
+        }
+        else if (tag == 'text') out.text = kv;
+        else if (tag == 'audio') out.audio = kv;
+        else if (tag == 'media') out.media.push(kv);
+    }
+    RNPInfo('EXT_SECTIONS', 'frame=' + (RNPMissing(out.frame) ? 0 : 1)
+        + ' text=' + (RNPMissing(out.text) ? 0 : 1)
+        + ' audio=' + (RNPMissing(out.audio) ? 0 : 1)
+        + ' media=' + out.media.count);
+    if (RNPMissing(out.frame) || RNPMissing(out.text) || RNPMissing(out.audio))
+        return RNPFailure('RNP_RESTORE_EXTENSION_SECTION_MISSING');
+    if (RNPGet(out.frame, 'active_key') == '' || RNPGetInt(out.frame, 'layer_ok') != 1)
+        return RNPFailure('RNP_RESTORE_EXTENSION_FRAME_INVALID');
+    return out;
+}
+function RNPRestoreUiStoryFrame(row)
+{
+    var key = RNPGet(row, 'active_key');
+    if (key == '') return RNPFailure('RNP_RESTORE_FRAME_KEY_MISSING');
+    var el = RNPUiStoryElement();
+    if (RNPMissing(el)) return RNPFailure('RNP_RESTORE_UI_BG_ELEMENT_MISSING');
+    // Restore the captured dlg.content projection directly.  uiStorySetBg()
+    // depends on the live UIStoryScene/contain context, which is not necessarily
+    // the restored context; the checkpoint already holds the exact asset and
+    // element geometry, so apply those real values instead of recomputing them.
+    try
+    {
+        el.visible_default = (RNPGetInt(row, 'visible') == 1);
+        el.asset = key;
+        el.opacity = RNPGetInt(row, 'opacity');
+        el.x = RNPGetInt(row, 'left');
+        el.y = RNPGetInt(row, 'top');
+        el.w = RNPGetInt(row, 'width');
+        el.h = RNPGetInt(row, 'height');
+        global.UIStoryLastBgAsset = key;
+        global.UIStoryLastBgW = RNPGetInt(row, 'active_width');
+        global.UIStoryLastBgH = RNPGetInt(row, 'active_height');
+    }
+    catch(eSet)
+    {
+        RNPWarn('UI_BG_EXCEPTION', RNPExceptionText(eSet));
+        return RNPFailure('RNP_RESTORE_UI_BG_EXCEPTION', RNPExceptionText(eSet));
+    }
+    var elAsset = '';
+    try { elAsset = RNPText(el.asset); } catch(eA) { elAsset = ''; }
+    if (elAsset != key) return RNPFailure('RNP_RESTORE_UI_BG_ASSET_MISMATCH', elAsset + ' != ' + key);
+    return %[ok:1, code:'UI_STORY_BG_RESTORED', source:'ui_story', key:key, bank:0,
+        handle:0, layer_ok:1, layer_visible:RNPGetInt(row, 'visible'),
+        layer_opacity:RNPGetInt(row, 'opacity'),
+        layer_left:RNPGetInt(row, 'left'), layer_top:RNPGetInt(row, 'top'),
+        layer_width:RNPGetInt(row, 'width'), layer_height:RNPGetInt(row, 'height'),
+        position_restored:1];
+}
+function RNPRestoreExtension(state, ext, options)
+{
+    var parsed = RNPParseExtension(ext);
+    if (RNPBoolInt(parsed.ok) != 1) return parsed;
+    var topology = void;
+    var frame = void;
+    if (RNPGet(parsed.frame, 'source') == 'ui_story')
+    {
+        topology = %[ok:1, source:'ui_story', a_is_b:0, new_b:0];
+        frame = RNPRestoreUiStoryFrame(parsed.frame);
+        if (RNPBoolInt(frame.ok) != 1) return frame;
+    }
+    else
+    {
+        topology = RNPRestoreAdapterTopology(parsed.frame);
+        if (RNPBoolInt(topology.ok) != 1) return topology;
+        var layerRow = %[ok:RNPGetInt(parsed.frame, 'layer_ok'),
+            visible:RNPGetInt(parsed.frame, 'visible'),
+            opacity:RNPGetInt(parsed.frame, 'opacity'),
+            left:RNPGetInt(parsed.frame, 'left'),
+            top:RNPGetInt(parsed.frame, 'top')];
+        frame = RNPRestoreFrame(parsed.frame, layerRow);
+        if (RNPBoolInt(frame.ok) != 1) return frame;
+    }
+    var text = RNPRestoreText(parsed.text);
+    if (RNPBoolInt(text.ok) != 1) return text;
+    var audio = RNPRestoreAudio(parsed.audio);
+    if (RNPBoolInt(audio.ok) != 1) return audio;
+    return %[ok:1, frame:frame, text:text, audio:audio, topology:topology,
+        a_is_b:topology.a_is_b, new_b:topology.new_b];
+}
+function RNPLiveRegionList(memory)
+{
+    if (RNPMissing(memory) || RNPMissing(memory.regions)) return '';
+    var list = '';
+    for (var i = 0; i < memory.regions.count; i++)
+    {
+        var r = memory.regions[i];
+        if (RNPMissing(r)) continue;
+        var kind = RNPText(r.kind);
+        if (kind.indexOf('|') >= 0 || kind.indexOf(':') >= 0 || kind.indexOf(';') >= 0)
+            kind = 'kind_escaped';
+        var sparse = (!RNPMissing(r.restored_sparse) && (0 + r.restored_sparse) == 1) ? 1 : 0;
+        list = list + (i == 0 ? '' : ';') + RNPInt(r.base) + ':' + RNPInt(r.size)
+            + ':' + RNPInt(r.writable) + ':' + kind + ':' + sparse;
+        if (sparse == 1)
+            list = list + ':known=' + RNPInt(r.known_bytes) + ':unknown=' + RNPInt(r.unknown_bytes);
+    }
+    return list;
+}
+function RNPSparseUnknownReadAudit(session, stage, includeDetails)
+{
+    var state = session.player_state;
+    var memories = [];
+    if (!RNPMissing(state.memory)) memories.push(state.memory);
+    for (var wi = 0; !RNPMissing(state.worlds) && wi < state.worlds.count; wi++)
+    {
+        var wm = state.worlds[wi].memory;
+        if (RNPMissing(wm)) continue;
+        var seen = 0;
+        for (var mi = 0; mi < memories.count; mi++) if (memories[mi] === wm) seen = 1;
+        if (seen == 0) memories.push(wm);
+    }
+    var regions = 0;
+    var unknownBytes = 0;
+    var unknownReads = 0;
+    var detail = '';
+    for (var m = 0; m < memories.count; m++)
+    {
+        var regs = memories[m].regions;
+        for (var ri = 0; !RNPMissing(regs) && ri < regs.count; ri++)
+        {
+            var r = regs[ri];
+            if (RNPMissing(r.restored_sparse) || RNPInt(r.restored_sparse) != 1) continue;
+            regions++;
+            unknownBytes = unknownBytes + RNPInt(r.unknown_bytes);
+            unknownReads = unknownReads + RNPInt(r.unknown_reads);
+            if (RNPMissing(includeDetails) || RNPInt(includeDetails) == 1)
+                detail = detail + (detail == '' ? '' : ';') + RNPInt(r.base) + ':'
+                    + RNPInt(r.size) + ':unknown=' + RNPInt(r.unknown_bytes)
+                    + ':reads=' + RNPInt(r.unknown_reads);
+        }
+    }
+    RNPInfo('SPARSE_READ_AUDIT', 'stage=' + stage + ' regions=' + regions
+        + ' unknown_bytes=' + unknownBytes + ' unknown_reads=' + unknownReads
+        + ' detail=' + (RNPMissing(includeDetails) || RNPInt(includeDetails) == 1
+            ? detail : 'omitted'));
+    return %[regions:regions, unknown_bytes:unknownBytes, unknown_reads:unknownReads];
+}
+function RNPLiveStructureLines(session)
+{
+    var lines = [];
+    var st = session.player_state;
+    var cs = session.cross_source;
+    if (RNPMissing(cs) && !RNPMissing(st) && !RNPMissing(st.cross_source)) cs = st.cross_source;
+    if (RNPMissing(st)) return ['live_error|code=PLAYER_STATE_MISSING'];
+    var mems = [];
+    var labels = [];
+    if (!RNPMissing(st.memory)) { mems.push(st.memory); labels.push('d0'); }
+    var worlds = st.worlds;
+    var aliases = 0;
+    var worldDom = [];
+    for (var w = 0; !RNPMissing(worlds) && w < worlds.count; w++)
+    {
+        var wd = worlds[w];
+        var mem = wd.memory;
+        if (RNPMissing(mem)) { worldDom.push(''); continue; }
+        var ix = -1;
+        for (var m = 0; m < mems.count; m++) if (mems[m] === mem) { ix = m; break; }
+        if (ix < 0) { mems.push(mem); labels.push('d' + mems.count); ix = mems.count - 1; }
+        else aliases = aliases + 1;
+        worldDom.push(labels[ix]);
+        var wsk = '';
+        if (!RNPMissing(wd.bundle) && !RNPMissing(wd.bundle.source))
+            wsk = RNPText(wd.bundle.id) + '@' + RNPText(wd.bundle.source.sha256);
+        lines.push('live_world|domain=' + labels[ix] + '|world_id=' + RNPText(wd.id)
+            + '|source_key=' + wsk);
+    }
+    var regions = 0;
+    for (var d = 0; d < mems.count; d++)
+    {
+        var rc = RNPMissing(mems[d].regions) ? -1 : RNPInt(mems[d].regions.count);
+        if (rc > 0) regions = regions + rc;
+        lines.push('live_dom|id=' + labels[d] + '|canonical=' + RNPInt(mems[d].canonical)
+            + '|regions=' + rc + '|list=' + RNPLiveRegionList(mems[d])
+            + '|bytes_read=0|writes_independent=0');
+    }
+    if (aliases > 0)
+    {
+        // Alias rows are the non-first worlds that share an existing memory object.
+        // Emit them in the same world order; the domain assignment is the live map.
+        var seen = [];
+        for (var a = 0; !RNPMissing(worlds) && a < worlds.count; a++)
+        {
+            var md = worldDom[a];
+            if (md == '') continue;
+            var already = 0;
+            for (var s = 0; s < seen.count; s++) if (seen[s] == md) { already = 1; break; }
+            if (already == 1)
+                lines.push('live_alias|domain=' + md + '|world_id=' + RNPText(worlds[a].id)
+                    + '|object=shared');
+            else seen.push(md);
+        }
+    }
+    var views = void;
+    if (!RNPMissing(session.views)) views = session.views;
+    else if (!RNPMissing(st.views)) views = st.views;
+    else if (!RNPMissing(cs) && !RNPMissing(cs.views)) views = cs.views;
+    else if (!RNPMissing(st.cross_source) && !RNPMissing(st.cross_source.views)) views = st.cross_source.views;
+    var vcount = RNPMissing(views) ? -1 : RNPInt(views.count);
+    for (var v = 0; !RNPMissing(views) && v < views.count; v++)
+    {
+        var vw = views[v];
+        var vcur = RNPInt(vw.cursor);
+        var vbase = RNPInt(vw.source_base);
+        if (vbase > 0) vcur = vcur - vbase;
+        var vwaitSource = -1;
+        var vwaitResume = -1;
+        if (!RNPMissing(vw.pending_wait))
+        {
+            if (!RNPMissing(vw.pending_wait.source_offset)) vwaitSource = RNPInt(vw.pending_wait.source_offset);
+            if (!RNPMissing(vw.pending_wait.resume_cursor) && vbase > 0)
+                vwaitResume = RNPInt(vw.pending_wait.resume_cursor) - vbase;
+        }
+        lines.push('live_view|source_key=' + RNPText(vw.source_key)
+            + '|source_id=' + RNPText(vw.source_id)
+            + '|bundle_id=' + RNPText(vw.bundle_id) + '|sha256=' + RNPText(vw.sha)
+            + '|cursor=' + vcur + '|entry=' + RNPInt(vw.entry_offset)
+            + '|terminal=' + RNPText(vw.terminal) + '|waiting=' + RNPInt(vw.waiting)
+            + '|wait_present=' + (RNPMissing(vw.pending_wait) ? 0 : 1)
+            + '|wait_source=' + vwaitSource + '|wait_resume=' + vwaitResume);
+    }
+    var rk = '';
+    var ak = '';
+    var sw = -1;
+    if (!RNPMissing(session.root_view_key)) rk = RNPText(session.root_view_key);
+    else if (!RNPMissing(cs) && !RNPMissing(cs.root_view_key)) rk = RNPText(cs.root_view_key);
+    if (!RNPMissing(session.active_view_key)) ak = RNPText(session.active_view_key);
+    else if (!RNPMissing(cs) && !RNPMissing(cs.active_view_key)) ak = RNPText(cs.active_view_key);
+    if (!RNPMissing(session.switches)) sw = RNPInt(session.switches);
+    else if (!RNPMissing(cs) && !RNPMissing(cs.switches)) sw = RNPInt(cs.switches);
+    lines.push('live_route|root=' + rk + '|active=' + ak + '|switches=' + sw
+        + '|retargets=' + (RNPMissing(session.retargets) ? -1 : RNPInt(session.retargets))
+        + '|calls=' + (RNPMissing(session.calls) ? -1 : RNPInt(session.calls))
+        + '|returns=' + (RNPMissing(session.returns) ? -1 : RNPInt(session.returns))
+        + '|jumps=' + (RNPMissing(session.jumps) ? -1 : RNPInt(session.jumps)));
+    var unknownTotal = 0;
+    for (var u = 0; u < mems.count; u++)
+    {
+        if (RNPMissing(mems[u].regions)) continue;
+        for (var ur = 0; ur < mems[u].regions.count; ur++)
+            if (!RNPMissing(mems[u].regions[ur].unknown_bytes))
+                unknownTotal = unknownTotal + RNPInt(mems[u].regions[ur].unknown_bytes);
+    }
+    lines.push('live_meta|domains=' + mems.count + '|regions=' + regions
+        + '|aliases=' + aliases + '|worlds=' + (RNPMissing(worlds) ? -1 : RNPInt(worlds.count))
+        + '|views=' + vcount + '|unknown_bytes=' + unknownTotal
+        + '|writes_independent=0|bytes_read=0|summary_source=live_state');
+    return lines;
+}
+function RNPWriteLiveSummary(session, status, cfg)
+{
+    var storage = RNPGet(cfg, 'checkpoint_storage');
+    var native = RNPGet(cfg, 'checkpoint_native');
+    if (storage == '' && native == '') return RNPFailure('RNP_SUMMARY_PATH_MISSING');
+    var sourceKey = RNPText(session.active_view_key);
+    var bundle = sourceKey;
+    var at = bundle.indexOf('@');
+    if (at > 0) bundle = bundle.substring(0, at);
+    var lines = ['# r-nearpoint-live-readback/1'];
+    lines.push('meta|format=r-nearpoint-live-readback/1|capture_run=' + RNPGet(cfg, 'run_label')
+        + '|active_source_key=' + sourceKey + '|bundle_id=' + bundle
+        + '|source_sha256=' + RNPText(session.bundle_sha256)
+        + '|cursor_offset=' + RNPInt(status.source_offset)
+        + '|wait_token=' + RNPText(status.pending_wait_token)
+        + '|wait_source_offset=' + RNPInt(status.pending_wait_offset)
+        + '|wait_resume_offset=' + RNPInt(status.pending_wait_resume_offset)
+        + '|summary_only=1|memory_domain_count=0');
+    lines.push('session|active_source_key=' + sourceKey
+        + '|active_world_id=' + RNPText(session.active_world_id)
+        + '|bundle_sha256=' + RNPText(session.bundle_sha256)
+        + '|generation=' + RNPInt(session.generation));
+    lines.push('status|terminal=' + RNPText(status.terminal)
+        + '|waiting=' + RNPBoolInt(status.waiting)
+        + '|steps=' + RNPInt(status.player.steps)
+        + '|texts=' + RNPInt(status.player.texts)
+        + '|dispatched=' + RNPInt(status.player.dispatched));
+    var liveLines = RNPLiveStructureLines(session);
+    for (var lv = 0; lv < liveLines.count; lv++) lines.push(liveLines[lv]);
+    var ext = void;
+    try { ext = RNPCaptureExtension(session.player_state, %[]); }
+    catch (eExt) { ext = RNPFailure('RNP_LIVE_SUMMARY_EXTENSION_EXCEPTION', RNPExceptionText(eExt)); }
+    // RNPCaptureExtension returns schema/version/lines; it is not an {ok:1}
+    // result.  The previous guard discarded valid presentation readback.
+    if (!RNPMissing(ext) && !RNPMissing(ext.lines))
+    {
+        for (var i = 0; i < ext.lines.count; i++)
+            lines.push('ext_line|line=' + RNPText(ext.lines[i]));
+    }
+    else
+        lines.push('ext_error|code=' + RNPText(ext.code) + '|detail=' + RNPText(ext.detail));
+    var wr = RNPWriteLines([storage, native], lines);
+    if (RNPMissing(wr) || RNPBoolInt(wr.ok) != 1)
+        return RNPFailure('RNP_LIVE_SUMMARY_WRITE_FAILED', RNPMissing(wr) ? 'void' : RNPText(wr.path));
+    var views = -1;
+    if (!RNPMissing(session.player_state) && !RNPMissing(session.player_state.views))
+        views = RNPInt(session.player_state.views.count);
+    RNPInfo('LIVE_SUMMARY', 'ok=1 path=' + RNPText(wr.path) + ' offset=' + RNPInt(status.source_offset)
+        + ' active_key=' + sourceKey + ' lines=' + RNPInt(wr.lines));
+    return %[ok:1, path:RNPText(wr.path), offset:RNPInt(status.source_offset),
+        bundle_id:bundle, source_key:sourceKey, wait_token:RNPText(status.pending_wait_token),
+        wait_resume_offset:RNPInt(status.pending_wait_resume_offset),
+        worlds:-1, views:views, frames:0, domains:0, regions:0, writes:0,
+        route_events:0, frame_source:'', active_key:'', a_is_b:-1, text_len:0,
+        bgm_cur:'', lines:RNPInt(wr.lines)];
+}
+function RNPPostRestoreSummary(session, status)
+{
+    var cfg = RNPGlobal('RNPConfig');
+    var postPath = RNPGet(cfg, 'post_restore_checkpoint');
+    var postNative = RNPGet(cfg, 'post_restore_checkpoint_native');
+    if (postPath == '' && postNative == '') return RNPFailure('RNP_POST_SUMMARY_PATH_MISSING');
+    var snap = RNPState.restore_snap;
+    var r3 = RNPState.restore_r3;
+    var lines = ['# r-nearpoint-post-readback/1'];
+    var srcKey = RNPText(session.active_view_key);
+    if (srcKey == '' && !RNPMissing(snap) && !RNPMissing(snap.active))
+        srcKey = RNPText(snap.active.source_key);
+    var cursor = RNPInt(status.source_offset);
+    var waitOff = RNPInt(status.pending_wait_offset);
+    var waitResume = RNPInt(RNPState.restore_wait_resume);
+    lines.push('meta|format=r-nearpoint-post-readback/1|capture_run=' + RNPGet(cfg, 'run_label') + '-post'
+        + '|active_source_key=' + srcKey
+        + '|bundle_id=' + (RNPMissing(snap) ? '' : RNPText(snap.active.bundle_id))
+        + '|source_sha256=' + (RNPMissing(snap) ? '' : RNPText(snap.active.source_sha256))
+        + '|cursor_offset=' + cursor
+        + '|wait_token=' + RNPText(status.pending_wait_token)
+        + '|wait_source_offset=' + waitOff
+        + '|wait_resume_offset=' + waitResume
+        + '|view_count=' + (RNPMissing(snap) ? -1 : RNPInt(snap.views.count))
+        + '|memory_domain_count=' + (RNPMissing(snap) ? -1 : RNPInt(snap.memory.domains.count))
+        + '|extension_line_count=' + (RNPMissing(snap) ? -1 : RNPInt(snap.extensions.lines.count))
+        + '|restore_hung_full_post=0|summary_only=1');
+    lines.push('session|active_source_key=' + RNPText(session.active_view_key)
+        + '|active_world_id=' + RNPText(session.active_world_id)
+        + '|bundle_sha256=' + RNPText(session.bundle_sha256)
+        + '|generation=' + RNPInt(session.generation));
+    lines.push('status|terminal=' + RNPText(status.terminal)
+        + '|waiting=' + RNPBoolInt(status.waiting)
+        + '|steps=' + RNPInt(status.player.steps)
+        + '|texts=' + RNPInt(status.player.texts)
+        + '|dispatched=' + RNPInt(status.player.dispatched));
+    var liveLines = RNPLiveStructureLines(session);
+    for (var lv = 0; lv < liveLines.count; lv++) lines.push(liveLines[lv]);
+    if (!RNPMissing(r3))
+        lines.push('r3|present=' + RNPInt(r3.present)
+            + '|media_logical_time=' + RNPInt(r3.media_logical_time)
+            + '|clock_restored=' + RNPInt(r3.clock_restored)
+            + '|position_rows=' + RNPInt(r3.position_restored_rows)
+            + '|full_rows=' + RNPInt(r3.full_state_restored_rows)
+            + '|channels=' + (RNPMissing(r3.channels) ? -1 : RNPInt(r3.channels.projected)));
+    var ext = void;
+    try { ext = RNPCaptureExtension(session.player_state, %[]); }
+    catch (eExt) { ext = RNPFailure('RNP_POST_SUMMARY_EXTENSION_EXCEPTION', RNPExceptionText(eExt)); }
+    if (!RNPMissing(ext) && !RNPMissing(ext.lines))
+    {
+        for (var i = 0; i < ext.lines.count; i++)
+            lines.push('ext_line|line=' + RNPText(ext.lines[i]));
+    }
+    else
+        lines.push('ext_error|code=' + RNPText(ext.code) + '|detail=' + RNPText(ext.detail));
+    var wr = RNPWriteLines([postPath, postNative], lines);
+    if (RNPMissing(wr) || RNPBoolInt(wr.ok) != 1)
+        return RNPFailure('RNP_POST_SUMMARY_WRITE_FAILED', RNPMissing(wr) ? 'void' : RNPText(wr.path));
+    RNPInfo('POST_RESTORE_READBACK',
+        'ok=1 path=' + RNPText(wr.path) + ' summary=1 lines=' + RNPInt(wr.lines)
+        + ' active_key=' + srcKey + ' wait_resume=' + waitResume
+        + ' ext=' + (RNPMissing(ext) ? -1 : RNPInt(ext.lines.count)));
+    return %[ok:1, present:1, summary:1, path:RNPText(wr.path),
+        lines:RNPInt(wr.lines), active_key:srcKey, wait_resume_offset:waitResume];
+}
+function RNPReadbackDiff(stats, label)
+{
+    stats.differences = stats.differences + 1;
+    if (stats.first_difference == '') stats.first_difference = '' + label;
+    if (!RNPMissing(stats.difference_labels) && stats.difference_labels.count < 64)
+        stats.difference_labels.push('' + label);
+    else stats.difference_labels_truncated = stats.difference_labels_truncated + 1;
+}
+function RNPReadbackField(expected, actual, key, label, stats)
+{
+    stats.fields_checked = stats.fields_checked + 1;
+    var ev = void;
+    var av = void;
+    try { ev = expected[key]; } catch(eExpected) { ev = void; }
+    try { av = actual[key]; } catch(eActual) { av = void; }
+    var expectedMissing = RNPMissing(ev);
+    var actualMissing = RNPMissing(av);
+    if (expectedMissing && !actualMissing)
+        RNPReadbackDiff(stats, label + '.' + key + '.expected_missing');
+    else if (actualMissing && !expectedMissing)
+        RNPReadbackDiff(stats, label + '.' + key + '.actual_missing');
+    else if (!expectedMissing && !actualMissing && RNPText(ev) != RNPText(av))
+        RNPReadbackDiff(stats, label + '.' + key);
+}
+function RNPReadbackFields(expected, actual, keys, label, stats)
+{
+    var expectedMissing = RNPMissing(expected);
+    var actualMissing = RNPMissing(actual);
+    if (expectedMissing && !actualMissing)
+    {
+        RNPReadbackDiff(stats, label + '.expected_missing_record');
+        return;
+    }
+    if (actualMissing && !expectedMissing)
+    {
+        RNPReadbackDiff(stats, label + '.actual_missing_record');
+        return;
+    }
+    if (expectedMissing && actualMissing) return;
+    for (var i = 0; i < keys.count; i++)
+        RNPReadbackField(expected, actual, keys[i], label, stats);
+}
+function RNPReadbackRows(expected, actual, keys, label, stats)
+{
+    if (RNPMissing(expected) || RNPMissing(actual)
+        || RNPMissing(expected.count) || RNPMissing(actual.count))
+    {
+        RNPReadbackDiff(stats, label + '.missing_rows');
+        return;
+    }
+    if (expected.count != actual.count) RNPReadbackDiff(stats, label + '.row_count');
+    var n = expected.count < actual.count ? expected.count : actual.count;
+    for (var i = 0; i < n; i++)
+        RNPReadbackFields(expected[i], actual[i], keys, label + '[' + i + ']', stats);
+}
+function RNPReadbackRegionSet(expected, actual, label, stats)
+{
+    if (RNPMissing(expected) || RNPMissing(actual)
+        || RNPMissing(expected.count) || RNPMissing(actual.count))
+    {
+        RNPReadbackDiff(stats, label + '.missing_rows');
+        return;
+    }
+    var expectedByKey = %[];
+    var actualByKey = %[];
+    var expectedValid = [];
+    var actualValid = [];
+    for (var ei = 0; ei < expected.count; ei++)
+    {
+        var er = expected[ei];
+        if (RNPMissing(er) || typeof er.guest_base != 'Integer'
+            || typeof er.size != 'Integer' || er.guest_base < 0 || er.size <= 0)
+        {
+            expectedValid.push(0);
+            RNPReadbackDiff(stats, label + '.expected_invalid[' + ei + ']');
+            continue;
+        }
+        var ek = '' + er.guest_base + ':' + er.size;
+        if (typeof expectedByKey[ek] != 'undefined')
+        {
+            expectedValid.push(0);
+            RNPReadbackDiff(stats, label + '.expected_duplicate[' + ei + ']');
+            continue;
+        }
+        expectedValid.push(1);
+        expectedByKey[ek] = ei;
+    }
+    for (var ai = 0; ai < actual.count; ai++)
+    {
+        var ar = actual[ai];
+        if (RNPMissing(ar) || typeof ar.guest_base != 'Integer'
+            || typeof ar.size != 'Integer' || ar.guest_base < 0 || ar.size <= 0)
+        {
+            actualValid.push(0);
+            RNPReadbackDiff(stats, label + '.actual_invalid[' + ai + ']');
+            continue;
+        }
+        var ak = '' + ar.guest_base + ':' + ar.size;
+        if (typeof actualByKey[ak] != 'undefined')
+        {
+            actualValid.push(0);
+            RNPReadbackDiff(stats, label + '.actual_duplicate[' + ai + ']');
+            continue;
+        }
+        actualValid.push(1);
+        actualByKey[ak] = ai;
+    }
+    for (var ex = 0; ex < expected.count; ex++)
+    {
+        if (expectedValid[ex] != 1) continue;
+        var expectedRow = expected[ex];
+        var expectedKey = '' + expectedRow.guest_base + ':' + expectedRow.size;
+        if (typeof actualByKey[expectedKey] == 'undefined')
+        {
+            stats.regions_missing = stats.regions_missing + 1;
+            RNPReadbackDiff(stats, label + '.missing_region[' + expectedKey + ']');
+            continue;
+        }
+        var actualRow = actual[actualByKey[expectedKey]];
+        RNPReadbackFields(expectedRow, actualRow, ['writable', 'source_sha256'],
+            label + '[' + ex + ']', stats);
+        var sparseTag = RNPText(actualRow.kind) == 'restored_sparse_region';
+        if (sparseTag == 1 && RNPText(expectedRow.kind) == '')
+            stats.sparse_regions = stats.sparse_regions + 1;
+        else RNPReadbackField(expectedRow, actualRow, 'kind', label + '[' + ex + ']', stats);
+        if (typeof actualRow.unknown_bytes == 'Integer')
+            stats.sparse_unknown_bytes = stats.sparse_unknown_bytes + actualRow.unknown_bytes;
+        if (typeof actualRow.unknown_reads == 'Integer')
+            stats.sparse_unknown_reads = stats.sparse_unknown_reads + actualRow.unknown_reads;
+    }
+    for (var ax = 0; ax < actual.count; ax++)
+    {
+        if (actualValid[ax] != 1) continue;
+        var actualKey = '' + actual[ax].guest_base + ':' + actual[ax].size;
+        if (typeof expectedByKey[actualKey] == 'undefined')
+        {
+            stats.regions_extra = stats.regions_extra + 1;
+            RNPReadbackDiff(stats, label + '.extra_region[' + actualKey + ']');
+        }
+    }
+}
+function RNPReadbackStringArray(expected, actual, label, stats)
+{
+    if (RNPMissing(expected) || RNPMissing(actual)
+        || RNPMissing(expected.count) || RNPMissing(actual.count))
+    {
+        RNPReadbackDiff(stats, label + '.missing');
+        return;
+    }
+    if (expected.count != actual.count) RNPReadbackDiff(stats, label + '.count');
+    var n = expected.count < actual.count ? expected.count : actual.count;
+    for (var i = 0; i < n; i++)
+    {
+        stats.fields_checked = stats.fields_checked + 1;
+        if (RNPText(expected[i]) != RNPText(actual[i]))
+            RNPReadbackDiff(stats, label + '[' + i + ']');
+    }
+}
+function RNPReadbackWriteSet(expected, actual, label, stats, trustedReferenceEqual)
+{
+    if (RNPMissing(expected) || RNPMissing(actual)
+        || RNPMissing(expected.count) || RNPMissing(actual.count))
+    {
+        RNPReadbackDiff(stats, label + '.missing_rows');
+        return;
+    }
+    if (trustedReferenceEqual == 1 && expected === actual)
+    {
+        stats.fields_checked = stats.fields_checked + expected.count * 2;
+        stats.writes_checked = stats.writes_checked + expected.count;
+        stats.write_sets_fast_path = stats.write_sets_fast_path + 1;
+        return;
+    }
+    // Captured and restored dirty-key arrays normally retain the same first-write
+    // order. Validate that exact ordered case in one pass; if any row is invalid,
+    // duplicated, reordered, missing, extra, or value-different, fall through to
+    // the complete address-set comparison below.
+    if (expected.count == actual.count)
+    {
+        var fastSeen = %[];
+        var fastEqual = 1;
+        for (var fi = 0; fi < expected.count; fi++)
+        {
+            var fer = expected[fi];
+            var far = actual[fi];
+            if (RNPMissing(fer) || RNPMissing(far)
+                || typeof fer.guest_address != 'Integer'
+                || typeof fer.byte_value != 'Integer'
+                || typeof far.guest_address != 'Integer'
+                || typeof far.byte_value != 'Integer')
+            {
+                fastEqual = 0;
+                break;
+            }
+            var fk = '' + fer.guest_address;
+            if (typeof fastSeen[fk] != 'undefined'
+                || fer.guest_address != far.guest_address
+                || fer.byte_value != far.byte_value)
+            {
+                fastEqual = 0;
+                break;
+            }
+            fastSeen[fk] = 1;
+        }
+        if (fastEqual == 1)
+        {
+            stats.fields_checked = stats.fields_checked + expected.count * 2;
+            stats.writes_checked = stats.writes_checked + expected.count;
+            stats.write_sets_fast_path = stats.write_sets_fast_path + 1;
+            return;
+        }
+        fastSeen = void;
+    }
+    var expectedByAddress = %[];
+    var actualByAddress = %[];
+    var expectedValid = [];
+    var actualValid = [];
+    for (var ei = 0; ei < expected.count; ei++)
+    {
+        var er = expected[ei];
+        if (RNPMissing(er) || typeof er.guest_address != 'Integer'
+            || typeof er.byte_value != 'Integer')
+        {
+            expectedValid.push(0);
+            RNPReadbackDiff(stats, label + '.expected_invalid[' + ei + ']');
+            continue;
+        }
+        var ek = '' + er.guest_address;
+        if (typeof expectedByAddress[ek] != 'undefined')
+        {
+            expectedValid.push(0);
+            RNPReadbackDiff(stats, label + '.expected_duplicate[' + ei + ']');
+            continue;
+        }
+        expectedValid.push(1);
+        expectedByAddress[ek] = 0 + er.byte_value;
+    }
+    for (var ai = 0; ai < actual.count; ai++)
+    {
+        var ar = actual[ai];
+        if (RNPMissing(ar) || typeof ar.guest_address != 'Integer'
+            || typeof ar.byte_value != 'Integer')
+        {
+            actualValid.push(0);
+            RNPReadbackDiff(stats, label + '.actual_invalid[' + ai + ']');
+            continue;
+        }
+        var ak = '' + ar.guest_address;
+        if (typeof actualByAddress[ak] != 'undefined')
+        {
+            actualValid.push(0);
+            RNPReadbackDiff(stats, label + '.actual_duplicate[' + ai + ']');
+            continue;
+        }
+        actualValid.push(1);
+        actualByAddress[ak] = 0 + ar.byte_value;
+    }
+    for (var ex = 0; ex < expected.count; ex++)
+    {
+        if (expectedValid[ex] != 1) continue;
+        stats.fields_checked = stats.fields_checked + 2;
+        var expectedRow = expected[ex];
+        var expectedKey = '' + expectedRow.guest_address;
+        if (typeof actualByAddress[expectedKey] == 'undefined')
+        {
+            stats.writes_missing = stats.writes_missing + 1;
+            RNPReadbackDiff(stats, label + '.missing_address[' + expectedKey + ']');
+        }
+        else if (actualByAddress[expectedKey] != expectedByAddress[expectedKey])
+        {
+            stats.writes_value_different = stats.writes_value_different + 1;
+            RNPReadbackDiff(stats, label + '.value_address[' + expectedKey + ']');
+        }
+    }
+    for (var ax = 0; ax < actual.count; ax++)
+    {
+        if (actualValid[ax] != 1) continue;
+        var actualKey = '' + actual[ax].guest_address;
+        if (typeof expectedByAddress[actualKey] == 'undefined')
+        {
+            stats.writes_extra = stats.writes_extra + 1;
+            stats.fields_checked = stats.fields_checked + 1;
+            RNPReadbackDiff(stats, label + '.extra_address[' + actualKey + ']');
+        }
+    }
+    stats.writes_checked = stats.writes_checked + expected.count;
+}
+function RNPReadbackExtensionLines(expected, actual, stats)
+{
+    if (RNPMissing(expected) || RNPMissing(actual)
+        || RNPMissing(expected.count) || RNPMissing(actual.count))
+    {
+        RNPReadbackDiff(stats, 'extensions.lines.missing');
+        return;
+    }
+    if (expected.count != actual.count) RNPReadbackDiff(stats, 'extensions.lines.count');
+    var n = expected.count < actual.count ? expected.count : actual.count;
+    for (var i = 0; i < n; i++)
+    {
+        var eparts = ('' + expected[i]).split('|');
+        var aparts = ('' + actual[i]).split('|');
+        if (eparts.count != aparts.count || eparts[0] != aparts[0])
+        {
+            RNPReadbackDiff(stats, 'extensions.lines[' + i + '].shape');
+            continue;
+        }
+        for (var j = 1; j < eparts.count; j++)
+        {
+            var ep = '' + eparts[j];
+            var ap = '' + aparts[j];
+            var eeq = ep.indexOf('=');
+            var aeq = ap.indexOf('=');
+            if (eeq <= 0 || aeq <= 0)
+            {
+                if (ep != ap) RNPReadbackDiff(stats, 'extensions.lines[' + i + '].field[' + j + ']');
+                continue;
+            }
+            var ek = ep.substring(0, eeq);
+            var ak = ap.substring(0, aeq);
+            var ev = ep.substring(eeq + 1, ep.length - eeq - 1);
+            var av = ap.substring(aeq + 1, ap.length - aeq - 1);
+            if (ek != ak)
+            {
+                RNPReadbackDiff(stats, 'extensions.lines[' + i + '].key[' + j + ']');
+                continue;
+            }
+            // Playback positions advance after the restore point.  Compare and
+            // report them separately while keeping asset/channel/loop/volume
+            // and every other extension field exact.
+            var dynamicPosition = (eparts[0] == 'audio' && ek == 'bgm_position')
+                || (eparts[0] == 'media' && ek == 'position_ms');
+            if (dynamicPosition && ev != av) stats.dynamic_positions = stats.dynamic_positions + 1;
+            else if (ev != av) RNPReadbackDiff(stats, 'extensions.lines[' + i + '].' + ek);
+        }
+    }
+}
+function RNPReadbackSnapshot(expected, actual)
+{
+    var stats = %[differences:0, fields_checked:0, first_difference:'',
+        difference_labels:[], difference_labels_truncated:0,
+        dynamic_positions:0, sparse_regions:0, sparse_unknown_bytes:0,
+        sparse_unknown_reads:0, writes_checked:0, writes_missing:0,
+        writes_extra:0, writes_value_different:0, domains_missing:0,
+        domains_extra:0, regions_missing:0, regions_extra:0,
+        read_samples_checked:0, read_samples_missing:0,
+        read_samples_extra:0, read_samples_value_different:0,
+        write_sets_fast_path:0];
+    RNPReadbackFields(expected, actual,
+        ['format', 'schema_version', 'state_version', 'source_player_version', 'transition_version'],
+        'snapshot', stats);
+    RNPReadbackFields(expected.root, actual.root,
+        ['bundle_id', 'source_sha256', 'source_key'], 'root', stats);
+    RNPReadbackFields(expected.active, actual.active,
+        ['world_id', 'source_key', 'source_id', 'bundle_id', 'source_sha256', 'cursor_offset'],
+        'active', stats);
+    RNPReadbackFields(expected.wait, actual.wait,
+        ['present', 'tag', 'ms', 'source_offset', 'resume_offset', 'source_key'],
+        'wait', stats);
+    RNPReadbackFields(expected.route, actual.route,
+        ['version', 'root_bundle_id', 'root_view_key', 'root_source_sha256',
+         'active_view_key', 'active_source_sha256', 'switches', 'retargets', 'calls',
+         'returns', 'jumps', 'load_switches', 'load_requests'], 'route', stats);
+    RNPReadbackRows(expected.route.events, actual.route.events,
+        ['sequence', 'from_source_key', 'from_offset', 'to_source_key', 'to_offset', 'kind'],
+        'route.events', stats);
+    RNPReadbackRows(expected.worlds, actual.worlds,
+        ['world_id', 'world_index', 'source_key', 'source_id', 'bundle_id', 'source_sha256',
+         'source_offset', 'terminal', 'steps', 'texts', 'dispatched', 'wait_seq',
+         'standalone_seq', 'init_origin', 'init_source_match'], 'worlds', stats);
+    if (RNPMissing(expected.views) || RNPMissing(actual.views))
+        RNPReadbackDiff(stats, 'views.missing');
+    else
+    {
+        if (expected.views.count != actual.views.count) RNPReadbackDiff(stats, 'views.count');
+        var vn = expected.views.count < actual.views.count ? expected.views.count : actual.views.count;
+        for (var vi = 0; vi < vn; vi++)
+        {
+            var evw = expected.views[vi];
+            var avw = actual.views[vi];
+            RNPReadbackFields(evw, avw,
+                ['source_key', 'source_id', 'bundle_id', 'source_sha256', 'cursor_offset',
+                 'entry_offset', 'terminal', 'completed', 'blocked', 'waiting', 'partial',
+                 'steps', 'texts', 'dispatched', 'wait_seq', 'standalone_seq',
+                 'init_origin', 'init_source_match'], 'views[' + vi + ']', stats);
+            RNPReadbackFields(evw.pending_wait, avw.pending_wait,
+                ['present', 'tag', 'ms', 'source_offset', 'resume_offset'],
+                'views[' + vi + '].pending_wait', stats);
+        }
+    }
+    RNPReadbackRows(expected.frames, actual.frames,
+        ['caller_world_id', 'caller_source_key', 'caller_bundle_id', 'caller_sha256',
+         'caller_cursor_offset', 'callee_world_id', 'callee_source_key', 'callee_bundle_id',
+         'callee_sha256', 'has_return_target', 'return_target_offset', 'kind'],
+        'frames', stats);
+    RNPReadbackField(expected.memory, actual.memory, 'state_domain', 'memory', stats);
+    if (RNPMissing(expected.memory) || RNPMissing(actual.memory)
+        || RNPMissing(expected.memory.domains) || RNPMissing(actual.memory.domains))
+        RNPReadbackDiff(stats, 'memory.domains.missing');
+    else
+    {
+        var edoms = expected.memory.domains;
+        var adoms = actual.memory.domains;
+        if (edoms.count != adoms.count)
+        {
+            RNPReadbackDiff(stats, 'memory.domains.count');
+            if (adoms.count < edoms.count) stats.domains_missing = edoms.count - adoms.count;
+            else stats.domains_extra = adoms.count - edoms.count;
+        }
+        var dn = edoms.count < adoms.count ? edoms.count : adoms.count;
+        for (var di = 0; di < dn; di++)
+        {
+            var ed = edoms[di];
+            var ad = adoms[di];
+            var dl = 'memory.domains[' + di + ']';
+            RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=domain_begin domain=' + di
+                + ' writes_saved=' + RNPInt(ed.writes.count)
+                + ' writes_live=' + RNPInt(ad.writes.count)
+                + ' read_samples_saved=' + RNPInt(ed.read_samples.count)
+                + ' read_samples_live=' + RNPInt(ad.read_samples.count));
+            RNPReadbackFields(ed, ad, ['id', 'canonical'], dl, stats);
+            RNPReadbackRegionSet(ed.regions, ad.regions, dl + '.regions', stats);
+            var trustedReferenceEqual = 0;
+            if (!RNPMissing(ad.writes_reference_exact)
+                && ad.writes_reference_exact == 1)
+                trustedReferenceEqual = 1;
+            RNPReadbackWriteSet(ed.writes, ad.writes, dl + '.writes', stats,
+                trustedReferenceEqual);
+            var writesCheckedBeforeSamples = stats.writes_checked;
+            var writesMissingBeforeSamples = stats.writes_missing;
+            var writesExtraBeforeSamples = stats.writes_extra;
+            var writesValueBeforeSamples = stats.writes_value_different;
+            RNPReadbackWriteSet(ed.read_samples, ad.read_samples,
+                dl + '.read_samples', stats);
+            stats.read_samples_checked = stats.read_samples_checked
+                + (stats.writes_checked - writesCheckedBeforeSamples);
+            stats.read_samples_missing = stats.read_samples_missing
+                + (stats.writes_missing - writesMissingBeforeSamples);
+            stats.read_samples_extra = stats.read_samples_extra
+                + (stats.writes_extra - writesExtraBeforeSamples);
+            stats.read_samples_value_different = stats.read_samples_value_different
+                + (stats.writes_value_different - writesValueBeforeSamples);
+            stats.writes_checked = writesCheckedBeforeSamples;
+            stats.writes_missing = writesMissingBeforeSamples;
+            stats.writes_extra = writesExtraBeforeSamples;
+            stats.writes_value_different = writesValueBeforeSamples;
+            RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=domain_return domain=' + di
+                + ' writes_checked=' + RNPInt(stats.writes_checked)
+                + ' write_sets_fast_path=' + RNPInt(stats.write_sets_fast_path)
+                + ' differences=' + RNPInt(stats.differences));
+        }
+    }
+    RNPReadbackRows(expected.memory.world_domains, actual.memory.world_domains,
+        ['domain', 'world_id', 'world_index', 'source_key'], 'memory.world_domains', stats);
+    RNPReadbackFields(expected.session, actual.session,
+        ['schema', 'version', 'source_profile', 'task_id', 'generation', 'bundle_sha256',
+         'active_world_id', 'active_source_key'], 'session', stats);
+    RNPReadbackFields(expected.session.wait, actual.session.wait,
+        ['tag', 'ms', 'source_offset', 'resume_offset', 'token_id', 'world_id',
+         'bundle_id', 'source_sha256'], 'session.wait', stats);
+    // Completed callback count is process-local history; active and pending
+    // obligations are the saved-state contract and must match exactly.
+    RNPReadbackFields(expected.session.callback_guard, actual.session.callback_guard,
+        ['tokens_active', 'non_wait_active', 'events_pending', 'visual_pending', 'media_pending',
+         'media_tokens_pending', 'media_fades_active', 'media_callbacks_active'],
+        'session.callback_guard', stats);
+    RNPReadbackStringArray(expected.session.callback_guard.active_token_ids,
+        actual.session.callback_guard.active_token_ids,
+        'session.callback_guard.active_token_ids', stats);
+    RNPReadbackField(expected.future, actual.future, 'start_offset', 'future', stats);
+    RNPReadbackRows(expected.future.rows, actual.future.rows,
+        ['offset', 'start', 'end', 'kind', 'opcode', 'raw_sha256', 'payload_sha256', 'text_len'],
+        'future.rows', stats);
+    RNPReadbackField(expected.extensions, actual.extensions, 'schema', 'extensions', stats);
+    RNPReadbackField(expected.extensions, actual.extensions, 'version', 'extensions', stats);
+    RNPReadbackExtensionLines(expected.extensions.lines, actual.extensions.lines, stats);
+    return stats;
+}
+function RNPPostRestoreIndependentReadback(session, status)
+{
+    var snap = RNPState.restore_snap;
+    var captureFn = RNPGlobal('RSceneSaveRestoreCaptureSession');
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(snap) || RNPIsFunction(captureFn) != 1)
+        return RNPFailure('RNP_INDEPENDENT_READBACK_CAPTURE_MISSING');
+    RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=entry domains_expected=' + RNPInt(snap.memory.domains.count)
+        + ' regions_expected=' + RNPTotalRegionCount(snap.memory)
+        + ' region_bytes_expected=' + RNPTotalRegionBytes(snap.memory)
+        + ' writes_expected=' + RNPTotalWriteCount(snap.memory)
+        + ' read_samples_expected=' + RNPTotalReadSampleCount(snap.memory));
+    var oldCapture = RNPState.capture_session;
+    RNPState.capture_session = session;
+    var live = void;
+    try { live = captureFn(session, %[capture_extensions:RNPCaptureExtension, memory_write_reference:snap.memory]); }
+    catch(eCapture) { live = RNPFailure('RNP_INDEPENDENT_READBACK_EXCEPTION', RNPExceptionText(eCapture)); }
+    RNPState.capture_session = oldCapture;
+    if (!RNPMissing(live) && RNPBoolInt(live.ok) == 1)
+        RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=capture_return ok=1 domains_live=' + RNPInt(live.memory.domains.count)
+            + ' regions_live=' + RNPTotalRegionCount(live.memory)
+            + ' region_bytes_live=' + RNPTotalRegionBytes(live.memory)
+            + ' writes_live=' + RNPTotalWriteCount(live.memory)
+            + ' read_samples_live=' + RNPTotalReadSampleCount(live.memory));
+    else
+    {
+        var captureCode = RNPMissing(live) ? 'void' : RNPText(live.code);
+        var captureDetail = RNPMissing(live) ? '' : RNPText(live.detail);
+        RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=capture_return ok=0 code=' + captureCode
+            + ' detail=' + captureDetail);
+    }
+    if (RNPMissing(live) || RNPBoolInt(live.ok) != 1)
+    {
+        var code = RNPMissing(live) ? 'void' : RNPText(live.code);
+        var detail = RNPMissing(live) ? '' : RNPText(live.detail);
+        RNPWarn('INDEPENDENT_READBACK_FAIL', 'code=' + code + ' detail=' + detail);
+        return RNPFailure('RNP_INDEPENDENT_READBACK_CAPTURE_FAILED', code + ':' + detail);
+    }
+    RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=compare_begin domains=' + RNPInt(live.memory.domains.count)
+        + ' writes=' + RNPTotalWriteCount(live.memory));
+    var stats = RNPReadbackSnapshot(snap, live);
+    var unknownAudit = RNPSparseUnknownReadAudit(session, 'independent_readback', 0);
+    if (!RNPMissing(unknownAudit))
+    {
+        stats.sparse_regions = RNPInt(unknownAudit.regions);
+        stats.sparse_unknown_bytes = RNPInt(unknownAudit.unknown_bytes);
+        stats.sparse_unknown_reads = RNPInt(unknownAudit.unknown_reads);
+    }
+    RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=compare_return differences=' + stats.differences
+        + ' fields=' + stats.fields_checked + ' writes_checked=' + stats.writes_checked
+        + ' writes_missing=' + stats.writes_missing + ' writes_extra=' + stats.writes_extra
+        + ' writes_value_different=' + stats.writes_value_different
+        + ' read_samples_checked=' + stats.read_samples_checked
+        + ' read_samples_missing=' + stats.read_samples_missing
+        + ' read_samples_extra=' + stats.read_samples_extra
+        + ' read_samples_value_different=' + stats.read_samples_value_different
+        + ' read_samples_saved=' + RNPTotalReadSampleCount(snap.memory)
+        + ' read_samples_live=' + RNPTotalReadSampleCount(live.memory)
+        + ' write_sets_fast_path=' + stats.write_sets_fast_path
+        + ' domains_missing=' + stats.domains_missing + ' domains_extra=' + stats.domains_extra
+        + ' regions_missing=' + stats.regions_missing + ' regions_extra=' + stats.regions_extra);
+    var cfgPath = RNPGet(cfg, 'post_restore_checkpoint');
+    var path = cfgPath + '.independent';
+    var lines = ['# r-nearpoint-independent-readback/1'];
+    lines.push('meta|format=r-nearpoint-independent-readback/1|source=RSceneSaveRestoreCaptureSession|offset=' + RNPInt(status.source_offset)
+        + '|wait_resume=' + RNPInt(RNPState.restore_wait_resume)
+        + '|active_key=' + RNPText(live.active.source_key));
+    lines.push('comparison|persisted_fields_equal=' + (stats.differences == 0 ? 1 : 0)
+        + '|differences=' + stats.differences + '|fields_checked=' + stats.fields_checked
+        + '|first_difference=' + stats.first_difference
+        + '|dynamic_positions_differed=' + stats.dynamic_positions
+        + '|write_sets_fast_path=' + stats.write_sets_fast_path
+        + '|domains_missing=' + stats.domains_missing + '|domains_extra=' + stats.domains_extra
+        + '|regions_missing=' + stats.regions_missing + '|regions_extra=' + stats.regions_extra
+        + '|writes_missing=' + stats.writes_missing + '|writes_extra=' + stats.writes_extra
+        + '|writes_value_different=' + stats.writes_value_different
+        + '|read_samples_missing=' + stats.read_samples_missing
+        + '|read_samples_extra=' + stats.read_samples_extra
+        + '|read_samples_value_different=' + stats.read_samples_value_different);
+    lines.push('topology|worlds_saved=' + snap.worlds.count + '|worlds_live=' + live.worlds.count
+        + '|views_saved=' + snap.views.count + '|views_live=' + live.views.count
+        + '|frames_saved=' + snap.frames.count + '|frames_live=' + live.frames.count
+        + '|route_events_saved=' + snap.route.events.count + '|route_events_live=' + live.route.events.count);
+    lines.push('memory|domains_saved=' + snap.memory.domains.count + '|domains_live=' + live.memory.domains.count
+        + '|regions_saved=' + RNPTotalRegionCount(snap.memory) + '|regions_live=' + RNPTotalRegionCount(live.memory)
+        + '|writes_saved=' + RNPTotalWriteCount(snap.memory) + '|writes_live=' + RNPTotalWriteCount(live.memory)
+        + '|writes_compared=' + stats.writes_checked
+        + '|read_samples_saved=' + RNPTotalReadSampleCount(snap.memory)
+        + '|read_samples_live=' + RNPTotalReadSampleCount(live.memory)
+        + '|read_samples_compared=' + stats.read_samples_checked
+        + '|sparse_regions=' + stats.sparse_regions
+        + '|sparse_unknown_bytes=' + stats.sparse_unknown_bytes
+        + '|sparse_unknown_reads=' + stats.sparse_unknown_reads);
+    lines.push('boundary|sparse_regions=' + stats.sparse_regions
+        + '|unknown_bytes_remain=' + stats.sparse_unknown_bytes
+        + '|unknown_reads=' + stats.sparse_unknown_reads
+        + '|new_capture_values_persisted=' + RNPTotalReadSampleCount(snap.memory)
+        + '|new_capture_unknown_remaining=' + stats.sparse_unknown_bytes
+        + '|historical_unknown_bytes_resolved=0|claim=only successful original-live-capture getter values are persisted; unsampled bytes remain typed unknown');
+    for (var diffIndex = 0; diffIndex < stats.difference_labels.count; diffIndex++)
+        lines.push('difference|' + stats.difference_labels[diffIndex]);
+    if (stats.difference_labels_truncated > 0)
+        lines.push('difference_labels|truncated=' + stats.difference_labels_truncated);
+    var wr = RNPWriteLines([path], lines);
+    if (RNPMissing(wr) || RNPBoolInt(wr.ok) != 1)
+    {
+        RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=write_return ok=0');
+        return RNPFailure('RNP_INDEPENDENT_READBACK_WRITE_FAILED', path);
+    }
+    RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=write_return ok=1 lines=' + RNPInt(wr.lines));
+    RNPInfo('INDEPENDENT_READBACK', 'ok=1 path=' + RNPText(wr.path)
+        + ' persisted_equal=' + (stats.differences == 0 ? 1 : 0)
+        + ' differences=' + stats.differences + ' fields=' + stats.fields_checked
+        + ' writes=' + stats.writes_checked + ' sparse_unknown=' + stats.sparse_unknown_bytes
+        + ' read_samples=' + stats.read_samples_checked
+        + ' sparse_reads=' + stats.sparse_unknown_reads
+        + ' domains_missing=' + stats.domains_missing + ' domains_extra=' + stats.domains_extra
+        + ' regions_missing=' + stats.regions_missing + ' regions_extra=' + stats.regions_extra
+        + ' writes_missing=' + stats.writes_missing + ' writes_extra=' + stats.writes_extra
+        + ' writes_value_different=' + stats.writes_value_different
+        + ' read_samples_missing=' + stats.read_samples_missing
+        + ' read_samples_extra=' + stats.read_samples_extra
+        + ' read_samples_value_different=' + stats.read_samples_value_different);
+    return %[ok:1, path:RNPText(wr.path), differences:stats.differences,
+        fields_checked:stats.fields_checked, writes_checked:stats.writes_checked,
+        read_samples_checked:stats.read_samples_checked,
+        read_samples_missing:stats.read_samples_missing,
+        read_samples_extra:stats.read_samples_extra,
+        read_samples_value_different:stats.read_samples_value_different,
+        domains_missing:stats.domains_missing, domains_extra:stats.domains_extra,
+        regions_missing:stats.regions_missing, regions_extra:stats.regions_extra,
+        writes_missing:stats.writes_missing, writes_extra:stats.writes_extra,
+        writes_value_different:stats.writes_value_different,
+        sparse_unknown_bytes:stats.sparse_unknown_bytes,
+        sparse_unknown_reads:stats.sparse_unknown_reads];
+}
+function RNPStableRestoreFrameSample(session, label)
+{
+    var frame = RNPCaptureFrameProjection();
+    var runtime = RNPGlobal('RSceneFrameRuntimeCurrent');
+    var win = RNPGlobal('UIStoryWin');
+    var logicalOk = 0;
+    var fileApiOk = 0;
+    var reason = '';
+    var parentStatus = 'unknown';
+    var parentKind = 'unknown';
+    var ancestorVisibility = 'unknown';
+    var ancestorDepth = 0;
+    var pixelOk = 0;
+    var pixelRgb = -1;
+    var pixelMask = -1;
+    var pixelMatchesExpected = -1;
+    var expectedRgb = 6491146;
+    var layerBindOk = 0;
+    var layerSaveApiOk = 0;
+    var layerSaveName = '';
+    var layerSavePath = '';
+    var layerSaveError = '';
+    var primaryImageApiOk = 0;
+    var primaryImageFileApiOk = 0;
+    var primaryImagePath = '';
+    var primaryImageName = '';
+    var primaryImageError = '';
+    var layer = void;
+    if (!RNPMissing(win) && RNPText(frame.source) == 'framebank'
+        && RNPText(frame.active_key) == 'pic/bld30.elg'
+        && RNPInt(frame.layer_ok) == 1
+        && RNPInt(frame.effect_pending) == 0
+        && RNPInt(frame.previous_handle) == 0)
+        logicalOk = 1;
+    if (logicalOk == 0)
+    {
+        if (RNPMissing(win)) reason = 'story_window_missing';
+        else if (RNPText(frame.source) != 'framebank' || RNPText(frame.active_key) != 'pic/bld30.elg') reason = 'target_frame_mismatch';
+        else if (RNPInt(frame.layer_ok) != 1) reason = 'resource_layer_missing';
+        else if (RNPInt(frame.effect_pending) != 0 || RNPInt(frame.previous_handle) != 0) reason = 'transition_not_idle';
+    }
+    else
+    {
+        var layerFn = RNPGlobal('RSceneSystemResourceLayerForHandle');
+        var bind = void;
+        try { if (RNPIsFunction(layerFn) == 1) bind = layerFn(runtime.world, frame.active_handle); }
+        catch (eBind) { bind = void; }
+        if (!RNPMissing(bind) && RNPBoolInt(bind.ok) == 1 && !RNPMissing(bind.layer))
+        {
+            layer = bind.layer;
+            layerBindOk = 1;
+            var parent = void;
+            var parentReadable = 0;
+            try { parent = layer.parent; parentReadable = 1; } catch (eParent) { parentReadable = 0; }
+            if (parentReadable == 1)
+            {
+                if (RNPMissing(parent))
+                {
+                    parentStatus = 'readable_missing';
+                    parentKind = 'no_parent';
+                }
+                else
+                {
+                    parentStatus = 'readable';
+                    try
+                    {
+                        if (parent === win.primaryLayer) parentKind = 'primaryLayer';
+                        else if (parent === win.stageLayer) parentKind = 'stageLayer';
+                        else if (parent === win) parentKind = 'UIStoryWin';
+                        else parentKind = 'other';
+                    }
+                    catch (eParentIdentity)
+                    {
+                        parentStatus = 'identity_unreadable';
+                        parentKind = 'unknown';
+                    }
+                }
+            }
+            var node = layer;
+            var allVisible = 1;
+            var visibilityReadable = 1;
+            var chainDone = 0;
+            for (var depth = 0; depth < 16; depth++)
+            {
+                if (RNPMissing(node)) { chainDone = 1; break; }
+                var nodeVisible = void;
+                try { nodeVisible = node.visible; }
+                catch (eVisible) { visibilityReadable = 0; break; }
+                if (RNPMissing(nodeVisible)) { visibilityReadable = 0; break; }
+                ancestorDepth = depth + 1;
+                if (RNPBoolInt(nodeVisible) != 1) allVisible = 0;
+                var nextNode = void;
+                try { nextNode = node.parent; }
+                catch (eNextParent) { visibilityReadable = 0; break; }
+                if (RNPMissing(nextNode)) { chainDone = 1; break; }
+                node = nextNode;
+            }
+            if (visibilityReadable == 1 && chainDone == 1)
+                ancestorVisibility = allVisible == 1 ? 'all_visible' : 'contains_hidden';
+            else if (visibilityReadable == 1) ancestorVisibility = 'depth_cap_16';
+        }
+        var pixelFn = RNPGlobal('RSceneSystemResourcePixelRead');
+        var pixel = void;
+        try { if (RNPIsFunction(pixelFn) == 1) pixel = pixelFn(runtime.world, frame.active_handle, 425, 295); }
+        catch (ePixel) { pixel = void; }
+        if (!RNPMissing(pixel) && RNPBoolInt(pixel.ok) == 1)
+        {
+            pixelOk = 1;
+            pixelRgb = RNPInt(pixel.rgb);
+            pixelMask = RNPInt(pixel.mask);
+            pixelMatchesExpected = pixelRgb == expectedRgb ? 1 : 0;
+        }
+        try
+        {
+            win.redraw();
+            fileApiOk = RNPBoolInt(win.exportPng('restore_14614_' + label, 1));
+            reason = fileApiOk == 1 ? 'export_file_api_succeeded' : 'export_return_false';
+        }
+        catch(eShot) { reason = 'export_exception:' + RNPExceptionText(eShot); }
+
+        // Save the already-bound live BLD30 layer directly. This is a backing-layer
+        // diagnostic, separate from UIStoryWin.exportPng and external pixel proof.
+        var layerLogDir = '';
+        try { layerLogDir = '' + Debug.logLocation; } catch(eLayerLogLocation) { layerLogDir = ''; }
+        if (layerBindOk == 1 && layerLogDir != '')
+        {
+            var layerLast = layerLogDir.substring(layerLogDir.length - 1);
+            if (layerLast != '/' && layerLast != '\\') layerLogDir += '/';
+            layerSaveName = 'restore_stable_bld30_layer_' + label + '.png';
+            layerSavePath = layerLogDir + layerSaveName;
+            try
+            {
+                layer.saveLayerImage(layerSavePath);
+                layerSaveApiOk = 1;
+            }
+            catch(eLayerSave1)
+            {
+                try
+                {
+                    layer.saveLayerImage(layerSavePath, 0);
+                    layerSaveApiOk = 1;
+                }
+                catch(eLayerSave2) { layerSaveError = RNPExceptionText(eLayerSave2); }
+            }
+        }
+        else if (layerBindOk != 1) layerSaveError = 'live_layer_bind_unavailable';
+        else layerSaveError = 'debug_log_location_missing';
+    }
+    RNPInfo('RESTORE_STABLE_FRAME_LAYER_SAVE', 'layer_bind_ok=' + layerBindOk
+        + ' save_api_ok=' + layerSaveApiOk + ' content=external_pending'
+        + ' path=' + layerSavePath + ' name=' + layerSaveName
+        + ' key=' + RNPText(frame.active_key) + ' bank=' + RNPInt(frame.active_bank)
+        + ' width=' + RNPInt(frame.width) + ' height=' + RNPInt(frame.height)
+        + ' error=' + layerSaveError);
+    // Mirror the existing UI diagnostic pair: stageLayer export versus primaryLayer bitmap.
+    var primaryLogDir = '';
+    try { primaryLogDir = '' + Debug.logLocation; } catch(ePrimaryLogLocation) { primaryLogDir = ''; }
+    if (logicalOk == 1 && primaryLogDir != '')
+    {
+        var primaryLast = primaryLogDir.substring(primaryLogDir.length - 1);
+        if (primaryLast != '/' && primaryLast != '\\') primaryLogDir += '/';
+        primaryImageName = 'restore_stable_primary_image_' + label + '.png';
+        primaryImagePath = primaryLogDir + primaryImageName;
+        try
+        {
+            var primaryBitmap = new Bitmap();
+            win.primaryLayer.copyToBitmapFromMainImage(primaryBitmap);
+            primaryImageApiOk = 1;
+            primaryBitmap.save(primaryImagePath, 'png');
+            primaryImageFileApiOk = 1;
+        } catch(ePrimaryImage) { primaryImageError = RNPExceptionText(ePrimaryImage); }
+    }
+    else primaryImageError = logicalOk != 1 ? 'stable_frame_not_ready' : 'debug_log_location_missing';
+    RNPInfo('RESTORE_STABLE_FRAME_PRIMARY_IMAGE', 'api_ok=' + primaryImageApiOk
+        + ' file_api_ok=' + primaryImageFileApiOk + ' content=external_pending'
+        + ' path=' + primaryImagePath + ' name=' + primaryImageName
+        + ' source=UIStoryWin.primaryLayer.copyToBitmapFromMainImage error=' + primaryImageError);
+    RNPInfo('RESTORE_STABLE_FRAME', 'logical_ok=' + logicalOk
+        + ' export_file_api_ok=' + fileApiOk + ' png_content=external_pending'
+        + ' rendered_ok=0 label=' + label
+        + ' key=' + RNPText(frame.active_key) + ' bank=' + RNPInt(frame.active_bank)
+        + ' layer_ok=' + RNPInt(frame.layer_ok) + ' visible=' + RNPInt(frame.visible)
+        + ' opacity=' + RNPInt(frame.opacity) + ' left=' + RNPInt(frame.left)
+        + ' top=' + RNPInt(frame.top) + ' width=' + RNPInt(frame.width)
+        + ' height=' + RNPInt(frame.height) + ' effect_pending=' + RNPInt(frame.effect_pending)
+        + ' previous_handle=' + RNPInt(frame.previous_handle)
+        + ' parent_status=' + parentStatus + ' parent_kind=' + parentKind
+        + ' ancestor_visibility=' + ancestorVisibility + ' ancestor_depth=' + ancestorDepth
+        + ' pixel_ok=' + pixelOk + ' pixel_x=425 pixel_y=295 pixel_rgb=' + pixelRgb
+        + ' pixel_mask=' + pixelMask + ' expected_rgb=' + expectedRgb
+        + ' pixel_matches_expected=' + pixelMatchesExpected + ' reason=' + reason
+        + ' source=UIStoryWin.redraw+exportPng');
+    return %[ok:(logicalOk == 1 && fileApiOk == 1 ? 1 : 0), logical_ok:logicalOk,
+        export_file_api_ok:fileApiOk, png_content:'external_pending', rendered_ok:0,
+        parent_status:parentStatus, parent_kind:parentKind,
+        ancestor_visibility:ancestorVisibility, ancestor_depth:ancestorDepth,
+        pixel_ok:pixelOk, pixel_rgb:pixelRgb, pixel_mask:pixelMask,
+        expected_rgb:expectedRgb, pixel_matches_expected:pixelMatchesExpected,
+        layer_bind_ok:layerBindOk, layer_save_api_ok:layerSaveApiOk,
+        layer_save_path:layerSavePath, layer_save_name:layerSaveName,
+        layer_save_content:'external_pending', layer_save_error:layerSaveError,
+        primary_image_api_ok:primaryImageApiOk, primary_image_file_api_ok:primaryImageFileApiOk,
+        primary_image_path:primaryImagePath, primary_image_name:primaryImageName,
+        primary_image_content:'external_pending', primary_image_error:primaryImageError,
+        reason:reason, frame:frame];
+}
+function RNPPostRestoreCapture(session, status)
+{
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(cfg)) return RNPFailure('RNP_POST_CONFIG_MISSING');
+    var postPath = RNPGet(cfg, 'post_restore_checkpoint');
+    if (postPath == '') return %[ok:1, present:0];
+    if (RNPGet(cfg, 'post_restore_summary') == '1')
+        return RNPPostRestoreSummary(session, status);
+    var postCfg = %[
+        schema:'r-nearpoint-config/1',
+        mode:'capture',
+        checkpoint_storage:postPath,
+        checkpoint_native:RNPGet(cfg, 'post_restore_checkpoint_native'),
+        target_wait_offset:RNPGetInt(cfg, 'target_wait_offset'),
+        target_wait_resume_offset:RNPGetInt(cfg, 'target_wait_resume_offset'),
+        target_fault_offset:RNPGetInt(cfg, 'target_fault_offset'),
+        target_bundle_id:RNPGet(cfg, 'target_bundle_id'),
+        target_source_sha256:RNPGet(cfg, 'target_source_sha256'),
+        target_source_key:RNPGet(cfg, 'target_source_key'),
+        capture_run:RNPGet(cfg, 'run_label') + '-post',
+        expected_capture_run:'',
+        run_label:RNPGet(cfg, 'run_label') + '-post'
+    ];
+    var oldCfg = global.RNPConfig;
+    var cap = void;
+    global.RNPConfig = postCfg;
+    try { cap = RNPCaptureCheckpoint(session, status); }
+    catch(e) { cap = RNPFailure('RNP_POST_CAPTURE_EXCEPTION', RNPExceptionText(e)); }
+    global.RNPConfig = oldCfg;
+    if (RNPMissing(cap) || RNPBoolInt(cap.ok) != 1)
+    {
+        RNPWarn('POST_RESTORE_CAPTURE_FAIL', 'code=' + RNPText(cap.code)
+            + ' detail=' + RNPText(cap.detail));
+        return cap;
+    }
+    RNPInfo('POST_RESTORE_CAPTURE',
+        'ok=1 path=' + RNPText(cap.path) + ' offset=' + RNPInt(cap.offset)
+        + ' domains=' + RNPInt(cap.domains) + ' worlds=' + RNPInt(cap.worlds)
+        + ' views=' + RNPInt(cap.views) + ' active_key=' + RNPText(cap.active_key)
+        + ' frame_source=' + RNPText(cap.frame_source)
+        + ' wait_resume=' + RNPInt(cap.wait_resume_offset)
+        + ' regions=' + RNPInt(cap.regions) + ' writes=' + RNPInt(cap.writes)
+        + ' stable_capture=1');
+    return cap;
+}
+function RNPRestoreFromConfig(st)
+{
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(cfg)) return RNPFailure('RNP_CONFIG_MISSING');
+    var independentReadbackMode = RNPGet(cfg, 'independent_readback_before_continue');
+    if (independentReadbackMode != '' && independentReadbackMode != '0'
+        && independentReadbackMode != '1')
+        return RNPFailure('RNP_INDEPENDENT_READBACK_MODE_INVALID', independentReadbackMode);
+    var session = RNPGlobal('K09ProductSession');
+    if (RNPMissing(session) || RNPBoolInt(session.started) != 1)
+        return RNPFailure('RNP_SESSION_NOT_STARTED');
+    var state = session.player_state;
+    if (RNPMissing(state)) return RNPFailure('RNP_PLAYER_STATE_MISSING');
+    RNPInfo('RESTORE_PHASE', 'phase=checkpoint_load_begin');
+    var parsed = RNPLoadCheckpoint(cfg);
+    if (RNPBoolInt(parsed.ok) != 1) return parsed;
+    RNPInfo('RESTORE_PHASE', 'phase=checkpoint_load_return ok=1');
+    RNPInfo('RESTORE_PHASE', 'phase=checkpoint_validate_begin');
+    var valid = RNPValidateRestore(parsed, cfg);
+    if (RNPBoolInt(valid.ok) != 1) return valid;
+    RNPInfo('RESTORE_PHASE', 'phase=checkpoint_validate_return ok=1');
+    var meta = parsed.meta;
+    var snap = parsed.snap;
+    RNPState.restore_snap = snap;
+    var savedSession = snap.session;
+    var savedActive = snap.active;
+    var curBundle = RNPText(session.bundle_sha256);
+    var wantBundle = RNPText(savedSession.bundle_sha256);
+    if (wantBundle != '' && RNPLower(curBundle) != RNPLower(wantBundle))
+    {
+        // Cross-source restore: the startup product session is created on the
+        // root source while the real checkpoint active source is s01_02a.
+        // Bind the session row to the saved reference (not an expected value)
+        // only when session active key, active row and full SHA all agree; the
+        // core then restores the saved world/views/route into that real source.
+        if (!RNPMissing(savedActive) && RNPText(savedActive.source_key) != ''
+            && RNPText(savedActive.source_key) == RNPText(savedSession.active_source_key)
+            && RNPLower(RNPText(savedActive.source_sha256)) == RNPLower(wantBundle))
+        {
+            RNPInfo('CROSS_SOURCE_PREBIND', 'from=' + curBundle + ' to=' + wantBundle
+                + ' key=' + RNPText(savedSession.active_source_key)
+                + ' world=' + RNPText(savedActive.world_id));
+            session.bundle_sha256 = wantBundle;
+            session.active_view_key = RNPText(savedSession.active_source_key);
+            session.world_id = RNPText(savedActive.world_id);
+        }
+        else
+        {
+            return RNPFailure('RNP_CROSS_SOURCE_SESSION_UNBOUND',
+                'from=' + curBundle + ' to=' + wantBundle
+                + ' active=' + RNPText(savedActive.source_key)
+                + ' session=' + RNPText(savedSession.active_source_key));
+        }
+    }
+    var restoreFn = RNPGlobal('RSceneSaveRestoreRestoreSession');
+    if (RNPIsFunction(restoreFn) != 1)
+        return RNPFailure('RNP_SAVE_RESTORE_NOT_LOADED', 'RSceneSaveRestoreRestoreSession');
+    var fullExtLines = snap.extensions.lines;
+    var baseExtLines = [];
+    for (var eli = 0; eli < fullExtLines.count; eli++)
+    {
+        var eline = '' + fullExtLines[eli];
+        var etag = eline.split('|')[0];
+        if (etag == 'frame' || etag == 'text' || etag == 'audio' || etag == 'media')
+            baseExtLines.push(eline);
+    }
+    // The 14614 checkpoint has media/object regions in d1 that a fresh source
+    // switch does not create before the core memory-domain alignment.  Apply
+    // the real r3 rows once to create those owners, then give the core the base
+    // presentation lines.  The r3 rows are still applied again after the core
+    // for final media state; no zero-filled region is created here.
+    var ensureSc = RNPGlobal('K09SCEnsureWorld');
+    if (RNPIsFunction(ensureSc) == 1 && !RNPMissing(state.worlds))
+    {
+        for (var ewi = 0; ewi < state.worlds.count; ewi++)
+        {
+            try { ensureSc(state.worlds[ewi], 'rnp_restore_pre_memory'); }
+            catch (eEnsure) { RNPWarn('K09SC_ENSURE_EXCEPTION', RNPExceptionText(eEnsure)); }
+        }
+        RNPInfo('K09SC_ENSURE', 'worlds=' + state.worlds.count + ' reason=restore_pre_memory');
+    }
+    var preMedia = void;
+    if (R2MediaObjectAvailable == 1 && RNPIsFunction(RMediaObjectApplyExtensionLines) == 1)
+    {
+        try { preMedia = RMediaObjectApplyExtensionLines(snap.extensions, state, %[pre_memory:1]); }
+        catch (ePre) { RNPWarn('R3_PRE_MEMORY_EXCEPTION', RNPExceptionText(ePre)); }
+        if (!RNPMissing(preMedia) && RNPBoolInt(preMedia.ok) == 1)
+            RNPInfo('R3_PRE_MEMORY', 'present=' + RNPInt(preMedia.present)
+                + ' channels=' + (RNPMissing(preMedia.channels) ? -1 : RNPInt(preMedia.channels.projected))
+                + ' audio_rows=' + RNPInt(preMedia.audio.rows.count));
+        else
+            RNPWarn('R3_PRE_MEMORY_UNAVAILABLE',
+                RNPMissing(preMedia) ? 'void' : (RNPText(preMedia.code) + ':' + RNPText(preMedia.detail)));
+    }
+    var trackerPreflightFn = RNPGlobal('RSceneSaveRestoreMemoryWriteTrackerPreflight');
+    if (RNPIsFunction(trackerPreflightFn) != 1)
+        return RNPFailure('RNP_MEMORY_WRITE_TRACKER_PREFLIGHT_MISSING');
+    var trackerPreflight = void;
+    try { trackerPreflight = trackerPreflightFn(); }
+    catch (eTrackerPreflight) { trackerPreflight = RNPFailure('RNP_MEMORY_WRITE_TRACKER_PREFLIGHT_EXCEPTION', RNPExceptionText(eTrackerPreflight)); }
+    if (RNPMissing(trackerPreflight) || RNPBoolInt(trackerPreflight.ok) != 1)
+        return RNPFailure('RNP_MEMORY_WRITE_TRACKER_PREFLIGHT_FAILED',
+            RNPMissing(trackerPreflight) ? 'void' : RNPText(trackerPreflight.code));
+    RNPInfo('MEM_WRITE_TRACKER_PREFLIGHT', 'ok=1 method=' + RNPText(trackerPreflight.method)
+        + ' already_probed=' + RNPInt(trackerPreflight.already_probed)
+        + ' unique_keys=' + RNPInt(trackerPreflight.unique_keys)
+        + ' repeated_address_updates=' + RNPInt(trackerPreflight.repeated_address_updates)
+        + ' canonical_probe=' + RNPInt(trackerPreflight.canonical_probe)
+        + ' canonical_tracked_keys=' + RNPInt(trackerPreflight.canonical_tracked_keys));
+    // The core/base extension handler understands only the base presentation
+    // tags.  Give it the base lines; apply the full r3 lines again after the
+    // core state is restored.
+    snap.extensions.lines = baseExtLines;
+    R2RestoreDirectDone = 1;
+    var restored = void;
+    RNPInfo('RESTORE_PHASE', 'phase=core_restore_begin domains=' + RNPInt(snap.memory.domains.count)
+        + ' writes=' + RNPTotalWriteCount(snap.memory)
+        + ' read_samples=' + RNPTotalReadSampleCount(snap.memory));
+    try { restored = restoreFn(session, snap, %[restore_extensions:RNPRestoreExtension]); }
+    catch(e) { snap.extensions.lines = fullExtLines; return RNPFailure('RNP_RESTORE_EXCEPTION', RNPExceptionText(e)); }
+    snap.extensions.lines = fullExtLines;
+    if (RNPMissing(restored) || RNPBoolInt(restored.ok) != 1)
+        return RNPFailure('RNP_RESTORE_FAILED',
+            RNPMissing(restored) ? 'void' : (RNPText(restored.code) + ':' + RNPText(restored.detail)));
+    RNPInfo('RESTORE_PHASE', 'phase=core_restore_return ok=1 domains=' + RNPInt(restored.memory_domains)
+        + ' wait_offset=' + RNPInt(restored.wait_source_offset)
+        + ' wait_resume=' + RNPInt(restored.wait_resume_offset));
+    if (R2MediaObjectAvailable == 1 && RNPIsFunction(RMediaObjectApplyExtensionLines) == 1)
+    {
+        var r3res = void;
+        R2RestoreDirectDone = 1;
+        try { r3res = RMediaObjectApplyExtensionLines(snap.extensions, state, %[]); }
+        catch (eR3Res) { return RNPFailure('RNP_R3_MEDIA_RESTORE_EXCEPTION', RNPExceptionText(eR3Res)); }
+        if (RNPMissing(r3res) || RNPBoolInt(r3res.ok) != 1)
+            return RNPFailure('RNP_R3_MEDIA_RESTORE_FAILED',
+                RNPMissing(r3res) ? 'void' : (RNPText(r3res.code) + ':' + RNPText(r3res.detail)));
+        restored.r3 = r3res;
+        RNPState.restore_r3 = r3res;
+        RNPInfo('R3_RESTORE', 'present=' + RNPInt(r3res.present)
+            + ' media_logical_time=' + RNPInt(r3res.media_logical_time)
+            + ' clock_restored=' + RNPInt(r3res.clock_restored)
+            + ' position_rows=' + RNPInt(r3res.position_restored_rows)
+            + ' full_rows=' + RNPInt(r3res.full_state_restored_rows)
+            + ' channels=' + (RNPMissing(r3res.channels) ? -1 : RNPInt(r3res.channels.projected)));
+        var audioRows = RNPMissing(r3res.audio) ? void : r3res.audio.rows;
+        for (var ari = 0; !RNPMissing(audioRows) && ari < audioRows.count; ari++)
+        {
+            var audioRow = audioRows[ari];
+            RNPInfo('R3_RESTORE_AUDIO_ROW', 'index=' + ari
+                + ' kind=' + RNPText(audioRow.kind) + ' slot=' + RNPInt(audioRow.slot)
+                + ' role=' + RNPText(audioRow.role) + ' path=' + RNPText(audioRow.path)
+                + ' path_known=' + RNPInt(audioRow.path_known)
+                + ' source=' + RNPText(audioRow.source)
+                + ' status_requested=' + RNPText(audioRow.status_requested)
+                + ' status_before=' + RNPText(audioRow.status_before)
+                + ' status_after=' + RNPText(audioRow.status_after)
+                + ' played=' + RNPInt(audioRow.played)
+                + ' position=' + RNPInt(audioRow.position_requested) + '/' + RNPInt(audioRow.position_after)
+                + ' position_before=' + RNPInt(audioRow.position_before)
+                + ' position_delta=' + RNPInt(audioRow.position_delta)
+                + ' position_seek_accepted=' + RNPInt(audioRow.position_seek_accepted)
+                + ' position_restored=' + RNPInt(audioRow.position_restored)
+                + ' position_precision=' + RNPText(audioRow.position_precision)
+                + ' volume=' + RNPInt(audioRow.volume_requested) + '/' + RNPInt(audioRow.volume_after)
+                + ' volume_restored=' + RNPInt(audioRow.volume_restored)
+                + ' loop=' + RNPInt(audioRow.loop_requested) + '/' + RNPInt(audioRow.loop_after)
+                + ' loop_restored=' + RNPInt(audioRow.loop_restored)
+                + ' paused=' + RNPInt(audioRow.paused_requested) + '/' + RNPInt(audioRow.paused_after)
+                + ' paused_restored=' + RNPInt(audioRow.paused_restored)
+                + ' full_state=' + RNPInt(audioRow.full_state_restored));
+        }
+        var asyncRestore = RNPMissing(r3res.async) ? void : r3res.async;
+        if (!RNPMissing(asyncRestore))
+        {
+            RNPInfo('R3_RESTORE_ASYNC_CAPTURE', 'frame_pending=' + RNPInt(asyncRestore.capture_frame_pending)
+                + ' frame_previous=' + RNPInt(asyncRestore.capture_frame_previous)
+                + ' scheduler_tokens=' + RNPInt(asyncRestore.capture_scheduler_tokens)
+                + ' scheduler_nonwait=' + RNPInt(asyncRestore.capture_scheduler_nonwait)
+                + ' scheduler_events=' + RNPInt(asyncRestore.capture_scheduler_events)
+                + ' visual_pending=' + RNPInt(asyncRestore.capture_visual_pending)
+                + ' media_tokens=' + RNPInt(asyncRestore.capture_media_tokens)
+                + ' media_fades=' + RNPInt(asyncRestore.capture_media_fades)
+                + ' media_callbacks=' + RNPInt(asyncRestore.capture_media_callbacks)
+                + ' crossfade_present=' + RNPInt(asyncRestore.capture_crossfade_present)
+                + ' crossfade_jobs=' + RNPInt(asyncRestore.capture_crossfade_jobs)
+                + ' crossfade_known=' + RNPInt(asyncRestore.capture_crossfade_known)
+                + ' movie_active=' + RNPInt(asyncRestore.capture_movie_active)
+                + ' movie_position=' + RNPInt(asyncRestore.capture_movie_position)
+                + ' movie_known=' + RNPInt(asyncRestore.capture_movie_known)
+                + ' port_required=' + RNPInt(asyncRestore.capture_port_required)
+                + ' movie_name=' + RNPText(asyncRestore.capture_movie_name)
+                + ' port_id=' + RNPText(asyncRestore.capture_port_id));
+            RNPInfo('R3_RESTORE_ASYNC_LIVE', 'frame_pending=' + RNPInt(asyncRestore.live_before_async_frame_pending)
+                + ' frame_previous=' + RNPInt(asyncRestore.live_before_async_frame_previous)
+                + ' scheduler_tokens=' + RNPInt(asyncRestore.live_before_async_scheduler_tokens)
+                + ' scheduler_nonwait=' + RNPInt(asyncRestore.live_before_async_scheduler_nonwait)
+                + ' scheduler_events=' + RNPInt(asyncRestore.live_before_async_scheduler_events)
+                + ' visual_pending=' + RNPInt(asyncRestore.live_before_async_visual_pending)
+                + ' media_tokens=' + RNPInt(asyncRestore.live_before_async_media_tokens)
+                + ' media_fades=' + RNPInt(asyncRestore.live_before_async_media_fades)
+                + ' media_callbacks=' + RNPInt(asyncRestore.live_before_async_media_callbacks)
+                + ' crossfade_present=' + RNPInt(asyncRestore.live_before_async_crossfade_present)
+                + ' crossfade_jobs=' + RNPInt(asyncRestore.live_before_async_crossfade_jobs)
+                + ' crossfade_known=' + RNPInt(asyncRestore.live_before_async_crossfade_known)
+                + ' movie_active=' + RNPInt(asyncRestore.live_before_async_movie_active)
+                + ' movie_position=' + RNPInt(asyncRestore.live_before_async_movie_position)
+                + ' movie_known=' + RNPInt(asyncRestore.live_before_async_movie_known)
+                + ' session_present=' + RNPInt(asyncRestore.live_before_async_session_present)
+                + ' media_known=' + RNPInt(asyncRestore.live_before_async_media_known)
+                + ' movie_name=' + RNPText(asyncRestore.live_before_async_movie_name));
+            RNPInfo('R3_RESTORE_ASYNC_APPLY', 'old_callbacks_revived=' + RNPInt(asyncRestore.old_callbacks_revived)
+                + ' fresh_callback=' + RNPInt(asyncRestore.fresh_callback)
+                + ' movie_restored=' + RNPInt(asyncRestore.movie_restored)
+                + ' movie_position_restored=' + RNPInt(asyncRestore.movie_position_restored)
+                + ' crossfade_jobs_restored=' + RNPInt(asyncRestore.crossfade_jobs_restored)
+                + ' port_id=' + RNPText(asyncRestore.port_id));
+            RNPInfo('R3_RESTORE_ASYNC_POLICY', 'token_restored=' + RNPInt(r3res.token_restored)
+                + ' fade_restored=' + RNPInt(r3res.fade_restored)
+                + ' completion_synthesized=' + RNPInt(r3res.completion_synthesized));
+        }
+    }
+    RNPState.restore_wait_resume = RNPInt(restored.wait_resume_offset);
+    var status = restored.status;
+    if (RNPMissing(status)) return RNPFailure('RNP_RESTORE_STATUS_MISSING');
+    global.K09ProductStatus = status;
+    var targetWaitOffset = RNPGetInt(cfg, 'target_wait_offset');
+    var targetResumeOffset = RNPGetInt(cfg, 'target_wait_resume_offset');
+    if (RNPInt(restored.wait_source_offset) != targetWaitOffset
+        || (targetResumeOffset > 0 && RNPInt(restored.wait_resume_offset) != targetResumeOffset))
+        return RNPFailure('RNP_RESTORE_WAIT_BINDING_MISMATCH',
+            'source=' + RNPInt(restored.wait_source_offset)
+            + ' resume=' + RNPInt(restored.wait_resume_offset));
+    if (RNPInt(status.pending_wait_offset) != targetWaitOffset)
+        return RNPFailure('RNP_RESTORE_WAIT_OFFSET_MISMATCH',
+            RNPText(status.pending_wait_offset));
+    var restoredDispatched = RNPInt(status.player.dispatched);
+    var capturedDispatched = RNPGetInt(meta, 'dispatched');
+    var restoredSteps = RNPInt(status.player.steps);
+    var capturedSteps = RNPGetInt(meta, 'steps');
+    var restoredTexts = RNPInt(status.player.texts);
+    var capturedTexts = RNPGetInt(meta, 'texts');
+    var replay = restoredDispatched - capturedDispatched;
+    if (replay != 0 || restoredSteps != capturedSteps || restoredTexts != capturedTexts)
+        return RNPFailure('RNP_RESTORE_PREFIX_REPLAY_NONZERO',
+            'dispatched=' + restoredDispatched + '/' + capturedDispatched
+            + ' steps=' + restoredSteps + '/' + capturedSteps
+            + ' texts=' + restoredTexts + '/' + capturedTexts);
+    var extResult = restored.extension.result;
+    if (RNPMissing(extResult) || RNPBoolInt(extResult.ok) != 1)
+        return RNPFailure('RNP_RESTORE_EXTENSION_RESULT_MISSING');
+    var topology = extResult.topology;
+    var frame = extResult.frame;
+    var text = extResult.text;
+    var audio = extResult.audio;
+    RNPState.restored = 1;
+    RNPState.stage = 'restored';
+    RNPState.restore_result = %[ok:1, token:restored.wait_token, status:status,
+        frame:frame, text:text, audio:audio, topology:topology,
+        replay:replay, meta:meta, guard:restored.callback_guard,
+        future_rows:restored.future_rows];
+    var post = RNPPostRestoreCapture(session, status);
+    var postOk = (RNPBoolInt(post.ok) == 1 && RNPText(post.path) != '') ? 1 : 0;
+    var postPath = postOk ? RNPText(post.path) : '';
+    var postDomains = postOk ? RNPInt(post.domains) : 0;
+    // Sample the exact restored presentation before the expensive independent
+    // full-state comparison. This point is still pre-continue and effect-quiet.
+    var stableFrame = RNPStableRestoreFrameSample(session, RNPGet(cfg, 'run_label'));
+    RNPState.restore_frame_sample = stableFrame;
+    var independent = void;
+    if (independentReadbackMode == '0')
+    {
+        independent = %[ok:0, deferred:1, reason:'diagnostic_not_product_state'];
+        RNPInfo('INDEPENDENT_READBACK_STAGE', 'phase=deferred before_continue=0'
+            + ' reason=diagnostic_not_product_state'
+            + ' writes=' + RNPTotalWriteCount(snap.memory)
+            + ' read_samples=' + RNPTotalReadSampleCount(snap.memory));
+    }
+    else independent = RNPPostRestoreIndependentReadback(session, status);
+    RNPState.independent_readback = independent;
+    RNPSparseUnknownReadAudit(session, 'restore_pre_resume');
+    var contChain = RNPGet(cfg, 'continue_chain');
+    var contOffset = RNPGetInt(cfg, 'continue_to_offset');
+    if (contChain != '' || contOffset > 0)
+    {
+        if (RNPContinueChainStart() != 1)
+            return RNPFailure('RNP_CONTINUE_CONFIG_INVALID');
+        RNPInfo('RESTORE_PHASE', 'phase=continue_armed first=' + RNPState.chain_offsets[0]
+            + ' independent_readback_deferred=' + (RNPMissing(independent) ? 0 : RNPInt(independent.deferred)));
+        RNPInfo('RESTORE_CONTINUE',
+            'ok=1 path=' + parsed.path + ' capture_run=' + RNPGet(meta, 'capture_run')
+            + ' offset=' + RNPGetInt(meta, 'cursor_offset')
+            + ' wait_resume=' + RNPGetInt(meta, 'wait_resume_offset')
+            + ' domains=' + RNPInt(restored.memory_domains)
+            + ' state_domain=' + RNPText(restored.memory_state_domain)
+            + ' frame=' + RNPText(frame.key)
+            + ' frame_source=' + RNPText(topology.source)
+            + ' chain=' + contChain
+            + ' first=' + RNPState.chain_offsets[0]
+            + ' post_capture=' + postOk);
+        return %[ok:1, status:status, continued:1];
+    }
+    RNPInfo('RESTORE',
+        'ok=1 path=' + parsed.path + ' capture_run=' + RNPGet(meta, 'capture_run')
+        + ' offset=' + RNPGetInt(meta, 'cursor_offset')
+        + ' wait_offset=' + RNPGetInt(meta, 'wait_source_offset')
+        + ' wait_resume=' + RNPGetInt(meta, 'wait_resume_offset')
+        + ' wait_token=' + RNPText(restored.wait_token)
+        + ' world=' + RNPText(restored.active_world_id)
+        + ' worlds=' + snap.worlds.count + ' views=' + snap.views.count
+        + ' frames=' + snap.frames.count
+        + ' domains=' + snap.memory.domains.count
+        + ' restored_domains=' + RNPInt(restored.memory_domains)
+        + ' memory_state_domain=' + RNPText(restored.memory_state_domain)
+        + ' memory_world_count=' + RNPInt(restored.memory_world_count)
+        + ' post_restore_capture=' + postOk
+        + ' post_checkpoint=' + postPath
+        + ' post_domains=' + postDomains
+        + ' regions=' + RNPTotalRegionCount(snap.memory)
+        + ' writes=' + RNPTotalWriteCount(snap.memory)
+        + ' route_events=' + snap.route.events.count
+        + ' future_rows=' + RNPInt(restored.future_rows)
+        + ' prefix_replay=' + replay
+        + ' captured_steps=' + RNPGetInt(meta, 'steps')
+        + ' captured_dispatched=' + capturedDispatched
+        + ' restored_dispatched=' + restoredDispatched
+        + ' frame=' + RNPText(frame.key) + ' frame_bank=' + RNPInt(frame.bank)
+        + ' frame_source=' + RNPText(topology.source)
+        + ' frame_restored=1 text_len=' + RNPInt(text.len)
+        + ' text_restored=' + RNPInt(text.restored)
+        + ' bgm=' + RNPText(audio.bgm) + ' audio_restored=' + RNPInt(audio.restored)
+        + ' bgm_position_requested=' + RNPInt(audio.position_requested)
+        + ' bgm_position_after=' + RNPInt(audio.position_after)
+        + ' audio_position_seek_accepted=' + RNPInt(audio.position_seek_accepted)
+        + ' audio_position_restored=' + RNPInt(audio.position_restored)
+        + ' a_is_b=' + RNPInt(topology.a_is_b) + ' new_b=' + RNPInt(topology.new_b)
+        + ' callback_active=' + RNPInt(restored.callback_guard.tokens_active)
+        + ' callback_non_wait=' + RNPInt(restored.callback_guard.non_wait_active)
+        + ' session_wait_registered=1');
+    return %[ok:1, status:status];
+}
+function RNPFaultLog(status)
+{
+    if (RNPState.fault_logged == 1) return;
+    RNPState.fault_logged = 1;
+    var code = '';
+    var msg = '';
+    var off = -1;
+    if (!RNPMissing(status) && !RNPMissing(status.first_block))
+    {
+        code = RNPText(status.first_block.code);
+        msg = RNPText(status.first_block.message);
+        off = RNPInt(status.first_block.source_offset);
+    }
+    if (code == '' && !RNPMissing(status)) code = RNPText(status.code);
+    RNPWarn('FAULT', 'offset=' + off + ' code=' + code + ' message=' + msg);
+    try
+    {
+        var ps = RNPGlobal('K09ProductSession');
+        if (!RNPMissing(ps))
+        {
+            var ms = ps.media_state;
+            RNPInfo('MEDIA_CLOCK', 'session_now=' + RNPInt(ps.last_now)
+                + ' media_logical=' + (RNPMissing(ms) ? -1 : RNPInt(ms.logical_time))
+                + ' media_generation=' + (RNPMissing(ms) ? -1 : RNPInt(ms.generation))
+                + ' session_generation=' + RNPInt(ps.generation)
+                + ' media_attached=' + RNPInt(ps.media_attached)
+                + ' block_code=' + code + ' block_msg=' + msg);
+        }
+    }
+    catch (eClockLog) { }
+}
+function RNPStageMarker(session, status, off)
+{
+    if (RNPMissing(RNPState.stage_marker)) RNPState.stage_marker = %[];
+    var key = '' + off;
+    if (RNPState.stage_marker[key] == 1) return;
+    RNPState.stage_marker[key] = 1;
+    RNPSparseUnknownReadAudit(session, 'stage_' + off);
+    var cfg = RNPGlobal('RNPConfig');
+    var post = RNPGet(cfg, 'post_restore_checkpoint');
+    if (post != '')
+    {
+        var scfg = %[
+            checkpoint_storage:post + '.stage-' + off,
+            checkpoint_native:'',
+            run_label:RNPGet(cfg, 'run_label') + '-stage-' + off,
+            target_wait_offset:RNPGetInt(cfg, 'target_wait_offset')
+        ];
+        try
+        {
+            var sm = RNPWriteLiveSummary(session, status, scfg);
+            RNPInfo('STAGE_READBACK', 'offset=' + off + ' ok=' + RNPBoolInt(sm.ok)
+                + ' path=' + RNPText(sm.path) + ' summary=1');
+        }
+        catch(eSM) { RNPWarn('STAGE_READBACK_EXCEPTION', 'offset=' + off + ' ' + RNPExceptionText(eSM)); }
+    }
+    var win = RNPGlobal('UIStoryWin');
+    if (!RNPMissing(win))
+    {
+        try
+        {
+            var ok = win.exportPng('r3_' + off, 1);
+            RNPInfo('SHOT_MARKER', 'offset=' + off + ' png=r3_' + off
+                + ' ok=' + RNPBoolInt(ok) + ' source=UIStoryWin.exportPng');
+        }
+        catch(eShot) { RNPWarn('SHOT_MARKER_EXCEPTION', 'offset=' + off + ' ' + RNPExceptionText(eShot)); }
+    }
+    else RNPWarn('SHOT_MARKER_NO_WINDOW', 'offset=' + off);
+}
+function RNPSubmitContinueInput(coff, waitTag, ctoken, targetOffset)
+{
+    RNPState.continue_sent = 1;
+    RNPState.continue_ticks = 0;
+    RNPState.continue_inputs = RNPState.continue_inputs + 1;
+    RNPInfo('CONTINUE_INPUT', 'n=' + RNPState.continue_inputs
+        + ' offset=' + coff + ' tag=' + waitTag
+        + ' token=' + ctoken + ' target=' + targetOffset);
+    var consume = RNPGlobal('RSceneSystemInputContinuationConsume');
+    if (RNPIsFunction(consume) == 1)
+    {
+        try { consume('dialog'); }
+        catch(eC) { RNPWarn('CONTINUE_INPUT_EXCEPTION', RNPExceptionText(eC)); }
+    }
+    else
+    {
+        var pin = RNPGlobal('K09ProductInput');
+        if (RNPIsFunction(pin) == 1)
+        {
+            try { pin('click', %[source:'rnp-continue', offset:coff]); }
+            catch(eP) { RNPWarn('CONTINUE_PRODUCT_INPUT_EXCEPTION', RNPExceptionText(eP)); }
+        }
+    }
+}
+function RNPAfterTick(session, status, now)
+{
+    if (RNPMissing(status)) return;
+    var targetOffset = RNPGetInt(RNPGlobal('RNPConfig'), 'target_wait_offset');
+    if (RNPState.mode == 'capture' && RNPState.chain_active == 1
+        && RNPInt(status.player.steps) >= 375 && RNPInt(status.player.steps) <= 390)
+    {
+        var gateKey = RNPText(status.player.steps) + '|' + RNPBoolInt(status.waiting)
+            + '|' + RNPText(status.pending_wait_tag) + '|' + RNPText(status.pending_wait_offset)
+            + '|' + RNPText(status.pending_wait_token);
+        if (RNPState.last_capture_gate_key != gateKey)
+        {
+            RNPState.last_capture_gate_key = gateKey;
+            RNPInfo('CONTINUE_GATE_STATE', 'mode=' + RNPText(RNPState.mode)
+                + ' chain_active=' + RNPInt(RNPState.chain_active)
+                + ' continue_active=' + RNPInt(RNPState.continue_active)
+                + ' captured=' + RNPInt(RNPState.captured)
+                + ' capture_attempted=' + RNPInt(RNPState.capture_attempted)
+                + ' waiting=' + RNPBoolInt(status.waiting)
+                + ' pending_wait_tag=' + RNPText(status.pending_wait_tag)
+                + ' pending_wait_offset=' + RNPInt(status.pending_wait_offset)
+                + ' pending_wait_token=' + RNPText(status.pending_wait_token)
+                + ' target_wait_offset=' + RNPGetInt(RNPGlobal('RNPConfig'), 'target_wait_offset')
+                + ' source_offset=' + RNPInt(status.source_offset)
+                + ' steps=' + RNPInt(status.player.steps)
+                + ' terminal=' + RNPText(status.terminal));
+        }
+    }
+    if (RNPState.mode == 'capture' && RNPState.captured == 0
+        && RNPState.capture_attempted == 0
+        && RNPBoolInt(status.waiting) == 1
+        && RNPText(status.pending_wait_tag) == 'text'
+        && RNPInt(status.pending_wait_offset) == targetOffset)
+    {
+        RNPCaptureOnce(session, status);
+    }
+    else if (RNPState.mode == 'capture' && RNPState.chain_active == 1
+        && RNPState.captured == 0 && RNPState.capture_attempted == 0
+        && RNPBoolInt(status.waiting) == 1
+        && RNPState.continue_active == 1)
+    {
+        var ctoken = RNPText(status.pending_wait_token);
+        var coff = RNPInt(status.pending_wait_offset);
+        if (RNPState.continue_token != ctoken || RNPState.continue_offset != coff)
+        {
+            RNPState.continue_token = ctoken;
+            RNPState.continue_offset = coff;
+            RNPState.continue_sent = 0;
+            RNPState.continue_ticks = 0;
+        }
+        var waitTag = RNPText(status.pending_wait_tag);
+        if (waitTag != 'text' && waitTag != 'dialog')
+        {
+            // opcode103/visual/effect waits are completed by the real visual
+            // or media owner, not by a dialog click.  K05 correctly rejects a
+            // dialog input here (INPUT_EVENT_BLOCKED); leave the wait alone and
+            // let the normal runner/effect callback advance it.
+            if (RNPState.continue_sent != 2)
+            {
+                RNPState.continue_sent = 2;
+                RNPState.continue_ticks = 0;
+                RNPInfo('CONTINUE_WAIT', 'offset=' + coff
+                    + ' tag=' + waitTag + ' token=' + ctoken
+                    + ' target=' + targetOffset + ' input=none');
+            }
+        }
+        else if (RNPState.continue_sent != 1 && RNPState.continue_sent != 3)
+        {
+            if (RNPState.continue_sent == 0
+                && RNPState.op81_observe_once != 1
+                && coff == 15687 && ctoken == 'w1:wait:93')
+            {
+                RNPState.continue_sent = 3;
+                RNPState.continue_ticks = 0;
+                RNPState.continue_observe_ticks = 0;
+                RNPState.continue_observe_start_ms = RNPInt(now);
+                RNPState.continue_observe_offset = coff;
+                RNPState.continue_observe_token = ctoken;
+                RNPState.op81_observe_once = 1;
+                RNPState.op81_observe_marker_emitted = 0;
+                RNPInfo('OP81_OBSERVE_ARMED', 'offset=' + coff
+                    + ' tag=' + waitTag + ' token=' + ctoken
+                    + ' target=' + targetOffset + ' window_ms=20000 input=none');
+            }
+            else
+                RNPSubmitContinueInput(coff, waitTag, ctoken, targetOffset);
+        }
+        else if (RNPState.continue_sent == 3)
+        {
+            RNPState.continue_observe_ticks = RNPState.continue_observe_ticks + 1;
+            var observeNow = RNPInt(now);
+            var observeStart = RNPInt(RNPState.continue_observe_start_ms);
+            var observeElapsed = -1;
+            if (observeStart > 0 && observeNow >= observeStart)
+                observeElapsed = observeNow - observeStart;
+            else
+                observeElapsed = RNPState.continue_observe_ticks * 50;
+            var observeTerminal = RNPText(status.terminal);
+            if (RNPBoolInt(status.blocked) == 1
+                || (observeTerminal != '' && observeTerminal != 'waiting'))
+            {
+                RNPState.continue_sent = 4;
+                RNPState.continue_active = 0;
+                RNPInfo('OP81_OBSERVE_CANCEL', 'offset=' + coff
+                    + ' tag=' + waitTag + ' token=' + ctoken
+                    + ' elapsed_ms=' + observeElapsed + ' reason=terminal input=none');
+            }
+            else if (observeElapsed >= 20000)
+            {
+                RNPInfo('OP81_OBSERVE_END', 'offset=' + coff
+                    + ' tag=' + waitTag + ' token=' + ctoken
+                    + ' elapsed_ms=' + observeElapsed
+                    + ' ticks=' + RNPState.continue_observe_ticks
+                    + ' reason=deadline input=advance');
+                RNPSubmitContinueInput(coff, waitTag, ctoken, targetOffset);
+            }
+        }
+        else
+        {
+            RNPState.continue_ticks = RNPState.continue_ticks + 1;
+            if (RNPState.continue_ticks > 90)
+            {
+                RNPState.continue_active = 0;
+                RNPWarn('CONTINUE_STALL', 'offset=' + coff
+                    + ' tag=' + waitTag
+                    + ' token=' + ctoken + ' target=' + targetOffset);
+                var setBlocked = RNPGlobal('K09SetBlocked');
+                if (RNPIsFunction(setBlocked) == 1)
+                {
+                    try { setBlocked('RNP_CONTINUE_STALL',
+                        'offset=' + coff + ' tag=' + waitTag); }
+                    catch(eBlock) { }
+                }
+            }
+        }
+    }
+    if (RNPState.mode == 'capture' && RNPState.chain_active == 1
+        && RNPState.continue_logged == 0)
+    {
+        RNPState.continue_logged = 1;
+        RNPInfo('CONTINUED', 'offset=' + RNPInt(status.source_offset)
+            + ' terminal=' + RNPText(status.terminal)
+            + ' waiting=' + RNPBoolInt(status.waiting)
+            + ' steps=' + RNPInt(status.player.steps)
+            + ' dispatched=' + RNPInt(status.player.dispatched)
+            + ' target=' + targetOffset);
+    }
+    var off = RNPInt(status.source_offset);
+    var terminal = RNPText(status.terminal);
+    var waiting = RNPBoolInt(status.waiting);
+    if (off == 14644 || off == 14712 || off == 14744 || off == 15687)
+        RNPStageMarker(session, status, off);
+    if (off != RNPState.last_frontier || terminal != RNPState.last_frontier_terminal
+        || waiting != RNPState.last_frontier_waiting)
+    {
+        RNPState.last_frontier = off;
+        RNPState.last_frontier_terminal = terminal;
+        RNPState.last_frontier_waiting = waiting;
+        if (RNPState.frontier_logged < 64)
+        {
+            RNPState.frontier_logged = RNPState.frontier_logged + 1;
+            RNPInfo('FRONTIER', 'offset=' + off + ' terminal=' + terminal
+                + ' waiting=' + waiting + ' steps=' + RNPInt(status.player.steps)
+                + ' dispatched=' + RNPInt(status.player.dispatched)
+                + ' texts=' + RNPInt(status.player.texts));
+        }
+    }
+    if (RNPState.mode == 'restore' && RNPState.restore_tick_logged == 0)
+    {
+        RNPState.restore_tick_logged = 1;
+        RNPInfo('RESUMED', 'offset=' + off + ' terminal=' + terminal
+            + ' waiting=' + waiting + ' steps=' + RNPInt(status.player.steps)
+            + ' dispatched=' + RNPInt(status.player.dispatched));
+    }
+    if (RNPBoolInt(status.blocked) == 1) RNPFaultLog(status);
+}
+function RNPAfterProductDraw(status)
+{
+    if (RNPState.continue_sent != 3) return;
+    var tag = RNPText(status.pending_wait_tag);
+    var off = RNPInt(status.pending_wait_offset);
+    var token = RNPText(status.pending_wait_token);
+    var terminal = RNPText(status.terminal);
+    if (RNPBoolInt(status.waiting) != 1 || RNPBoolInt(status.blocked) == 1
+        || (tag != 'text' && tag != 'dialog')
+        || off != RNPState.continue_observe_offset
+        || token != RNPState.continue_observe_token
+        || (terminal != '' && terminal != 'waiting'))
+    {
+        RNPInfo('OP81_OBSERVE_CANCEL', 'offset=' + RNPState.continue_observe_offset
+            + ' tag=' + tag + ' token=' + token + ' reason=wait_state_changed input=none');
+        RNPState.continue_sent = 0;
+        RNPState.continue_observe_start_ms = 0;
+        return;
+    }
+    if (RNPState.op81_observe_marker_emitted == 1) return;
+    RNPState.op81_observe_marker_emitted = 1;
+    RNPInfo('OP81_OBSERVE_BEGIN', 'offset=' + off + ' tag=' + tag
+        + ' token=' + token + ' target=' + RNPGetInt(RNPGlobal('RNPConfig'), 'target_wait_offset')
+        + ' window_ms=20000 input=none phase=pre_continue frame=redrawn');
+}
+function RNPWrappedTick(session, now)
+{
+    var original = RNPState.original_tick;
+    if (RNPIsFunction(original) != 1) return void;
+    var tickNow = now;
+    var clockOffset = 0;
+    if (!RNPMissing(session.clock_base_offset))
+        clockOffset = RNPInt(session.clock_base_offset);
+    var logicalNow = RNPInt(now) + clockOffset;
+    // Media events use nextMediaTime() = media_state.logical_time + 1 to keep
+    // same-tick ordering; the next session tick can still carry the previous
+    // clock value and then MEDIA_UPDATE sees a one-step regression.  Re-base
+    // only a real 1..2 tick gap to the already-emitted media logical time; a
+    // larger inconsistency is left to the original fail-closed guard.
+    try
+    {
+        var ms = session.media_state;
+        if (!RNPMissing(ms))
+        {
+            var ml = RNPInt(ms.logical_time);
+            if (ml >= 0 && logicalNow >= 0 && logicalNow <= ml
+                && (ml - logicalNow) <= 2)
+            {
+                tickNow = ml + 1 - clockOffset;
+                if (RNPState.clock_floor_logged < 8)
+                {
+                    RNPState.clock_floor_logged = RNPState.clock_floor_logged + 1;
+                    RNPInfo('CLOCK_FLOOR', 'raw_now=' + RNPInt(now)
+                        + ' logical_now=' + logicalNow + ' media_logical=' + ml
+                        + ' adjusted_raw=' + tickNow + ' offset=' + clockOffset);
+                }
+            }
+        }
+    }
+    catch (eClockFloor) { }
+    var st = original(session, tickNow);
+    try { RNPAfterTick(session, st, now); }
+    catch(e) { RNPWarn('TICK_HOOK_EXCEPTION', RNPExceptionText(e)); }
+    return st;
+}
+function RNPInstallTick()
+{
+    if (RNPState.tick_wrapped == 1) return 1;
+    var original = RNPGlobal('RSceneProductSessionTick');
+    if (RNPIsFunction(original) != 1)
+    {
+        RNPWarn('TICK_WRAP_FAIL', 'RSceneProductSessionTick missing');
+        return 0;
+    }
+    RNPState.original_tick = original;
+    global.RSceneProductSessionTick = RNPWrappedTick;
+    RNPState.tick_wrapped = 1;
+    return 1;
+}
+function RNearPointFatal(e)
+{
+    var code = 'RNP_BOOT_EXCEPTION';
+    var msg = RNPExceptionText(e);
+    RNPWarn('BOOT_FAIL', code + ':' + msg);
+    var setBlocked = RNPGlobal('K09SetBlocked');
+    if (RNPIsFunction(setBlocked) == 1)
+    {
+        try { setBlocked(code, msg); } catch(e2) { }
+    }
+}
+function RNearPointAfterStart(st)
+{
+    var cfg = RNPGlobal('RNPConfig');
+    if (RNPMissing(cfg)) return void;
+    var mode = RNPGet(cfg, 'mode');
+    if (mode != 'capture' && mode != 'restore') return void;
+    if (RNPState.boot_done == 1) return st;
+    RNPState.mode = mode;
+    RNPState.stage = 'armed';
+    RNPInfo('ARM', 'mode=' + mode + ' target_wait_offset=' + RNPGet(cfg, 'target_wait_offset')
+        + ' target_fault_offset=' + RNPGet(cfg, 'target_fault_offset')
+        + ' bundle= ' + RNPGet(cfg, 'target_bundle_id')
+        + ' checkpoint=' + RNPGet(cfg, 'checkpoint_storage'));
+    if (mode == 'capture')
+    {
+        RNPState.boot_done = 1;
+        if (RNPInstallTick() != 1) return st;
+        return st;
+    }
+    var restored = RNPRestoreFromConfig(st);
+    if (RNPBoolInt(restored.ok) != 1)
+    {
+        RNPState.boot_done = 1;
+        var code = RNPText(restored.code);
+        var detail = RNPText(restored.detail);
+        RNPWarn('RESTORE_FAIL', 'code=' + code + ' detail=' + detail);
+        var setBlocked = RNPGlobal('K09SetBlocked');
+        if (RNPIsFunction(setBlocked) == 1)
+        {
+            try { setBlocked('RNP_RESTORE_FAILED', code + ':' + detail); } catch(e) { }
+        }
+        return st;
+    }
+    if (RNPInstallTick() != 1) return st;
+    RNPState.boot_done = 1;
+    RNPState.stage = 'restored_armed';
+    return restored.status;
+}
+
+// ---------------------------------------------------------------------------
+// thread217 revision-03 (core06/v3) same-writer integration (appended)
+// The H148/thread214 module remains the base writer.  This block only wraps
+// its capture/restore extension entry points so the same extensions.lines
+// array carries the r3 media/object lines.  It never creates a second
+// checkpoint, runner, or extension schema.
+// ---------------------------------------------------------------------------
+var R2MediaObjectAvailable = 1;
+var R2MediaLoadPath = 'r_media_object_state.tjs';
+try
+{
+    var r2root = RNPGlobal('K09BuildCandidateRoot');
+    if (r2root != '') R2MediaLoadPath = '' + r2root + 'r_media_object_state.tjs';
+    try { Scripts.execStorage(R2MediaLoadPath); }
+    catch (eR2Path)
+    {
+        // Some storage backends resolve a candidate-root path differently;
+        // fall back to the same relative name used by the 217 contract.
+        R2MediaLoadPath = 'r_media_object_state.tjs';
+        Scripts.execStorage(R2MediaLoadPath);
+    }
+}
+catch (eR2Load)
+{
+    R2MediaObjectAvailable = 0;
+    try { Debug.message('[R2][LOAD][ERR] path=' + R2MediaLoadPath + ' ' + eR2Load.message); } catch (eR2Log) { }
+}
+try { Debug.message('[R2][LOAD] available=' + R2MediaObjectAvailable + ' path=' + R2MediaLoadPath); } catch (eR2Log2) { }
+
+// Load the separately owned 2364 codec from this attempt's overlay before any RNP capture/restore call.
+var RNPNativeStateCodecPath = 'r_scene_save_restore_native_state_codec_r01.tjs';
+try
+{
+    if(RNPIsFunction(RNPGlobal('RSceneSaveRestoreNativeStateSave')) != 1
+       || RNPIsFunction(RNPGlobal('RSceneSaveRestoreNativeStateLoad')) != 1)
+    {
+        var codecRoot = RNPGlobal('K09BuildCandidateRoot');
+        if(!RNPMissing(codecRoot) && RNPText(codecRoot) != '')
+            RNPNativeStateCodecPath = '' + codecRoot + 'r_scene_save_restore_native_state_codec_r01.tjs';
+        try { Scripts.execStorage(RNPNativeStateCodecPath); }
+        catch(eCodecCandidatePath)
+        {
+            RNPNativeStateCodecPath = 'r_scene_save_restore_native_state_codec_r01.tjs';
+            Scripts.execStorage(RNPNativeStateCodecPath);
+        }
+    }
+    if(RNPIsFunction(RNPGlobal('RSceneSaveRestoreNativeStateSave')) != 1
+       || RNPIsFunction(RNPGlobal('RSceneSaveRestoreNativeStateLoad')) != 1)
+        throw new global.Exception('RNP_NATIVE_CHECKPOINT_CODEC_ENTRY_MISSING');
+    RNPInfo('NATIVE_CHECKPOINT_CODEC', 'available=1 path=' + RNPNativeStateCodecPath);
+}
+catch(eNativeCodecLoad)
+{
+    RNPInfo('NATIVE_CHECKPOINT_CODEC', 'available=0 path=' + RNPNativeStateCodecPath
+        + ' error=' + RNPExceptionText(eNativeCodecLoad));
+}
+var R2CaptureLogged = 0;
+var R2CaptureDirectDone = 0;
+var R2RestoreDirectDone = 0;
+
+var R2OriginalCaptureExtension = RNPCaptureExtension;
+RNPCaptureExtension = function(state, context)
+{
+    var base = R2OriginalCaptureExtension(state, context);
+    if (R2CaptureDirectDone == 1) return base;
+    if (R2MediaObjectAvailable != 1) return base;
+    if (RNPMissing(base) || base.ok != 1 || RNPMissing(base.lines)) return base;
+    var session = RNPGlobal('K09ProductSession');
+    var r2 = RMediaObjectAppendCaptureLines(base.lines, state, session, %[]);
+    if (R2CaptureLogged != 1)
+    {
+        R2CaptureLogged = 1;
+        try { Debug.message('[R2][CAP] available=' + R2MediaObjectAvailable
+            + ' base_lines=' + base.lines.count
+            + ' r2_ok=' + (RNPMissing(r2) ? -1 : RNPBoolInt(r2.ok))
+            + ' r2_code=' + (RNPMissing(r2) ? 'void' : RNPText(r2.code))); }
+        catch (eR2CapLog) { }
+    }
+    if (RNPMissing(r2) || r2.ok != 1) return r2;
+    base.r2 = r2;
+    return base;
+};
+
+var R2OriginalRestoreExtension = RNPRestoreExtension;
+RNPRestoreExtension = function(state, ext, options)
+{
+    var base = R2OriginalRestoreExtension(state, ext, options);
+    if (R2RestoreDirectDone == 1) return base;
+    if (R2MediaObjectAvailable != 1) return base;
+    if (RNPMissing(base) || base.ok != 1) return base;
+    var r2 = RMediaObjectApplyExtensionLines(ext, state, options);
+    if (RNPMissing(r2) || r2.ok != 1) return r2;
+    base.r2 = r2;
+    return base;
+};

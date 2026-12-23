@@ -1,0 +1,331 @@
+# The four ordinary transitions are bounded by source, scene and adjacent visible lines.
+const ROUTES:={
+	"duet":{"source":"OT","scene":"s01_02a.sob","first":"line-1181","from":"line-938","to":"line-942",
+		"bg":["bg41e"],
+		"actors":["asu08d","kaz01b","kaz01a"],"where":41348,"limit":300},
+	"mixed":{"source":"OT","scene":"s01_10c.sob","first":"line-10","from":"line-181","to":"line-194",
+		"bg":["bg67","bg30"],"actors":["asu05f","asu04m","asu05m"],"where":9148,"limit":200},
+	"filter":{"source":"OT","scene":"s02_13b.sob","first":"line-15","from":"line-65","to":"line-79",
+		"bg":["bg12b","bg46a"],"actors":["hiy05h","hiy01m","ten02c"],"where":3668,"limit":500},
+	"reverse":{"source":"OT","scene":"s02_13b.sob","first":"line-15","from":"line-79","to":"line-83",
+		"bg":["bg12b","bg46a"],"actors":["hiy05h","hiy01m","ten02c"],"where":3864,"limit":500},
+	"otr":{"source":"OTR","scene":"s03c_06a.tob","first":"line-2","from":"line-75","to":"line-76",
+		"bg":["bg41a"],"actors":["asu02","asu02j"],"where":10972,"limit":300}
+}
+var _route:Dictionary
+var _recorded:=[]
+var _screens:=[]
+var _revisions:={}
+var _screen_tally:=0
+var _at_target:=-1
+var _settled_at:=-1
+var _first_time:=0
+var _segment:=""
+var _observing_relay:=false
+var _abort:=""
+var _followed:=[]
+var _index:=0
+
+func _route_id()->String:
+	return str(_route.source)+":"+str(_route.scene)
+
+func _stage_item(item:Dictionary)->String:
+	var desc:Dictionary=item.get("asset",{})
+	var req:Dictionary=desc.get("image_selection_request",desc.get("request",{}))
+	if desc.has("source_bookmark_picture"):req=desc.source_bookmark_picture.get("request",{})
+	var art_name:String=req.get("asset_key",desc.get("asset_key",""))
+	return art_name.replace(":","/").get_file().get_basename().to_lower()
+
+func _surface(layer:TextureRect)->Dictionary:
+	return {"node":str(layer.get_instance_id()),"texture":str(layer.texture.get_instance_id()) if layer.texture!=null else "",
+		"visible":layer.is_visible_in_tree(),"alpha":layer.modulate.a,"own":layer.self_modulate.a,
+		"rect":[layer.position.x,layer.position.y,layer.size.x,layer.size.y],"order":layer.get_index()}
+
+func _read_clock(stage)->Dictionary:
+	if scenario=="otr":
+		var aya=game._presentation._otr_aya06
+		if not is_instance_valid(aya):return {}
+		var work:Dictionary=aya._active
+		var lens:={"on":not work.is_empty(),"site":work.get("pc",-1),"elapsed":floori(aya._clock-float(work.get("start",aya._clock))),
+			"duration":work.get("ms",-1),"from":work.get("from",-1),"to":work.get("to",-1),"use_new":aya._poses_changed,
+			"overlay":is_instance_valid(aya._overlay) and aya._overlay.is_visible_in_tree(),"slots":aya._pose_pairs.keys(),
+			"dual":[],"threshold":150,"fault":aya._fault}
+		if not work.is_empty():
+			for pair:Array in aya._pose_pairs.values():
+				if is_instance_valid(pair[0]) and is_instance_valid(pair[1]):
+					lens.dual.append({"a":_surface(pair[0]),"b":_surface(pair[1]),"match":pair[0].texture==pair[1].texture \
+						and pair[0].position==pair[1].position and pair[0].size==pair[1].size})
+		return lens
+	var h=stage._ot_approx_host
+	if h==null:return {}
+	var t=h.transition
+	var a:Dictionary=t.active
+	var clock:Dictionary=t.port.clock.active
+	var first=clock.get("first_draw_ms")
+	var recipe:Dictionary=clock.get("recipe",{})
+	var own:int=int(a.get("owner",-1))
+	var effect:Dictionary={"index":own,"clock":int(h.clock),"on":not a.is_empty(),"overlay":t.overlay.is_visible_in_tree(),
+		"recipe":recipe.get("kind",""),"duration":recipe.get("duration_ms",-1),"first":first,
+		"phase":a.get("last_counts",{}).get("phase"),"draw":t.material.get_shader_parameter("phase") if t.material!=null else null,
+		"elapsed":int(h.clock)-int(first) if first!=null else -1,"site":a.get("spec",{}).get("site",{}).get("offset",-1),
+		"physical":t.port.clock.physical_swaps,"pages":t.effect_pages.size(),"pose":t._pose_owner,
+		"age":t._pose_age,"threshold":t._pose_deadline,"slots":t._pose_slots.duplicate(),"use_new":t._pose_new,"dual":[],
+		"flags":[h._actual_flags.get("905"),h._actual_flags.get("914"),h._actual_flags.get("915")]}
+	for entry:Dictionary in t._pose_layers:
+		var pair:={"a":_surface(entry.before.node),"b":_surface(entry.after.node),
+			"before":str(entry.before.texture.get_instance_id()),"after":str(entry.after.texture.get_instance_id()),
+			"old_rect":str(entry.before.rect),"new_rect":str(entry.after.rect)}
+		var chosen:Dictionary=entry.after if t._pose_new else entry.before
+		pair["match"]=entry.before.node.texture==chosen.texture and entry.after.node.texture==chosen.texture \
+			and entry.before.node.position==Vector2(chosen.rect.position) and entry.after.node.position==Vector2(chosen.rect.position) \
+			and entry.before.node.size==Vector2(chosen.rect.size) and entry.after.node.size==Vector2(chosen.rect.size)
+		effect.dual.append(pair)
+	if scenario in ["filter","reverse"]:
+		var flt:=[]
+		for page:Control in t._filter_pose_pages:
+			var children:=[]
+			for child:Node in page.get_children():
+				if child is TextureRect:
+					children.append({"slot":child.get_meta(&"_source_pose_slot",""),"surface":_surface(child)})
+			flt.append({"visible":page.is_visible_in_tree(),"children":children})
+		effect.filter_pages=flt
+		effect.backgrounds=[]
+		for page:Dictionary in t.effect_pages:
+			effect.backgrounds.append(page.viewport.get_child_count() if page.has("viewport") else -1)
+	return effect
+
+func _relay_actors()->Array:
+	var results:=[]
+	var status:=_module(game.get_node_or_null("MotionBridge/actors"))
+	for actor:Dictionary in status.get("actors",[]):
+		results.append({"key":actor.key,"id":actor.id,"target":actor.target,"mode":actor.mode,"wait":actor.pose_wait,
+			"pending":actor.pose_pending,"mouth":actor.mouth,"alpha":actor.expression_mix,"time":actor.t})
+	return results
+
+func _relay_state()->Dictionary:
+	var stage=game._presentation._stage
+	var layers:={}
+	var keys:=[]
+	for key:String in stage._sprite_data:
+		var node=stage._sprite_nodes.get(key)
+		var info:=_surface(node)
+		info.art=_stage_item(stage._sprite_data[key])
+		info.z=stage._sprite_data[key].get("z",-1)
+		layers[key]=info
+		keys.append(info.art)
+	var bound:=[]
+	for holder:Node in get_tree().get_nodes_in_group("_formal_portrait_candidates"):
+		var instance=holder.get_node_or_null("MotionPortrait")
+		if instance==null or not instance.is_visible_in_tree() or instance.is_queued_for_deletion():continue
+		var request:Dictionary=holder.get_meta("_formal_portrait_request",{})
+		bound.append({"slot":request.get("key"),"kind":request.get("kind"),"art":_stage_item(request),
+			"holder":str(holder.get_instance_id()),"own":holder.self_modulate.a,"parent":holder.modulate.a,"alpha":instance.modulate.a})
+	var stamp:=Time.get_ticks_usec()
+	return {"frame":Engine.get_frames_drawn(),"ms":(stamp-_first_time)/1000.0,"phase":_segment,"where":_location(),
+		"state":game._state.get("kind",""),"fast":game._ui.mode=="快进","bg":_stage_item(stage._background_data),
+		"keys":keys,"layers":layers,"bindings":bound,"actors":_relay_actors(),"clock":_read_clock(stage),
+		"voice":voice_state(),"path":_audio(),"driver":_module(game.get_node_or_null("MotionBridge/voice")),
+		"former_nodes":stage._chapter01._former_nodes.size() if stage._chapter01!=null else -1,
+		"tweens":stage._tweens.keys()}
+
+func _trace_state(_row:Dictionary)->void:
+	if not game._playing:return
+	var ref:=_location()
+	if not _followed.is_empty() and _followed.back()[0]==ref:return
+	_followed.append([ref,game._state.get("kind",""),Engine.get_process_frames()])
+
+func _relay_shot(row:Dictionary)->void:
+	if row.where[0]!=_route.source or row.where[1]!=_route.scene or row.bg not in _route.bg:return
+	if row["keys"].is_empty() or row["keys"].has(""):return
+	for art in row["keys"]:
+		if art not in _route.actors:return
+	if not game.all_ages_enabled() or game.age_reference_locked(_ref()) or game._age_rating.scene_locked(_ref()):return
+	var stage=game._presentation._stage
+	if not _allowed({"background":stage._background_data,"layers":stage._sprite_data}):return
+	var aya:bool=scenario=="otr" and row.clock.get("site")==10972 and row.clock.get("from")==21 and row.clock.get("to")==22
+	if not _line() and not (row.state=="action" and (aya or str(row.where[2]).begins_with("ot-approx:"+str(_route.scene)+":"))):return
+	var img:=get_window().get_texture().get_image()
+	var size:=img.get_size()
+	var region:=Rect2i(roundi(size.x*.125),0,roundi(size.x*.75),roundi(size.y*.9))
+	if scenario=="duet":region=Rect2i(roundi(size.x*.125),0,roundi(size.x*.43),roundi(size.y*.97))
+	if scenario=="otr":region=Rect2i(roundi(size.x*.24),0,roundi(size.x*.52),roundi(size.y*.96))
+	var label:="frame_%03d.png"%_index
+	_index+=1
+	row.file=label
+	row.crop=[region.position.x,region.position.y,region.size.x,region.size.y]
+	_screens.append([label,img.get_region(region)])
+	_screen_tally+=1
+
+func _read_ticket(book:Dictionary)->Dictionary:
+	var snapshot:Dictionary=book.get("presentation",{}).get("stage",{})
+	var stage:Dictionary=snapshot.get("ot_approx_stage",{})
+	var transition:Dictionary=stage.get("transition",{})
+	var clock:Dictionary=transition.get("port_clock",{}).get("active",{})
+	var runtime:Dictionary=book.get("runtime",{}).get("reference",{})
+	var a:Dictionary=transition.get("active",{})
+	var layers:={}
+	for key:String in snapshot.get("layers",{}):layers[key]=_stage_item(snapshot.layers[key])
+	return {"where":[runtime.get("source"),runtime.get("scene"),runtime.get("step")],
+		"active":not a.is_empty(),"elapsed":clock.get("elapsed_ms",-1),"duration":clock.get("recipe",{}).get("duration_ms",-1),
+		"owner":a.get("owner",-1),"site":a.get("spec",{}).get("site",{}).get("offset",-1),"layers":layers,
+		"background":_stage_item(snapshot.get("background",{}))}
+
+func _capture_raw_ticket(tag:String,row:Dictionary)->void:
+	if _revisions.has(tag) or not _line():return
+	var book:Dictionary=game._bookmark()
+	if book.is_empty() or not _allowed(book.get("presentation",{}).get("stage",{})):return
+	var state:=_read_ticket(book)
+	if state.where!=_location():return
+	_revisions[tag]=book
+	row.ticket=tag
+	row.saved=state
+
+func _relay_draw()->void:
+	if not _observing_relay:return
+	if not game.all_ages_enabled() or not game._playing or _scene()!=_route_id() or game.age_reference_locked(_ref()) \
+			or game._age_rating.scene_locked(_ref()) or game._overlay!=null:
+		_abort="outside approved scene"
+		_observing_relay=false
+		return
+	var row:=_relay_state()
+	var target:bool=_line() and row.where[2]==_route.to
+	var before:bool=_line() and row.where[2]==_route.from
+	if _line() and not target and not before:
+		_abort="unexpected line"
+		_observing_relay=false
+		return
+	var elapsed:int=int(row.clock.get("elapsed",-1))
+	var ongoing:bool=row.clock.get("on",false)
+	var preferred:bool=ongoing and row.clock.get("site",-1)==_route.where
+	var now:=Time.get_ticks_usec()
+	if target:
+		if _at_target<0:_at_target=now
+		if game._ui.mode=="快进":game._ui.stop_fast_reading()
+		if not ongoing:
+			if _settled_at<0:_settled_at=now
+		else:_settled_at=-1
+	var after:int=(now-_at_target)/1000 if _at_target>=0 else -1
+	var tail:int=(now-_settled_at)/1000 if _settled_at>=0 else -1
+	var holding:bool=_segment=="direct"
+	if holding and target and preferred:
+		if elapsed>=0 and elapsed<min(150,int(_route.limit)/2):_capture_raw_ticket("early",row)
+		if elapsed>=int(_route.limit)*2/3 and elapsed<int(_route.limit):_capture_raw_ticket("late",row)
+	if holding and target and not ongoing and tail>=560:_capture_raw_ticket("settled",row)
+	var save:bool=_recorded.is_empty() or (holding and before and _screen_tally==0)
+	if holding:
+		save=save or ongoing or (target and (after<480 or tail>=0 and tail<125 or tail>=560))
+	else:
+		save=save or (ongoing and (row.clock.get("age",0)<=80 or abs(elapsed-int(row.clock.get("threshold",150)))<=46)) \
+			or (target and (after<110 or tail>=560))
+	if save and _screen_tally<(35 if holding else 8):_relay_shot(row)
+	_recorded.append(row)
+	if tail>=580 or now-_first_time>6500000:_observing_relay=false
+
+func _start_segment(tag:String)->void:
+	_segment=tag
+	_recorded=[]
+	_abort=""
+	_screen_tally=0
+	_first_time=Time.get_ticks_usec()
+	_settled_at=-1
+	_at_target=-1
+	_observing_relay=true
+	RenderingServer.frame_post_draw.connect(_relay_draw)
+
+func _end_segment()->bool:
+	var ended:=await wait_until(func()->bool:return not _observing_relay,9000)
+	_observing_relay=false
+	RenderingServer.frame_post_draw.disconnect(_relay_draw)
+	data.runs[_segment]={"frames":_recorded,"error":_abort,"ended":ended,"target":_at_target>=0,"stable":_settled_at>=0}
+	for pair:Array in _screens:
+		var path:=folder.path_join(str(pair[0]))
+		if FileAccess.file_exists(path) or pair[1].save_png(path)!=OK:
+			check(false,"write-"+_segment)
+			return false
+	_screens.clear()
+	return check(ended and _abort=="" and _settled_at>=0 and _step()==_route.to,"arrived-"+_segment)
+
+func _play_transition(fast:bool)->bool:
+	if not _line() or _step()!=_route.from:return false
+	_start_segment("fast" if fast else "direct")
+	await RenderingServer.frame_post_draw
+	if fast:
+		game._ui.toggle_reading_mode("快进")
+		data.fast_accepted=game._ui.mode=="快进"
+	else:game._advance()
+	return await _end_segment()
+
+func _write_tickets()->void:
+	var ids:=["anchor","early","late","settled"]
+	for i in ids.size():
+		var tag:String=ids[i]
+		if not _revisions.has(tag):continue
+		var key:String=game.Storage.slot_key(i+1)
+		var book:Dictionary=_revisions[tag]
+		var ticket:=_read_ticket(book)
+		ticket.slot=key
+		ticket.valid=game._valid_bookmark(book)
+		if ticket.valid and not game.Storage.has_revision(key):
+			var result:Dictionary=game._write_slot(key,book)
+			ticket.status=result.get("status")
+			ticket.written=result.get("slot_written",false) and result.get("key")==key
+		else:ticket.written=false
+		data.saved[tag]=ticket
+
+func _read_ticket_slot(tag:String)->bool:
+	var ticket:Dictionary=data.saved.get(tag,{})
+	if not ticket.get("written",false):return false
+	var read:Dictionary=game._read_slot(ticket.slot)
+	var wire:Dictionary=read.get("payload",{}).get("bookmark",{})
+	if wire.is_empty() or not _allowed(wire.get("presentation",{}).get("stage",{})):return false
+	ticket.read=_read_ticket(wire)
+	if ticket.read.where!=ticket.where or ticket.read.elapsed!=ticket.elapsed:return false
+	var loaded:bool=game._restore_slot(ticket.slot,read)
+	ticket.restored=loaded
+	if loaded:
+		ticket.after=_relay_state()
+		ticket.after_wire=_read_ticket(game._bookmark())
+	return loaded and _line() and _scene()==_route_id() and _step()==ticket.where[2]
+
+func run_relay()->void:
+	_route=ROUTES[scenario]
+	data.saved={}
+	data.runs={}
+	data.path=_followed
+	var mode:="off" if run_mode=="off" else "high"
+	game._ui.preferences._change("motion_quality",mode)
+	await wait_s(.26)
+	var policy:=_module(game.get_node_or_null("MotionBridge"))
+	if not check(policy.get("mode")==("static" if run_mode=="off" else "high"),"selected-mode"):return
+	var target:=_route_id()
+	if scenario=="duet":
+		var restored:bool=game._restore_slot("quick-02",game._read_slot("quick-02"))
+		await wait_s(.68)
+		if not check(restored and _scene()==target and _step()==_route.first,"quick-02"):return
+		if not check(await _log_jump(target,"line-889"),"log-jump"):return
+	else:
+		if not check(await _to_chapter(target) and _step()==_route.first,"formal-entry"):return
+	game.state_changed.connect(_trace_state)
+	if not check(await _advance_to(target,_route.from,.78),"previous"):return
+	if not check(_allowed(game._presentation._stage.snapshot()) and not game._ui.reader.pages.more(),"approved"):return
+	if not await mark("previous"):return
+	var start:={}
+	_capture_raw_ticket("anchor",start)
+	if not check(start.has("saved"),"anchor"):return
+	if not await _play_transition(false):return
+	if not await mark("new"):return
+	_write_tickets()
+	report()
+	for name:String in ["early","late","settled"]:
+		if not data.saved.has(name) or not data.saved[name].written:continue
+		if not check(_read_ticket_slot(name),"load-"+name):return
+		_start_segment("restore-"+name)
+		if not await _end_segment():return
+		if not await mark("loaded-"+name):return
+	if not check(_read_ticket_slot("anchor"),"load-previous"):return
+	await wait_s(.64)
+	if not await mark("pre-fast"):return
+	if not await _play_transition(true):return
+	if not await mark("fast"):return
+	game.state_changed.disconnect(_trace_state)
+	await home()

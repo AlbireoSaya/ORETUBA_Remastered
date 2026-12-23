@@ -1,0 +1,177 @@
+// OTA legal state/control family.
+//
+// The frozen 39F bridge exposed the target bank groups as an explicit unknown.
+// This module never substitutes zero for an unbound bank and never turns a
+// standalone native helper at address 0 into a fake success.  It provides the
+// shared resolution interface, a source-requested next-scene map, and explicit
+// state reports for the same family of source scripts.
+
+var OTAStateVersion = 'ota-state-control/1';
+var OTAStateInstalled = 0;
+var OTAStateSnapshot = void;
+var OTAStateResolveCount = 0;
+var OTAStateUnboundCount = 0;
+var OTAStateHelperCount = 0;
+var OTAStateLastUnbound = '';
+var OTAStateConditionReports = 0;
+
+// Source op8 strings observed by the local bundle reader.  These are source
+// requests, not generated-table `next` shortcuts.  The IDs are derived local
+// scene IDs; the original raw string is not written here.
+var OTAStateEntryMap = %[
+    s13_4f: %[source_next: '13_4g', generated_next: 'ota_13_4g'],
+    s13_4g: %[source_next: '13_5a', generated_next: 'ota_13_5a'],
+    s13_5a: %[source_next: '13_5b', generated_next: 'ota_13_5b'],
+    s13_5b: %[source_next: '53_1', generated_next: 'ota_53_1']
+];
+
+function OTAStateMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function OTAStateError(e) {
+    if (OTAStateMissing(e)) return 'void';
+    try { if (!OTAStateMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+function OTAStateLog(s) { try { OTASceneLog(s); } catch (e) { try { Debug.message(s); } catch (e2) {} } }
+
+function OTAStateInstallSnapshot(snapshot) {
+    if (OTAStateMissing(snapshot) || OTAStateMissing(snapshot.groups))
+        throw new global.Exception('OTA_STATE_SNAPSHOT_INVALID');
+    // Only explicitly captured groups are accepted.  A group is valid only
+    // when bound=1 and its words array is present.  No default/zero fill.
+    var keys = ['g1', 'g2', 'g3'];
+    var ki = 0;
+    while (ki < keys.count) {
+        var key = keys[ki];
+        var row = snapshot.groups[key];
+        if (!OTAStateMissing(row) &&
+            (OTAStateMissing(row.words) || (0 + row.bound) != 1))
+            throw new global.Exception('OTA_STATE_SNAPSHOT_GROUP_UNBOUND:' + key);
+        ki = ki + 1;
+    }
+    OTAStateSnapshot = snapshot;
+    OTAStateLog('[OTA][STATE] snapshot installed groups=' + snapshot.groups.count);
+    return 1;
+}
+
+function OTAStateGroupWords(group) {
+    if (group == 0) return global.OTASceneBankWords;
+    if (OTAStateMissing(OTAStateSnapshot) || OTAStateMissing(OTAStateSnapshot.groups))
+        return void;
+    var key = 'g' + group;
+    var row = void;
+    try { row = OTAStateSnapshot.groups[key]; } catch (e) { row = void; }
+    if (OTAStateMissing(row) || OTAStateMissing(row.words) || (0 + row.bound) != 1)
+        return void;
+    return row.words;
+}
+
+function OTAStateResolveBank(rd, group, index) {
+    OTAStateResolveCount = OTAStateResolveCount + 1;
+    var words = OTAStateGroupWords(group);
+    if (!OTAStateMissing(words) && index >= 0 && index < words.count)
+        return 0 + words[index];
+    OTAStateUnboundCount = OTAStateUnboundCount + 1;
+    OTAStateLastUnbound = 'group=' + group + ' index=' + index;
+    OTAStateLog('[OTA][STATE] bank_unbound ' + OTAStateLastUnbound +
+        ' reason=NO_DECLARED_OR_CAPTURED_BANK');
+    throw new global.Exception('OTA_STATE_BANK_UNBOUND:' + group + ':' + index);
+}
+
+function OTAStateHelperAddress(addr) {
+    OTAStateHelperCount = OTAStateHelperCount + 1;
+    if ((0 + addr) == 0) {
+        OTAStateLog('[OTA][STATE] helper_unbound addr=0 reason=NO_SOURCE_HELPER_BINDING');
+        throw new global.Exception('OTA_STATE_HELPER_ADDR0_UNBOUND');
+    }
+    return 0 + addr;
+}
+
+// The condition at 13_5b op8 is not evaluated through a zero bank.  The source
+// parser's condition value/end are retained as metadata, but without a bound
+// expression bank the branch is an explicit unknown, not a legal entry.
+function OTAStateConditionReport(scene, offset, parsed) {
+    OTAStateConditionReports = OTAStateConditionReports + 1;
+    var r = %[scene: '' + scene, offset: 0 + offset,
+             status: 'unknown', reason: 'EXPRESSION_BANK_UNBOUND',
+             parsed_value: (OTAStateMissing(parsed) ? -1 : (0 + parsed.condition_value)),
+             parsed_end: (OTAStateMissing(parsed) ? -1 : (0 + parsed.condition_end))];
+    OTAStateLog('[OTA][STATE] condition_unknown scene=' + r.scene +
+        ' offset=' + r.offset + ' parsed_value=' + r.parsed_value +
+        ' parsed_end=' + r.parsed_end);
+    return r;
+}
+
+function OTAStateEntryFor(scene) {
+    var key = 's' + scene;
+    try {
+        if (!OTAStateMissing(OTAStateEntryMap[key])) return OTAStateEntryMap[key];
+    } catch (e) {}
+    return void;
+}
+
+function OTAStateInstall() {
+    if (OTAStateInstalled == 1) return 1;
+    if (OTAStateMissing(global.OTASceneBankWords))
+        OTASceneLog('[OTA][STATE] group0 words not yet projected; lazy install');
+    global.OTAStateResolveBank = OTAStateResolveBank;
+    global.OTAStateHelperAddress = OTAStateHelperAddress;
+    global.OTAStateConditionReport = OTAStateConditionReport;
+    global.OTAStateEntryFor = OTAStateEntryFor;
+    OTAStateInstalled = 1;
+    OTAStateLog('[OTA][STATE] install version=' + OTAStateVersion +
+        ' policy=NO_ZERO_FOR_UNBOUND');
+    return 1;
+}
+
+// Resolve the runtime bank-word reader through the captured groups.  Group 0
+// keeps whatever the existing OTA projection installed (the real cold
+// declaration variable table); groups 1..3 use only an explicitly captured
+// snapshot row (bound=1, words present).  A group without a snapshot falls back
+// to the original reader, which raises its own precise unbound code - no zero
+// projection is introduced here.
+var OTAStateOriginalBankWord = void;
+var OTAStateBankWordInstalled = 0;
+var OTAStateBankWordCalls = 0;
+
+function OTAStateBankWord(rd, group, index) {
+    OTAStateBankWordCalls = (0 + OTAStateBankWordCalls) + 1;
+    var g = 0 + group;
+    if (g >= 1 && g <= 3) {
+        var words = OTAStateGroupWords(g);
+        if (!OTAStateMissing(words) && index >= 0 && index < words.count)
+            return 0 + words[index];
+    }
+    var original = OTAStateOriginalBankWord;
+    if (OTAStateMissing(original)) throw new global.Exception('OTA_STATE_BANK_WORD_ORIGINAL_MISSING');
+    return original(rd, group, index);
+}
+
+function OTAStateInstallBankWord() {
+    if (OTAStateBankWordInstalled == 1) return 1;
+    var current = void;
+    try { current = global.RLiveBankWord; } catch (e0) { current = void; }
+    if (OTAStateMissing(current)) {
+        OTAStateLog('[OTA][STATE] bank_word_install_skipped reason=RLiveBankWord_MISSING');
+        return 0;
+    }
+    OTAStateOriginalBankWord = current;
+    global.RLiveBankWord = OTAStateBankWord;
+    global.OTAStateInstallBankWord = OTAStateInstallBankWord;
+    OTAStateBankWordInstalled = 1;
+    OTAStateLog('[OTA][STATE] bank_word_install groups=1..3 source=snapshot group0=existing');
+    return 1;
+}
+
+function OTAStateDescribe() {
+    return %[schema: 'ota-state-control/1', version: OTAStateVersion,
+        installed: OTAStateInstalled, resolve_count: OTAStateResolveCount,
+        unbound_count: OTAStateUnboundCount, helper_count: OTAStateHelperCount,
+        last_unbound: OTAStateLastUnbound,
+        condition_reports: OTAStateConditionReports,
+        bank_word_installed: OTAStateBankWordInstalled,
+        bank_word_calls: OTAStateBankWordCalls,
+        policy: 'unbound=blocked; no zero/default/helper-success'];
+}

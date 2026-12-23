@@ -1,0 +1,818 @@
+// ============================================================
+// otv_inout_act_adapter.tjs — OTV `InOut_Act` 整族适配器（独立模块）
+//
+// 目标：把 PSV 源 `:Tasktype "InOut_Act"` 的 9 个 Type / 441 次调用，
+// 从 33 前端现有的“未知 crossfade”提升为：
+//   Type -> 效果名 -> 参数 -> old-frame 动作 -> 完成/取消生命周期
+//
+// 证据（全部只读，来自本工作区既有反向工程）：
+//   * PC `0x1B040`：TABJMP type 0..6 -> 7 个分支，内嵌串依次
+//     zoomflip / wave / mosaic / rotaxis / rotcenter / addsub / hblur
+//     （编程组/逆向引擎/funclib_反汇编/01B040.asm）
+//   * PC `0x1AEA0`：独立载体，内嵌串 scroll（Type 7）
+//   * PSV 与 PC 共有 97 场 / 284 次调用：Type 283/284、Param 280/284 对齐
+//     （见 H01 evidence/inout_act_summary.json 的 pc_crosscheck）
+//   * Type 0：PSV 源注释 P04_01B:4420 param2「背景スライド 右移動」、
+//     S03_12D:290 param2「右枠外/中央へ」；param5 见于 S03C_08A:1320 旧
+//     `type_in 0,500,5`。本适配按 0=left / 2=right / 5=center 平移缩放；
+//     几何仍是目标适配。活动 441 调用中 Type0 只有 0(8)/2(13)，param5 不活跃。
+//   * Type 5：param0 前接白色 SpriteBS，注释「画面白へ/ホワイトフェード」
+//     -> additive white-out；param1 前接新图（旧帧为白）
+//     -> subtractive old-frame fade-out（white-in，不是黑场）。
+//   * Type 6：活动调用中 130 次为 mode,length，2 次只给 mode=1
+//     （S04_03G:3660/3710）。既有实现按 param1 缺省 64 处理，不把 mode 当长度；
+//     账本记录 missing=1、unused=0。本候选不改变该视觉行为。
+//   * 参数账本：OIA_PARAM_DECLARED / OIA_PARAM_MISSING / OIA_PARAM_UNUSED 记录
+//     声明槽、缺失槽与未消费槽；Type2 单值(S03C_10B:1560)与 Type7 双值
+//     (S03_10C:2550/3280) 的未证值只标 unused，不猜、不应用。
+//   * Type 8：S03C_08A:1320 的源注释称 `ルール番号`，但该调用的
+//     InOut_Act native id 0x83 消费路径只改 scene 状态；效果路径与四参数用途
+//     未证。此适配器永久标记 unsupported，并只用显式 generic crossfade fallback。
+//     RULE008 属于另一 InOut 任务，不在这里用作 Type 8 效果。
+//
+// 边界：本适配器不解析脚本、不读资源、不改 33 的 builder/startup；只接收
+// 前端已派生的 task 字段与 stage/overlay/prev 三层，负责过渡像素与生命周期。
+// 原效果的确切几何/锚点/缓动未由原机对照证明；本实现是“目标适配”，在
+// contract 中逐项标 target_adaptation，不写成原义。
+//
+// 宿主：KiriKiriZ / TJS2。使用 Layer.copyRect / operateRect / operateStretch /
+// affineCopy / fillRect / colorRect / getMainPixel；不依赖宿主 Layer 转场方法。
+// ============================================================
+
+// ------------------------------------------------------------
+// 状态
+// ------------------------------------------------------------
+var OIA_W = 1280;
+var OIA_H = 720;
+
+var OIA_ACTIVE = false;
+var OIA_ID = 0;
+var OIA_TYPE = -1;
+var OIA_EFFECT = "";
+var OIA_PARAM = [];
+var OIA_FRAMES = 0;
+var OIA_ELAPSED = 0;
+var OIA_STATUS = "idle";
+var OIA_SUPPORTED = 1;
+var OIA_FALLBACK = 0;
+var OIA_ERROR = "";
+var OIA_CAPTURED = 0;
+var OIA_CAPTURE_SOURCE = "";
+var OIA_DIRECTION = "";
+var OIA_RULE = "";
+var OIA_PARAM_USED = 1;
+var OIA_PARAM_DECLARED = 0;
+var OIA_PARAM_MISSING = 0;
+var OIA_PARAM_UNUSED = 0;
+var OIA_PARAM_NOTE = "";
+var OIA_TYPE8_STRICT = 1;
+
+var OIA_STAGE = null;
+var OIA_OVERLAY = null;
+var OIA_PREV = null;
+var OIA_RENDER_TO = null;
+
+var OIA_DONE = 0;
+var OIA_CANCELLED = 0;
+var OIA_STARTS = 0;
+
+var OIA_EFFECT_NAMES = [
+	"zoomflip", "wave", "mosaic", "rotaxis", "rotcenter",
+	"addsub", "hblur", "scroll"
+];
+
+// ------------------------------------------------------------
+// 基础工具
+// ------------------------------------------------------------
+function OiaLog(s)
+{
+	try { Debug.message("[OTV][InOut_Act] " + s); } catch(e) { }
+}
+
+function OiaFloor(v)
+{
+	return Math.floor(v);
+}
+
+function OiaNumFrom(s)
+{
+	// 手写数字扫描，避免依赖 parseFloat/parseInt 的宿主差异
+	s = "" + s;
+	var i = 0;
+	var sign = 1;
+	if(i < s.length && s.charAt(i) == "-") { sign = -1; i++; }
+	else if(i < s.length && s.charAt(i) == "+") { i++; }
+	var n = 0;
+	var frac = 0;
+	var div = 1;
+	var dot = false;
+	while(i < s.length)
+	{
+		var c = s.charAt(i);
+		if(c == ".")
+		{
+			if(dot) break;
+			dot = true;
+			i++;
+			continue;
+		}
+		var d = "0123456789".indexOf(c);
+		if(d < 0 || d > 9) break;
+		if(dot) { div = div * 10; frac = frac + d / div; }
+		else n = n * 10 + d;
+		i++;
+	}
+	return sign * (n + frac);
+}
+
+function OiaParseParam(s)
+{
+	var out = [];
+	s = "" + s;
+	var i = 0;
+	while(i < s.length)
+	{
+		var c = s.charAt(i);
+		if((c >= "0" && c <= "9") || c == "-" || c == "+" || c == ".")
+		{
+			var start = i;
+			i++;
+			var dot = (c == ".");
+			while(i < s.length)
+			{
+				var c2 = s.charAt(i);
+				if(c2 >= "0" && c2 <= "9") { i++; continue; }
+				if(c2 == "." && !dot) { dot = true; i++; continue; }
+				break;
+			}
+			var v = OiaNumFrom(s.substring(start, i));
+			if(v != v) v = 0;
+			out.push(v);
+		}
+		else i++;
+	}
+	return out;
+}
+
+function OiaParamAt(idx, dflt)
+{
+	if(idx >= 0 && idx < OIA_PARAM.count) return OIA_PARAM[idx];
+	return dflt;
+}
+
+function OiaIntOf(v, dflt)
+{
+	var n = dflt;
+	try { n = OiaFloor(OiaNumFrom("" + v)); } catch(e) { n = dflt; }
+	if(n != n) return dflt;
+	return (n | 0);
+}
+
+function OiaEffectName(ty)
+{
+	if(ty == 8) return "unsupported_type8";
+	if(ty >= 0 && ty < OIA_EFFECT_NAMES.count) return OIA_EFFECT_NAMES[ty];
+	return "unknown_type";
+}
+
+function OiaTypeSupported(ty)
+{
+	if(ty == 8) return 0;
+	return (ty >= 0 && ty <= 7) ? 1 : 0;
+}
+
+function OiaParamSlots(ty)
+{
+	// Adapter-consumed parameter slots, not a claim about the original engine.
+	if(ty == 0) return 1;
+	if(ty == 1) return 3;
+	if(ty == 2) return 2;
+	if(ty == 3) return 1;
+	if(ty == 4) return 1;
+	if(ty == 5) return 1;
+	if(ty == 6) return 2;
+	if(ty == 7) return 1;
+	return 0;
+}
+
+function OiaUnusedParamCount(ty, declared)
+{
+	if(ty == 8) return declared;
+	// The single Type2 value is not consumed: OiaDrawMosaic reads param1 with
+	// its own default and only falls back to param0 when param1 is <= 0.
+	if(ty == 2 && declared == 1) return 1;
+	// Type7 consumes only the side value; the second value is not source-bound.
+	if(ty == 7 && declared > 1) return declared - 1;
+	var slots = OiaParamSlots(ty);
+	if(declared > slots) return declared - slots;
+	return 0;
+}
+
+function OiaMissingParamCount(ty, declared)
+{
+	if(ty == 8) return 0;
+	var slots = OiaParamSlots(ty);
+	if(declared < slots) return slots - declared;
+	return 0;
+}
+
+function OiaSetType8Strict(v)
+{
+	// Compatibility hook only. Type 8 stays unsupported until this exact native
+	// effect path and Param use are proven; callers cannot enable another task's rule.
+	OIA_TYPE8_STRICT = 1;
+}
+
+function OiaParamText()
+{
+	var s = "";
+	for(var i = 0; i < OIA_PARAM.count; i++)
+	{
+		if(i > 0) s = s + ",";
+		s = s + OIA_PARAM[i];
+	}
+	return s;
+}
+
+function OiaDirectionFromParam()
+{
+	if(OIA_TYPE == 0)
+	{
+		var d = OiaIntOf(OiaParamAt(0, 0), 0);
+		if(d == 2) return "right";
+		if(d == 0) return "left";
+		if(d == 5) return "center";
+		return "other";
+	}
+	if(OIA_TYPE == 5)
+	{
+		return (OiaIntOf(OiaParamAt(0, 0), 0) == 0) ? "white_out" : "subtract_out";
+	}
+	return "";
+}
+
+// ------------------------------------------------------------
+// 初始化 / 绑定 / 快照
+// ------------------------------------------------------------
+function OiaInit(width, height)
+{
+	OIA_W = OiaIntOf(width, 1280);
+	OIA_H = OiaIntOf(height, 720);
+	if(OIA_W < 2) OIA_W = 2;
+	if(OIA_H < 2) OIA_H = 2;
+	OiaCancel("init");
+	OIA_STATUS = "idle";
+	OIA_ERROR = "";
+	OIA_FALLBACK = 0;
+	OIA_SUPPORTED = 1;
+	OIA_CAPTURED = 0;
+	OIA_CAPTURE_SOURCE = "";
+	OIA_DIRECTION = "";
+	OIA_RULE = "";
+	OIA_PARAM_USED = 1;
+	OIA_PARAM_DECLARED = 0;
+	OIA_PARAM_MISSING = 0;
+	OIA_PARAM_UNUSED = 0;
+	OIA_PARAM_NOTE = "";
+	OIA_TYPE8_STRICT = 1;
+	OIA_DONE = 0;
+	OIA_CANCELLED = 0;
+	OIA_STARTS = 0;
+}
+
+function OiaBind(stage, overlay, prev)
+{
+	OIA_STAGE = stage;
+	OIA_OVERLAY = overlay;
+	OIA_PREV = prev;
+	try
+	{
+		if(OIA_OVERLAY !== null) OIA_OVERLAY.type = ltAlpha;
+		if(OIA_PREV !== null) { OIA_PREV.type = ltAlpha; OIA_PREV.visible = false; }
+	}
+	catch(e) { OiaLog("BIND_WARN " + e); }
+}
+
+function OiaCapture(stage, prev)
+{
+	var st = (stage === void) ? null : stage;
+	var pv = (prev === void) ? null : prev;
+	if(st === null) st = OIA_STAGE;
+	if(pv === null) pv = OIA_PREV;
+	if(st === null || pv === null)
+	{
+		OIA_CAPTURED = 0;
+		return 0;
+	}
+	try
+	{
+		pv.fillRect(0, 0, OIA_W, OIA_H, 0x00000000);
+		pv.copyRect(0, 0, st, 0, 0, OIA_W, OIA_H);
+		pv.visible = false;
+		OIA_CAPTURED = 1;
+		OIA_CAPTURE_SOURCE = "pre_layer";
+		return 1;
+	}
+	catch(e)
+	{
+		OIA_CAPTURED = 0;
+		OIA_CAPTURE_SOURCE = "capture_failed";
+		OIA_ERROR = "capture:" + e;
+		OiaLog("CAPTURE_FAIL " + OIA_ERROR);
+		return 0;
+	}
+}
+
+function OiaClearOverlay()
+{
+	if(OIA_OVERLAY === null) return;
+	try
+	{
+		OIA_OVERLAY.fillRect(0, 0, OIA_W, OIA_H, 0x00000000);
+		OIA_OVERLAY.opacity = 255;
+		OIA_OVERLAY.visible = false;
+	}
+	catch(e) { }
+}
+
+// ------------------------------------------------------------
+// 生命周期：start / tick / finish / cancel
+// ------------------------------------------------------------
+function OiaStart(t, stage, overlay, prev, renderTo)
+{
+	if(OIA_ACTIVE) OiaCancel("restart");
+	if(t === null || t === void)
+	{
+		OIA_STATUS = "no_task";
+		OiaLog("START_FAIL status=no_task");
+		return 0;
+	}
+	var fr = OiaIntOf(t.time, 0);
+	if(fr <= 0)
+	{
+		OIA_STATUS = "zero_frames";
+		OIA_ACTIVE = false;
+		OiaLog("START id=" + t.id + " status=zero_frames type=" + t.arg_type
+			+ " param=" + t.param + " -> task ends immediately");
+		return 0;
+	}
+	OIA_STAGE = (stage === void) ? null : stage;
+	OIA_OVERLAY = (overlay === void) ? null : overlay;
+	OIA_PREV = (prev === void) ? null : prev;
+	OIA_RENDER_TO = (renderTo === void) ? null : renderTo;
+	if(OIA_OVERLAY === null || OIA_PREV === null)
+	{
+		OIA_STATUS = "no_layer";
+		OIA_ACTIVE = false;
+		OiaLog("START id=" + t.id + " status=no_layer type=" + t.arg_type
+			+ " param=" + t.param + " -> task ends without fake success");
+		return 0;
+	}
+	try
+	{
+		OIA_OVERLAY.type = ltAlpha;
+		OIA_PREV.type = ltAlpha;
+	}
+	catch(eBind) { }
+
+	OIA_ID = OiaIntOf(t.id, 0);
+	OIA_TYPE = OiaIntOf(t.arg_type, -1);
+	OIA_PARAM = OiaParseParam(t.param);
+	OIA_FRAMES = fr;
+	OIA_ELAPSED = 0;
+	OIA_EFFECT = OiaEffectName(OIA_TYPE);
+	OIA_SUPPORTED = OiaTypeSupported(OIA_TYPE);
+	OIA_FALLBACK = 0;
+	OIA_ERROR = "";
+	OIA_RULE = "";
+	OIA_PARAM_DECLARED = OIA_PARAM.count;
+	OIA_PARAM_MISSING = OiaMissingParamCount(OIA_TYPE, OIA_PARAM_DECLARED);
+	OIA_PARAM_UNUSED = OiaUnusedParamCount(OIA_TYPE, OIA_PARAM_DECLARED);
+	OIA_PARAM_NOTE = "";
+	if(OIA_TYPE == 2 && OIA_PARAM_DECLARED == 1) OIA_PARAM_NOTE = "type2_single_value_unused";
+	if(OIA_TYPE == 6 && OIA_PARAM_DECLARED == 1) OIA_PARAM_NOTE = "type6_default_len";
+	if(OIA_TYPE == 7 && OIA_PARAM_DECLARED > 1) OIA_PARAM_NOTE = "type7_extra_unused";
+	if(OIA_TYPE == 8) OIA_PARAM_NOTE = "type8_unsupported";
+	// param_used=1 only when every declared value is consumed. A missing slot
+	// with an explicit default (Type6 single) still counts as used mode value.
+	OIA_PARAM_USED = (OIA_SUPPORTED == 1 && OIA_PARAM_UNUSED == 0) ? 1 : 0;
+	OIA_DIRECTION = OiaDirectionFromParam();
+	if(OIA_TYPE == 8)
+	{
+		OIA_PARAM_USED = 0;
+	}
+	OIA_ACTIVE = true;
+	OIA_STATUS = "running";
+	OIA_STARTS++;
+
+	if(OIA_SUPPORTED == 0)
+	{
+		OIA_FALLBACK = 1;
+		OiaLog("UNSUPPORTED id=" + OIA_ID + " type=" + OIA_TYPE
+			+ " param=" + OiaParamText() + " fallback=crossfade");
+	}
+	if(OIA_TYPE == 8)
+	{
+		OiaLog("TYPE8_UNSUPPORTED id=" + OIA_ID + " source=S03C_08A:1320"
+			+ " native_id=0x83 native_case=scene_state_only"
+			+ " effect_path_proven=0 param_use_proven=0"
+			+ " param=" + OiaParamText() + " time_frames=" + OIA_FRAMES
+			+ " fallback=crossfade");
+	}
+
+	// 若前端没有在“新层应用前”快照，这里只能拿当前 stage 作 old；
+	// 明确记录 late_stage，不静默当作正确输入。
+	if(OIA_CAPTURED == 0)
+	{
+		if(OiaCapture(OIA_STAGE, OIA_PREV) == 1)
+		{
+			OIA_CAPTURE_SOURCE = "late_stage";
+			OIA_FALLBACK = 1;
+			OiaLog("CAPTURE id=" + OIA_ID + " source=late_stage fallback=1");
+		}
+		else
+		{
+			OIA_STATUS = "no_capture";
+			OIA_ACTIVE = false;
+			OiaLog("START_FAIL id=" + OIA_ID + " status=no_capture");
+			return 0;
+		}
+	}
+
+	try
+	{
+		OIA_OVERLAY.visible = true;
+		OIA_OVERLAY.opacity = 255;
+		OIA_OVERLAY.fillRect(0, 0, OIA_W, OIA_H, 0x00000000);
+	}
+	catch(eShow) { }
+
+	OiaDraw(0.0);
+	OiaLog("START id=" + OIA_ID + " type=" + OIA_TYPE + " effect=" + OIA_EFFECT
+		+ " param=" + OiaParamText() + " frames=" + OIA_FRAMES
+		+ " ms=" + OiaFloor(OIA_FRAMES * 1000 / 60)
+		+ " supported=" + OIA_SUPPORTED + " capture=" + OIA_CAPTURE_SOURCE
+		+ " fallback=" + OIA_FALLBACK + " direction=" + OIA_DIRECTION
+		+ " rule=" + OIA_RULE + " param_used=" + OIA_PARAM_USED
+		+ " param_declared=" + OIA_PARAM_DECLARED
+		+ " param_unused=" + OIA_PARAM_UNUSED
+		+ " param_missing=" + OIA_PARAM_MISSING
+		+ " param_note=" + OIA_PARAM_NOTE);
+	return 1;
+}
+
+function OiaTick()
+{
+	if(!OIA_ACTIVE) return 0;
+	if(OIA_ELAPSED >= OIA_FRAMES)
+	{
+		OiaFinish("done");
+		return 0;
+	}
+	OIA_ELAPSED++;
+	if(OIA_ELAPSED >= OIA_FRAMES)
+	{
+		OiaFinish("done");
+		return 0;
+	}
+	var p = OIA_ELAPSED / OIA_FRAMES;
+	OiaDraw(p);
+	var q = OiaFloor(OIA_FRAMES / 4);
+	if(q < 1) q = 1;
+	if((OIA_ELAPSED % q) == 0)
+	{
+		var op = 255;
+		try { op = OIA_OVERLAY.opacity; } catch(eOp) { }
+		OiaLog("TICK id=" + OIA_ID + " type=" + OIA_TYPE + " effect=" + OIA_EFFECT
+			+ " elapsed=" + OIA_ELAPSED + "/" + OIA_FRAMES
+			+ " p=" + OiaFloor(p * 1000) / 1000 + " opacity=" + op
+			+ " direction=" + OIA_DIRECTION + " rule=" + OIA_RULE
+			+ " fallback=" + OIA_FALLBACK + (OIA_ERROR != "" ? (" err=" + OIA_ERROR) : ""));
+	}
+	return 1;
+}
+
+function OiaFinish(reason)
+{
+	var ticks = OIA_ELAPSED;
+	var id = OIA_ID, ty = OIA_TYPE, eff = OIA_EFFECT;
+	OiaClearOverlay();
+	OIA_ACTIVE = false;
+	OIA_STATUS = reason;
+	if(reason == "done") OIA_DONE++;
+	OiaLog("END id=" + id + " type=" + ty + " effect=" + eff
+		+ " status=" + reason + " ticks=" + ticks + "/" + OIA_FRAMES
+		+ " supported=" + OIA_SUPPORTED + " fallback=" + OIA_FALLBACK
+		+ " direction=" + OIA_DIRECTION + " rule=" + OIA_RULE
+		+ " param_used=" + OIA_PARAM_USED
+		+ " param_declared=" + OIA_PARAM_DECLARED
+		+ " param_unused=" + OIA_PARAM_UNUSED
+		+ " param_missing=" + OIA_PARAM_MISSING
+		+ " param_note=" + OIA_PARAM_NOTE
+		+ (OIA_ERROR != "" ? (" err=" + OIA_ERROR) : ""));
+	return 0;
+}
+
+function OiaCancel(reason)
+{
+	if(!OIA_ACTIVE)
+	{
+		OiaClearOverlay();
+		return 0;
+	}
+	var id = OIA_ID, ty = OIA_TYPE, eff = OIA_EFFECT, ticks = OIA_ELAPSED;
+	OiaClearOverlay();
+	OIA_ACTIVE = false;
+	OIA_STATUS = "cancelled:" + ("" + reason);
+	OIA_CANCELLED++;
+	OiaLog("CANCEL id=" + id + " type=" + ty + " effect=" + eff
+		+ " reason=" + reason + " ticks=" + ticks + "/" + OIA_FRAMES
+		+ " fallback=" + OIA_FALLBACK + " direction=" + OIA_DIRECTION
+		+ " rule=" + OIA_RULE + " param_used=" + OIA_PARAM_USED
+		+ " param_declared=" + OIA_PARAM_DECLARED
+		+ " param_unused=" + OIA_PARAM_UNUSED
+		+ " param_missing=" + OIA_PARAM_MISSING
+		+ " param_note=" + OIA_PARAM_NOTE);
+	return 0;
+}
+
+function OiaStatus()
+{
+	return %[
+		active: OIA_ACTIVE, id: OIA_ID, type: OIA_TYPE, effect: OIA_EFFECT,
+		param: OiaParamText(), frames: OIA_FRAMES, elapsed: OIA_ELAPSED,
+		status: OIA_STATUS, supported: OIA_SUPPORTED, fallback: OIA_FALLBACK,
+		error: OIA_ERROR, captured: OIA_CAPTURED, capture_source: OIA_CAPTURE_SOURCE,
+		direction: OIA_DIRECTION, rule: OIA_RULE, param_used: OIA_PARAM_USED,
+		param_declared: OIA_PARAM_DECLARED, param_unused: OIA_PARAM_UNUSED,
+		param_missing: OIA_PARAM_MISSING, param_note: OIA_PARAM_NOTE,
+		type8_strict: OIA_TYPE8_STRICT,
+		done: OIA_DONE, cancelled: OIA_CANCELLED, starts: OIA_STARTS
+	];
+}
+
+// ------------------------------------------------------------
+// 绘制分派
+// ------------------------------------------------------------
+function OiaDraw(p)
+{
+	if(OIA_OVERLAY === null) return;
+	if(p < 0) p = 0;
+	if(p > 1) p = 1;
+	try
+	{
+		OIA_OVERLAY.fillRect(0, 0, OIA_W, OIA_H, 0x00000000);
+		OIA_OVERLAY.opacity = 255;
+		var eff = OIA_EFFECT;
+		if(eff == "zoomflip") OiaDrawZoomflip(p);
+		else if(eff == "wave") OiaDrawWave(p);
+		else if(eff == "mosaic") OiaDrawMosaic(p);
+		else if(eff == "rotaxis") OiaDrawRotAxis(p);
+		else if(eff == "rotcenter") OiaDrawRotCenter(p);
+		else if(eff == "addsub") OiaDrawAddSub(p);
+		else if(eff == "hblur") OiaDrawHBlur(p);
+		else if(eff == "scroll") OiaDrawScroll(p);
+		else OiaDrawCrossfade(p);
+	}
+	catch(e)
+	{
+		OIA_ERROR = "draw:" + e;
+		OIA_FALLBACK = 1;
+		try
+		{
+			OIA_OVERLAY.fillRect(0, 0, OIA_W, OIA_H, 0x00000000);
+			OiaDrawCrossfade(p);
+		}
+		catch(e2) { OiaLog("DRAW_FAIL2 " + e2); }
+	}
+}
+
+function OiaDrawCrossfade(p)
+{
+	OIA_OVERLAY.operateRect(0, 0, OIA_PREV, 0, 0, OIA_W, OIA_H, 2, 255);
+	OIA_OVERLAY.opacity = OiaFloor(255 * (1.0 - p));
+}
+
+function OiaDrawScaleOut(p)
+{
+	var s = 1.0 - p;
+	if(s < 0) s = 0;
+	var dw = OiaFloor(OIA_W * s);
+	var dh = OiaFloor(OIA_H * s);
+	if(dw < 1 || dh < 1) return;
+	var dx = OiaFloor((OIA_W - dw) / 2);
+	var dy = OiaFloor((OIA_H - dh) / 2);
+	OIA_OVERLAY.operateStretch(dx, dy, dw, dh, OIA_PREV, 0, 0, OIA_W, OIA_H, 2, 255, 0);
+}
+
+function OiaDrawZoomflip(p)
+{
+	// Source-bound direction (PSV comments):
+	//   P04_01B:4420 param=2 -> "背景スライド 右移動";
+	//   S03_12D:290 param=2 -> "右枠外"/"中央へ";
+	//   S03C_08A:1320 legacy type_in 0,500,5 -> center zoom.
+	// 0=left, 2=right, 5=center; other=center. Geometry remains target adaptation.
+	// Active 441-call corpus: Type0 values are 0 (8 calls) and 2 (13 calls);
+	// param 5 is legacy-only and is not an active source-bound value.
+	var d = OiaIntOf(OiaParamAt(0, 0), 0);
+	var s = 1.0 - p;
+	if(s < 0) s = 0;
+	var shift = 0;
+	if(d == 2) shift = p * OIA_W * 0.5;
+	else if(d == 0) shift = -p * OIA_W * 0.5;
+	var a = s, dd = s;
+	var tx = OIA_W / 2 - a * OIA_W / 2 + shift;
+	var ty = OIA_H / 2 - dd * OIA_H / 2;
+	try
+	{
+		OIA_OVERLAY.affineCopy(OIA_PREV, 0, 0, OIA_W, OIA_H, true,
+			a, 0, 0, dd, tx, ty, 0);
+	}
+	catch(eAff)
+	{
+		OiaDrawScaleOut(p);
+	}
+}
+
+function OiaDrawWave(p)
+{
+	var dir = OiaIntOf(OiaParamAt(0, 0), 0);
+	var ax = OiaParamAt(1, 0.4);
+	var fy = OiaParamAt(2, 1.5);
+	var amp = OiaFloor(ax * 40 + 0.5);
+	if(amp < 4) amp = 4;
+	if(amp > 96) amp = 96;
+	var freq = fy;
+	if(freq < 1) freq = 1;
+	if(freq > 6) freq = 6;
+	var strips = 24;
+	if(dir == 1)
+	{
+		var sw = Math.ceil(OIA_W / strips);
+		var x = 0;
+		while(x < OIA_W)
+		{
+			var xx = x + sw / 2;
+			var offy = OiaFloor(amp * Math.sin(2 * Math.PI * (xx / OIA_W * freq + p * 2.0)));
+			OIA_OVERLAY.copyRect(x, offy, OIA_PREV, x, 0, sw, OIA_H);
+			x = x + sw;
+		}
+	}
+	else
+	{
+		var sh = Math.ceil(OIA_H / strips);
+		var y = 0;
+		while(y < OIA_H)
+		{
+			var yy = y + sh / 2;
+			var offx = OiaFloor(amp * Math.sin(2 * Math.PI * (yy / OIA_H * freq + p * 2.0)));
+			if(dir == 3) offx = offx * 2;
+			OIA_OVERLAY.copyRect(offx, y, OIA_PREV, 0, y, OIA_W, sh);
+			y = y + sh;
+		}
+	}
+	var fade = 1.0;
+	if(p > 0.7) fade = 1.0 - (p - 0.7) / 0.3;
+	if(fade < 0) fade = 0;
+	OIA_OVERLAY.opacity = OiaFloor(255 * fade);
+}
+
+function OiaDrawMosaic(p)
+{
+	// Active corpus: 69 two-value calls (mode, block) and one single-value call
+	// (S03C_10B:1560 "1"). The single value is not consumed: param1 defaults to
+	// 128 and only falls back to param0 when param1 <= 0. It stays
+	// param_semantics=unresolved and is reported as unused; no default invented.
+	var block = OiaIntOf(OiaParamAt(1, 128), 128);
+	if(block <= 0) block = OiaIntOf(OiaParamAt(0, 128), 128);
+	if(block < 8) block = 8;
+	if(block > OiaFloor(OIA_W / 2)) block = OiaFloor(OIA_W / 2);
+	var fade = 1.0;
+	if(p > 0.7) fade = 1.0 - (p - 0.7) / 0.3;
+	if(fade < 0) fade = 0;
+	var y = 0;
+	while(y < OIA_H)
+	{
+		var by = block;
+		if(y + by > OIA_H) by = OIA_H - y;
+		var x = 0;
+		while(x < OIA_W)
+		{
+			var bx = block;
+			if(x + bx > OIA_W) bx = OIA_W - x;
+			var col = 0;
+			try { col = OIA_PREV.getMainPixel(x + OiaFloor(bx / 2), y + OiaFloor(by / 2)) & 0xffffff; }
+			catch(ePix) { col = 0; }
+			OIA_OVERLAY.fillRect(x, y, bx, by, 0xff000000 | col);
+			x = x + block;
+		}
+		y = y + block;
+	}
+	OIA_OVERLAY.opacity = OiaFloor(255 * fade);
+}
+
+function OiaDrawRotAxis(p)
+{
+	var axis = OiaIntOf(OiaParamAt(0, 0), 0);
+	var s = 1.0 - p;
+	if(s < 0) s = 0;
+	var dw = OIA_W, dh = OIA_H, dx = 0, dy = 0;
+	if(axis == 0) { dw = OiaFloor(OIA_W * s); }
+	else if(axis == 2) { dw = OiaFloor(OIA_W * s); dx = OIA_W - dw; }
+	else if(axis == 1) { dh = OiaFloor(OIA_H * s); }
+	else { dh = OiaFloor(OIA_H * s); dy = OIA_H - dh; }
+	if(dw < 1 || dh < 1) return;
+	OIA_OVERLAY.operateStretch(dx, dy, dw, dh, OIA_PREV, 0, 0, OIA_W, OIA_H, 2, 255, 0);
+}
+
+function OiaDrawRotCenter(p)
+{
+	var mode = OiaIntOf(OiaParamAt(0, 0), 0);
+	var s = 1.0 - p;
+	if(s < 0) s = 0;
+	var ang = p * Math.PI;
+	if(mode == 1) ang = -ang;
+	else if(mode == 2) ang = p * 2 * Math.PI;
+	var ca = Math.cos(ang) * s;
+	var sa = Math.sin(ang) * s;
+	var cx = OIA_W / 2;
+	var cy = OIA_H / 2;
+	var a = ca, b = sa, c = -sa, d = ca;
+	var tx = cx - a * cx - c * cy;
+	var ty = cy - b * cx - d * cy;
+	try
+	{
+		OIA_OVERLAY.affineCopy(OIA_PREV, 0, 0, OIA_W, OIA_H, true,
+			a, b, c, d, tx, ty, 0);
+	}
+	catch(eAff)
+	{
+		OiaDrawScaleOut(p);
+	}
+}
+
+function OiaDrawAddSub(p)
+{
+	// PSV source binding:
+	//   Type5 param0 always follows a white SpriteBS; comments "画面白へ" /
+	//   "ホワイトフェード" -> additive white-out.
+	//   Type5 param1 follows the new image after the white screen -> subtractive
+	//   old-frame fade-out (white-in), NOT a black fade.
+	// The old black-fade mapping was a target-strategy error and is removed.
+	var mode = OiaIntOf(OiaParamAt(0, 0), 0);
+	OIA_OVERLAY.operateRect(0, 0, OIA_PREV, 0, 0, OIA_W, OIA_H, 2, 255);
+	if(mode == 0)
+	{
+		var a = OiaFloor(255 * p);
+		if(a < 0) a = 0;
+		if(a > 255) a = 255;
+		OIA_OVERLAY.colorRect(0, 0, OIA_W, OIA_H, 0xffffff, a);
+	}
+	else
+	{
+		OIA_OVERLAY.opacity = OiaFloor(255 * (1.0 - p));
+	}
+}
+
+function OiaDrawHBlur(p)
+{
+	// Active 441-call corpus: all Type6 calls carry mode 0/1 as the first
+	// value; 130 also carry a length in 8..128. The two calls with only "1"
+	// (S04_03G:3660/3710) use the existing param1 default 64. This candidate
+	// does not change that visual behavior; it only reports the missing slot.
+	var mode = OiaIntOf(OiaParamAt(0, 0), 0);
+	var len = OiaParamAt(1, 64);
+	if(len <= 0) len = OiaParamAt(0, 64);
+	len = OiaFloor(len);
+	if(len < 2) len = 2;
+	if(len > OiaFloor(OIA_W / 2)) len = OiaFloor(OIA_W / 2);
+	var sign = (mode == 1) ? 1 : -1;
+	var n = 6;
+	var i = 0;
+	while(i < n)
+	{
+		var off = sign * OiaFloor(len * i / (n - 1));
+		var a = (i == 0) ? 255 : 96;
+		OIA_OVERLAY.operateRect(off, 0, OIA_PREV, 0, 0, OIA_W, OIA_H, 2, a);
+		i++;
+	}
+	var fade = 1.0 - p * p;
+	if(fade < 0) fade = 0;
+	OIA_OVERLAY.opacity = OiaFloor(255 * fade);
+}
+
+function OiaDrawScroll(p)
+{
+	// Active corpus: 90 one-value calls and 2 two-value calls
+	// (S03_10C:2550 "2,2", S03_10C:3280 "0,2"). The second value is not
+	// source-bound here; it is reported through param_unused, not guessed.
+	var side = OiaIntOf(OiaParamAt(0, 0), 0);
+	var dx = 0, dy = 0;
+	if(side == 0) dx = -OiaFloor(OIA_W * p);
+	else if(side == 2) dx = OiaFloor(OIA_W * p);
+	else if(side == 1) dy = OiaFloor(OIA_H * p);
+	else if(side == 3) dy = -OiaFloor(OIA_H * p);
+	else dx = -OiaFloor(OIA_W * p);
+	OIA_OVERLAY.copyRect(dx, dy, OIA_PREV, 0, 0, OIA_W, OIA_H);
+}
+

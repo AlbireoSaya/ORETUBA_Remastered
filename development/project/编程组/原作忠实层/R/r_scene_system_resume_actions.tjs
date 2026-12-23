@@ -1,0 +1,572 @@
+// r_scene_system_resume_actions.tjs
+// -----------------------------------------------------------------------------
+// R system SOB native action family: 0x413E90..0x4140E0.
+//
+// Original semantics proven from ORETUBAR.EXE (SHA-256 b26795b1...):
+//   * manager global 0x530C94 + 0x19F0 is an event-listener table.
+//   * rows are 0x10-byte records; each row has an 8-byte-entry vector.
+//   * 0x46B5C0 / 0x46B570 iterate a row and call listener vt+8 / vt+4
+//     with the entry's byte tag, returning whether any listener accepted.
+//   * 0x413F80 is the fixed action { event=4, direction=vt+8 } and reads no
+//     frame fields.  This is the handler observed at fresh20 resume.
+//   * 0x413FC0/FE0/414000/4020/3F80/3FA0 are fixed events 0..5, vt+8;
+//     0x414080/40A0/40C0/40E0/4040/4060 are fixed events 0..5, vt+4.
+//   * 0x413E90/EB0 notify an event index from frame[0]; 0x413ED0/EF0 notify
+//     a row range from frame[0]/frame[4]; 0x413F10/3F30/3F50 add/remove/set
+//     a listener entry using frame index/object/tag fields.
+//
+// This candidate implements a target-owned listener table with the same
+// dispatch/return behavior.  It does not invent the original manager's
+// listeners, pixel/DIB state, or the separate 0x530E90 reset singleton.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemResumeActionsVersion = 'r-scene-system-resume-actions/1';
+
+var RAReset = 0x413e80;
+var RANotify8 = 0x413e90;
+var RANotify4 = 0x413eb0;
+var RARange8 = 0x413ed0;
+var RARange4 = 0x413ef0;
+var RAAdd = 0x413f10;
+var RANativeRemove = 0x413f30;
+var RANativeSetTag = 0x413f50;
+
+var RAFixed8 = [
+    %[addr:0x413fc0, index:0],
+    %[addr:0x413fe0, index:1],
+    %[addr:0x414000, index:2],
+    %[addr:0x414020, index:3],
+    %[addr:0x413f80, index:4],
+    %[addr:0x413fa0, index:5]
+];
+var RAFixed4 = [
+    %[addr:0x414080, index:0],
+    %[addr:0x4140a0, index:1],
+    %[addr:0x4140c0, index:2],
+    %[addr:0x4140e0, index:3],
+    %[addr:0x414040, index:4],
+    %[addr:0x414060, index:5]
+];
+
+function RAU32(v) { return (0 + v) & 0xffffffff; }
+function RAMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RAIsFunction(v)
+{
+    if (RAMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RAText(e)
+{
+    if (RAMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RALog(text)
+{
+    try { Debug.message('[R][SYSTEM-SOB][RESUME-ACTIONS] ' + text); } catch (e) { }
+}
+function RARead32(world, addr, code)
+{
+    var fn = global.RMemoryRead32;
+    if (RAIsFunction(fn) != 1) throw new global.Exception('RESUME_ACTIONS_MEMORY_MISSING');
+    try { return RAU32(fn(world.memory, RAU32(addr))); }
+    catch (e) { throw new global.Exception(code + ':' + RAU32(addr) + ':' + RAText(e)); }
+}
+function RARead8(world, addr, code)
+{
+    var fn = global.RMemoryRead8;
+    if (RAIsFunction(fn) != 1) throw new global.Exception('RESUME_ACTIONS_MEMORY_MISSING');
+    try { return (0 + fn(world.memory, RAU32(addr))) & 0xff; }
+    catch (e) { throw new global.Exception(code + ':' + RAU32(addr) + ':' + RAText(e)); }
+}
+
+function RAState(world, create)
+{
+    if (RAMissing(world) || typeof world != 'Object') return void;
+    var s = world.system_resume_actions;
+    if (RAMissing(s))
+    {
+        if (create != 1) return void;
+        s = %[
+            version:RSceneSystemResumeActionsVersion,
+            world:world,
+            rows:[],
+            registrations:0,
+            removals:0,
+            tag_changes:0,
+            notifies:0,
+            notify_entries:0,
+            notify_accepts:0,
+            range_notifies:0,
+            resets:0,
+            guest_calls:0,
+            guest_failures:0,
+            last_addr:0,
+            last_index:0,
+            last_direction:0,
+            last_result:0,
+            last_error:'',
+            last_notify_row:0,
+            last_notify_hits:0,
+            fixed_calls:0,
+            frame_reads:0
+        ];
+        world.system_resume_actions = s;
+        return s;
+    }
+    if (typeof s != 'Object') throw new global.Exception('RESUME_ACTIONS_STATE_INVALID');
+    return s;
+}
+
+function RAEnsureRows(s, index)
+{
+    while (s.rows.count <= index) s.rows.push([]);
+    return s.rows[index];
+}
+
+function RAEntryCount(s)
+{
+    var n = 0;
+    var i = 0;
+    while (i < s.rows.count)
+    {
+        var row = s.rows[i];
+        if (!RAMissing(row)) n = n + row.count;
+        i = i + 1;
+    }
+    return n;
+}
+
+function RARegister(world, index, object, tag, callback)
+{
+    var s = RAState(world, 1);
+    var idx = RAU32(index);
+    if (idx > 0xffff) return 1;
+    var obj = RAU32(object);
+    if (obj == 0 && RAIsFunction(callback) != 1) return 2;
+    var row = RAEnsureRows(s, idx);
+    row.push(%[object:obj, tag:(0 + tag) & 0xff, callback:callback]);
+    s.registrations = s.registrations + 1;
+    s.last_index = idx;
+    s.last_error = '';
+    return 0;
+}
+
+function RARemove(world, index, object, tag)
+{
+    var s = RAState(world, 1);
+    var idx = RAU32(index);
+    if (idx >= s.rows.count) return 1;
+    var obj = RAU32(object);
+    if (obj == 0) return 2;
+    var row = s.rows[idx];
+    var out = [];
+    var removed = 0;
+    var i = 0;
+    while (i < row.count)
+    {
+        var e = row[i];
+        if (!RAMissing(e) && e.object == obj && e.tag == ((0 + tag) & 0xff) && removed == 0)
+            removed = 1;
+        else
+            out.push(e);
+        i = i + 1;
+    }
+    if (removed == 0) return 3;
+    s.rows[idx] = out;
+    s.removals = s.removals + 1;
+    s.last_index = idx;
+    s.last_error = '';
+    return 0;
+}
+
+function RASetTag(world, index, object, oldTag, newTag)
+{
+    var s = RAState(world, 1);
+    var idx = RAU32(index);
+    if (idx >= s.rows.count) return 1;
+    var obj = RAU32(object);
+    if (obj == 0) return 2;
+    var row = s.rows[idx];
+    var i = 0;
+    while (i < row.count)
+    {
+        var e = row[i];
+        if (!RAMissing(e) && e.object == obj && e.tag == ((0 + oldTag) & 0xff))
+        {
+            e.tag = (0 + newTag) & 0xff;
+            s.tag_changes = s.tag_changes + 1;
+            s.last_index = idx;
+            s.last_error = '';
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 3;
+}
+
+function RACallGuest(world, object, direction, tag)
+{
+    var s = RAState(world, 1);
+    var vt = RARead32(world, object, 'RESUME_ACTIONS_GUEST_VTABLE_UNREADABLE');
+    if (vt == 0)
+    {
+        s.guest_failures = s.guest_failures + 1;
+        s.last_error = 'RESUME_ACTIONS_GUEST_VTABLE_ZERO';
+        return 0;
+    }
+    var addr = RARead32(world, (vt + ((direction == 8) ? 8 : 4)) & 0xffffffff,
+        'RESUME_ACTIONS_GUEST_METHOD_UNREADABLE');
+    var fn = global.RSceneSystemSobVirtualInvoke;
+    if (RAIsFunction(fn) != 1)
+    {
+        s.guest_failures = s.guest_failures + 1;
+        s.last_error = 'RESUME_ACTIONS_VIRTUAL_DISPATCH_MISSING';
+        return 0;
+    }
+    var saved = global.RSceneSystemSobVirtualWorld;
+    global.RSceneSystemSobVirtualWorld = world;
+    var result = 0;
+    try
+    {
+        var r = fn(addr, object, [tag]);
+        result = (RAU32(r) != 0) ? 1 : 0;
+        s.guest_calls = s.guest_calls + 1;
+        global.RSceneSystemSobVirtualWorld = saved;
+    }
+    catch (e)
+    {
+        s.guest_failures = s.guest_failures + 1;
+        s.last_error = 'RESUME_ACTIONS_GUEST_CALL_FAILED:' + RAText(e);
+        result = 0;
+        global.RSceneSystemSobVirtualWorld = saved;
+    }
+    return result;
+}
+
+function RANotify(world, index, direction)
+{
+    var s = RAState(world, 1);
+    var idx = RAU32(index);
+    s.notifies = s.notifies + 1;
+    s.last_addr = 0;
+    s.last_index = idx;
+    s.last_direction = (direction == 8) ? 8 : 4;
+    if (idx >= s.rows.count)
+    {
+        s.last_result = 0;
+        s.last_notify_row = idx;
+        s.last_notify_hits = 0;
+        return 0;
+    }
+    var row = s.rows[idx];
+    var hits = 0;
+    var entries = 0;
+    var i = 0;
+    while (i < row.count)
+    {
+        var e = row[i];
+        if (!RAMissing(e))
+        {
+            entries = entries + 1;
+            var accepted = 0;
+            if (RAIsFunction(e.callback) == 1)
+            {
+                try
+                {
+                    accepted = (RAU32(e.callback(idx, s.last_direction, e.tag, e)) != 0) ? 1 : 0;
+                }
+                catch (eCb)
+                {
+                    s.last_error = 'RESUME_ACTIONS_CALLBACK_FAILED:' + RAText(eCb);
+                    accepted = 0;
+                }
+            }
+            else if (e.object != 0)
+            {
+                accepted = RACallGuest(world, e.object, s.last_direction, e.tag);
+            }
+            else
+            {
+                s.last_error = 'RESUME_ACTIONS_ENTRY_WITHOUT_CALLBACK';
+            }
+            if (accepted == 1) hits = hits + 1;
+        }
+        i = i + 1;
+    }
+    s.notify_entries = s.notify_entries + entries;
+    s.notify_accepts = s.notify_accepts + hits;
+    s.last_notify_row = idx;
+    s.last_notify_hits = hits;
+    s.last_result = (hits > 0) ? 1 : 0;
+    return s.last_result;
+}
+
+function RANotifyRange(world, start, count, direction)
+{
+    var s = RAState(world, 1);
+    var st = RAU32(start);
+    var n = RAU32(count);
+    s.range_notifies = s.range_notifies + 1;
+    if (st >= s.rows.count) return 0xffffffff;
+    var end = (n == 0) ? s.rows.count : st + n;
+    if (end > s.rows.count) end = s.rows.count;
+    var i = st;
+    while (i < end)
+    {
+        if (RANotify(world, i, direction) == 1) return i;
+        i = i + 1;
+    }
+    return 0xffffffff;
+}
+
+function RAResetTable(world)
+{
+    var s = RAState(world, 1);
+    s.rows = [];
+    s.resets = s.resets + 1;
+    s.last_index = 0;
+    s.last_result = 0;
+    s.last_error = '';
+    return 0;
+}
+
+function RAFixedEntry(address)
+{
+    var a = RAU32(address);
+    var i = 0;
+    while (i < RAFixed8.count)
+    {
+        if (RAF8(i, 0) == a) return %[ok:1, index:RAF8(i, 1), direction:8];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < RAFixed4.count)
+    {
+        if (RAF4(i, 0) == a) return %[ok:1, index:RAF4(i, 1), direction:4];
+        i = i + 1;
+    }
+    return %[ok:0];
+}
+function RAF8(i, field)
+{
+    var e = RAFixed8[i];
+    return (field == 0) ? e.addr : e.index;
+}
+function RAF4(i, field)
+{
+    var e = RAFixed4[i];
+    return (field == 0) ? e.addr : e.index;
+}
+
+function RAFamilyEntry(address)
+{
+    var a = RAU32(address);
+    var f = RAFixedEntry(a);
+    if (f.ok == 1)
+        return %[ok:1, addr:a, kind:'fixed', index:f.index, direction:f.direction,
+            args:'none', frame_ignored:1, semantics:'notify-listener-table-row'];
+    if (a == RANotify8 || a == RANotify4)
+        return %[ok:1, addr:a, kind:'indexed', index:-1,
+            direction:(a == RANotify8) ? 8 : 4,
+            args:'frame[0]=index', frame_ignored:0, semantics:'notify-listener-table-row'];
+    if (a == RARange8 || a == RARange4)
+        return %[ok:1, addr:a, kind:'range', index:-1,
+            direction:(a == RARange8) ? 8 : 4,
+            args:'frame[0]=start,frame[4]=count', frame_ignored:0, semantics:'notify-row-range'];
+    if (a == RAAdd)
+        return %[ok:1, addr:a, kind:'add-listener', index:-1, direction:0,
+            args:'frame[0]=index,frame[4]=object,frame[8]=tag', frame_ignored:0,
+            semantics:'append-listener-row'];
+    if (a == RANativeRemove)
+        return %[ok:1, addr:a, kind:'remove-listener', index:-1, direction:0,
+            args:'frame[0]=index,frame[4]=object,frame[8]=tag', frame_ignored:0,
+            semantics:'remove-first-matching-listener'];
+    if (a == RANativeSetTag)
+        return %[ok:1, addr:a, kind:'set-tag', index:-1, direction:0,
+            args:'frame[0]=index,frame[4]=object,frame[8]=oldtag,frame[0xC]=newtag', frame_ignored:0,
+            semantics:'change-first-matching-listener-tag'];
+    if (a == RAReset)
+        return %[ok:1, addr:a, kind:'different-singleton-reset', index:-1, direction:0,
+            args:'none', frame_ignored:1, routable:0,
+            semantics:'0x4A88F0 on singleton 0x530E90; not the 0x530C94+0x19F0 table'];
+    return %[ok:0, addr:a, code:'RESUME_ACTIONS_FAMILY_UNKNOWN'];
+}
+
+function RAResolveFixed(world, addr)
+{
+    var f = RAFixedEntry(addr);
+    if (f.ok != 1) return -1;
+    return RANotify(world, f.index, f.direction);
+}
+
+function RANativeHandles(address)
+{
+    if (typeof address != 'Integer') return 0;
+    var a = RAU32(address);
+    if (a == RANotify8 || a == RANotify4) return 1;
+    if (a == RARange8 || a == RARange4) return 1;
+    if (a == RAAdd || a == RANativeRemove || a == RANativeSetTag) return 1;
+    var f = RAFixedEntry(a);
+    return (f.ok == 1) ? 1 : 0;
+}
+
+function RANativeInvoke(world, address, frame)
+{
+    var s = RAState(world, 1);
+    if (RAMissing(world) || RAMissing(world.memory))
+        throw new global.Exception('RESUME_ACTIONS_WORLD_MISSING');
+    var a = RAU32(address);
+    var f = RAFixedEntry(a);
+    if (f.ok == 1)
+    {
+        s.fixed_calls = s.fixed_calls + 1;
+        s.last_addr = a;
+        var fixedResult = RANotify(world, f.index, f.direction);
+        RALog('FIXED addr=' + a + ' index=' + f.index + ' dir=' + f.direction
+            + ' result=' + fixedResult + ' entries=' + RAEntryCount(s));
+        return fixedResult;
+    }
+    if (a == RANotify8 || a == RANotify4)
+    {
+        var idx = RARead32(world, frame, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        s.frame_reads = s.frame_reads + 1;
+        s.last_addr = a;
+        return RANotify(world, idx, (a == RANotify8) ? 8 : 4);
+    }
+    if (a == RARange8 || a == RARange4)
+    {
+        var st = RARead32(world, frame, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        var ct = RARead32(world, frame + 4, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        s.frame_reads = s.frame_reads + 2;
+        s.last_addr = a;
+        return RANotifyRange(world, st, ct, (a == RARange8) ? 8 : 4);
+    }
+    if (a == RAAdd || a == RANativeRemove)
+    {
+        var ai = RARead32(world, frame, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        var ao = RARead32(world, frame + 4, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        var at = RARead8(world, frame + 8, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        s.frame_reads = s.frame_reads + 3;
+        s.last_addr = a;
+        if (a == RAAdd) return RARegister(world, ai, ao, at, void);
+        return RARemove(world, ai, ao, at);
+    }
+    if (a == RANativeSetTag)
+    {
+        var si = RARead32(world, frame, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        var so = RARead32(world, frame + 4, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        var sold = RARead8(world, frame + 8, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        var snew = RARead8(world, frame + 12, 'RESUME_ACTIONS_FRAME_UNREADABLE');
+        s.frame_reads = s.frame_reads + 4;
+        s.last_addr = a;
+        return RASetTag(world, si, so, sold, snew);
+    }
+    if (a == RAReset)
+    {
+        s.last_addr = a;
+        s.last_error = 'RESUME_ACTIONS_RESET_SINGLETON_NOT_OWNED';
+        throw new global.Exception('RESUME_ACTIONS_RESET_SINGLETON_NOT_OWNED:0x530E90');
+    }
+    throw new global.Exception('RESUME_ACTIONS_NATIVE_UNSUPPORTED:' + a);
+}
+
+function RAInstall(world, options)
+{
+    if (RAMissing(world) || typeof world != 'Object')
+        return %[ok:0, code:'RESUME_ACTIONS_WORLD_MISSING'];
+    var s = RAState(world, 1);
+    var st0 = RAStatusCore(world);
+    return %[ok:1, already:(s.registrations + s.removals + s.notifies > 0) ? 1 : 0,
+        status:st0];
+}
+
+function RAFacts(world)
+{
+    var s = RAState(world, 0);
+    if (RAMissing(s)) return %[ok:0, code:'RESUME_ACTIONS_STATE_MISSING'];
+    var rows = [];
+    var i = 0;
+    while (i < s.rows.count)
+    {
+        var entries = [];
+        var row = s.rows[i];
+        var j = 0;
+        while (j < row.count)
+        {
+            var e = row[j];
+            entries.push(%[object:e.object, tag:e.tag, has_callback:RAIsFunction(e.callback)]);
+            j = j + 1;
+        }
+        rows.push(%[index:i, count:entries.count, entries:entries]);
+        i = i + 1;
+    }
+    return %[ok:1, version:s.version, rows:rows, row_count:rows.count,
+        entry_count:RAEntryCount(s), registrations:s.registrations,
+        removals:s.removals, tag_changes:s.tag_changes, notifies:s.notifies,
+        notify_entries:s.notify_entries, notify_accepts:s.notify_accepts,
+        range_notifies:s.range_notifies, resets:s.resets,
+        guest_calls:s.guest_calls, guest_failures:s.guest_failures,
+        fixed_calls:s.fixed_calls, frame_reads:s.frame_reads,
+        last_addr:s.last_addr, last_index:s.last_index, last_direction:s.last_direction,
+        last_result:s.last_result, last_notify_row:s.last_notify_row,
+        last_notify_hits:s.last_notify_hits, last_error:s.last_error,
+        family:RAFamilyEntry(0x413f80),
+        reset_family:RAFamilyEntry(0x413e80)];
+}
+
+function RAStatusCore(world)
+{
+    var s = RAState(world, 0);
+    if (RAMissing(s)) return %[ok:0, code:'RESUME_ACTIONS_STATE_MISSING'];
+    var n = 0;
+    var i = 0;
+    while (i < s.rows.count)
+    {
+        var row = s.rows[i];
+        if (!RAMissing(row)) n = n + row.count;
+        i = i + 1;
+    }
+    return %[ok:1, version:s.version, row_count:s.rows.count, entry_count:n,
+        registrations:s.registrations, removals:s.removals, tag_changes:s.tag_changes,
+        notifies:s.notifies, notify_entries:s.notify_entries, notify_accepts:s.notify_accepts,
+        range_notifies:s.range_notifies, resets:s.resets, guest_calls:s.guest_calls,
+        guest_failures:s.guest_failures, fixed_calls:s.fixed_calls, frame_reads:s.frame_reads,
+        last_addr:s.last_addr, last_index:s.last_index, last_direction:s.last_direction,
+        last_result:s.last_result, last_notify_row:s.last_notify_row,
+        last_notify_hits:s.last_notify_hits, last_error:s.last_error,
+        claims:%[fresh20_unblocked:0, full_scene:0, av_human:0, engine_complete:0]];
+}
+
+// Public aliases used by the 10 dispatcher / fixture.
+function RSceneSystemResumeActionsInstall(world, options) { return RAInstall(world, options); }
+function RSceneSystemResumeActionsStatus(world) { return RAStatusCore(world); }
+function RSceneSystemResumeActionsFacts(world) { return RAFacts(world); }
+function RSceneSystemResumeActionsNativeHandles(addr) { return RANativeHandles(addr); }
+function RSceneSystemResumeActionsNativeInvoke(world, addr, frame) { return RANativeInvoke(world, addr, frame); }
+function RSceneSystemResumeActionsFamilyEntry(addr) { return RAFamilyEntry(addr); }
+function RSceneSystemResumeActionsRegister(world, index, object, tag, callback)
+{
+    return RARegister(world, index, object, tag, callback);
+}
+function RSceneSystemResumeActionsRemove(world, index, object, tag)
+{
+    return RARemove(world, index, object, tag);
+}
+function RSceneSystemResumeActionsSetTag(world, index, object, oldTag, newTag)
+{
+    return RASetTag(world, index, object, oldTag, newTag);
+}
+function RSceneSystemResumeActionsNotify(world, index, direction)
+{
+    return RANotify(world, index, direction);
+}
+function RSceneSystemResumeActionsNotifyRange(world, start, count, direction)
+{
+    return RANotifyRange(world, start, count, direction);
+}
+function RSceneSystemResumeActionsReset(world) { return RAResetTable(world); }

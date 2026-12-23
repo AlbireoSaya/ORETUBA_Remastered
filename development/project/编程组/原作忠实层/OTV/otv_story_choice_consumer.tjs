@@ -1,0 +1,300 @@
+// ============================================================
+// otv_story_choice_consumer.tjs - OTV MessageSwitch_Tag choice consumer
+//
+// Consumes real MessageSwitch_Tag tasks from the generated OTV task bundle.
+// It does not parse the original source, start a VM/GUI, or auto-select.
+// Option labels are read from the runtime task dictionary (t.props); they are
+// never copied into this file, the contract JSON or the logs.
+//
+// Dependency (read-only, exact API):
+//   otv_story_entry_events.tjs
+//   SHA-256 5274389827a199f6ef723b2853c6befb993f82d48bd138c3946b953889db15d9
+//   OtvEntryMessageSwitchInfo / OtvEntryField / OtvEntryStateMessageSwitchCommit
+//
+// The generated runtime bundle stores property values after split_raw_value():
+// option values look like `TAG","LABEL` and flag values like `flag","op",N`.
+// The adapter's OtvEntryMessageSwitchLabel/Target expect the still-quoted
+// source form and return empty/message_flag_shape on this bundle form. The
+// consumer parses the outer-quote-stripped target fields, then commits the
+// choice through the source-backed entry-state adapter. The commit API is
+// shared with route events, so the selected flag is applied once.
+//
+// Source facts (contract):
+//   25 tasks / 56 options: 19 tasks with 2 options, 6 tasks with 3 options.
+//   56/56 targets exist in their scene tag table; 56/56 labels are non-empty.
+//   21 options carry MessageNFlag; every one is the real form
+//   "flag","op",N (19 x +1, 2 x +2), with N unquoted in the source line.
+//
+// API:
+//   OtvChoiceInit(logFn)
+//   OtvChoiceBegin(t)          1 ready / 0 error; validates count/targets/labels
+//   OtvChoiceCount()           pending option count, 0 when none
+//   OtvChoiceTaskId()          pending task id, -1 when none
+//   OtvChoiceLabel(i)          runtime source label; caller renders it
+//   OtvChoiceDialog()          minimal dialog view for existing OTV_DIALOG renderer
+//   OtvChoiceSelect(i)         target tag; applies that option's flag exactly once
+//   OtvChoiceCancel()          clears pending without target/flag
+//   OtvChoiceHitTest(x,y)      option index for existing click input, -1 outside
+//   OtvChoiceState()           derived state only (no label/tag literal)
+//   OtvChoiceClear()
+//
+// The consumer is pending until an explicit index is selected. A plain click
+// outside an option, Space, Enter without a highlight, or AUTO does not select.
+// ============================================================
+
+var OTV_CH_LOG_FN = null;
+var OTV_CH_PENDING = 0;
+var OTV_CH_TASK = null;
+var OTV_CH_COUNT = 0;
+var OTV_CH_SELECTED = -1;
+var OTV_CH_TAG = "";
+var OTV_CH_LAST_ERROR = "";
+var OTV_CH_OPEN_COUNT = 0;
+var OTV_CH_COMMIT_COUNT = 0;
+
+// Minimal choice layout shared by the renderer and hit test. It reuses the
+// existing SceneJumpDialog overlay rectangle (140,90,1000,540).
+var OTV_CH_X = 180;
+var OTV_CH_W = 920;
+var OTV_CH_Y0 = 360;
+var OTV_CH_H = 70;
+
+function OtvChoiceLog(s)
+{
+	if(OTV_CH_LOG_FN !== null)
+	{
+		try { OTV_CH_LOG_FN("CHOICE " + s); return; } catch(e) { }
+	}
+	try { Debug.message("[OTV_CHOICE] " + s); } catch(e2) { }
+}
+
+function OtvChoiceError(code)
+{
+	OTV_CH_LAST_ERROR = "" + code;
+	OtvChoiceLog("error code=" + code);
+	return -1;
+}
+
+function OtvChoiceLastError()
+{
+	return OTV_CH_LAST_ERROR;
+}
+
+function OtvChoiceInit(logFn)
+{
+	OTV_CH_LOG_FN = logFn;
+	OtvChoiceLog("init");
+}
+
+function OtvChoiceClear()
+{
+	OTV_CH_PENDING = 0;
+	OTV_CH_TASK = null;
+	OTV_CH_COUNT = 0;
+	OTV_CH_SELECTED = -1;
+	OTV_CH_TAG = "";
+	OTV_CH_LAST_ERROR = "";
+	OTV_CH_OPEN_COUNT = 0;
+	OTV_CH_COMMIT_COUNT = 0;
+	OtvChoiceLog("clear");
+}
+
+function OtvChoiceQuotedList(s)
+{
+	var out = [];
+	var start = -1;
+	s = "" + s;
+	for(var i = 0; i < s.length; i++)
+	{
+		if(s.charAt(i) != '"') continue;
+		if(start < 0) start = i;
+		else
+		{
+			out.push(s.substring(start + 1, i));
+			start = -1;
+		}
+	}
+	return out;
+}
+
+function OtvChoiceNormalize(s)
+{
+	s = "" + s;
+	if(s.length > 0 && s.charAt(0) == '"') s = s.substring(1);
+	if(s.length > 0 && s.charAt(s.length - 1) == '"') s = s.substring(0, s.length - 1);
+	return s;
+}
+
+function OtvChoiceTagAt(t, i)
+{
+	var raw = OtvChoiceNormalize(OtvEntryField(t, "AnswerMessageNumber" + i, ""));
+	var sep = raw.indexOf('","');
+	if(sep >= 0) return raw.substring(0, sep);
+	return OtvEntryQuoted(raw, 0);
+}
+
+function OtvChoiceLabelAt(t, i)
+{
+	var raw = OtvChoiceNormalize(OtvEntryField(t, "AnswerMessageNumber" + i, ""));
+	var sep = raw.indexOf('","');
+	if(sep >= 0) return raw.substring(sep + 3);
+	return OtvEntryQuoted(raw, 1);
+}
+
+function OtvChoiceFields(raw)
+{
+	var out = [];
+	var s = OtvChoiceNormalize(raw);
+	var i1 = s.indexOf('","');
+	if(i1 < 0)
+	{
+		var q = OtvChoiceQuotedList(s);
+		for(var n = 0; n < q.count; n++) out.push(q[n]);
+		return out;
+	}
+	out.push(s.substring(0, i1));
+	var rest = s.substring(i1 + 3);
+	var i2 = rest.indexOf('","');
+	if(i2 >= 0)
+	{
+		out.push(rest.substring(0, i2));
+		out.push(OtvChoiceNormalize(rest.substring(i2 + 3)));
+		return out;
+	}
+	var i3 = rest.indexOf('"');
+	if(i3 >= 0)
+	{
+		out.push(rest.substring(0, i3));
+		out.push(OtvChoiceNormalize(rest.substring(i3 + 1)));
+	}
+	return out;
+}
+
+function OtvChoiceFieldInt(s)
+{
+	s = OtvChoiceNormalize(s);
+	var out = "";
+	for(var i = 0; i < s.length; i++)
+	{
+		var c = s.charAt(i);
+		if((c >= "0" && c <= "9") || (c == "-" && out == "")) out += c;
+		else if(out != "") break;
+	}
+	if(out == "" || out == "-") return -999;
+	return 0 + out;
+}
+
+function OtvChoiceApplyFlag(t, i, tag)
+{
+	var raw = OtvEntryField(t, "Message" + i + "Flag", "");
+	try { return OtvEntryStateMessageSwitchCommit(t, i, tag, raw); }
+	catch(e) { return OtvChoiceError("entry_state_adapter_missing"); }
+}
+
+function OtvChoiceBegin(t)
+{
+	if(OTV_CH_PENDING == 1) return OtvChoiceError("choice_nested");
+	OTV_CH_LAST_ERROR = "";
+	var info = OtvEntryMessageSwitchInfo(t);
+	if(info === null) return OtvChoiceError("choice_count");
+	var n = 0 + info.count;
+	if(n < 2 || n > 3) return OtvChoiceError("choice_count");
+	for(var i = 0; i < n; i++)
+	{
+		if(OtvChoiceTagAt(t, i) == "") return OtvChoiceError("choice_target_empty");
+		if(OtvChoiceLabelAt(t, i) == "") return OtvChoiceError("choice_label_empty");
+	}
+	OTV_CH_TASK = t;
+	OTV_CH_COUNT = n;
+	OTV_CH_SELECTED = -1;
+	OTV_CH_TAG = "";
+	OTV_CH_PENDING = 1;
+	OTV_CH_OPEN_COUNT++;
+	OtvChoiceLog("CHOICE_OPEN task=" + t.id + " count=" + n);
+	return 1;
+}
+
+function OtvChoiceCount()
+{
+	if(OTV_CH_PENDING != 1) return 0;
+	return OTV_CH_COUNT;
+}
+
+function OtvChoiceTaskId()
+{
+	if(OTV_CH_TASK === null) return -1;
+	return OTV_CH_TASK.id;
+}
+
+function OtvChoiceLabel(i)
+{
+	if(OTV_CH_PENDING != 1) return "";
+	var c = 0 + i;
+	if(c < 0 || c >= OTV_CH_COUNT) return "";
+	return OtvChoiceLabelAt(OTV_CH_TASK, c);
+}
+
+function OtvChoiceDialog()
+{
+	if(OTV_CH_PENDING != 1) return null;
+	var labels = [];
+	for(var i = 0; i < OTV_CH_COUNT; i++) labels.push(OtvChoiceLabelAt(OTV_CH_TASK, i));
+	return %[ active: true, mode: "message_switch",
+		text: OtvEntryField(OTV_CH_TASK, "Text", ""),
+		alpha: 255, names: [], ids: "", sel: -1,
+		count: OTV_CH_COUNT, labels: labels, task_id: OTV_CH_TASK.id ];
+}
+
+function OtvChoiceSelect(i)
+{
+	if(OTV_CH_PENDING != 1) return OtvChoiceError("choice_not_pending");
+	var c = 0 + i;
+	if(c < 0 || c >= OTV_CH_COUNT) return OtvChoiceError("choice_index");
+	var tag = OtvChoiceTagAt(OTV_CH_TASK, c);
+	if(tag == "") return OtvChoiceError("choice_target_empty");
+	if(OtvChoiceApplyFlag(OTV_CH_TASK, c, tag) < 0) return "";
+	OTV_CH_PENDING = 0;
+	OTV_CH_SELECTED = c;
+	OTV_CH_TAG = tag;
+	OTV_CH_COMMIT_COUNT++;
+	OtvChoiceLog("CHOICE_COMMIT task=" + OTV_CH_TASK.id + " choice=" + c
+		+ " target_len=" + tag.length);
+	return tag;
+}
+
+function OtvChoiceCancel()
+{
+	if(OTV_CH_PENDING != 1) return 0;
+	var id = (OTV_CH_TASK === null) ? -1 : OTV_CH_TASK.id;
+	OTV_CH_PENDING = 0;
+	OTV_CH_SELECTED = -1;
+	OTV_CH_TAG = "";
+	OtvChoiceLog("CHOICE_CANCEL task=" + id);
+	return 1;
+}
+
+function OtvChoiceRowY(i)
+{
+	return OTV_CH_Y0 + (0 + i) * OTV_CH_H;
+}
+
+function OtvChoiceHitTest(x, y)
+{
+	if(OTV_CH_PENDING != 1) return -1;
+	if(x < OTV_CH_X || x > OTV_CH_X + OTV_CH_W) return -1;
+	for(var i = 0; i < OTV_CH_COUNT; i++)
+	{
+		var y0 = OtvChoiceRowY(i);
+		if(y >= y0 && y < y0 + OTV_CH_H) return i;
+	}
+	return -1;
+}
+
+function OtvChoiceState()
+{
+	return %[ pending: OTV_CH_PENDING,
+		task: (OTV_CH_TASK === null) ? -1 : OTV_CH_TASK.id,
+		count: OTV_CH_COUNT, selected: OTV_CH_SELECTED,
+		tag_len: OTV_CH_TAG.length, opens: OTV_CH_OPEN_COUNT,
+		commits: OTV_CH_COMMIT_COUNT, error: OTV_CH_LAST_ERROR ];
+}

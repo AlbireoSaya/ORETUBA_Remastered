@@ -1,0 +1,395 @@
+// ============================================================
+// otv_story_entry_events.tjs - OTV story entry / route / event state
+//
+// This module is a source-contract adapter for 33/36. It does NOT start a VM,
+// scene, menu, movie or GUI and does not auto-select anything.
+//
+// It supplies:
+//   - entry proof policy for the normal entry, five component roots and the
+//     known cross-component seam;
+//   - NextScene target normalization (source second "SJ" argument);
+//   - Jump_Tag target extraction;
+//   - local numeric FlagOperation / FlagSwitch_Tag semantics (==, !=, <,
+//     <=, >, >=; =, +, - with integer values);
+//   - MessageSwitch_Tag event contract: option count/target/tag + flag
+//     increment, applied only when an existing choice consumer supplies the
+//     choice. No default answer, no menu, no auto-success.
+//   - state10 global flag/achievement API is reused, not reimplemented.
+//
+// Source facts (contract):
+//   463 nodes / 518 raw graph edges / 514 supported / 4 second-SJ forms
+//   537 NextScene / 104 Jump_Tag / 61 FlagSwitch_Tag / 13 FlagOperation
+//   25 MessageSwitch_Tag / 447 SceneJumpDialog
+//   roots: 5 + normal entry; initial state of roots is unknown.
+//
+// In the current bundle, local-flag operations delegate to
+// otv_entry_state_adapter.tjs, whose source-backed save/global table owns
+// these values. The old in-module map is fallback-only when that adapter is
+// absent; the production frontend fails closed without the source adapter.
+//
+// API:
+//   OtvEntryInit(logFn)
+//   OtvEntryCanStart(sceneId, proofCode)  1/0/-1
+//   OtvEntryRequires(sceneId)             1 normal/2 root/-1 unknown
+//   OtvEntryNextSceneTarget(t)            normalized target or ""
+//   OtvEntryNextSceneSJ()                 0/1 metadata
+//   OtvEntryJumpTag(t)                    target tag or ""
+//   OtvEntryFlagOperation(t)              1/-1
+//   OtvEntryFlagSwitch(t)                 1 true/0 false/-1 error
+//   OtvEntryMessageSwitchInfo(t)          %[count,frame] or null
+//   OtvEntryMessageSwitchTarget(t,choice) target tag after applying its flag
+//   OtvEntryMessageSwitchLabel(t,choice)  runtime label (not logged)
+//   OtvEntryLocalFlagGet/Has, OtvEntryStats, OtvEntryLastError
+//
+// Entry proof codes:
+//   1 = normal X/Y actual proof (M01_01)
+//   2 = explicit external entry/state proof (five component roots)
+//   3 = explicit cross-component seam state (S01_14J2 -> M01_01)
+// ============================================================
+
+var OTV_ENTRY_LOCAL_FLAGS = %[];
+var OTV_ENTRY_LOCAL_SET = %[];
+var OTV_ENTRY_FLAG_IDS = %[];
+var OTV_ENTRY_FLAG_COUNT = 0;
+var OTV_ENTRY_MSG_DONE = %[];
+var OTV_ENTRY_LOG_FN = null;
+var OTV_ENTRY_LAST_ERROR = "";
+var OTV_ENTRY_LAST_SJ = 0;
+var OTV_ENTRY_NORMAL = "M01_01";
+var OTV_ENTRY_CROSS_FROM = "S01_14J2";
+var OTV_ENTRY_ROOTS = ["P01_01A", "P02_01A", "P03_01A", "P04_01A", "S01_01"];
+
+function OtvEntryLog(s)
+{
+	if(OTV_ENTRY_LOG_FN !== null)
+	{
+		try { OTV_ENTRY_LOG_FN("ENTRY " + s); return; } catch(e) { }
+	}
+	try { Debug.message("[OTV_ENTRY] " + s); } catch(e2) { }
+}
+
+function OtvEntryInit(logFn)
+{
+	OTV_ENTRY_LOG_FN = logFn;
+	OtvEntryLog("init roots=5 normal=1 state_adapter=deferred msg_done=0");
+}
+
+function OtvEntryLastError()
+{
+	return OTV_ENTRY_LAST_ERROR;
+}
+
+function OtvEntryError(code)
+{
+	OTV_ENTRY_LAST_ERROR = code;
+	OtvEntryLog("error code=" + code);
+	return -1;
+}
+
+function OtvEntryField(t, key, d)
+{
+	if(t === null || t === void) return d;
+	try
+	{
+		var a = t.props;
+		if(a !== null && a !== void)
+			for(var i = 0; i < a.count; i++)
+				if(("" + a[i].k) == key) return "" + a[i].v;
+	}
+	catch(e) { }
+	try { if(t[key] !== void && t[key] !== null) return "" + t[key]; } catch(e2) { }
+	return d;
+}
+
+function OtvEntryQuoted(s, index)
+{
+	var n = 0;
+	var start = -1;
+	for(var i = 0; i < ("" + s).length; i++)
+	{
+		if(("" + s).charAt(i) != '"') continue;
+		if(start < 0) start = i;
+		else
+		{
+			// TJS2 substring(start, length), not start/end.  With the
+			// source delimiter form `TARGET","SJ` the length must be
+			// i-start-1; using i would absorb the separator tail.
+			if(n == index) return ("" + s).substring(start + 1, i - start - 1);
+			n++;
+			start = -1;
+		}
+	}
+	return "";
+}
+
+function OtvEntryInt(v, d)
+{
+	var n = d;
+	try { n = Math.floor(0 + v); } catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+
+function OtvEntryIsRoot(scene)
+{
+	for(var i = 0; i < OTV_ENTRY_ROOTS.count; i++)
+		if(OTV_ENTRY_ROOTS[i] == scene) return true;
+	return false;
+}
+
+function OtvEntryCanStart(scene, proof)
+{
+	var p = OtvEntryInt(proof, 0);
+	if(scene == OTV_ENTRY_NORMAL)
+	{
+		if(p == 1 || p == 3) { OtvEntryLog("entry scene=" + scene + " proof=" + p + " ok=1"); return 1; }
+		OtvEntryLog("entry scene=" + scene + " proof=" + p + " action=need_proof_1");
+		return 0;
+	}
+	if(OtvEntryIsRoot(scene))
+	{
+		if(p == 2) { OtvEntryLog("entry scene=" + scene + " proof=2 ok=1"); return 1; }
+		OtvEntryLog("entry scene=" + scene + " proof=" + p + " action=need_external_entry_state");
+		return 0;
+	}
+	OtvEntryLog("entry scene=" + scene + " action=unknown_scene");
+	return OtvEntryError("entry_unknown_scene");
+}
+
+function OtvEntryRequires(scene)
+{
+	if(scene == OTV_ENTRY_NORMAL) return 1;
+	if(OtvEntryIsRoot(scene)) return 2;
+	return -1;
+}
+
+function OtvEntryNormalizeTarget(raw)
+{
+	var s = "" + raw;
+	OTV_ENTRY_LAST_SJ = 0;
+	// The source NextScene token can be `TARGET","SJ`: the quote pair is a
+	// separator, not a quoted target.  Split it before the quoted-value
+	// path, otherwise the comma inside the pair truncates to an empty target.
+	var sep = s.indexOf('","');
+	if(sep >= 0)
+		s = s.substring(0, sep);
+	else
+	{
+		var q = OtvEntryQuoted(s, 0);
+		if(q != "") s = q;
+		if(s.indexOf(",") >= 0) s = s.substring(0, s.indexOf(","));
+	}
+	while(s.length > 0 && (s.charAt(s.length - 1) == "\\" || s.charAt(s.length - 1) == " " || s.charAt(s.length - 1) == "\t"))
+		s = s.substring(0, s.length - 1);
+	if(s.charAt(0) == '"') s = s.substring(1);
+	if(s.charAt(s.length - 1) == '"') s = s.substring(0, s.length - 1);
+	if(("" + raw).indexOf('"SJ"') >= 0) OTV_ENTRY_LAST_SJ = 1;
+	return s;
+}
+
+function OtvEntryNextSceneTarget(t)
+{
+	var raw = OtvEntryField(t, "NextScene", "");
+	if(raw == "") return "";
+	var target = OtvEntryNormalizeTarget(raw);
+	if(target == "") return "";
+	return target;
+}
+
+function OtvEntryNextSceneSJ()
+{
+	return OTV_ENTRY_LAST_SJ;
+}
+
+function OtvEntryJumpTag(t)
+{
+	var nt = OtvEntryQuoted(OtvEntryField(t, "NextTag", ""), 0);
+	if(nt == "") nt = OtvEntryField(t, "NextTag", "");
+	return nt;
+}
+
+function OtvEntryFlagKey(flag)
+{
+	var id = "";
+	try { id = OTV_ENTRY_FLAG_IDS[flag]; } catch(e) { id = ""; }
+	if(id !== "" && id !== null && id !== void) return id;
+	OTV_ENTRY_FLAG_COUNT++;
+	id = "L" + OTV_ENTRY_FLAG_COUNT;
+	OTV_ENTRY_FLAG_IDS[flag] = id;
+	return id;
+}
+
+function OtvEntryLocalFlagGet(flag)
+{
+	if(typeof OtvEntryStateFlagGet != "void") return OtvEntryStateFlagGet(flag);
+	var v = null;
+	try { v = OTV_ENTRY_LOCAL_FLAGS[flag]; } catch(e) { v = null; }
+	if(v === null || v === void) return 0;
+	return 0 + v;
+}
+
+function OtvEntryLocalFlagHas(flag)
+{
+	if(typeof OtvEntryStateFlagHas != "void") return OtvEntryStateFlagHas(flag);
+	var v = null;
+	try { v = OTV_ENTRY_LOCAL_SET[flag]; } catch(e) { v = null; }
+	return (v == 1);
+}
+
+function OtvEntryLocalFlagApply(flag, op, value, task)
+{
+	if(typeof OtvEntryStateFlagApply != "void") return OtvEntryStateFlagApply(flag, op, value, task);
+	if(flag === null || flag === void || "" + flag == "") return OtvEntryError("local_flag_empty");
+	var v = OtvEntryInt(value, -999);
+	if(v == -999) return OtvEntryError("local_flag_value");
+	var old = OtvEntryLocalFlagGet(flag);
+	var nv = old;
+	if(op == "=") nv = v;
+	else if(op == "+") nv = old + v;
+	else if(op == "-") nv = old - v;
+	else return OtvEntryError("local_flag_op");
+	OTV_ENTRY_LOCAL_FLAGS[flag] = nv;
+	OTV_ENTRY_LOCAL_SET[flag] = 1;
+	OtvEntryLog("local_flag task=" + task + " key=" + OtvEntryFlagKey(flag)
+		+ " op=" + op + " value=" + v + " before=" + old + " after=" + nv
+		+ " count=" + OTV_ENTRY_FLAG_COUNT);
+	return 1;
+}
+
+function OtvEntryParseAction(raw)
+{
+	var s = "" + raw;
+	for(var i = 0; i < s.length; i++)
+		if(s.charAt(i) != " " && s.charAt(i) != "\t" && s.charAt(i) != "\r" && s.charAt(i) != "\n") { }
+	var out = "";
+	for(var j = 0; j < s.length; j++)
+	{
+		var c = s.charAt(j);
+		if(c != " " && c != "\t" && c != "\r" && c != "\n" && c != '"') out += c;
+	}
+	return out;
+}
+
+function OtvEntryFlagOperation(t)
+{
+	if(typeof OtvEntryStateFlagOperation != "void") return OtvEntryStateFlagOperation(t);
+	var flag = OtvEntryQuoted(OtvEntryField(t, "FlagName", ""), 0);
+	if(flag == "") flag = OtvEntryField(t, "FlagName", "");
+	var raw = OtvEntryParseAction(OtvEntryField(t, "Action", ""));
+	if(flag == "" || raw == "") return OtvEntryError("local_flag_task_empty");
+	var op = raw.charAt(0);
+	if(op != "=" && op != "+" && op != "-") return OtvEntryError("local_flag_action");
+	var rhs = raw.substring(1);
+	if(rhs.charAt(0) == ",") rhs = rhs.substring(1);
+	var n = OtvEntryInt(rhs, -999);
+	if(n == -999) return OtvEntryError("local_flag_value");
+	return OtvEntryLocalFlagApply(flag, op, n, t.id);
+}
+
+function OtvEntryFlagSwitch(t)
+{
+	if(typeof OtvEntryStateFlagSwitch != "void") return OtvEntryStateFlagSwitch(t);
+	var flag = OtvEntryQuoted(OtvEntryField(t, "FlagName", ""), 0);
+	var op = OtvEntryQuoted(OtvEntryField(t, "Operator", ""), 0);
+	var param = OtvEntryInt(OtvEntryField(t, "Param", ""), -999);
+	if(flag == "" || op == "" || param == -999) return OtvEntryError("local_switch_empty");
+	var v = OtvEntryLocalFlagGet(flag);
+	var r = 0;
+	if(op == "==") r = (v == param);
+	else if(op == "!=") r = (v != param);
+	else if(op == "<") r = (v < param);
+	else if(op == "<=") r = (v <= param);
+	else if(op == ">") r = (v > param);
+	else if(op == ">=") r = (v >= param);
+	else return OtvEntryError("local_switch_operator");
+	if(r == 1)
+	{
+		var nt = OtvEntryJumpTag(t);
+		if(nt == "") return OtvEntryError("local_switch_next_tag");
+	}
+	OtvEntryLog("local_switch task=" + t.id + " key=" + OtvEntryFlagKey(flag)
+		+ " op=" + op + " param=" + param + " value=" + v + " result=" + (r ? 1 : 0));
+	return r ? 1 : 0;
+}
+
+function OtvEntryMessageSwitchInfo(t)
+{
+	var n = OtvEntryInt(OtvEntryField(t, "AnswerMax", ""), -1);
+	if(n != 2 && n != 3) return null;
+	var frame = OtvEntryInt(OtvEntryField(t, "Frame", "0"), 0);
+	return %[ count: n, frame: frame, task: t.id ];
+}
+
+function OtvEntryMessageSwitchLabel(t, choice)
+{
+	var n = OtvEntryMessageSwitchInfo(t);
+	if(n === null) return "";
+	var c = OtvEntryInt(choice, -1);
+	if(c < 0 || c >= n.count) return "";
+	if(c == 0) return OtvEntryQuoted(OtvEntryField(t, "AnswerMessageNumber0", ""), 1);
+	if(c == 1) return OtvEntryQuoted(OtvEntryField(t, "AnswerMessageNumber1", ""), 1);
+	return OtvEntryQuoted(OtvEntryField(t, "AnswerMessageNumber2", ""), 1);
+}
+
+function OtvEntryMessageSwitchTarget(t, choice)
+{
+	var n = OtvEntryMessageSwitchInfo(t);
+	if(n === null) return "";
+	var c = OtvEntryInt(choice, -1);
+	if(c < 0 || c >= n.count) return "";
+	if(typeof OtvEntryStateMessageSwitchCommit != "void")
+	{
+		var stateTag = "";
+		try { if(typeof OtvChoiceTagAt != "void") stateTag = OtvChoiceTagAt(t, c); } catch(eTag) { }
+		if(stateTag == "")
+		{
+			var rawOption = OtvEntryField(t, "AnswerMessageNumber" + c, "");
+			stateTag = OtvEntryQuoted(rawOption, 0);
+			if(stateTag == "")
+			{
+				var sep = rawOption.indexOf('\",\"');
+				if(sep >= 0) stateTag = rawOption.substring(0, sep);
+			}
+		}
+		if(stateTag == "") return OtvEntryError("message_target_empty");
+		var stateFlag = OtvEntryField(t, "Message" + c + "Flag", "");
+		if(OtvEntryStateMessageSwitchCommit(t, c, stateTag, stateFlag) < 0) return "";
+		return stateTag;
+	}
+	var key = "" + t.id + ":" + c;
+	var done = null;
+	try { done = OTV_ENTRY_MSG_DONE[key]; } catch(e) { done = null; }
+	if(done == 1) return OtvEntryQuoted(OtvEntryField(t, "AnswerMessageNumber" + c, ""), 0);
+	var tag = OtvEntryQuoted(OtvEntryField(t, "AnswerMessageNumber" + c, ""), 0);
+	if(tag == "") return "";
+	var fld = OtvEntryField(t, "Message" + c + "Flag", "");
+	if(fld != "")
+	{
+		var f = OtvEntryQuoted(fld, 0);
+		var op = OtvEntryQuoted(fld, 1);
+		var val = OtvEntryQuoted(fld, 2);
+		if(f == "" || op == "" || val == "") return OtvEntryError("message_flag_shape");
+		if(OtvEntryLocalFlagApply(f, op, val, t.id) < 0) return "";
+	}
+	OTV_ENTRY_MSG_DONE[key] = 1;
+	OtvEntryLog("message_choice task=" + t.id + " choice=" + c + " target_len=" + tag.length);
+	return tag;
+}
+
+function OtvEntryStats()
+{
+	return %[ local_flags: OTV_ENTRY_FLAG_COUNT, choices: OTV_ENTRY_MSG_DONE.count,
+		last_sj: OTV_ENTRY_LAST_SJ ];
+}
+
+function OtvEntryClear()
+{
+	OTV_ENTRY_LOCAL_FLAGS = %[];
+	OTV_ENTRY_LOCAL_SET = %[];
+	OTV_ENTRY_FLAG_IDS = %[];
+	OTV_ENTRY_FLAG_COUNT = 0;
+	OTV_ENTRY_MSG_DONE = %[];
+	OTV_ENTRY_LAST_ERROR = "";
+	OTV_ENTRY_LAST_SJ = 0;
+	OtvEntryLog("clear local_flags=0 choices=0");
+}

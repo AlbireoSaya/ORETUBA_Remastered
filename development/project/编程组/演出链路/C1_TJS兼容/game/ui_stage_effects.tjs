@@ -1,0 +1,936 @@
+// ============================================================
+// ui_stage_effects.tjs —— 编程组 · 演出「时间轴效果」模块（ISSUE-20261009-12 · M4）
+//
+// 职责：消费 `stage[]` 里的**时间轴类效果事件**，落到运行期：
+//   · `wait`              —— 阻塞等待（暂停同 seq 事件推进；**调度由 M5 接管**）
+//   · `effect_quake`      —— 震动（只影响指定 target：bg / 角色 / cg；**不震 UI 对话框**）
+//   · `effect_quake_end`  —— 震动立即结束并**复原几何**
+//   · `effect_flash`      —— 闪光（全屏色幕，按 in_ms/out_ms 淡入淡出）
+//   · `effect_noise`      —— 噪点**持续状态**（开；低成本可复用小图元，非逐帧全屏随机位图）
+//   · `effect_noise_end`  —— 噪点持续状态结束（关）
+//
+// 契约（`编程组\演出链路\ISSUE-20261009-12_接口与派单.md` §1 · M4）：
+//   `uiStageEffectsInstall(win)` / `uiStageEffectsReset()` / `uiStageEffectsTick(now)` /
+//   `uiStageEffectsConsume(e,replay)`（未处理返回 false）/ `uiStageEffectsBusy()` /
+//   `uiStageEffectsSkip()`；另有渲染入口 `uiStageEffectsRender(stage)`（供 M5 的帧钩子调用）。
+//   事件 op 接受别名：`effect_quake_start` / `effect_flash_start` / `effect_noise_start`
+//   （M1 适配器可能产出 `_start` 形态；与无后缀者同义）。
+//
+// ★ 源参数（主代理 2026-10-09 核验 · PSV S01_02A，**仅作渲染近似依据，不宣称像素级还原**）：
+//   · quake：`EffectQuake :Time30 :Param16,16,1,1,1,1 :Wait0 :Window0`（Time30＝30 帧＝500ms；
+//     `Param[0]=16`/`Param[1]=16` → amp_x/amp_y）。另一处 `Task4670 :Time30 Param30,30,...`。
+//     ⇒ `dur` 由 M1 按 60Hz 把帧换算成毫秒；本模块只吃 `dur`/`amp_x`/`amp_y`/`seed`/`target`。
+//     幅度衰减曲线为**我方近似**（线性衰减 × 每 16ms 换一次确定性伪随机偏移）；源未给衰减曲线。
+//   · noise：`EffectStart :EffectNumber53,0 :Priority4 :Fade0 :Param128,0,0,...`
+//     后接 `:Param96/64/32/16`、`:Fade30`（＝500ms）、`EffectEnd53 :Fade30`。
+//     ⇒ `density = Param[0]`（0..255 口径）、`Fade` → 淡入/淡出毫秒（`in_ms`/`out_ms`）。
+//     本模块对 **alpha 与 density 同步线性渐变**（近似），且**只覆盖剧情区域、不盖文字**。
+//
+// ★ 硬约束（逐条对应派单）：
+//   1. **只用事件显式参数**（dur/amp_x/amp_y/seed/alpha/density/color/in_ms/out_ms/target）。
+//      缺参**不伪称原版**：一律走**降级**并用 `[FX][DEGRADE][AUDIT]` 打日志 + 计数
+//      （`UIStageFxFabricated` / `UIStageFxDegraded`），可审计。
+//   2. **真实时间**：所有进度由 `Tick(now)` 传入的毫秒（M5 用 `System.getTickCount()`）计算，
+//      **不靠 120ms 固定帧**、不依赖 `elapsedTime`。`now` 缺省回落 `System.getTickCount()`。
+//   3. **重放（replay=true）不播放瞬态动画与等待**；但 `effect_noise` 的**持续开关状态可重建**
+//      （读档跳过中间过程后，仍在生效的噪声要复原）。
+//   4. **快进 / 换场 / 取消**：`Skip()` / `Reset()` 复原**全部几何**，且偏移恒为
+//      `基准 + 偏移`（绝对值写回，**绝不累加**）⇒ **无漂移**。
+//   5. **只影响指定 target**：默认解析器把 bg 解析为 `dlg.content`、角色解析为 `UIStageSlots`
+//      （立绘槽），cg 由集成层注入；**绝不触碰 UI 屏元素**（对话框/名字框/UI 组件都不动）。
+//      目标解析可用 `uiStageEffectsSetTargetFn(fn)` 完全替换（M5 注入 M2 的 CG 元素）。
+//   6. **渲染 hook**：本模块**不自行包装 `uiScreenDraw`**（不改任何既有文件）；由 M5 在帧钩子里
+//      调 `uiStageEffectsRender(stage)`。渲染**只往传入的 stage 层画**，**不新增/不改 UI 屏布局**。
+//   7. **噪音实现**：固定小池（`UIStageFxNoiseN` 个）**预分配**位置/尺寸数组，逐 tick 用纯函数
+//      哈希刷新位置、逐帧只画 N 个小矩形（`stage.colorRect`）⇒ **不逐帧分配全屏随机大位图**。
+//   8. **Timer 引用全局持有**：本模块默认**不建 Timer**（由 M5 帧钩子驱动 Tick）；若启用自走 tick，
+//      句柄存**全局** `UIStageFxTimer`（`TimerImpl` 只存裸指针，局部变量会被回收 ⇒ 必须全局持有）。
+//   9. **TJS2 兼容写法**：不用 `for...in`；不用 `typeof x != "number"`（本机数值返 `Integer`/`Real`）；
+//      不用 JS `closure` / 箭头函数 / 模板串；颜色解析用白名单 `indexOf`（**不用正则**）。
+//
+// 集成点（M5）：
+//   * 启动装载后：`uiStageEffectsInstall(win)`；
+//   * 每帧帧钩子：`uiStageEffectsTick(now)` 后 `uiStageEffectsRender(stage)`；
+//   * 事件应用：`uiStageEffectsConsume(e, replay)`（返回 false ⇒ 非本模块事件，继续原分派）；
+//   * seq 游标推进前：`if(uiStageEffectsBusy()) 暂停同 seq 推进`；
+//   * 换场 / 读档重建：`uiStageEffectsReset()`；用户跳/快进取消：`uiStageEffectsSkip()`。
+// ============================================================
+
+// ---- 模块状态 ----
+var UIStageFxInstalled   = false;
+var UIStageFxWin         = null;
+var UIStageFxNow         = 0;
+var UIStageFxTimer       = null;    // ★ 全局持有（若启用自走 tick；默认不用）
+var UIStageFxTargetFn    = null;    // function(kind) -> Array（集成层注入的目标解析器）
+var UIStageFxClockFn     = null;    // function() -> ms（mock clock 注入点；null ⇒ System.getTickCount）
+
+// ---- 计数 / 审计 ----
+var UIStageFxConsumed    = 0;       // 已处理（返回 true）的事件数
+var UIStageFxUnhandled   = 0;       // 未处理（返回 false）的事件数
+var UIStageFxFabricated  = 0;       // 降级次数（缺参自定默认值）
+var UIStageFxDegraded    = false;   // 本次运行是否发生过降级（可审计标记）
+var UIStageFxReplayCount = 0;       // replay 事件数
+
+// ---- wait ----
+var UIStageFxWaitOn      = false;
+var UIStageFxWaitPending = false;   // 尚未由 Tick 记起始时刻
+var UIStageFxWaitStart   = 0;
+var UIStageFxWaitDur     = 0;
+var UIStageFxWaitTag     = "";
+
+// ---- quake ----
+var UIStageFxQuakeOn      = false;
+var UIStageFxQuakePending = false;
+var UIStageFxQuakeStart   = 0;
+var UIStageFxQuakeDur     = 0;
+var UIStageFxQuakeAmpX    = 0;
+var UIStageFxQuakeAmpY    = 0;
+var UIStageFxQuakeSeed    = 1;
+var UIStageFxQuakeTarget  = "";
+var UIStageFxQuakeBase    = [];     // 条目：%[ el, bx, by ]（基准几何，复原用）
+var UIStageFxQuakeCount   = 0;      // 已启动次数
+var UIStageFxQuakeLastDx  = 0;
+var UIStageFxQuakeLastDy  = 0;
+
+// ---- flash ----
+var UIStageFxFlashOn      = false;
+var UIStageFxFlashPending = false;
+var UIStageFxFlashStart   = 0;
+var UIStageFxFlashIn      = 0;
+var UIStageFxFlashHold    = 0;
+var UIStageFxFlashOut     = 0;
+var UIStageFxFlashPeak    = 0;      // 峰值 0..255
+var UIStageFxFlashColor   = 0xffffff;
+var UIStageFxFlashAlpha   = 0;      // 当前 0..255
+var UIStageFxFlashCount   = 0;
+
+// ---- noise（持续状态；支持 alpha/density 渐变 = 源侧 `Fade`）----
+//   ★ 源参数（主代理 2026-10-09 核验，PSV S01_02A）：
+//     `EffectStart :EffectNumber53,0 :Priority4 :Fade0 :Param128,0,0,...`
+//     后续 `:Param96/64/32/16`、`:Fade30`（=500ms）、`EffectEnd53 :Fade30`（消退）。
+//     ⇒ `density = Param[0]`（本例 128→16，0..255 口径）；`Fade`（帧）→ 淡入/淡出毫秒。
+//   ★ 本实现按**这些源参数**做**渲染近似**（alpha 与 density 随时间线性渐变），
+//     **不宣称像素级还原原版算法**。
+var UIStageFxNoiseOn      = false;
+var UIStageFxNoiseAlpha   = 0;      // 当前有效 alpha（含渐变）
+var UIStageFxNoiseTarget  = 0;      // 目标 alpha（渐变终点）
+var UIStageFxNoiseDensity = 0.15;
+var UIStageFxNoiseSeed    = 1;
+var UIStageFxNoiseFrame   = 0;
+var UIStageFxNoiseCnt     = 0;
+var UIStageFxNoiseN       = 160;    // 固定池大小（预分配；逐帧只画 cnt 个）
+var UIStageFxNoisePhase   = "off";  // off / in / on / out
+var UIStageFxNoiseFadeStart = 0;
+var UIStageFxNoiseFadeMs  = 0;
+var UIStageFxNoiseFadeFrom = 0;
+var UIStageFxNoiseInMs    = 0;      // 本次事件（或 replay 重建）记下的淡入毫秒
+var UIStageFxNoiseOutMs   = 0;      // 记下的淡出毫秒（end 事件可覆盖）
+var UIStageFxNoiseEffDens = 0.15;   // 有效 density（渐变期随进度缩放）
+var UIStageFxNoiseX       = [];
+var UIStageFxNoiseY       = [];
+var UIStageFxNoiseS       = [];
+// 噪声绘制区域（剧情区；0 宽 ⇒ 全画布）。默认取 dialog 的 `dlg.content` 几何，
+//   ★ 只覆盖剧情区域、**不盖对话框文字**（文字在 stage 上后画 —— 由 M5 的调用次序保证：
+//     在文字之前调 `uiStageEffectsRenderNoise`，或由 M5 直接调合并的 `uiStageEffectsRender`）。
+var UIStageFxNoiseRegX    = 0;
+var UIStageFxNoiseRegY    = 0;
+var UIStageFxNoiseRegW    = 0;
+var UIStageFxNoiseRegH    = 0;
+
+// ============================================================
+// 小工具
+// ============================================================
+function uiStageFxLog(m) { Debug.message("[FX] " + m); }
+
+// TJS2：数值的 typeof 是 "Integer" / "Real"（**不是** "number"）——见 引擎工作原理.md §5.10
+function uiStageFxIsNum(v)
+{
+	var t = typeof v;
+	return (t == "Integer" || t == "Real");
+}
+
+function uiStageFxClampI(v, lo, hi)
+{
+	var n = 0 + v;
+	if(n < lo) n = lo;
+	if(n > hi) n = hi;
+	return n;
+}
+
+// 当前毫秒（优先级：mock clock ⇒ System.getTickCount ⇒ 0）
+function uiStageEffectsNow()
+{
+	if(UIStageFxClockFn !== null && UIStageFxClockFn !== void)
+	{
+		try { return 0 + UIStageFxClockFn(); } catch(eC) { }
+	}
+	var t = 0;
+	try { t = 0 + System.getTickCount(); } catch(e0) { t = 0; }
+	return t;
+}
+
+function uiStageFxCanvasW()
+{
+	var w = 1920;
+	try { if(UI_W > 0) w = 0 + UI_W; } catch(e) { w = 1920; }
+	return w;
+}
+
+function uiStageFxCanvasH()
+{
+	var h = 1080;
+	try { if(UI_H > 0) h = 0 + UI_H; } catch(e) { h = 1080; }
+	return h;
+}
+
+// 事件字段读取（Dictionary 缺键返回 void，不抛；显式对象缺成员会抛 ⇒ 兜 catch）
+function uiStageFxRaw(e, key)
+{
+	try { return e[key]; } catch(e0) { return void; }
+}
+
+function uiStageFxFieldNum(e, key, dflt)
+{
+	var v = uiStageFxRaw(e, key);
+	if(uiStageFxIsNum(v)) return 0 + v;
+	return dflt;
+}
+
+function uiStageFxFieldStr(e, key, dflt)
+{
+	var v = uiStageFxRaw(e, key);
+	if(typeof v == "String") return "" + v;
+	return dflt;
+}
+
+// 降级：缺参自定默认值 —— **必须留可审计痕迹**（计数 + 全局标记 + 日志）
+function uiStageFxDegrade(msg)
+{
+	UIStageFxFabricated++;
+	UIStageFxDegraded = true;
+	Debug.message("[FX][DEGRADE][AUDIT] " + msg);
+}
+
+// 纯函数哈希（无全局状态、可复现；Park-Miller 同余 + 二次混合）
+//   ※ 所有中间量 < 2^53，整数运算精确（TJS2 数值为 int64/double）。
+function uiStageFxHash(seed, k)
+{
+	var m = 2147483647;
+	var s = Math.floor(0 + seed) % (m - 1);
+	if(s < 0) s = -s;
+	s = s + 1;
+	var kk = Math.floor(0 + k) % 100000;
+	if(kk < 0) kk = -kk;
+	s = (s * 48271 + kk * 7919 + 12345) % m;
+	if(s < 0) s = s + m;
+	s = (s * 48271 + 7) % m;
+	s = (s * 48271 + 13) % m;
+	return s / (m + 1.0);
+}
+
+// 十六进制字符 → 数值（白名单 indexOf；**不用正则**，见 引擎工作原理.md §5.11）
+function uiStageFxHex(c)
+{
+	var lo = "0123456789abcdef";
+	var up = "0123456789ABCDEF";
+	var i = lo.indexOf(c);
+	if(i < 0) i = up.indexOf(c);
+	return i;
+}
+
+// 颜色解析：整数直接用；字符串支持 "RRGGBB" / "#RRGGBB"；失败返回 -1
+function uiStageFxParseColor(s)
+{
+	var t = "" + s;
+	if(t.length > 0 && t.charAt(0) == "#") t = t.substring(1);
+	var acc = 0, n = 0;
+	for(var i = 0; i < t.length; i++)
+	{
+		var d = uiStageFxHex(t.charAt(i));
+		if(d < 0) return -1;
+		acc = acc * 16 + d; n++;
+	}
+	if(n == 0) return -1;
+	return uiStageFxClampI(acc, 0, 0xffffff);
+}
+
+// ============================================================
+// 目标解析（bg / character / cg）
+// ============================================================
+// 集成层注入：fn(kind) 返回该 kind 的**元素数组**（元素须有可写 x/y）。
+function uiStageEffectsSetTargetFn(f)
+{
+	UIStageFxTargetFn = f;
+	uiStageFxLog("目标解析器已注入：" + ((f === null || f === void) ? "清除（回落默认）" : "自定义"));
+}
+
+// 默认解析（**只碰舞台对象，绝不碰 UI 屏**）：
+//   bg        → dialog 屏的 `dlg.content`（背景动态层）
+//   character → `UIStageSlots[]`（ui_staging 的立绘槽）
+//   cg        → 空（CG 元素命名空间独立，由 M2/M5 经 SetTargetFn 注入）
+function uiStageFxDefaultTargets(kind)
+{
+	var out = [];
+	var k = "" + kind;
+	if(k == "bg")
+	{
+		try
+		{
+			if(UILayoutData !== void && UILayoutData.screens !== void)
+			{
+				var sc = UILayoutData.screens["dialog"];
+				if(sc !== void && sc.elements !== void)
+				{
+					for(var i = 0; i < sc.elements.count; i++)
+					{
+						var e = sc.elements[i];
+						if(e === void || e === null || e.id === void) continue;
+						if(("" + e.id) == "dlg.content") out.push(e);
+					}
+				}
+			}
+		}
+		catch(e0) { }
+	}
+	else if(k == "character" || k == "chr")
+	{
+		try
+		{
+			if(UIStageSlots !== void && UIStageSlots !== null)
+			{
+				for(var j = 0; j < UIStageSlots.count; j++)
+				{
+					var s = UIStageSlots[j];
+					if(s !== void && s !== null) out.push(s);
+				}
+			}
+		}
+		catch(e1) { }
+	}
+	// cg：默认空（不猜）
+	return out;
+}
+
+function uiStageFxTargets(kind)
+{
+	if(UIStageFxTargetFn !== null && UIStageFxTargetFn !== void)
+	{
+		try
+		{
+			var a = UIStageFxTargetFn("" + kind);
+			if(a !== void && a !== null) return a;
+		}
+		catch(eF) { Debug.message("[FX][ERR] 目标解析器异常（kind=" + kind + "）：" + eF.message); }
+	}
+	return uiStageFxDefaultTargets(kind);
+}
+
+// ============================================================
+// 安装 / 复位 / 跳过
+// ============================================================
+function uiStageEffectsInstall(win)
+{
+	if(win !== void && win !== null) UIStageFxWin = win;
+	UIStageFxInstalled = true;
+	uiStageFxNoiseEnsure();
+	// 自走 tick：仅当 `fxselftick.txt` 存在时启用（默认由 M5 帧钩子驱动）。Timer 全局持有。
+	var st = false;
+	try { st = Storages.isExistentStorage("fxselftick.txt"); } catch(e0) { st = false; }
+	if(st) uiStageFxEnsureTimer();
+	uiStageFxLog("效果模块已安装（wait/quake/flash/noise ｜ 真实毫秒 ｜ 目标解析器="
+		+ ((UIStageFxTargetFn === null) ? "默认(bg=dlg.content / chr=UIStageSlots / cg=空)" : "已注入")
+		+ " ｜ Timer=" + ((UIStageFxTimer === null) ? "无(M5 帧钩子驱动)" : "自走(全局持有)" ) + "）");
+	return true;
+}
+
+// 换场 / 读档重建：全部瞬态清除、几何复原、噪点持续状态关
+function uiStageEffectsReset()
+{
+	uiStageFxWaitEnd("reset");
+	uiStageFxQuakeEnd(true);
+	uiStageFxFlashEnd("reset");
+	uiStageFxNoiseOff();
+	UIStageFxNow = 0;
+	uiStageFxLog("reset：等待/震动/闪光/噪点全部复位，几何已复原");
+}
+
+// 快进 / 取消：结束瞬态等待与动画，恢复几何与覆盖（噪点＝持续状态，不在此清除）
+function uiStageEffectsSkip()
+{
+	var had = (UIStageFxWaitOn === true || UIStageFxQuakeOn === true || UIStageFxFlashOn === true);
+	uiStageFxWaitEnd("skip");
+	uiStageFxQuakeEnd(true);
+	uiStageFxFlashEnd("skip");
+	if(had) uiStageFxLog("skip：瞬态等待/动画已结束、几何与覆盖已恢复");
+	return had;
+}
+
+// 阻塞等待是否未完成（M5 据此暂停同 seq 事件推进）
+function uiStageEffectsBusy()
+{
+	return (UIStageFxWaitOn === true);
+}
+
+// ============================================================
+// wait
+// ============================================================
+function uiStageFxWaitEnd(why)
+{
+	if(UIStageFxWaitOn !== true) return;
+	UIStageFxWaitOn = false;
+	UIStageFxWaitPending = false;
+	uiStageFxLog("wait 结束（" + why + "，dur=" + UIStageFxWaitDur + "ms）");
+}
+
+function uiStageFxConsumeWait(e, rp)
+{
+	var dur = uiStageFxFieldNum(e, "dur", -1);
+	if(dur < 0)
+	{
+		uiStageFxDegrade("wait 缺 dur ⇒ 不阻塞（降级）");
+		return;
+	}
+	if(rp) { uiStageFxLog("wait replay ⇒ 不阻塞、不等待（dur=" + dur + "ms）"); return; }
+	UIStageFxWaitOn = true;
+	UIStageFxWaitPending = true;
+	UIStageFxWaitStart = 0;
+	UIStageFxWaitDur = dur;
+	UIStageFxWaitTag = "wait " + dur + "ms";
+	uiStageFxLog("wait 开始（dur=" + dur + "ms ｜ 同 seq 推进进入暂停）");
+}
+
+function uiStageFxTickWait(now)
+{
+	if(UIStageFxWaitOn !== true) return;
+	if(UIStageFxWaitPending === true) { UIStageFxWaitStart = now; UIStageFxWaitPending = false; }
+	var dur = UIStageFxWaitDur;
+	if(dur <= 0) { uiStageFxWaitEnd("零时长"); return; }
+	if((now - UIStageFxWaitStart) >= dur) { uiStageFxWaitEnd("到期"); }
+}
+
+// ============================================================
+// quake（震动；目标解析 + 基准快照 + 绝对值写回 ⇒ 无漂移）
+// ============================================================
+function uiStageFxQuakeCapture(tg)
+{
+	UIStageFxQuakeBase = [];
+	var kinds = [];
+	if(tg == "all") { kinds.push("bg"); kinds.push("character"); kinds.push("cg"); }
+	else kinds.push(tg);
+	for(var k = 0; k < kinds.count; k++)
+	{
+		var els = uiStageFxTargets(kinds[k]);
+		for(var i = 0; i < els.count; i++)
+		{
+			var el = els[i];
+			if(el === void || el === null) continue;
+			var bx = 0, by = 0;
+			try { bx = 0 + el.x; by = 0 + el.y; } catch(e0) { continue; }
+			UIStageFxQuakeBase.push(%[ el: el, bx: bx, by: by ]);
+		}
+	}
+}
+
+// 复原几何（restore=false 时只清状态）
+function uiStageFxQuakeEnd(restore)
+{
+	if(UIStageFxQuakeBase.count > 0 && restore !== false)
+	{
+		for(var i = 0; i < UIStageFxQuakeBase.count; i++)
+		{
+			var b = UIStageFxQuakeBase[i];
+			if(b === void || b === null) continue;
+			var el = b.el;
+			if(el === void || el === null) continue;
+			try { el.x = 0 + b.bx; el.y = 0 + b.by; } catch(eR) { }
+		}
+	}
+	var was = UIStageFxQuakeOn;
+	UIStageFxQuakeOn = false;
+	UIStageFxQuakePending = false;
+	UIStageFxQuakeBase = [];
+	UIStageFxQuakeLastDx = 0;
+	UIStageFxQuakeLastDy = 0;
+	if(was) uiStageFxLog("quake 结束 → 几何已复原（target=" + UIStageFxQuakeTarget + "）");
+}
+
+function uiStageFxConsumeQuake(e, rp)
+{
+	var dur  = uiStageFxFieldNum(e, "dur", -1);
+	var ax   = uiStageFxFieldNum(e, "amp_x", -1);
+	var ay   = uiStageFxFieldNum(e, "amp_y", -1);
+	var seed = uiStageFxFieldNum(e, "seed", -1);
+	var tg   = uiStageFxFieldStr(e, "target", "");
+
+	if(dur < 0) { uiStageFxDegrade("quake 缺 dur ⇒ 忽略（降级）"); return; }
+	if(ax < 0) { ax = 0; uiStageFxDegrade("quake 缺 amp_x ⇒ 0（降级）"); }
+	if(ay < 0) { ay = 0; uiStageFxDegrade("quake 缺 amp_y ⇒ 0（降级）"); }
+	if(seed < 0) { seed = 1; uiStageFxDegrade("quake 缺 seed ⇒ 1（降级）"); }
+	if(tg == "") { tg = "all"; uiStageFxDegrade("quake 缺 target ⇒ 全部舞台目标（降级，不含 UI）"); }
+	if(ax == 0 && ay == 0) { uiStageFxDegrade("quake amp_x/amp_y 均为 0 ⇒ 无可视位移（降级）"); }
+
+	if(rp) { uiStageFxLog("quake replay ⇒ 不播放瞬态、不改几何（target=" + tg + " dur=" + dur + "）"); return; }
+
+	uiStageFxQuakeEnd(true);              // 同槽重入：先复原上一次的几何
+	uiStageFxQuakeCapture(tg);
+	if(UIStageFxQuakeBase.count <= 0)
+		Debug.message("[FX][warn] quake 无目标元素（target=" + tg + "）⇒ 仅计时（可接受：该 target 当前无件）");
+
+	UIStageFxQuakeOn = true;
+	UIStageFxQuakePending = true;
+	UIStageFxQuakeStart = 0;
+	UIStageFxQuakeDur = dur;
+	UIStageFxQuakeAmpX = ax;
+	UIStageFxQuakeAmpY = ay;
+	UIStageFxQuakeSeed = Math.floor(seed);
+	UIStageFxQuakeTarget = tg;
+	UIStageFxQuakeCount++;
+	uiStageFxLog("quake 开始（target=" + tg + " dur=" + dur + "ms amp=" + ax + "/" + ay
+		+ " seed=" + seed + " ｜ 命中目标 " + UIStageFxQuakeBase.count + " 个）");
+}
+
+function uiStageFxTickQuake(now)
+{
+	if(UIStageFxQuakeOn !== true) return;
+	if(UIStageFxQuakePending === true) { UIStageFxQuakeStart = now; UIStageFxQuakePending = false; }
+
+	var dur = UIStageFxQuakeDur;
+	if(dur <= 0) { uiStageFxQuakeEnd(true); return; }
+
+	var el2 = now - UIStageFxQuakeStart;
+	if(el2 < 0) el2 = 0;
+	var prog = el2 / (0.0 + dur);
+	if(prog > 1) prog = 1;
+	var decay = 1.0 - prog;
+	var ph = Math.floor(el2 / 16.0);
+	var r1 = uiStageFxHash(UIStageFxQuakeSeed, ph * 2 + 1);
+	var r2 = uiStageFxHash(UIStageFxQuakeSeed, ph * 2 + 2);
+	var dx = Math.floor(UIStageFxQuakeAmpX * (r1 * 2.0 - 1.0) * decay + 0.5);
+	var dy = Math.floor(UIStageFxQuakeAmpY * (r2 * 2.0 - 1.0) * decay + 0.5);
+	UIStageFxQuakeLastDx = dx;
+	UIStageFxQuakeLastDy = dy;
+
+	for(var i = 0; i < UIStageFxQuakeBase.count; i++)
+	{
+		var b = UIStageFxQuakeBase[i];
+		if(b === void || b === null) continue;
+		var el = b.el;
+		if(el === void || el === null) continue;
+		// ★ 绝对值写回（基准 + 偏移）——**不累加** ⇒ 绝无漂移
+		try { el.x = (0 + b.bx) + dx; el.y = (0 + b.by) + dy; } catch(eS) { }
+	}
+	if(prog >= 1) { uiStageFxQuakeEnd(true); }
+}
+
+// ============================================================
+// flash（全屏色幕，按 in_ms/out_ms 淡入淡出；渲染由 Render 落 stage）
+// ============================================================
+function uiStageFxFlashEnd(why)
+{
+	if(UIStageFxFlashOn !== true) return;
+	UIStageFxFlashOn = false;
+	UIStageFxFlashPending = false;
+	UIStageFxFlashAlpha = 0;
+	uiStageFxLog("flash 结束（" + why + "）→ 覆盖已清除");
+}
+
+function uiStageFxConsumeFlash(e, rp)
+{
+	var col = uiStageFxFieldNum(e, "color", -1);
+	if(col < 0)
+	{
+		var cs = uiStageFxFieldStr(e, "color", "");
+		if(cs != "") { var pc = uiStageFxParseColor(cs); if(pc >= 0) col = pc; }
+	}
+	if(col < 0) { col = 0xffffff; uiStageFxDegrade("flash 缺/非法 color ⇒ 白 #ffffff（降级）"); }
+
+	var alpha = uiStageFxFieldNum(e, "alpha", -1);
+	if(alpha < 0) { alpha = 255; uiStageFxDegrade("flash 缺 alpha ⇒ 255（降级）"); }
+	alpha = uiStageFxClampI(alpha, 0, 255);
+
+	var inMs  = uiStageFxFieldNum(e, "in_ms", -1);
+	var outMs = uiStageFxFieldNum(e, "out_ms", -1);
+	var dur   = uiStageFxFieldNum(e, "dur", -1);
+
+	if(inMs < 0 && outMs < 0)
+	{
+		if(dur > 0) { inMs = Math.floor(dur / 2); outMs = dur - inMs; uiStageFxDegrade("flash 仅给 dur ⇒ in_ms/out_ms 各半（降级）"); }
+		else { inMs = 0; outMs = 0; uiStageFxDegrade("flash 缺 in_ms/out_ms 与 dur ⇒ 0（降级）"); }
+	}
+	else
+	{
+		if(inMs < 0) { inMs = 0; uiStageFxDegrade("flash 缺 in_ms ⇒ 0（降级）"); }
+		if(outMs < 0) { outMs = 0; uiStageFxDegrade("flash 缺 out_ms ⇒ 0（降级）"); }
+	}
+	var hold = 0;
+	if(dur > 0) { hold = dur - inMs - outMs; if(hold < 0) hold = 0; }
+
+	if(rp) { uiStageFxLog("flash replay ⇒ 不播放瞬态、不画覆盖（color=" + col + " alpha=" + alpha + "）"); return; }
+
+	UIStageFxFlashOn = true;
+	UIStageFxFlashPending = true;
+	UIStageFxFlashStart = 0;
+	UIStageFxFlashIn = inMs;
+	UIStageFxFlashOut = outMs;
+	UIStageFxFlashHold = hold;
+	UIStageFxFlashPeak = alpha;
+	UIStageFxFlashColor = col;
+	UIStageFxFlashAlpha = 0;
+	UIStageFxFlashCount++;
+	uiStageFxLog("flash 开始（color=" + col + " alpha=" + alpha + " in=" + inMs
+		+ "ms hold=" + hold + "ms out=" + outMs + "ms）");
+}
+
+function uiStageFxTickFlash(now)
+{
+	if(UIStageFxFlashOn !== true) return;
+	if(UIStageFxFlashPending === true) { UIStageFxFlashStart = now; UIStageFxFlashPending = false; }
+
+	var el2 = now - UIStageFxFlashStart;
+	if(el2 < 0) el2 = 0;
+	var inMs = UIStageFxFlashIn, hold = UIStageFxFlashHold, outMs = UIStageFxFlashOut, peak = UIStageFxFlashPeak;
+	var total = inMs + hold + outMs;
+	var a = 0;
+	if(inMs > 0 && el2 < inMs) { a = Math.floor(peak * (el2 / (0.0 + inMs)) + 0.5); }
+	else if(el2 < inMs + hold) { a = peak; }
+	else if(outMs > 0 && el2 < total) { a = Math.floor(peak * (1.0 - (el2 - inMs - hold) / (0.0 + outMs)) + 0.5); }
+	else { a = 0; }
+	UIStageFxFlashAlpha = uiStageFxClampI(a, 0, 255);
+	if(total <= 0) { uiStageFxFlashEnd("零时长"); }
+	else if(el2 >= total) { uiStageFxFlashEnd("到期"); }
+}
+
+// ============================================================
+// noise（持续状态；预分配小池 + 纯函数哈希 ⇒ 低成本、可复用、非逐帧大内存）
+// ============================================================
+function uiStageFxNoiseEnsure()
+{
+	if(UIStageFxNoiseX.count >= UIStageFxNoiseN) return;
+	for(var i = UIStageFxNoiseX.count; i < UIStageFxNoiseN; i++)
+	{
+		UIStageFxNoiseX.push(0);
+		UIStageFxNoiseY.push(0);
+		UIStageFxNoiseS.push(2);
+	}
+}
+
+// 噪声绘制区域（剧情区；不盖文字）——集成层可显式指定；默认从 dialog 的 dlg.content 取。
+function uiStageEffectsSetNoiseRegion(x, y, w, h)
+{
+	UIStageFxNoiseRegX = Math.floor(0 + x);
+	UIStageFxNoiseRegY = Math.floor(0 + y);
+	UIStageFxNoiseRegW = Math.floor(0 + w);
+	UIStageFxNoiseRegH = Math.floor(0 + h);
+	uiStageFxLog("noise 区域 = " + UIStageFxNoiseRegX + "," + UIStageFxNoiseRegY
+		+ " " + UIStageFxNoiseRegW + "x" + UIStageFxNoiseRegH);
+}
+
+// 默认区域：dialog 的 `dlg.content`（背景/剧情动态层）几何；取不到 ⇒ 全画布。
+function uiStageFxNoiseRegionDefault()
+{
+	if(UIStageFxNoiseRegW > 0 && UIStageFxNoiseRegH > 0) return;
+	try
+	{
+		if(UILayoutData !== void && UILayoutData.screens !== void)
+		{
+			var sc = UILayoutData.screens["dialog"];
+			if(sc !== void && sc.elements !== void)
+			{
+				for(var i = 0; i < sc.elements.count; i++)
+				{
+					var e = sc.elements[i];
+					if(e === void || e === null || e.id === void) continue;
+					if(("" + e.id) == "dlg.content")
+					{
+						UIStageFxNoiseRegX = Math.floor(0 + e.x);
+						UIStageFxNoiseRegY = Math.floor(0 + e.y);
+						UIStageFxNoiseRegW = Math.floor(0 + e.w);
+						UIStageFxNoiseRegH = Math.floor(0 + e.h);
+						return;
+					}
+				}
+			}
+		}
+	}
+	catch(e0) { }
+}
+
+function uiStageFxNoiseOff()
+{
+	if(UIStageFxNoiseOn === true) uiStageFxLog("noise 关（持续状态结束）→ 覆盖已清除");
+	UIStageFxNoiseOn = false;
+	UIStageFxNoiseAlpha = 0;
+	UIStageFxNoiseTarget = 0;
+	UIStageFxNoisePhase = "off";
+	UIStageFxNoiseEffDens = 0;
+	UIStageFxNoiseFadeMs = 0;
+	UIStageFxNoiseFadeStart = 0;
+	UIStageFxNoiseInMs = 0;
+	UIStageFxNoiseOutMs = 0;
+}
+
+// 开始渐变（phase="in"/"out"）
+function uiStageFxNoiseFadeBegin(phase, ms, from, to)
+{
+	UIStageFxNoisePhase = phase;
+	UIStageFxNoiseFadeMs = (ms > 0) ? ms : 0;
+	UIStageFxNoiseFadeFrom = from;
+	UIStageFxNoiseFadeStart = 0;
+	if(UIStageFxNoiseFadeMs <= 0)
+	{
+		UIStageFxNoiseAlpha = to;
+		UIStageFxNoiseEffDens = UIStageFxNoiseDensity;
+		UIStageFxNoisePhase = (phase == "out") ? "off" : "on";
+		if(phase == "out") uiStageFxNoiseOff();
+	}
+}
+
+function uiStageFxConsumeNoise(e, rp)
+{
+	var alpha = uiStageFxFieldNum(e, "alpha", -1);
+	if(alpha < 0) { alpha = 64; uiStageFxDegrade("noise 缺 alpha ⇒ 64（降级）"); }
+	alpha = uiStageFxClampI(alpha, 0, 255);
+
+	var dens = uiStageFxFieldNum(e, "density", -1);
+	if(dens < 0) { dens = 0.15; uiStageFxDegrade("noise 缺 density(源 Param[0]) ⇒ 0.15（降级）"); }
+	var d = dens;
+	if(d > 1.0) d = d / 255.0;              // 源 `Param[0]` 为 0..255 口径
+	if(d < 0) d = 0;
+	if(d > 1) d = 1;
+
+	var seed = uiStageFxFieldNum(e, "seed", -1);
+	if(seed < 0) { seed = 1; uiStageFxDegrade("noise 缺 seed ⇒ 1（降级）"); }
+
+	var inMs = uiStageFxFieldNum(e, "in_ms", -1);
+	if(inMs < 0) inMs = uiStageFxFieldNum(e, "fade_in_ms", -1);
+	if(inMs < 0) { inMs = 0; uiStageFxDegrade("noise 缺 in_ms(源 Fade) ⇒ 0（瞬时开，降级）"); }
+
+	uiStageFxNoiseEnsure();
+	uiStageFxNoiseRegionDefault();
+	UIStageFxNoiseOn = true;
+	UIStageFxNoiseTarget = alpha;
+	UIStageFxNoiseDensity = d;
+	UIStageFxNoiseSeed = Math.floor(seed);
+	UIStageFxNoiseFrame = 0;
+	UIStageFxNoiseInMs = inMs;
+	UIStageFxNoiseEffDens = d;
+
+	if(rp === true)
+	{
+		// 重放：不播渐变，直接重建「开」的持续状态
+		UIStageFxNoiseAlpha = alpha;
+		UIStageFxNoisePhase = "on";
+		UIStageFxNoiseFadeMs = 0;
+	}
+	else if(inMs > 0)
+	{
+		UIStageFxNoiseAlpha = 0;
+		uiStageFxNoiseFadeBegin("in", inMs, 0, alpha);
+	}
+	else
+	{
+		UIStageFxNoiseAlpha = alpha;
+		UIStageFxNoisePhase = "on";
+		UIStageFxNoiseFadeMs = 0;
+	}
+	uiStageFxLog("noise 开（alpha=" + alpha + " density=" + d + " seed=" + seed
+		+ " in=" + inMs + "ms ｜ 持续状态" + ((rp === true) ? "（replay 重建，跳过渐变）" : "") + "）");
+}
+
+// 关闭：可带 out_ms（源 `EffectEnd :Fade30`）做消退
+function uiStageFxNoiseEnd(e, rp)
+{
+	if(UIStageFxNoiseOn !== true) return;
+	var outMs = uiStageFxFieldNum(e, "out_ms", -1);
+	if(outMs < 0) outMs = uiStageFxFieldNum(e, "fade_out_ms", -1);
+	if(outMs < 0) { outMs = 0; uiStageFxDegrade("noise_end 缺 out_ms(源 EffectEnd :Fade) ⇒ 0（瞬时关，降级）"); }
+	if(rp === true || outMs <= 0 || UIStageFxNoiseAlpha <= 0)
+	{
+		uiStageFxOffNow("noise_end" + ((rp === true) ? "(replay)" : ((outMs <= 0) ? "" : " out=" + outMs)));
+		return;
+	}
+	UIStageFxNoiseOutMs = outMs;
+	uiStageFxLog("noise 消退开始（out=" + outMs + "ms，从 alpha=" + UIStageFxNoiseAlpha + "）");
+	uiStageFxNoiseFadeBegin("out", outMs, UIStageFxNoiseAlpha, 0);
+}
+
+function uiStageFxOffNow(why)
+{
+	uiStageFxNoiseOff();          // 统一清理（含渐变字段）
+}
+
+function uiStageFxTickNoise(now)
+{
+	if(UIStageFxNoiseOn !== true) return;
+	uiStageFxNoiseEnsure();
+	UIStageFxNoiseFrame++;
+
+	// 渐变推进（真实毫秒；alpha 与 density 同进度缩放）
+	if(UIStageFxNoisePhase == "in" || UIStageFxNoisePhase == "out")
+	{
+		if(UIStageFxNoiseFadeStart <= 0) UIStageFxNoiseFadeStart = now;
+		var p = (now - UIStageFxNoiseFadeStart) / (0.0 + UIStageFxNoiseFadeMs);
+		if(p < 0) p = 0;
+		if(p > 1) p = 1;
+		if(UIStageFxNoisePhase == "in")
+		{
+			UIStageFxNoiseAlpha = uiStageFxClampI(Math.floor(UIStageFxNoiseTarget * p + 0.5), 0, 255);
+			UIStageFxNoiseEffDens = UIStageFxNoiseDensity * p;
+			if(p >= 1) { UIStageFxNoiseAlpha = UIStageFxNoiseTarget; UIStageFxNoiseEffDens = UIStageFxNoiseDensity; UIStageFxNoisePhase = "on"; }
+		}
+		else
+		{
+			var from = UIStageFxNoiseFadeFrom;
+			UIStageFxNoiseAlpha = uiStageFxClampI(Math.floor(from * (1.0 - p) + 0.5), 0, 255);
+			UIStageFxNoiseEffDens = UIStageFxNoiseDensity * (1.0 - p);
+			if(p >= 1) { uiStageFxOffNow("消退完成"); return; }
+		}
+	}
+	else
+	{
+		UIStageFxNoiseAlpha = UIStageFxNoiseTarget;
+		UIStageFxNoiseEffDens = UIStageFxNoiseDensity;
+	}
+
+	var cnt = Math.floor(UIStageFxNoiseN * UIStageFxNoiseEffDens + 0.5);
+	if(cnt < 1) cnt = 1;
+	if(cnt > UIStageFxNoiseN) cnt = UIStageFxNoiseN;
+	UIStageFxNoiseCnt = cnt;
+	// 区域（剧情区；不盖文字）
+	var rx = 0, ry = 0, rw = uiStageFxCanvasW(), rh = uiStageFxCanvasH();
+	if(UIStageFxNoiseRegW > 0 && UIStageFxNoiseRegH > 0)
+	{ rx = UIStageFxNoiseRegX; ry = UIStageFxNoiseRegY; rw = UIStageFxNoiseRegW; rh = UIStageFxNoiseRegH; }
+	for(var i = 0; i < cnt; i++)
+	{
+		var r1 = uiStageFxHash(UIStageFxNoiseSeed + UIStageFxNoiseFrame, i * 3 + 1);
+		var r2 = uiStageFxHash(UIStageFxNoiseSeed + UIStageFxNoiseFrame, i * 3 + 2);
+		var r3 = uiStageFxHash(UIStageFxNoiseSeed + UIStageFxNoiseFrame, i * 3 + 3);
+		UIStageFxNoiseX[i] = rx + Math.floor(r1 * (rw - 2)) + 1;
+		UIStageFxNoiseY[i] = ry + Math.floor(r2 * (rh - 2)) + 1;
+		UIStageFxNoiseS[i] = 2 + Math.floor(r3 * 4.0);   // 2..5
+	}
+}
+
+// ============================================================
+// 事件消费（未处理返回 false）
+// ============================================================
+function uiStageEffectsConsume(e, replay)
+{
+	if(e === void || e === null) { UIStageFxUnhandled++; return false; }
+	var op = uiStageFxFieldStr(e, "op", "");
+	if(op == "") { UIStageFxUnhandled++; return false; }
+
+	var rp = (replay === true);
+	if(rp) UIStageFxReplayCount++;
+
+	if(op == "wait")              { uiStageFxConsumeWait(e, rp);  UIStageFxConsumed++; return true; }
+	if(op == "effect_quake" || op == "effect_quake_start")
+	                              { uiStageFxConsumeQuake(e, rp); UIStageFxConsumed++; return true; }
+	if(op == "effect_quake_end")  { uiStageFxQuakeEnd(true);      UIStageFxConsumed++; return true; }
+	if(op == "effect_flash" || op == "effect_flash_start")
+	                              { uiStageFxConsumeFlash(e, rp); UIStageFxConsumed++; return true; }
+	if(op == "effect_noise" || op == "effect_noise_start")
+	                              { uiStageFxConsumeNoise(e, rp); UIStageFxConsumed++; return true; }
+	if(op == "effect_noise_end")  { uiStageFxNoiseEnd(e, rp);     UIStageFxConsumed++; return true; }
+
+	UIStageFxUnhandled++;
+	return false;
+}
+
+// ============================================================
+// 每帧推进（真实毫秒）
+// ============================================================
+function uiStageEffectsTick(now)
+{
+	var n = 0;
+	if(now !== void && now !== null && uiStageFxIsNum(now)) n = 0 + now;
+	else n = uiStageEffectsNow();
+	UIStageFxNow = n;
+	uiStageFxTickWait(n);
+	uiStageFxTickQuake(n);
+	uiStageFxTickFlash(n);
+	uiStageFxTickNoise(n);
+	return (UIStageFxWaitOn === true || UIStageFxQuakeOn === true || UIStageFxFlashOn === true);
+}
+
+// ============================================================
+// 渲染入口（由 M5 帧钩子调用；**只往传入 stage 画**，不改 UI 屏布局）
+//   ※ 与 `uiScreenDraw(stage)` 同款：stage 是 UI 的绘制层（Layer）。
+//   ※ flash：全屏色幕（`Layer.colorRect` 要 0xRRGGBB，alpha 单列 —— 见 §5.11）
+//   ※ noise：只画池内 cnt 个小矩形（预分配 ⇒ 非逐帧大内存全屏随机图）
+// ============================================================
+// 噪声绘制（**只画剧情区、不盖文字**：调用次序由 M5 保证 —— 在对话框文字之前调本函数）。
+function uiStageEffectsRenderNoise(stage)
+{
+	if(stage === void || stage === null) return false;
+	if(UIStageFxNoiseOn !== true || UIStageFxNoiseAlpha <= 0) return false;
+	var a = UIStageFxNoiseAlpha;
+	var cnt = UIStageFxNoiseCnt;
+	for(var i = 0; i < cnt; i++)
+	{
+		var x = UIStageFxNoiseX[i], y = UIStageFxNoiseY[i], s = UIStageFxNoiseS[i];
+		try { stage.colorRect(x, y, s, s + 1, 0xffffff, a); }
+		catch(eN) { return false; }
+	}
+	return true;
+}
+
+// 闪光覆盖（全屏色幕；画在 UI 之上，与源侧「闪白/闪红」同义）
+function uiStageEffectsRenderFlash(stage)
+{
+	if(stage === void || stage === null) return false;
+	if(UIStageFxFlashOn !== true || UIStageFxFlashAlpha <= 0) return false;
+	var w = uiStageFxCanvasW(), h = uiStageFxCanvasH();
+	try { stage.colorRect(0, 0, w, h, UIStageFxFlashColor, UIStageFxFlashAlpha); return true; }
+	catch(eF) { Debug.message("[FX][ERR] flash 绘制失败：" + eF.message); return false; }
+}
+
+// 合并入口（供不愿分层的 M5 使用）：先噪声（剧情区）后闪光（全屏）。
+//   ★ 若需严格「噪声不盖文字」，请由 M5 在文字绘制之前单独调 `uiStageEffectsRenderNoise`。
+function uiStageEffectsRender(stage)
+{
+	if(stage === void || stage === null) return false;
+	var drew = 0;
+	if(uiStageEffectsRenderNoise(stage)) drew++;
+	if(uiStageEffectsRenderFlash(stage)) drew++;
+	return (drew > 0);
+}
+
+// ============================================================
+// 可选：自走 tick（仅 `fxselftick.txt` 时启用）。Timer **全局持有**。
+// ============================================================
+function uiStageFxTickTimer()
+{
+	uiStageEffectsTick(uiStageEffectsNow());
+	if(UIStageFxWin !== null && UIStageFxWin !== void)
+	{
+		try { UIStageFxWin.redraw(); } catch(eR) { }
+	}
+}
+
+function uiStageFxEnsureTimer()
+{
+	if(UIStageFxTimer !== null && UIStageFxTimer !== void) return true;
+	try
+	{
+		UIStageFxTimer = new Timer(uiStageFxTickTimer, '');
+		UIStageFxTimer.interval = 16;
+		UIStageFxTimer.enabled = true;
+		uiStageFxLog("自走 Timer 已建（16ms ｜ 全局持有 UIStageFxTimer）");
+		return true;
+	}
+	catch(eT) { Debug.message("[FX][ERR] 自走 Timer 建立失败：" + eT.message); UIStageFxTimer = null; return false; }
+}
+
+// ============================================================
+// 摘要（日志 / 机检用）
+// ============================================================
+function uiStageEffectsSummary()
+{
+	return "fx: consumed=" + UIStageFxConsumed + " unhandled=" + UIStageFxUnhandled
+		+ " degrade=" + UIStageFxFabricated + " replay=" + UIStageFxReplayCount
+		+ " ｜ wait=" + ((UIStageFxWaitOn === true) ? "on" : "off")
+		+ " quake=" + ((UIStageFxQuakeOn === true) ? ("on/tgt=" + UIStageFxQuakeTarget + "/dx=" + UIStageFxQuakeLastDx) : "off")
+		+ " flash=" + ((UIStageFxFlashOn === true) ? ("on/a=" + UIStageFxFlashAlpha) : "off")
+		+ " noise=" + ((UIStageFxNoiseOn === true) ? ("on/" + UIStageFxNoisePhase + "/a=" + UIStageFxNoiseAlpha + "/dens=" + UIStageFxNoiseEffDens) : "off");
+}

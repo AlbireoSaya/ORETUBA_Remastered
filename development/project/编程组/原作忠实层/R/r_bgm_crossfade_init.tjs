@@ -1,0 +1,133 @@
+// r_bgm_crossfade_init.tjs
+// Numeric BGM cross-init target. Reuses RBgmCrossSelect from the supplied cross kernel.
+// No player/VM/timer/clock/audio/UI/native/foreground integration claim.
+
+function RBgmCrossInitU32(v) { return v & 0xffffffff; }
+
+function RBgmCrossInitFail(msg) { throw new Exception('RBgmCrossInit: ' + msg); }
+
+function RBgmCrossInitCheckManager(manager) {
+  if (manager == null || typeof manager != 'Object') RBgmCrossInitFail('manager object required');
+  if (manager.players == null || manager.players.count < 2) RBgmCrossInitFail('manager.players[0..1] required');
+  if (manager.currentIndex == null) RBgmCrossInitFail('manager.currentIndex required');
+  if (manager.selectedFlag == null) RBgmCrossInitFail('manager.selectedFlag required');
+  if (manager.stateFlag20D == null) RBgmCrossInitFail('manager.stateFlag20D required');
+  if (manager.enable208 == null) RBgmCrossInitFail('manager.enable208 required');
+  if (manager.enable209 == null) RBgmCrossInitFail('manager.enable209 required');
+  if (manager.arg1EC == null) RBgmCrossInitFail('manager.arg1EC required');
+  var i = manager.currentIndex & 0xffffffff;
+  if (i > 1) RBgmCrossInitFail('manager.currentIndex out of range');
+  for (var j = 0; j < 2; j++) {
+    var p = manager.players[j];
+    if (p == null || typeof p != 'Object') RBgmCrossInitFail('player object required');
+    if (p.targetVolume == null) RBgmCrossInitFail('player.targetVolume required');
+    if (p.fieldE4 == null) RBgmCrossInitFail('player.fieldE4 required');
+    if (p.byteE8 == null) RBgmCrossInitFail('player.byteE8 required');
+  }
+}
+
+function RBgmCrossInitRequireBackend(backend) {
+  if (backend == null || typeof backend != 'Object') RBgmCrossInitFail('backend object required');
+  var names = ['dispatchClear', 'lock', 'unlock', 'comparePath', 'eligibility', 'setVolume', 'freePath', 'loadPlayer', 'allocatePath', 'configurePlayer', 'addJob'];
+  for (var i = 0; i < names.count; i++) {
+    var fn = backend[names[i]];
+    if (!(fn instanceof 'Function')) RBgmCrossInitFail('backend.' + names[i] + ' function required');
+  }
+}
+
+function RBgmCrossInit(job, dispatcher, manager, path1, path2, flag, targetVol, backend) {
+  if (dispatcher == null || manager == null) return 1;
+  if (job == null || typeof job != 'Object') RBgmCrossInitFail('job object required');
+  RBgmCrossInitCheckManager(manager);
+  RBgmCrossInitRequireBackend(backend);
+  if (!(RBgmCrossSelect instanceof 'Function')) RBgmCrossInitFail('RBgmCrossSelect kernel required');
+
+  backend.dispatchClear(dispatcher, 0x2710);
+  backend.dispatchClear(dispatcher, 0x2711);
+  backend.lock(manager);
+
+  var oldIndex = manager.currentIndex & 0xffffffff;
+  var old = manager.players[oldIndex];
+  if (old.currentPath != null) {
+    if ((backend.comparePath(path1, old.currentPath) & 0xffffffff) == 0) {
+      var secondMatch = true;
+      if (path2 != null) {
+        secondMatch = ((backend.comparePath(path2, old.secondPath) & 0xffffffff) == 0);
+      }
+      if (secondMatch) {
+        var elig = backend.eligibility(oldIndex) & 0xffffffff;
+        if ((elig & 0xff) != 0) {
+          backend.unlock(manager);
+          return 0xffffffff;
+        }
+      }
+    }
+  }
+
+  var tv = targetVol & 0xffffffff;
+  var newVol = 0;
+  if ((tv & 0x80000000) != 0) newVol = old.targetVolume & 0xffffffff;
+  else {
+    newVol = tv;
+    if (newVol > 100) newVol = 100;
+  }
+  job.newVol = newVol;
+  job.oldVol = old.targetVolume & 0xffffffff;
+  job.eligibilityPlayer = oldIndex;
+
+  var local = %[];
+  local.manager = manager;
+  RBgmCrossSelect(local, backend);
+  var newIndex = manager.currentIndex & 0xffffffff;
+  if (newIndex > 1) RBgmCrossInitFail('manager.currentIndex out of range after select');
+  var newPlayer = manager.players[newIndex];
+
+  backend.setVolume(newPlayer, 0, 0xffffffff, 1);
+  newPlayer.fieldE4 = 0;
+  var firstPath = newPlayer.currentPath;
+  if (firstPath != null) {
+    backend.freePath(firstPath);
+    newPlayer.currentPath = null;
+  }
+  var secondPath = newPlayer.secondPath;
+  if (secondPath != null) {
+    backend.freePath(secondPath);
+    newPlayer.secondPath = null;
+  }
+
+  var enable = (((manager.enable208 & 0xff) & (manager.enable209 & 0xff)) != 0);
+  var hasPath2 = (path2 != null && path2 != '');
+  if (enable) {
+    var loadValue = 0;
+    if (hasPath2) loadValue = backend.loadPlayer(newPlayer, path2, path1) & 0xffffffff;
+    else loadValue = backend.loadPlayer(newPlayer, path1, null) & 0xffffffff;
+    if (loadValue != 0 && (loadValue & 0x80000000) == 0) {
+      RBgmCrossSelect(local, backend);
+      backend.unlock(manager);
+      return 2;
+    }
+    if ((loadValue & 0x80000000) != 0) loadValue = 0;
+  }
+
+  if (hasPath2) newPlayer.secondPath = backend.allocatePath(path2);
+  newPlayer.currentPath = backend.allocatePath(path1);
+  newPlayer.byteE8 = flag & 0xff;
+  backend.configurePlayer(newPlayer, manager.arg1EC);
+
+  if (!enable) {
+    backend.setVolume(newPlayer, newVol, 0xffffffff, 1);
+    backend.unlock(manager);
+    return 0xfffffffe;
+  }
+
+  RBgmCrossSelect(local, backend);
+  backend.unlock(manager);
+  job.state = 0;
+  job.started = 0;
+  job.oldActive = 1;
+  job.manager = manager;
+  var addValue = backend.addJob(dispatcher, job, 0, 0, 0) & 0xffffffff;
+  if (addValue != 0) return 3;
+  manager.stateFlag20D = 4;
+  return 0;
+}

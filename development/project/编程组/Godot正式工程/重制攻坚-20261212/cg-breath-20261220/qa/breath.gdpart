@@ -1,0 +1,129 @@
+# Real gallery entry, natural motion followed by a reproducible replay of the same uniforms.
+const TARGETS:={
+	"AI_02":["picture:800x600:57b9e442a1352a6c287852caea1079e4146ff246eb6e39852c011755123ad148","429880b3a21c9c5efda00faf34a9e5d7a00f1911454c2fa90c5523805b910ae3","cg:cg_ai_02",[100,0,600,600]],
+	"AI_07":["picture:800x600:edcd2d9f67370abbeba81f0b71ce86ff4d7b9b90b6bc589f8fd63df3422f2f35","1bd3a6951c40dad9bedcd257d7e0ba03acdb65e051727ad5d418e420d54378e1","cg:ai_07",[0,0,800,600]]
+}
+const TIMES:={"early":.05,"rise":.88,"shut":1.18,"open":1.18,"peak":1.65,"fall":2.7,"late":4.25}
+var active_label:String
+var mode_label:String
+var current:Dictionary
+
+func admitted()->bool:
+	if not guarded_view() or not TARGETS.has(active_label) or game._playing or get_window().size!=Vector2i(1920,1080):return false
+	var row:=selected()
+	var spec:Array=TARGETS[active_label]
+	var v=album._viewer
+	return row.id==spec[0] and row.label==active_label and row.image.sha256==spec[1] and v._picture.texture.get_size()==Vector2(800,600) and album._view().filter=="dynamic" and not v._bar.visible and is_equal_approx(v._zoom,1.0) and v._pan==Vector2.ZERO
+
+func capture(tag:String,save:bool)->String:
+	if not admitted():return ""
+	var img:=get_window().get_texture().get_image()
+	if img==null or img.get_size()!=Vector2i(1920,1080):return ""
+	var hash:=HashingContext.new()
+	hash.start(HashingContext.HASH_SHA256)
+	hash.update(img.get_data())
+	var raw:=hash.finish().hex_encode()
+	if save:
+		var key:=active_label+"-"+tag
+		var path:String=folder.path_join(key+".png")
+		if mode_label!="standard" or FileAccess.file_exists(path) or img.save_png(path)!=OK:return ""
+		data.screens[key]={"sha256":FileAccess.get_sha256(path),"raw":raw,"visible":active_label,"size":str(img.get_size()),"frame":Engine.get_frames_drawn()}
+	return raw
+
+func sample()->bool:
+	var v=album._viewer
+	if v._bar.visible:await key(KEY_H)
+	if not admitted():return false
+	var s=bridge.get_node_or_null("events")
+	var p=v._picture
+	var layer=p.get_node_or_null("MotionEvent")
+	if not is_instance_valid(s) or not is_instance_valid(layer) or not layer.is_visible_in_tree() or s.active_count()!=1:return false
+	var live:Dictionary=s._live[p.get_instance_id()]
+	var info:Dictionary=layer.details()
+	var spec:Array=TARGETS[active_label]
+	if live.entry.id!=spec[2] or live.entry.mode!="motion" or live.entry.image.sha256!=spec[1] or layer._mesh.texture!=p.texture or info.eyes!=2 or info.people!=2 or not s.is_processing():return false
+	for i in 4:
+		if float(live.entry.rect[i])!=float(spec[3][i]):return false
+	var xf:Transform2D=get_window().get_stretch_transform()*get_window().global_canvas_transform*p.get_global_transform_with_canvas()
+	var bounds:Rect2=xf*Rect2(Vector2.ZERO,p.size)
+	if bounds.position.distance_to(Vector2(240,0))>2. or bounds.size.distance_to(Vector2(1440,1080))>3.:return false
+	current={"image":spec[1],"id":spec[0],"card":spec[2],"rect":live.entry.rect,"bounds":[bounds.position.x,bounds.position.y,bounds.size.x,bounds.size.y],"quality":bridge.snapshot().mode,"hz":bridge.snapshot().ambient_hz,"period":s._period,"eyes":info.eyes,"people":info.people,"shader":layer._mat.shader.resource_path,"natural":[],"phase":{}}
+	data.series[mode_label+"-"+active_label]=current
+	# Do not pause the game's clock in this part. Observe an actual draw and blink.
+	var prev:=-1.
+	var blink:=false
+	var reopened:=false
+	var end:=Time.get_ticks_msec()+7200
+	while Time.get_ticks_msec()<end and (not reopened or prev<1.8):
+		await RenderingServer.frame_post_draw
+		if not admitted() or not s.is_processing() or not layer.is_visible_in_tree():return false
+		var tick:=float(live.state.t)
+		if tick<=prev:continue
+		prev=tick
+		var channels:Array=layer.details().channels
+		var closed:=float(channels[0].closure)
+		var entry:={"t":tick,"channels":channels,"frame":Engine.get_frames_drawn()}
+		if current.natural.is_empty() or (closed>.8 and not blink) or (blink and not reopened and closed==0.):
+			entry.raw=capture("sample",false)
+			if entry.raw.is_empty():return false
+		if closed>.8:blink=true
+		elif blink and closed==0.:reopened=true
+		current.natural.append(entry)
+	if not reopened or current.natural.size()<5:return false
+	# Only the isolated clock is held. The policy, original texture and draw guard stay active.
+	s.set_process(false)
+	for tag:String in TIMES:
+		var state:Dictionary={"t":TIMES[tag]}
+		if tag=="open":state.closure=0.0
+		layer.apply_frame(state,-10.)
+		await settle(2)
+		if s.is_processing() or layer._mesh.texture!=p.texture or not layer._mesh.is_visible_in_tree():return false
+		var pixels:=capture(tag,mode_label=="standard")
+		var channels:Array=layer.details().channels
+		if pixels.is_empty() or (float(channels[0].closure)>.99)!=(tag=="shut"):return false
+		current.phase[tag]={"t":TIMES[tag],"channels":channels,"raw":pixels,"frame":Engine.get_frames_drawn()}
+	layer.apply_frame(live.state,-10.)
+	s.set_process(true)
+	if current.phase.shut.raw==current.phase.open.raw:return false
+	var tex=p.texture
+	await key(KEY_M)
+	if not admitted() or not quiet() or v._motion_mode()!="original" or p.texture!=tex:return false
+	current.still=capture("original",mode_label=="standard")
+	await wait_s(.26)
+	if current.still.is_empty() or current.still!=capture("still",false):return false
+	await key(KEY_M)
+	if not admitted() or v._motion_mode()!="playing" or bridge.snapshot().active.events!=1 or p.texture!=tex:return false
+	await click(Vector2(800,423),MOUSE_BUTTON_WHEEL_UP)
+	await settle()
+	layer=p.get_node_or_null("MotionEvent")
+	if not guarded_view() or v._zoom!=1.25 or not is_instance_valid(layer) or not layer.scale.is_equal_approx(p.size/tex.get_size()):return false
+	current.zoom=v._zoom
+	await key(KEY_0)
+	if not admitted():return false
+	await key(KEY_ESCAPE)
+	return album._viewer==null and quiet()
+
+func run_case()->void:
+	data.series={}
+	for pair:Array in [["auto","standard",24],["low","low",12],["high","high",30]]:
+		mode_label=pair[1]
+		if mode_label!="standard":
+			game._ui.preferences._change("motion_quality",pair[0])
+			await settle()
+			if not check(await open_album(),"open-"+mode_label):return
+		if not check(bridge.snapshot().mode==mode_label and bridge.snapshot().ambient_hz==pair[2],"quality-"+mode_label):return
+		if album._view().filter!="dynamic":
+			if not await tap("DynamicOnly"):return
+		if not check(album._view().filter=="dynamic" and album._view().page==0,"dynamic-"+mode_label):return
+		for label:String in ["AI_07","AI_02"]:
+			active_label=label
+			var slot:=-1
+			for i in mini(9,album._items.size()):
+				var item:Dictionary=album._items[i]
+				if item.variants.size()==1 and item.variants[0].id==TARGETS[label][0]:slot=i
+			if not check(slot>=0,"slot-"+mode_label+"-"+label):return
+			if not await tap("Card%d"%slot):return
+			await wait_s(.18)
+			if not check(await sample(),"motion-"+mode_label+"-"+label):return
+		if not check(await home() and quiet(),"return-"+mode_label):return
+	check(quiet() and not game._playing,"title-clean")

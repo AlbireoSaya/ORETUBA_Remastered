@@ -1,0 +1,121 @@
+class StageBench extends Node2D:
+	var slot:Node2D
+	var variant:RefCounted
+	var ready_set:=false
+	var draws:=0
+	var updates:=0
+	var costs:=PackedInt64Array()
+	var request_us:=0
+	var update_us:=0
+	var scheduled:=false
+
+	func display()->void:
+		scheduled=true
+
+	func _process(_delta:float)->void:
+		if not scheduled:return
+		scheduled=false
+		var start:=Time.get_ticks_usec()
+		if variant!=null and ready_set:
+			if variant.move(slot._rig.points):
+				updates+=1
+				update_us+=Time.get_ticks_usec()-start
+			return
+		request_us=start
+		queue_redraw()
+
+	func _draw()->void:
+		var start:=Time.get_ticks_usec()
+		var avatar:RID=slot._shown.base.get_rid()
+		if variant==null:
+			RenderingServer.canvas_item_add_triangle_array(get_canvas_item(),slot._rig.indices,slot._rig.points,PackedColorArray([Color.WHITE]),slot._rig.uv,PackedInt32Array(),PackedFloat32Array(),avatar)
+		else:
+			if not ready_set:ready_set=variant.attach(slot._rig.points,slot._rig.uv,slot._rig.indices)
+			if not ready_set:return
+			variant.submit(get_canvas_item(),avatar)
+		draws+=1
+		costs.append(Time.get_ticks_usec()-start)
+
+
+func mesh_view(slot:Node2D,fast:bool)->Array:
+	var port:=SubViewport.new()
+	port.size=Vector2i(864,648)
+	port.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+	port.transparent_bg=true
+	add_child(port)
+	var draw:=StageBench.new()
+	draw.process_priority=10000
+	draw.slot=slot
+	draw.material=slot.material
+	if fast:draw.variant=load("res://fast/actor_mesh.gd").new()
+	port.add_child(draw)
+	var points:PackedVector2Array=slot._rig.points
+	var rect:=Rect2(points[0],Vector2.ZERO)
+	for dot:Vector2 in points:rect=rect.expand(dot)
+	var factor:=minf(792./rect.size.x,588./rect.size.y)
+	draw.position=Vector2(432,324)-rect.get_center()*factor
+	draw.scale=Vector2.ONE*factor
+	return [port,draw]
+
+
+func mesh_compare(tag:String,number:int)->void:
+	if not is_safe() or not _line():return
+	var selected=[]
+	for sprite:Node in game._presentation.find_children("MotionPortrait","Node2D",true,false):
+		if sprite.is_visible_in_tree() and sprite.is_ready_to_draw() and sprite._shown!=null and sprite._rig!=null:selected.append(sprite)
+	if selected.is_empty():
+		check(false,"no pose for mesh-"+tag)
+		return
+	var slot:Node2D=selected[0]
+	var rig=slot._rig
+	var left:=mesh_view(slot,false)
+	var right:=mesh_view(slot,true)
+	var first:=Time.get_ticks_usec()
+	var stage:={"label":tag,"scene":_scene(),"line":_step(),"count":rig.points.size(),"faces":rig.indices.size()/3,
+			"positions":0,"compared":0,"diffs":0,"bytes":0,"raster":[],"visible":0}
+	data.mesh.append(stage)
+	var prev=PackedVector2Array()
+	var held=rig
+	var first_image:=PackedByteArray()
+	var moved:=0
+	for cycle in number:
+		await get_tree().process_frame
+		if not is_safe() or not _line() or not is_instance_valid(slot) or slot._rig!=held:
+			check(false,"changed motion")
+			break
+		left[1].display()
+		right[1].display()
+		await RenderingServer.frame_post_draw
+		if cycle<4:continue
+		if not right[1].ready_set:
+			check(false,"unsupported format-"+tag)
+			break
+		var next:PackedVector2Array=slot._rig.points
+		if next!=prev:stage.positions+=1
+		prev=next
+		if cycle%3:continue
+		var a:Image=left[0].get_texture().get_image()
+		var b:Image=right[0].get_texture().get_image()
+		var pixels:=a.get_data()
+		var other:=b.get_data()
+		var same:=pixels==other
+		stage.compared+=1
+		stage.bytes+=pixels.size()
+		var extent:=a.get_used_rect()
+		if extent.get_area()>400:stage.visible+=1
+		if not same:stage.diffs+=1
+		if first_image.is_empty():first_image=pixels
+		elif pixels!=first_image:moved+=1
+		if stage.compared<3:stage.raster.append([str(extent),str(b.get_used_rect()),str(a.get_format()),str(b.get_format()),same])
+	stage.elapsed=Time.get_ticks_usec()-first
+	stage.old=Array(left[1].costs)
+	stage.new=Array(right[1].costs)
+	stage.updated=right[1].updates
+	stage.write_us=right[1].update_us
+	stage.moved=moved
+	left[0].queue_free()
+	right[0].queue_free()
+	await settle(4)
+	report()
+	check(stage.positions>=5 and moved>=4 and stage.visible==stage.compared and stage.compared>=8,"moving-pose-"+tag)
+	check(stage.diffs==0 and stage.updated>=number-2,"same RGB-"+tag)

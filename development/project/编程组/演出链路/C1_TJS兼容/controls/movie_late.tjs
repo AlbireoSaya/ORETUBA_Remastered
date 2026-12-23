@@ -1,0 +1,271 @@
+
+function umstC1Late() {
+ umstSetup(); uiMoviePlaySequence(["OLD","NEXT"],umstCb1);
+ var oldcb = UMSTCurCb;
+ uiMoviePlaySequence(["NEW","TAIL"],umstCb2);
+ oldcb();
+ umstCheck(UMSTCalls.count == 2 && UMSTCurName == "NEW", "C1 old callback cannot advance new queue");
+ umstDrive(); umstDrive();
+ umstCheck(UMSTDone1 == 0 && UMSTDone2 == 1, "C1 new queue ends once old zero");
+}
+// ============================================================
+// ui_movie_seqtest.tjs —— 【诊断】影片「串行队列」自测场（ISSUE-20261009-12 · M3）
+//
+// 这是 `ui_movie.tjs` 的 `uiMoviePlaySequence` 的**独立自测 fixture**，只诊断用，成品不含。
+//
+// ★ 轻量 / 可 mock VideoOverlay：
+//   本场**不 new VideoOverlay、不需要任何影片文件、不建任何图层**。做法是把队列核心实际调用的
+//   **播放器驱动**（全局 `uiMoviePlay` / `uiMovieClose`）在测试期间换成 mock：
+//     · mock `uiMoviePlay(name, cb)` 按剧本返回「开播 true / 缺件 false+同步 cb / 打开失败 false+同步 cb」；
+//     · mock `uiMovieClose()` 只清状态、**只返回旧 cb 不调用**（与真实实现一致，见 ui_movie.tjs）。
+//   ⇒ 完全绕开 VideoOverlay / 视频解码，可在无影片、无窗口的纯逻辑环境里跑完整队列语义。
+//   （真实路径的「EVR 上屏」仍只能肉眼验收——本场只证队列**语义**，不证画面。）
+//
+// ★ 装载顺序：本文件必须在 `ui_movie.tjs` **之后** `execStorage`（它覆写 `uiMoviePlay` 等全局）。
+//   配套启动器：`ui_movie_seqtest_startup.tjs`（`-startup=` 直接跑本场）。
+//
+// 覆盖场景（对应 M3 验收清单）：
+//   S1 成功 2 片串行 ｜ S2 首片播放中被跳过 ｜ S3 缺片确定性继续 ｜ S4 全部失败仍继续并收尾
+//   S5 外部取消 + 迟到回调不重播 ｜ S6 重入（旧队列丢弃、新队列接管）｜ S7 回调恰一次 + 空序列/单名
+//
+// TJS2 约束：全部状态用具名全局（不靠闭包捕获）；字典只建空表再赋值；用 `.count` 计数组长度；
+//   不用 `for...in`；对照见 `.zcode\skills\kirikiri-unpack\引擎工作原理.md` §5.2/§5.7。
+// ============================================================
+
+// ── mock 状态（顶层 var） ─────────────────────────────────────
+var UMSTOrigPlay  = null;   // 原 uiMoviePlay（测后还原）
+var UMSTOrigClose = null;   // 原 uiMovieClose（测后还原）
+var UMSTPlan      = null;   // 剧本：片名 → "ok"(默认) / "missing" / "fail"
+var UMSTCalls     = null;   // 实际调用 uiMoviePlay 的片名顺序（Array）
+var UMSTCurCb     = null;   // 当前在播片的终止回调
+var UMSTCurName   = "";     // 当前在播片名
+var UMSTDone1     = 0;      // 回调计数器 1
+var UMSTDone2     = 0;      // 回调计数器 2（重入用第二路）
+var UMSTChecks    = 0;      // 断言总数
+var UMSTFails     = 0;      // 失败断言数
+
+function umstLog(m) { Debug.message("[MOVSEQTEST] " + m); }
+
+function umstCheck(cond, msg)
+{
+	UMSTChecks++;
+	if(cond === true) { umstLog("PASS: " + msg); return; }
+	UMSTFails++;
+	umstLog("★FAIL: " + msg);
+}
+
+function umstCb1() { UMSTDone1++; }
+function umstCb2() { UMSTDone2++; }
+
+// mock：按剧本模拟「开播 / 缺件 / 打开失败」三种结局
+function umstMockPlay(name, cb)
+{
+	var nm = "" + name;
+	UMSTCalls.push(nm);
+	var m = UMSTPlan[nm];                       // 缺键 ⇒ void（不抛）
+	var mode = (m === null || m === void) ? "ok" : ("" + m);
+	if(mode == "missing") { umstLog("  mock 缺件：" + nm); if(cb !== null) cb(); return false; }
+	if(mode == "fail")    { umstLog("  mock 打开失败：" + nm); if(cb !== null) cb(); return false; }
+	UMSTCurCb = cb; UMSTCurName = nm; UIMovieActive = true;
+	umstLog("  mock 开播：" + nm);
+	return true;
+}
+
+// mock：与真实 uiMovieClose 一致——停播、清状态、**只返回旧 cb，不调用**
+function umstMockClose()
+{
+	UIMovieActive = false;
+	var c = UMSTCurCb; UMSTCurCb = null; UMSTCurName = "";
+	return null;
+}
+
+// 驱动：模拟「自然结束 / 被跳过」——真实路径＝uiMovieClose() 后由 tick 调 cb，此处等价直调
+function umstDrive()
+{
+	if(UMSTCurCb === null) { umstLog("  （无在播片，驱动忽略）"); return false; }
+	UIMovieActive = false;
+	var c = UMSTCurCb; UMSTCurCb = null; UMSTCurName = "";
+	c();
+	return true;
+}
+
+function umstSetup()
+{
+	uiMovieSeqReset();          // 幂等：清掉可能残留的队列
+	UMSTPlan = %[];
+	UMSTCalls = [];
+	UMSTCurCb = null; UMSTCurName = "";
+	UIMovieActive = false;
+	UMSTDone1 = 0; UMSTDone2 = 0;
+}
+
+function umstInstall()
+{
+	UMSTOrigPlay  = uiMoviePlay;
+	UMSTOrigClose = uiMovieClose;
+	uiMoviePlay   = umstMockPlay;
+	uiMovieClose  = umstMockClose;
+}
+
+function umstUninstall()
+{
+	uiMoviePlay  = UMSTOrigPlay;
+	uiMovieClose = UMSTOrigClose;
+}
+
+// ── 场景 ─────────────────────────────────────────────────────
+
+// S1 成功 2 片串行
+function umstS1()
+{
+	umstSetup();
+	uiMoviePlaySequence(["A", "B"], umstCb1);
+	umstCheck(UMSTCalls.count == 1 && UMSTCalls[0] == "A", "S1 先播 A（1/2）");
+	umstCheck(uiMovieSeqActive() == true, "S1 队列活动");
+	umstDrive();
+	umstCheck(UMSTCalls.count == 2 && UMSTCalls[1] == "B", "S1 A 自然结束后继续 B（2/2）");
+	umstDrive();
+	umstCheck(UMSTDone1 == 1, "S1 末尾回调恰一次");
+	umstCheck(uiMovieSeqActive() == false, "S1 队列已结束");
+}
+
+// S2 首片播放中被跳过
+function umstS2()
+{
+	umstSetup();
+	uiMoviePlaySequence(["A", "B"], umstCb1);
+	umstCheck(UMSTCalls.count == 1 && UMSTCalls[0] == "A", "S2 先播 A");
+	umstDrive();                                  // 跳过 A（与自然结束同一续播路径）
+	umstCheck(UMSTCalls.count == 2 && UMSTCalls[1] == "B", "S2 首片跳过后继续 B");
+	umstDrive();
+	umstCheck(UMSTDone1 == 1, "S2 回调恰一次");
+	umstCheck(uiMovieSeqActive() == false, "S2 队列已结束");
+}
+
+// S3 缺片确定性继续
+function umstS3()
+{
+	umstSetup();
+	UMSTPlan["GONE"] = "missing";
+	uiMoviePlaySequence(["GONE", "B"], umstCb1);
+	umstCheck(UMSTCalls.count == 2 && UMSTCalls[0] == "GONE" && UMSTCalls[1] == "B",
+		"S3 缺片确定性继续到 B");
+	umstCheck(UMSTDone1 == 0 && uiMovieSeqActive() == true, "S3 缺片时不提前回调、队列仍在");
+	umstDrive();
+	umstCheck(UMSTDone1 == 1, "S3 B 结束后回调一次");
+	umstCheck(uiMovieSeqActive() == false, "S3 队列已结束");
+}
+
+// S4 全部失败（缺/失败混合）仍继续并收尾
+function umstS4()
+{
+	umstSetup();
+	UMSTPlan["X"] = "fail";
+	UMSTPlan["GONE2"] = "missing";
+	var ok = uiMoviePlaySequence(["X", "GONE2"], umstCb1);
+	umstCheck(ok == true, "S4 非空名单返回 true（已受理）");
+	umstCheck(UMSTCalls.count == 2, "S4 两片均被尝试");
+	umstCheck(UMSTDone1 == 1, "S4 全失败仍回调恰一次");
+	umstCheck(uiMovieSeqActive() == false, "S4 队列结束");
+}
+
+// S5 外部取消 + 迟到回调不重播
+function umstS5()
+{
+	umstSetup();
+	uiMoviePlaySequence(["A", "B"], umstCb1);
+	var late = UMSTCurCb;
+	umstCheck(late !== null, "S5 A 在播（捕获其终止回调）");
+	var n = UMSTCalls.count;
+	umstCheck(uiMovieSeqReset() == true, "S5 reset 返回 true");
+	umstCheck(uiMovieSeqActive() == false, "S5 reset 后队列不活动");
+	umstCheck(UMSTDone1 == 0, "S5 取消不触发 onDone");
+	if(late !== null) late();                     // 模拟已关闭影片的迟到回调
+	umstCheck(UMSTCalls.count == n, "S5 迟到回调未重播（无新开播）");
+	umstCheck(UMSTDone1 == 0, "S5 迟到回调也不触发 onDone");
+	umstCheck(uiMovieSeqReset() == false, "S5 再次 reset 返回 false（无可取消）");
+}
+
+// S6 重入：旧队列丢弃、新队列接管
+function umstS6()
+{
+	umstSetup();
+	uiMoviePlaySequence(["A", "B"], umstCb1);
+	umstCheck(UMSTCalls.count == 1 && UMSTCalls[0] == "A", "S6 旧队列先播 A");
+	uiMoviePlaySequence(["C"], umstCb2);          // 重入
+	umstCheck(UMSTDone1 == 0, "S6 旧队列回调未触发（被丢弃）");
+	umstCheck(UMSTCalls.count == 2 && UMSTCalls[1] == "C", "S6 新队列开播 C");
+	umstCheck(uiMovieSeqActive() == true, "S6 新队列活动");
+	umstDrive();
+	umstCheck(UMSTDone1 == 0 && UMSTDone2 == 1, "S6 新队列回调恰一次、旧队列 0 次");
+	umstCheck(uiMovieSeqActive() == false, "S6 新队列结束");
+}
+
+// S7 回调恰一次 + 空序列 / null 名单 / 单名字符串
+function umstS7()
+{
+	umstSetup();
+	uiMoviePlaySequence(["A"], umstCb1);
+	umstDrive();
+	umstCheck(UMSTDone1 == 1, "S7 单名队列回调一次");
+	umstDrive();                                  // 无在播片
+	umstCheck(UMSTDone1 == 1, "S7 再次驱动不再回调");
+
+	umstSetup();
+	var ok = uiMoviePlaySequence([], umstCb1);
+	umstCheck(ok == false, "S7 空序列返回 false");
+	umstCheck(UMSTDone1 == 1, "S7 空序列回调恰一次");
+	umstCheck(UMSTCalls.count == 0, "S7 空序列不调用播放器");
+
+	umstSetup();
+	var ok2 = uiMoviePlaySequence(null, umstCb1);
+	umstCheck(ok2 == false, "S7 null 名单返回 false");
+	umstCheck(UMSTDone1 == 1, "S7 null 名单回调恰一次");
+
+	umstSetup();
+	var ok3 = uiMoviePlaySequence("SINGLE", umstCb1);
+	umstCheck(ok3 == true && UMSTCalls.count == 1 && UMSTCalls[0] == "SINGLE",
+		"S7 单名字符串被接受为单元素队列");
+	umstDrive();
+	umstCheck(UMSTDone1 == 1, "S7 单名队列回调恰一次");
+}
+
+function umstC1Duplicate() {
+    umstSetup();
+    uiMoviePlaySequence(["A", "B", "C"], umstCb1);
+    var oldCb = UMSTCurCb;
+    umstCheck(UMSTCalls.length == 1 && UMSTCurName == "A", "Calls1/CurName A");
+
+    umstDrive();
+    umstCheck(UMSTCalls.length == 2 && UMSTCurName == "B", "Calls2/CurName B");
+
+    oldCb();
+    umstCheck(UMSTCalls.length == 2 && UMSTCurName == "B" && UMSTDone1 == 0 && uiMovieSeqActive(), "Calls2/CurName B/Done0/Active");
+
+    umstDrive();
+    umstCheck(UMSTCalls.length == 3 && UMSTCurName == "C", "Calls3/CurName C");
+
+    umstDrive();
+    umstCheck(UMSTDone1 == 1 && !uiMovieSeqActive(), "Done1/非Active");
+
+    oldCb();
+    umstCheck(UMSTCalls.length == 3 && UMSTDone1 == 1, "Calls3/Done1");
+}
+
+// ── 入口 ─────────────────────────────────────────────────────
+function uiMovieSeqTestRun()
+{
+	umstLog("===== 影片队列自测（mock 播放器：不建 VideoOverlay / 不需影片 / 不建图层）=====");
+	UMSTChecks = 0; UMSTFails = 0;
+	umstInstall();
+	try
+	{
+		umstS1(); umstS2(); umstS3(); umstS4(); umstS5(); umstS6(); umstS7(); umstC1Late(); umstC1Duplicate();
+	}
+	catch(eR) { UMSTFails++; umstLog("★FAIL 自测异常中断：" + eR.message); }
+	uiMovieSeqReset();
+	umstUninstall();
+	umstLog("===== 断言 " + UMSTChecks + " 项 / 失败 " + UMSTFails + " 项 =====");
+	umstLog((UMSTFails == 0) ? "★MOVSEQTEST★ DONE" : "★MOVSEQTEST★ FAIL");
+	return (UMSTFails == 0);
+}

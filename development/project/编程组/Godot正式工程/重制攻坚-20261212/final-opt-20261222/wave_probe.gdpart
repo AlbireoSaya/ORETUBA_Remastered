@@ -1,0 +1,94 @@
+class WaveHost:
+	var _catalog
+
+
+func _waves() -> void:
+	var host := WaveHost.new()
+	var base: String = setup.game.path_join("formal_data")
+	host._catalog = load("res://formal/presentation_catalog.gd").open(base)
+	var meter = load("res://formal/otv_pcm_preflight.gd")
+	var count := 0
+	var pre_us := []
+	var native_us := []
+	var old_us := []
+	var loops := 0
+	var identical := 0
+	var samples := 0
+	var tested := {}
+	for lane in ["bgm","se"]:
+		var pins: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(base.path_join("presentation-otv-"+lane+"-program-v1.json"))).tracks
+		var player = load("res://formal/presentation_"+("audio" if lane == "bgm" else "se")+"_otv.gd")
+		for t: Dictionary in pins.values():
+			var uri: String = t.file if lane == "bgm" else t.path
+			var frames := int(t.frames if lane == "bgm" else t.effective_frames)
+			var start := Time.get_ticks_usec()
+			var admitted: bool = meter.matches(host._catalog,uri,t,frames)
+			pre_us.append(Time.get_ticks_usec()-start)
+			# SE 699 has an original stereo 32-bit source and a measured
+			# PCM16 playback packet. The unconverted input uses the decoder.
+			var is_699: bool = lane == "se" and int(t.cue) == 699
+			var direct:bool=not is_699 or data._waves[t.sha256].size()==11
+			_check(admitted == direct and int(data._waves[t.sha256][5]) == (32 if is_699 else 16), "PCM fast admission "+uri)
+			_check(player.media_check(host,t), "media "+uri)
+			var bad := t.duplicate(true)
+			bad.sha256 = "0000"
+			_check(not player.media_check(host,bad) and not meter.matches(host._catalog,uri,t,frames+1),"reject "+uri)
+			start = Time.get_ticks_usec()
+			var before := AudioStreamWAV.load_from_file(setup.src.path_join("formal_data").path_join(uri.trim_prefix("res://")))
+			old_us.append(Time.get_ticks_usec()-start)
+			start = Time.get_ticks_usec()
+			var wav: AudioStreamWAV = player._validated_wave(host,t) if lane == "bgm" else player._wave(host,t)
+			native_us.append(Time.get_ticks_usec()-start)
+			if not _check(before != null and wav != null,"play "+uri):
+				continue
+			if _check(before.data == wav.data and before.mix_rate == wav.mix_rate and before.stereo == wav.stereo and before.format == wav.format and before.get_length() == wav.get_length(), "PCM "+uri):
+				identical += 1
+			if t.loop_enabled:
+				_check(wav.loop_mode == AudioStreamWAV.LOOP_FORWARD and wav.loop_begin == int(t.source_loop_start) and wav.loop_end == int(t.source_loop_end_inclusive)+1,"loop "+uri)
+				loops += 1
+			else:
+				_check(wav.loop_mode == AudioStreamWAV.LOOP_DISABLED,"no loop "+uri)
+			tested[t.sha256] = true
+			count += int(admitted)
+	var raw := 0
+	var rendered:=0
+	var bytes := 0
+	var variants := {}
+	var once := {}
+	for key: String in data._waves:
+		var name := "media/"+key.left(2)+"/"+key+".wav"
+		var path := base.path_join(name)
+		var row: Array = data._waves[key]
+		var origin := FileAccess.get_file_as_bytes(setup.src.path_join("formal_data").path_join(name))
+		var restored: PackedByteArray = data.playback_bytes(path)
+		if row.size()==11:
+			var submitted:=AudioStreamWAV.load_from_buffer(origin)
+			if not _check(submitted!=null and data.sha(origin)==key and origin.slice(0,44).hex_encode()==row[7] and row[5]==32 and restored.decode_u16(34)==16 and submitted.data==restored.slice(44) and data.sha(restored)==row[9],"playback "+name):return
+			rendered+=1
+		elif _check(restored == origin and not restored.is_empty(),"exact "+name):
+			raw+=1
+		bytes += origin.size()
+		samples += int(row[6])
+		var kind := str(row[3])+"/"+str(row[5])
+		variants[kind] = variants.get(kind,0)+1
+		if not once.has(kind) or int(row[6]) < once[kind].frames:
+			once[kind] = {"frames":int(row[6]),"key":key}
+		if tested.has(key):
+			continue
+		var old := AudioStreamWAV.load_from_buffer(origin)
+		var next: AudioStreamWAV = host._catalog.audio("res://"+name)
+		if _check(next != null and old != null and old.data == next.data and old.stereo == next.stereo and old.mix_rate == next.mix_rate and old.get_length() == next.get_length(), "catalog "+name):
+			identical += 1
+	for case: Dictionary in once.values():
+		var row: Array = data._waves[case.key]
+		var path: String = base.path_join("media/"+case.key.left(2)+"/"+case.key+".wav")
+		var blob := FileAccess.get_file_as_bytes(path+".zst")
+		var folded:=row.size()==11
+		var packet := blob.decompress(int(row[8] if folded else row[0]),FileAccess.COMPRESSION_ZSTD)
+		_check(data.sha(data._unfilter(packet,int(row[3]),2 if folded else int(row[5])/8,int(row[6]))) == (row[9] if folded else case.key),"portable restore "+case.key)
+		if ClassDB.class_exists(&"WinglessRaster"):
+			packet[34]=8
+			_check(ClassDB.class_call_static(&"WinglessRaster",&"restore_wave",packet)==null,"reject invalid width")
+	_check(((raw==516 and rendered==0 and count==72) or (raw==73 and rendered==443 and count==73)) and identical==516 and tested.size()==73 and loops==30,"WAV coverage")
+	result.mixer_packets=rendered
+	result.wave = {"exact":raw,"total_bytes":bytes,"total_frames":samples,"streams":identical,"preflight":count,"loops":loops,"formats":variants,"preflight_read":_stats(pre_us),"old_load":_stats(old_us),"new_load":_stats(native_us)}

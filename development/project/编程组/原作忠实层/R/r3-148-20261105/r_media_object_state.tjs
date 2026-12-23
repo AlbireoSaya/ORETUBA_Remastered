@@ -1,0 +1,1374 @@
+// r_media_object_state.tjs
+// Apeiria thread 217 revision-03 (core06/v3) private media/object state writer.
+//
+// Baseline: revision-02 source SHA 67bcca44998b7e2f606cb609ef619a302d6f61b81dc67f8ec2e8ac3b0125d96a.
+// The only v3 adaptation is wait-token resolution for core06: the v3 session
+// does not guarantee session.pending_wait_token; core06 exposes the token via
+// RSceneProductSessionStatus(session).pending_wait_token or the active world's
+// pending_wait.token.  The checkpoint/extension schema remains
+// r-nearpoint-checkpoint/3 + r-nearpoint-presentation/2; this module does not
+// parse or write the v3 container.
+//
+// This module is a same-writer extension for the existing
+// r-nearpoint-presentation/2 lines used by the H148/thread-214 near-point
+// module.  It does not create a second checkpoint format, a second runner, or
+// a second extension schema.  It appends only these line tags to the existing
+// extensions.lines array:
+//
+//   mediaobj  one marker (schema/version)
+//   audio2    per active WaveSoundBuffer: BGM primary/secondary, voice, SE lane
+//   chan2     active RSceneMediaEvents channel projection
+//   async2    object async/callback lifecycle gate + declared completion port
+//   end2      counts
+//
+// A-section restores playback position (with readback and tolerance), physical
+// volume, loop and paused on the real WaveSoundBuffer objects.  It also
+// restores voice and SE lanes, which the earlier revision deliberately skipped.
+// B-section refuses to revive old closures; it projects restored channels into
+// the existing media state so later stop/fade events can reach the real buffer,
+// and it wires a *fresh* callback only through a caller-declared completion
+// port (runtime-only, never serialized).
+//
+// No host handle, closure, pointer, Layer/Bitmap/Video handle or old callback
+// is written to the extension.  No file is written by this module.
+
+var RMediaObjectVersion = 'r-media-object-state/2';
+var RMediaObjectCoreProfile = 'core06-v3';
+var RMediaObjectBaselineSha = '67bcca44998b7e2f606cb609ef619a302d6f61b81dc67f8ec2e8ac3b0125d96a';
+var RMediaObjectSchema = 'r-nearpoint-presentation/2';
+var RMediaObjectMaxSe = 12;
+var RMediaObjectMaxChannels = 32;
+var RMediaObjectPositionToleranceMs = 50;
+var RMediaObjectAsyncPorts = %[];
+var RMediaObjectLastErrorValue = void;
+
+function RMOIsMissing(v)
+{
+    var t = typeof v;
+    return t == 'void' || t == 'undefined' || t == 'Undefined' || v === null;
+}
+
+function RMOIsObject(v)
+{
+    if (RMOIsMissing(v)) return 0;
+    try { return (typeof v == 'Object') ? 1 : 0; } catch (e) { return 0; }
+}
+
+function RMOIsFunction(v)
+{
+    if (RMOIsMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e1) { }
+    try { return (typeof v == 'Function') ? 1 : 0; } catch (e2) { }
+    return 0;
+}
+
+function RMOGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function RMOString(v)
+{
+    if (RMOIsMissing(v)) return '';
+    try { return '' + v; } catch (e) { return ''; }
+}
+
+function RMOInt(v, fallback)
+{
+    if (RMOIsMissing(v)) return fallback;
+    if (typeof v == 'Integer') return 0 + v;
+    if (typeof v == 'Real') return 0 + v;
+    if (typeof v == 'String')
+    {
+        var t = '' + v;
+        if (t == '') return fallback;
+        var i = 0;
+        var neg = 0;
+        if (t.charAt(0) == '-') { neg = 1; i = 1; }
+        var n = 0;
+        var seen = 0;
+        while (i < t.length)
+        {
+            var d = '0123456789'.indexOf(t.charAt(i));
+            if (d < 0) return fallback;
+            n = n * 10 + d;
+            seen = 1;
+            i = i + 1;
+        }
+        if (seen != 1) return fallback;
+        return neg ? -n : n;
+    }
+    if (v === true) return 1;
+    if (v === false) return 0;
+    return fallback;
+}
+
+function RMOBool(v, fallback)
+{
+    if (v === true) return 1;
+    if (v === false) return 0;
+    if (typeof v == 'Integer') return (0 + v) != 0 ? 1 : 0;
+    if (typeof v == 'Real') return (0 + v) != 0 ? 1 : 0;
+    if (typeof v == 'String')
+    {
+        var t = '' + v;
+        if (t == '1' || t.toLowerCase() == 'true') return 1;
+        if (t == '0' || t.toLowerCase() == 'false' || t == '') return 0;
+    }
+    return fallback;
+}
+
+function RMOExceptionText(e)
+{
+    if (RMOIsMissing(e)) return 'void';
+    try { if (!RMOIsMissing(e.message)) return '' + e.message; } catch (e2) { }
+    return '' + e;
+}
+
+function RMOFail(code, detail)
+{
+    var out = %[ok:0, code:'' + code];
+    if (!RMOIsMissing(detail)) out.detail = '' + detail;
+    return out;
+}
+
+function RMOSetError(code, detail)
+{
+    RMediaObjectLastErrorValue = %[ok:0, code:'' + code,
+        detail:(RMOIsMissing(detail) ? '' : ('' + detail))];
+    try { Debug.message('[RMO][ERROR] ' + code + ':' + (RMOIsMissing(detail) ? '' : ('' + detail))); }
+    catch (eLog) { }
+    return RMOFail(code, detail);
+}
+
+function RMOInfo(code, detail)
+{
+    try { Debug.message('[RMO][INFO] ' + code + ':' + (RMOIsMissing(detail) ? '' : ('' + detail))); }
+    catch (eLog) { }
+}
+
+function RMOWarn(code, detail)
+{
+    try { Debug.message('[RMO][WARN] ' + code + ':' + (RMOIsMissing(detail) ? '' : ('' + detail))); }
+    catch (eLog) { }
+}
+
+function RMOEscape(s)
+{
+    var x = RMOString(s);
+    x = x.split('%').join('%25');
+    x = x.split('|').join('%7C');
+    x = x.split('=').join('%3D');
+    x = x.split('\r').join('%0D');
+    x = x.split('\n').join('%0A');
+    return x;
+}
+
+function RMOUnescape(s)
+{
+    // Character scan, not split/join: the TJS build used here inserts NUL
+    // bytes between split/join pieces, which corrupted the mediaobj schema
+    // and other same-writer values.  Decode the exact %XX set written by
+    // RMOEscape in one pass.
+    var x = RMOString(s);
+    var out = '';
+    var i = 0;
+    while (i < x.length)
+    {
+        var c = x.charAt(i);
+        if (c == '%' && (i + 2) < x.length)
+        {
+            var h = x.substring(i + 1, 2);
+            if (h == '0A') { out = out + '\n'; i = i + 3; continue; }
+            if (h == '0D') { out = out + '\r'; i = i + 3; continue; }
+            if (h == '3D') { out = out + '='; i = i + 3; continue; }
+            if (h == '7C') { out = out + '|'; i = i + 3; continue; }
+            if (h == '25') { out = out + '%'; i = i + 3; continue; }
+        }
+        out = out + c;
+        i = i + 1;
+    }
+    return out;
+}
+
+function RMOKV(key, value)
+{
+    return '' + key + '=' + RMOEscape(value);
+}
+
+function RMOBuildLine(tag, kv)
+{
+    var out = '' + tag;
+    for (var i = 0; i < kv.count; i++) out = out + '|' + kv[i];
+    return out;
+}
+
+function RMOParseLine(line)
+{
+    var text = '' + line;
+    var parts = text.split('|');
+    if (parts.count < 1) return void;
+    var kv = %[];
+    for (var i = 1; i < parts.count; i++)
+    {
+        var p = '' + parts[i];
+        var eq = p.indexOf('=');
+        if (eq <= 0) return void;
+        var key = p.substring(0, eq);
+        if (!RMOIsMissing(kv[key])) return void;
+        kv[key] = RMOUnescape(p.substring(eq + 1, p.length));
+    }
+    return %[tag:RMOString(parts[0]), kv:kv];
+}
+
+function RMOGet(kv, key)
+{
+    if (RMOIsMissing(kv) || RMOIsMissing(kv[key])) return '';
+    return RMOString(kv[key]);
+}
+
+function RMOGetInt(kv, key, fallback)
+{
+    if (RMOIsMissing(kv) || RMOIsMissing(kv[key])) return fallback;
+    return RMOInt(kv[key], fallback);
+}
+
+function RMOMediaState()
+{
+    var session = RMOGlobal('K09ProductSession');
+    if (RMOIsMissing(session)) return void;
+    try { return session.media_state; } catch (e) { return void; }
+}
+
+function RMOMediaSnapshot()
+{
+    var state = RMOMediaState();
+    if (RMOIsMissing(state)) return void;
+    var fn = RMOGlobal('RSceneMediaEventsSnapshot');
+    if (RMOIsFunction(fn) != 1) return void;
+    var snap = void;
+    try { snap = fn(state); } catch (e) { snap = void; }
+    if (RMOIsMissing(snap) || RMOBool(snap.ok, 0) != 1) return void;
+    return snap;
+}
+
+function RMOArray(v)
+{
+    if (RMOIsMissing(v) || RMOIsMissing(v.count)) return [];
+    return v;
+}
+
+function RMOBufferRead(buf)
+{
+    var out = %[ok:0, available:0, status:'', position:-1, volume:-1,
+        loop:-1, paused:-1, loop_known:0, paused_known:0, error:''];
+    if (RMOIsMissing(buf)) return out;
+    out.available = 1;
+    try { out.status = '' + buf.status; } catch (e0) { out.status = ''; }
+    try { out.position = RMOInt(buf.position, -1); } catch (e1) { out.position = -1; }
+    try { out.volume = RMOInt(buf.volume, -1); } catch (e2) { out.volume = -1; }
+    try { out.loop = RMOBool(buf.loop, -1); if (out.loop >= 0) out.loop_known = 1; } catch (e3) { out.loop = -1; }
+    try { out.paused = RMOBool(buf.paused, -1); if (out.paused >= 0) out.paused_known = 1; } catch (e4) { out.paused = -1; }
+    out.ok = (out.status != '' && out.position >= 0 && out.volume >= 0) ? 1 : 0;
+    return out;
+}
+
+function RMOBufferApply(buf, want)
+{
+    var out = %[ok:1, requested:0, status_before:'', status_after:'',
+        position_requested:-1, position_before:-1, position_after:-1,
+        position_delta:-1, position_seek_accepted:0, position_restored:0,
+        position_precision:'none',
+        volume_requested:-1, volume_after:-1, volume_restored:0,
+        loop_requested:-1, loop_after:-1, loop_restored:0,
+        paused_requested:-1, paused_after:-1, paused_restored:0,
+        full_state_restored:0, errors:[]];
+    if (RMOIsMissing(buf)) return RMOFail('RMO_BUFFER_MISSING', 'buffer');
+    var before = RMOBufferRead(buf);
+    out.status_before = before.status;
+    out.position_before = before.position;
+    out.requested = 1;
+    var wantPos = RMOInt(want.position, -1);
+    if (wantPos >= 0)
+    {
+        out.position_requested = wantPos;
+        try { buf.position = wantPos; }
+        catch (ePos) { out.errors.push('position_write:' + RMOExceptionText(ePos)); }
+        var afterPos = RMOBufferRead(buf);
+        out.position_after = afterPos.position;
+        out.status_after = afterPos.status;
+        if (out.position_after >= 0)
+        {
+            out.position_seek_accepted = 1;
+            out.position_delta = out.position_after - wantPos;
+            var absDelta = out.position_delta < 0 ? -out.position_delta : out.position_delta;
+            if (absDelta <= RMediaObjectPositionToleranceMs)
+            {
+                out.position_restored = 1;
+                out.position_precision = 'within_tolerance';
+            }
+            else out.position_precision = 'readback_mismatch';
+        }
+        else out.position_precision = 'readback_missing';
+    }
+    var wantVol = RMOInt(want.volume, -1);
+    if (wantVol >= 0)
+    {
+        out.volume_requested = wantVol;
+        if (wantVol > 100000)
+            out.errors.push('volume_out_of_range:' + wantVol);
+        else
+        {
+            try { buf.volume = wantVol; }
+            catch (eVol) { out.errors.push('volume_write:' + RMOExceptionText(eVol)); }
+        }
+        var afterVol = RMOBufferRead(buf);
+        out.volume_after = afterVol.volume;
+        if (out.volume_after == wantVol) out.volume_restored = 1;
+    }
+    var wantLoop = RMOInt(want.loop, -1);
+    if (wantLoop == 0 || wantLoop == 1)
+    {
+        out.loop_requested = wantLoop;
+        try { buf.loop = (wantLoop == 1); }
+        catch (eLoop) { out.errors.push('loop_write:' + RMOExceptionText(eLoop)); }
+        var afterLoop = RMOBufferRead(buf);
+        out.loop_after = afterLoop.loop;
+        if (out.loop_after == wantLoop) out.loop_restored = 1;
+    }
+    var wantPaused = RMOInt(want.paused, -1);
+    if (wantPaused == 0 || wantPaused == 1)
+    {
+        out.paused_requested = wantPaused;
+        try { buf.paused = (wantPaused == 1); }
+        catch (ePause) { out.errors.push('paused_write:' + RMOExceptionText(ePause)); }
+        var afterPause = RMOBufferRead(buf);
+        out.paused_after = afterPause.paused;
+        if (out.paused_after == wantPaused) out.paused_restored = 1;
+    }
+    var full = 1;
+    if (out.position_requested >= 0 && out.position_restored != 1) full = 0;
+    if (out.volume_requested >= 0 && out.volume_restored != 1) full = 0;
+    if (out.loop_requested >= 0 && out.loop_restored != 1) full = 0;
+    if (out.paused_requested >= 0 && out.paused_restored != 1) full = 0;
+    out.full_state_restored = full;
+    return out;
+}
+
+function RMOAudioRow(kind, slot, role, path, pathKnown, buf, source)
+{
+    var state = RMOBufferRead(buf);
+    if (state.status != 'play') return void;
+    if (state.position < 0 || state.volume < 0)
+        return RMOFail('RMO_AUDIO_STATE_INCOMPLETE',
+            kind + ':' + role + ':position=' + state.position + ':volume=' + state.volume
+            + ':loop=' + state.loop + ':paused=' + state.paused);
+    if (RMOString(path) == '')
+        return RMOFail('RMO_AUDIO_PATH_UNKNOWN', kind + ':' + role);
+    return %[ok:1, kind:kind, slot:slot, role:role, path:RMOString(path),
+        path_known:(pathKnown == 1 ? 1 : 0), status:state.status,
+        position:state.position, volume:state.volume, loop:state.loop,
+        paused:state.paused, loop_known:state.loop_known, paused_known:state.paused_known,
+        source:RMOString(source)];
+}
+
+function RMOJoinList(arr)
+{
+    var out = '';
+    var a = RMOArray(arr);
+    for (var i = 0; i < a.count; i++)
+        out = out + (i > 0 ? ',' : '') + RMOString(a[i]);
+    return out;
+}
+
+function RMOBaseAudioPaths(lines)
+{
+    var out = %[bgm:'', voice:''];
+    var arr = RMOArray(lines);
+    for (var i = 0; i < arr.count; i++)
+    {
+        var line = RMOString(arr[i]);
+        var parts = line.split('|');
+        if (parts.count < 2 || RMOString(parts[0]) != 'audio') continue;
+        for (var j = 1; j < parts.count; j++)
+        {
+            var p = RMOString(parts[j]);
+            var eq = p.indexOf('=');
+            if (eq < 0) continue;
+            var k = p.substring(0, eq);
+            var v = p.substring(eq + 1);
+            if (k == 'bgm_cur') out.bgm = v;
+            else if (k == 'last_voice') out.voice = v;
+        }
+    }
+    return out;
+}
+
+function RMOAudioCapture(fallback)
+{
+    var out = %[ok:1, bgm:[], voice:void, se:[], channels:[],
+        bgm_primary:void, bgm_secondary:void, errors:[], warnings:[],
+        identity_unknown:0];
+    var fb = RMOIsMissing(fallback) ? %[bgm:'', voice:''] : fallback;
+    var primaryBuf = RMOGlobal('UIAudioBgm');
+    var secondBuf = RMOGlobal('UIAudioBgmB');
+    var primaryPath = RMOString(RMOGlobal('UIAudioBgmCur'));
+    if (primaryPath == '') primaryPath = RMOString(fb.bgm);
+    var seenPrimary = 0;
+    var seenSecondary = 0;
+    var product = RMOGlobal('RBgmCrossfadeProductCurrent');
+    if (!RMOIsMissing(product) && RMOIsObject(product) == 1
+        && !RMOIsMissing(product.manager) && !RMOIsMissing(product.manager.players))
+    {
+        var players = RMOArray(product.manager.players);
+        for (var i = 0; i < players.count; i++)
+        {
+            var p = players[i];
+            if (RMOIsMissing(p) || RMOIsMissing(p.buffer)) continue;
+            if (i == 0 && p.buffer !== primaryBuf)
+            {
+                out.identity_unknown = 1;
+                out.warnings.push('bgm_primary_buffer_identity_unknown');
+                continue;
+            }
+            if (i == 1 && (RMOIsMissing(secondBuf) || p.buffer !== secondBuf))
+            {
+                out.identity_unknown = 1;
+                out.warnings.push('bgm_secondary_buffer_identity_unknown');
+                continue;
+            }
+            var st = RMOBufferRead(p.buffer);
+            if (st.status != 'play') continue;
+            var path = RMOString(p.currentPath);
+            if (path == '' && i == 0) path = primaryPath;
+            var row = RMOAudioRow('bgm', i, (i == 0 ? 'primary' : 'secondary'),
+                path, (path != '' ? 1 : 0), p.buffer, 'crossfade.players[' + i + ']');
+            if (RMOIsMissing(row) || RMOBool(row.ok, 0) != 1)
+            {
+                out.warnings.push(RMOIsMissing(row) ? 'bgm_player_' + i + '_missing' : RMOString(row.code));
+                continue;
+            }
+            if (i == 0) { out.bgm_primary = row; seenPrimary = 1; }
+            else { out.bgm_secondary = row; seenSecondary = 1; }
+            out.bgm.push(row);
+        }
+    }
+    if (seenPrimary != 1)
+    {
+        var primaryState = RMOBufferRead(primaryBuf);
+        if (primaryState.status == 'play')
+        {
+            var prow = RMOAudioRow('bgm', 0, 'primary', primaryPath,
+                (primaryPath != '' ? 1 : 0), primaryBuf, 'UIAudioBgm');
+            if (RMOIsMissing(prow) || RMOBool(prow.ok, 0) != 1)
+                out.warnings.push(RMOIsMissing(prow) ? 'bgm_primary_missing' : RMOString(prow.code));
+            else
+            {
+                out.bgm_primary = prow;
+                out.bgm.push(prow);
+            }
+        }
+    }
+    if (seenSecondary != 1)
+    {
+        var secondState = RMOBufferRead(secondBuf);
+        if (secondState.status == 'play')
+            out.warnings.push('bgm_secondary_path_unknown');
+    }
+    var voiceBuf = RMOGlobal('UIAudioVoice');
+    var voicePath = RMOString(RMOGlobal('UIAudioLastVoice'));
+    if (voicePath == '') voicePath = RMOString(fb.voice);
+    var voiceState = RMOBufferRead(voiceBuf);
+    if (voiceState.status == 'play')
+    {
+        var vrow = RMOAudioRow('voice', -1, 'voice', voicePath,
+            (voicePath != '' ? 1 : 0), voiceBuf, 'UIAudioVoice');
+        if (RMOIsMissing(vrow) || RMOBool(vrow.ok, 0) != 1)
+            out.warnings.push(RMOIsMissing(vrow) ? 'voice_missing' : RMOString(vrow.code));
+        else out.voice = vrow;
+    }
+    var seBufs = RMOGlobal('UIAudioSe');
+    var sePaths = RMOGlobal('UIAudioSeCur');
+    var seRows = RMOArray(seBufs);
+    var pathRows = RMOArray(sePaths);
+    for (var s = 0; s < RMediaObjectMaxSe; s++)
+    {
+        if (s >= seRows.count) break;
+        var sb = seRows[s];
+        var ss = RMOBufferRead(sb);
+        if (ss.status != 'play') continue;
+        var sp = (s < pathRows.count) ? RMOString(pathRows[s]) : '';
+        var srow = RMOAudioRow('se', s, 'se', sp, (sp != '' ? 1 : 0),
+            sb, 'UIAudioSe[' + s + ']');
+        if (RMOIsMissing(srow) || RMOBool(srow.ok, 0) != 1)
+            out.warnings.push(RMOIsMissing(srow) ? 'se_' + s + '_missing' : RMOString(srow.code));
+        else out.se.push(srow);
+    }
+    var snap = RMOMediaSnapshot();
+    if (!RMOIsMissing(snap))
+    {
+        var chans = RMOArray(snap.channels);
+        for (var c = 0; c < chans.count; c++)
+        {
+            var ch = chans[c];
+            if (RMOIsMissing(ch) || RMOBool(ch.active, 0) != 1) continue;
+            if (out.channels.count >= RMediaObjectMaxChannels) break;
+            var pos = -1;
+            var posSource = 'none';
+            if (!RMOIsMissing(ch.replay))
+            {
+                pos = RMOInt(ch.replay.position_ms, -1);
+                posSource = RMOString(ch.replay.position_source);
+            }
+            out.channels.push(%[kind:RMOString(ch.kind), id:RMOString(ch.id),
+                path:RMOString(ch.path), volume:RMOInt(ch.volume, -1),
+                loop:RMOInt(ch.loop, -1), position:pos,
+                position_source:posSource, token_id:RMOString(ch.token_id)]);
+        }
+    }
+    return out;
+}
+
+function RMOPlayBgmPrimary(path)
+{
+    var play = RMOGlobal('uiAudioPlayBgm');
+    if (RMOIsFunction(play) != 1) return RMOFail('RMO_BGM_PLAY_API_MISSING');
+    var before = RMOString(RMOGlobal('UIAudioBgmCur'));
+    var ok = 0;
+    try { ok = play(path) ? 1 : 0; }
+    catch (e) { return RMOFail('RMO_BGM_PLAY_EXCEPTION', RMOExceptionText(e)); }
+    if (ok != 1) return RMOFail('RMO_BGM_PLAY_FAILED', path);
+    var after = RMOString(RMOGlobal('UIAudioBgmCur'));
+    if (after != path) return RMOFail('RMO_BGM_PATH_NOT_OBSERVED', after);
+    return %[ok:1, path:path, restarted:(before != path ? 1 : 0)];
+}
+
+function RMOPlayBgmSecondary(path)
+{
+    var ensure = RMOGlobal('uiAudioBgmSecondEnsure');
+    if (RMOIsFunction(ensure) != 1) return RMOFail('RMO_BGM_SECOND_API_MISSING');
+    var buf = void;
+    try { buf = ensure(); } catch (e0) { return RMOFail('RMO_BGM_SECOND_EXCEPTION', RMOExceptionText(e0)); }
+    if (RMOIsMissing(buf)) return RMOFail('RMO_BGM_SECOND_BUFFER_MISSING');
+    try
+    {
+        buf.stop();
+        buf.open(path);
+        buf.play();
+    }
+    catch (e1) { return RMOFail('RMO_BGM_SECOND_PLAY_EXCEPTION', RMOExceptionText(e1)); }
+    var state = RMOBufferRead(buf);
+    if (state.status != 'play') return RMOFail('RMO_BGM_SECOND_NOT_PLAYING', state.status);
+    return %[ok:1, path:path, buffer:buf];
+}
+
+function RMOPlayVoice(path)
+{
+    var play = RMOGlobal('uiAudioPlayVoice');
+    if (RMOIsFunction(play) != 1) return RMOFail('RMO_VOICE_PLAY_API_MISSING');
+    var ok = 0;
+    try { ok = play(path) ? 1 : 0; }
+    catch (e) { return RMOFail('RMO_VOICE_PLAY_EXCEPTION', RMOExceptionText(e)); }
+    if (ok != 1) return RMOFail('RMO_VOICE_PLAY_FAILED', path);
+    return %[ok:1, path:path];
+}
+
+function RMOPlaySe(path, lane)
+{
+    var play = RMOGlobal('uiAudioPlaySe');
+    if (RMOIsFunction(play) != 1) return RMOFail('RMO_SE_PLAY_API_MISSING');
+    var ok = 0;
+    try { ok = play(path, lane) ? 1 : 0; }
+    catch (e) { return RMOFail('RMO_SE_PLAY_EXCEPTION', RMOExceptionText(e)); }
+    if (ok != 1) return RMOFail('RMO_SE_PLAY_FAILED', path + ':' + lane);
+    return %[ok:1, path:path, lane:lane];
+}
+
+function RMOStopAllAudio()
+{
+    var stopBgm = RMOGlobal('uiAudioStopBgm');
+    if (RMOIsFunction(stopBgm) == 1) { try { stopBgm(); } catch (e0) { } }
+    var stopVoice = RMOGlobal('uiAudioStopVoice');
+    if (RMOIsFunction(stopVoice) == 1) { try { stopVoice(); } catch (e1) { } }
+    var stopSeAll = RMOGlobal('uiAudioStopSeAll');
+    if (RMOIsFunction(stopSeAll) == 1) { try { stopSeAll(); } catch (e2) { } }
+    try { global.UIAudioBgmCur = ''; } catch (e3) { }
+    return 1;
+}
+
+function RMOApplyAudioRow(row)
+{
+    var kind = RMOString(row.kind);
+    var result = %[ok:1, kind:kind, slot:RMOInt(row.slot, -1),
+        role:RMOString(row.role), path:RMOString(row.path), played:0,
+        buffer:void];
+    var path = RMOString(row.path);
+    if (path == '') return RMOFail('RMO_AUDIO_PATH_EMPTY', kind);
+    if (kind == 'bgm')
+    {
+        if (RMOInt(row.slot, -1) == 1)
+        {
+            var sb = RMOPlayBgmSecondary(path);
+            if (RMOBool(sb.ok, 0) != 1) return sb;
+            result.played = 1;
+            result.buffer = sb.buffer;
+        }
+        else
+        {
+            var pb = RMOPlayBgmPrimary(path);
+            if (RMOBool(pb.ok, 0) != 1) return pb;
+            result.played = 1;
+            result.restarted = RMOInt(pb.restarted, 0);
+            result.buffer = RMOGlobal('UIAudioBgm');
+        }
+    }
+    else if (kind == 'voice')
+    {
+        var vp = RMOPlayVoice(path);
+        if (RMOBool(vp.ok, 0) != 1) return vp;
+        result.played = 1;
+        result.buffer = RMOGlobal('UIAudioVoice');
+    }
+    else if (kind == 'se')
+    {
+        var lane = RMOInt(row.slot, -1);
+        if (lane < 0 || lane >= RMediaObjectMaxSe)
+            return RMOFail('RMO_SE_LANE_INVALID', lane);
+        var sp = RMOPlaySe(path, lane);
+        if (RMOBool(sp.ok, 0) != 1) return sp;
+        result.played = 1;
+        var seBufs = RMOGlobal('UIAudioSe');
+        var seRows = RMOArray(seBufs);
+        result.buffer = (lane < seRows.count) ? seRows[lane] : void;
+    }
+    else return RMOFail('RMO_AUDIO_KIND_UNSUPPORTED', kind);
+    var applied = RMOBufferApply(result.buffer, row);
+    result.apply = applied;
+    if (RMOBool(applied.ok, 0) != 1)
+    {
+        result.ok = 0;
+        result.code = RMOString(applied.code);
+        result.detail = RMOString(applied.detail);
+    }
+    result.position_requested = RMOInt(applied.position_requested, -1);
+    result.position_before = RMOInt(applied.position_before, -1);
+    result.position_after = RMOInt(applied.position_after, -1);
+    result.position_delta = RMOInt(applied.position_delta, -1);
+    result.position_seek_accepted = RMOInt(applied.position_seek_accepted, 0);
+    result.position_restored = RMOInt(applied.position_restored, 0);
+    result.position_precision = RMOString(applied.position_precision);
+    result.volume_requested = RMOInt(applied.volume_requested, -1);
+    result.volume_after = RMOInt(applied.volume_after, -1);
+    result.volume_restored = RMOInt(applied.volume_restored, 0);
+    result.loop_requested = RMOInt(applied.loop_requested, -1);
+    result.loop_after = RMOInt(applied.loop_after, -1);
+    result.loop_restored = RMOInt(applied.loop_restored, 0);
+    result.paused_requested = RMOInt(applied.paused_requested, -1);
+    result.paused_after = RMOInt(applied.paused_after, -1);
+    result.paused_restored = RMOInt(applied.paused_restored, 0);
+    result.full_state_restored = RMOInt(applied.full_state_restored, 0);
+    if (RMOBool(applied.ok, 0) != 1) result.ok = 0;
+    return result;
+}
+
+function RMOApplyAudio(rows)
+{
+    var out = %[ok:1, rows:[], bgm_primary:void, bgm_secondary:void,
+        voice:void, se:[], position_restored:0, full_state_restored:0,
+        errors:[]];
+    var bgmRows = [];
+    var voiceRow = void;
+    var seRows = [];
+    for (var i = 0; i < rows.count; i++)
+    {
+        var row = rows[i];
+        if (RMOIsMissing(row)) continue;
+        if (RMOString(row.kind) == 'bgm') bgmRows.push(row);
+        else if (RMOString(row.kind) == 'voice') voiceRow = row;
+        else if (RMOString(row.kind) == 'se') seRows.push(row);
+    }
+    // Rebuild BGM exactly: stop both physical buffers, then replay the captured
+    // primary/secondary rows.  This removes any earlier base-extension replay
+    // on the wrong buffer and makes future channel projection unambiguous.
+    RMOStopAllAudio();
+    var primary = void;
+    var secondary = void;
+    for (var b = 0; b < bgmRows.count; b++)
+    {
+        var br = bgmRows[b];
+        var applied = RMOApplyAudioRow(br);
+        out.rows.push(applied);
+        if (RMOBool(applied.ok, 0) != 1)
+        {
+            out.ok = 0;
+            out.errors.push(RMOString(applied.code) + ':' + RMOString(applied.path));
+            continue;
+        }
+        if (RMOInt(br.slot, -1) == 1) secondary = applied;
+        else primary = applied;
+    }
+    out.bgm_primary = primary;
+    out.bgm_secondary = secondary;
+    var activePath = '';
+    if (!RMOIsMissing(primary)) activePath = RMOString(primary.path);
+    else if (!RMOIsMissing(secondary)) activePath = RMOString(secondary.path);
+    try { global.UIAudioBgmCur = activePath; } catch (eCur) { }
+    if (!RMOIsMissing(voiceRow))
+    {
+        var vr = RMOApplyAudioRow(voiceRow);
+        out.voice = vr;
+        out.rows.push(vr);
+        if (RMOBool(vr.ok, 0) != 1)
+        {
+            out.ok = 0;
+            out.errors.push(RMOString(vr.code) + ':' + RMOString(vr.path));
+        }
+    }
+    for (var s = 0; s < seRows.count; s++)
+    {
+        var sr = RMOApplyAudioRow(seRows[s]);
+        out.se.push(sr);
+        out.rows.push(sr);
+        if (RMOBool(sr.ok, 0) != 1)
+        {
+            out.ok = 0;
+            out.errors.push(RMOString(sr.code) + ':' + RMOString(sr.path));
+        }
+    }
+    for (var r = 0; r < out.rows.count; r++)
+    {
+        var rr = out.rows[r];
+        if (RMOBool(rr.position_restored, 0) == 1) out.position_restored = RMOInt(out.position_restored, 0) + 1;
+        if (RMOBool(rr.full_state_restored, 0) == 1) out.full_state_restored = RMOInt(out.full_state_restored, 0) + 1;
+    }
+    if (RMOBool(out.ok, 0) != 1) RMOStopAllAudio();
+    return out;
+}
+
+function RMOCrossfadeJobCount()
+{
+    var product = RMOGlobal('RBgmCrossfadeProductCurrent');
+    if (RMOIsMissing(product) || RMOIsObject(product) != 1) return %[present:0, jobs:0, known:1];
+    var jobs = -1;
+    var host = product.host;
+    if (!RMOIsMissing(host))
+    {
+        var jc = host.jobCount;
+        if (RMOIsFunction(jc) == 1)
+        {
+            try { jobs = RMOInt(jc incontextof host, -1); } catch (e0) { jobs = -1; }
+        }
+        if (jobs < 0 && !RMOIsMissing(host.business)
+            && !RMOIsMissing(host.business.bgm_job_is_pending))
+            jobs = RMOInt(host.business.bgm_job_is_pending, -1);
+    }
+    return %[present:1, jobs:jobs, known:(jobs >= 0 ? 1 : 0)];
+}
+
+function RMOWaitTokenOf(session)
+{
+    if (RMOIsMissing(session)) return '';
+    var t = '';
+    try { t = RMOString(session.pending_wait_token); } catch (e0) { t = ''; }
+    if (t != '') return t;
+    var statusFn = RMOGlobal('RSceneProductSessionStatus');
+    if (RMOIsFunction(statusFn) == 1)
+    {
+        var st = void;
+        try { st = statusFn(session); } catch (e1) { st = void; }
+        if (!RMOIsMissing(st))
+        {
+            t = RMOString(st.pending_wait_token);
+            if (t != '') return t;
+        }
+    }
+    var getWorld = RMOGlobal('RScenePlayerGetWorld');
+    if (RMOIsFunction(getWorld) == 1)
+    {
+        var world = void;
+        try { world = getWorld(session.player_state, session.world_id); } catch (e2) { world = void; }
+        if (!RMOIsMissing(world) && !RMOIsMissing(world.pending_wait))
+        {
+            t = RMOString(world.pending_wait.token);
+            if (t != '') return t;
+        }
+    }
+    try { t = RMOString(session.last_submitted_token); } catch (e3) { t = ''; }
+    return t;
+}
+
+function RMOReadAsyncCounts()
+{
+    var out = %[ok:1, scheduler_tokens:0, scheduler_nonwait:0,
+        scheduler_events:0, visual_pending:0,
+        media_tokens:0, media_fades:0, media_callbacks:0, media_known:1,
+        frame_pending:0, frame_previous:0,
+        crossfade_present:0, crossfade_jobs:0, crossfade_known:1,
+        movie_active:0, movie_name:'', movie_position:-1, movie_known:0,
+        wait_token:'', session_present:0];
+    var session = RMOGlobal('K09ProductSession');
+    if (!RMOIsMissing(session))
+    {
+        out.session_present = 1;
+        var waitToken = RMOWaitTokenOf(session);
+        out.wait_token = waitToken;
+        var sched = session.scheduler;
+        if (!RMOIsMissing(sched))
+        {
+            var tokens = RMOArray(sched.tokens);
+            for (var t = 0; t < tokens.count; t++)
+            {
+                var tok = tokens[t];
+                if (RMOIsMissing(tok) || RMOString(tok.status) != 'active') continue;
+                out.scheduler_tokens = RMOInt(out.scheduler_tokens, 0) + 1;
+                var tid = RMOString(tok.token_id);
+                if (waitToken == '' || tid != waitToken)
+                    out.scheduler_nonwait = RMOInt(out.scheduler_nonwait, 0) + 1;
+            }
+            var events = RMOArray(sched.events);
+            for (var e = 0; e < events.count; e++)
+                if (!RMOIsMissing(events[e]) && RMOString(events[e].status) == 'pending')
+                    out.scheduler_events = RMOInt(out.scheduler_events, 0) + 1;
+        }
+        out.visual_pending = RMOInt(session.visual_pending, 0);
+    }
+    var mediaState = RMOMediaState();
+    var snap = RMOMediaSnapshot();
+    if (!RMOIsMissing(mediaState) && RMOIsMissing(snap))
+        out.media_known = 0;
+    if (!RMOIsMissing(snap))
+    {
+        var mt = RMOArray(snap.tokens);
+        for (var i = 0; i < mt.count; i++)
+            if (!RMOIsMissing(mt[i]) && RMOString(mt[i].state) == 'pending')
+                out.media_tokens = RMOInt(out.media_tokens, 0) + 1;
+        out.media_fades = RMOArray(snap.fades).count;
+        out.media_callbacks = RMOArray(snap.callback_owners).count;
+    }
+    var runtime = RMOGlobal('RSceneFrameRuntimeCurrent');
+    if (!RMOIsMissing(runtime))
+    {
+        out.frame_pending = RMOBool(runtime.effect_pending, 0);
+        out.frame_previous = (RMOInt(runtime.previous_handle, 0) != 0) ? 1 : 0;
+    }
+    var cross = RMOCrossfadeJobCount();
+    out.crossfade_present = RMOInt(cross.present, 0);
+    out.crossfade_jobs = RMOInt(cross.jobs, 0);
+    out.crossfade_known = RMOInt(cross.known, 0);
+    var movie = RMOGlobal('UIMovieActive');
+    out.movie_active = RMOBool(movie, 0);
+    if (out.movie_active == 1)
+    {
+        out.movie_name = RMOString(RMOGlobal('UIMovieName'));
+        var mobj = RMOGlobal('UIMovieObj');
+        if (RMOIsMissing(mobj))
+        {
+            out.movie_known = 0;
+            out.movie_position = -1;
+        }
+        else
+        {
+            try { out.movie_position = RMOInt(mobj.position, -1); out.movie_known = 1; }
+            catch (eMov) { out.movie_known = 0; out.movie_position = -1; }
+        }
+    }
+    return out;
+}
+
+function RMODeclaredPort(id)
+{
+    var cfg = RMOGlobal('RNPConfig');
+    if (RMOIsMissing(cfg)) return 0;
+    var list = cfg.r2_async_port_ids;
+    if (RMOIsMissing(list) || RMOIsMissing(list.count)) return 0;
+    for (var i = 0; i < list.count; i++)
+    {
+        var v = RMOString(list[i]);
+        if (v == id || v == 'movie:*' || v == '*') return 1;
+    }
+    return 0;
+}
+
+function RMOAsyncCapture()
+{
+    var counts = RMOReadAsyncCounts();
+    var out = %[ok:1, portable:1, reason:'', frame_pending:counts.frame_pending,
+        frame_previous:counts.frame_previous, scheduler_tokens:counts.scheduler_tokens,
+        scheduler_nonwait:counts.scheduler_nonwait, scheduler_events:counts.scheduler_events,
+        visual_pending:counts.visual_pending, media_tokens:counts.media_tokens,
+        media_fades:counts.media_fades, media_callbacks:counts.media_callbacks,
+        crossfade_present:counts.crossfade_present, crossfade_jobs:counts.crossfade_jobs,
+        crossfade_known:counts.crossfade_known, movie_active:counts.movie_active,
+        movie_name:counts.movie_name, movie_position:counts.movie_position,
+        movie_known:counts.movie_known, port_required:0, port_id:'',
+        old_callback_serialized:0];
+    if (counts.session_present != 1)
+        return %[ok:0, code:'RMO_ASYNC_SESSION_MISSING'];
+    if (counts.media_known != 1)
+        return %[ok:0, code:'RMO_ASYNC_MEDIA_STATE_UNKNOWN'];
+    if (counts.frame_pending != 0 || counts.frame_previous != 0)
+        return %[ok:0, code:'RMO_ASYNC_FRAME_PENDING',
+            detail:'pending=' + counts.frame_pending + ' previous=' + counts.frame_previous];
+    if (counts.scheduler_nonwait != 0 || counts.scheduler_events != 0)
+        return %[ok:0, code:'RMO_ASYNC_SCHEDULER_PENDING',
+            detail:'nonwait=' + counts.scheduler_nonwait + ' events=' + counts.scheduler_events];
+    if (counts.visual_pending != 0)
+        return %[ok:0, code:'RMO_ASYNC_VISUAL_PENDING', detail:'' + counts.visual_pending];
+    if (counts.media_tokens != 0 || counts.media_fades != 0 || counts.media_callbacks != 0)
+        return %[ok:0, code:'RMO_ASYNC_MEDIA_PENDING',
+            detail:'tokens=' + counts.media_tokens + ' fades=' + counts.media_fades
+            + ' callbacks=' + counts.media_callbacks];
+    if (counts.crossfade_present == 1 && counts.crossfade_known != 1)
+        return %[ok:0, code:'RMO_ASYNC_CROSSFADE_COUNT_UNKNOWN'];
+    if (counts.crossfade_jobs != 0)
+        return %[ok:0, code:'RMO_ASYNC_CROSSFADE_JOBS_PENDING', detail:'' + counts.crossfade_jobs];
+    if (counts.movie_active == 1)
+    {
+        if (counts.movie_known != 1)
+            return %[ok:0, code:'RMO_ASYNC_MOVIE_STATE_UNKNOWN'];
+        if (counts.movie_name == '')
+            return %[ok:0, code:'RMO_ASYNC_MOVIE_NAME_MISSING'];
+        var portId = 'movie:' + counts.movie_name;
+        if (RMODeclaredPort(portId) != 1)
+            return %[ok:0, code:'RMO_ASYNC_MOVIE_PORT_UNDECLARED', detail:portId];
+        out.port_required = 1;
+        out.port_id = portId;
+    }
+    return out;
+}
+
+function RMOAsyncPort(id)
+{
+    if (RMOIsMissing(id)) return void;
+    return RMediaObjectAsyncPorts[id];
+}
+
+function RMediaObjectRegisterAsyncPort(id, fn)
+{
+    var key = RMOString(id);
+    if (key == '') return RMOFail('RMO_ASYNC_PORT_ID_REQUIRED');
+    if (RMOIsFunction(fn) != 1) return RMOFail('RMO_ASYNC_PORT_FUNCTION_REQUIRED', key);
+    RMediaObjectAsyncPorts[key] = fn;
+    return %[ok:1, id:key, registered:1];
+}
+
+function RMediaObjectUnregisterAsyncPort(id)
+{
+    var key = RMOString(id);
+    if (key == '') return RMOFail('RMO_ASYNC_PORT_ID_REQUIRED');
+    var existed = RMOIsMissing(RMediaObjectAsyncPorts[key]) ? 0 : 1;
+    RMediaObjectAsyncPorts[key] = void;
+    return %[ok:1, id:key, removed:existed];
+}
+
+function RMOInvokeAsyncPort(id, result)
+{
+    var fn = RMOAsyncPort(id);
+    if (RMOIsFunction(fn) != 1) return RMOFail('RMO_ASYNC_PORT_MISSING', id);
+    try { fn(result); }
+    catch (e) { return RMOFail('RMO_ASYNC_PORT_EXCEPTION', RMOExceptionText(e)); }
+    return %[ok:1, id:id, invoked:1];
+}
+
+function RMOApplyAsync(asyncRow)
+{
+    var out = %[ok:1, old_callbacks_revived:0, fresh_callback:0,
+        movie_restored:0, movie_position_restored:0, crossfade_jobs_restored:0,
+        port_id:''];
+    var counts = RMOReadAsyncCounts();
+    if (counts.session_present != 1)
+        return RMOFail('RMO_ASYNC_LIVE_SESSION_MISSING');
+    if (counts.media_known != 1)
+        return RMOFail('RMO_ASYNC_LIVE_MEDIA_STATE_UNKNOWN');
+    if (counts.frame_pending != 0 || counts.frame_previous != 0)
+        return RMOFail('RMO_ASYNC_LIVE_FRAME_PENDING',
+            'pending=' + counts.frame_pending + ' previous=' + counts.frame_previous);
+    if (counts.scheduler_nonwait != 0 || counts.scheduler_events != 0)
+        return RMOFail('RMO_ASYNC_LIVE_SCHEDULER_PENDING',
+            'nonwait=' + counts.scheduler_nonwait + ' events=' + counts.scheduler_events);
+    if (counts.visual_pending != 0)
+        return RMOFail('RMO_ASYNC_LIVE_VISUAL_PENDING', '' + counts.visual_pending);
+    if (counts.media_tokens != 0 || counts.media_fades != 0 || counts.media_callbacks != 0)
+        return RMOFail('RMO_ASYNC_LIVE_MEDIA_PENDING',
+            'tokens=' + counts.media_tokens + ' fades=' + counts.media_fades
+            + ' callbacks=' + counts.media_callbacks);
+    if (counts.crossfade_present == 1 && counts.crossfade_known != 1)
+        return RMOFail('RMO_ASYNC_LIVE_CROSSFADE_COUNT_UNKNOWN');
+    if (counts.crossfade_jobs > 0)
+        return RMOFail('RMO_ASYNC_LIVE_CROSSFADE_JOBS', '' + counts.crossfade_jobs);
+    var movieActive = RMOInt(asyncRow.movie_active, 0);
+    if (movieActive == 1)
+    {
+        var name = RMOString(asyncRow.movie_name);
+        var portId = RMOString(asyncRow.port_id);
+        if (name == '') return RMOFail('RMO_ASYNC_MOVIE_NAME_MISSING');
+        if (portId == '') return RMOFail('RMO_ASYNC_PORT_ID_MISSING', name);
+        if (RMOIsFunction(RMOAsyncPort(portId)) != 1)
+            return RMOFail('RMO_ASYNC_PORT_MISSING', portId);
+        var play = RMOGlobal('uiMoviePlay');
+        if (RMOIsFunction(play) != 1)
+            return RMOFail('RMO_MOVIE_PLAY_API_MISSING');
+        var cb = function()
+        {
+            var r = %[kind:'movie', name:name, port_id:portId,
+                captured_position:RMOInt(asyncRow.movie_position, -1),
+                position_restored:0, restart_from_begin:1,
+                old_callback_serialized:0];
+            RMOInvokeAsyncPort(portId, r);
+        };
+        var ok = 0;
+        try { ok = play(name, cb) ? 1 : 0; }
+        catch (ePlay) { return RMOFail('RMO_MOVIE_PLAY_EXCEPTION', RMOExceptionText(ePlay)); }
+        if (ok != 1) return RMOFail('RMO_MOVIE_PLAY_FAILED', name);
+        out.movie_restored = 1;
+        out.fresh_callback = 1;
+        out.port_id = portId;
+        out.movie_position_restored = 0;
+    }
+    return out;
+}
+
+function RMONormPath(p)
+{
+    var s = RMOString(p).toLowerCase();
+    return s.split('\\').join('/');
+}
+
+function RMOPathsCompatible(a, b)
+{
+    var x = RMONormPath(a);
+    var y = RMONormPath(b);
+    if (x == '' || y == '') return 0;
+    if (x == y) return 1;
+    if (x.length > y.length && x.substring(x.length - y.length) == y
+        && x.charAt(x.length - y.length - 1) == '/') return 1;
+    if (y.length > x.length && y.substring(y.length - x.length) == x
+        && y.charAt(y.length - x.length - 1) == '/') return 1;
+    return 0;
+}
+
+function RMOProjectChannels(channelRows, audioResult)
+{
+    var out = %[ok:1, projected:0, skipped:0, media_state:0, rows:[], unmatched:[]];
+    var state = RMOMediaState();
+    if (RMOIsMissing(state))
+    {
+        out.media_state = 0;
+        if (channelRows.count > 0)
+            return RMOFail('RMO_MEDIA_STATE_MISSING', '' + channelRows.count);
+        return out;
+    }
+    out.media_state = 1;
+    var restoredRows = [];
+    if (!RMOIsMissing(audioResult) && !RMOIsMissing(audioResult.rows))
+    {
+        var rows = RMOArray(audioResult.rows);
+        for (var i = 0; i < rows.count; i++)
+        {
+            var ar = rows[i];
+            if (RMOIsMissing(ar) || RMOBool(ar.ok, 0) != 1) continue;
+            restoredRows.push(%[kind:RMOString(ar.kind), path:RMOString(ar.path)]);
+        }
+    }
+    for (var c = 0; c < channelRows.count; c++)
+    {
+        var row = channelRows[c];
+        if (RMOIsMissing(row)) continue;
+        var kind = RMOString(row.kind);
+        var path = RMOString(row.path);
+        var id = RMOString(row.id);
+        if (id == '' || kind == '' || path == '') { out.skipped = RMOInt(out.skipped, 0) + 1; continue; }
+        var matched = 0;
+        for (var m = 0; m < restoredRows.count; m++)
+        {
+            if (restoredRows[m].kind == kind && RMOPathsCompatible(restoredRows[m].path, path) == 1)
+            {
+                matched = 1;
+                break;
+            }
+        }
+        if (matched != 1)
+        {
+            out.skipped = RMOInt(out.skipped, 0) + 1;
+            out.unmatched.push(%[id:id, kind:kind, path:path]);
+            if (kind == 'bgm' || kind == 'voice' || kind == 'se') out.ok = 0;
+            continue;
+        }
+        var ch = void;
+        try { ch = state.channels[id]; } catch (e0) { ch = void; }
+        var created = 0;
+        if (RMOIsMissing(ch))
+        {
+            var make = RMOGlobal('RSMENewChannelRecord');
+            if (RMOIsFunction(make) != 1)
+                return RMOFail('RMO_MEDIA_CHANNEL_API_MISSING');
+            try { ch = make(state, id, kind, 'restored_projection'); }
+            catch (e1) { return RMOFail('RMO_MEDIA_CHANNEL_CREATE_EXCEPTION', RMOExceptionText(e1)); }
+            if (RMOIsMissing(ch)) return RMOFail('RMO_MEDIA_CHANNEL_CREATE_FAILED', id);
+            state.channels[id] = ch;
+            state.channel_order.push(id);
+            created = 1;
+        }
+        ch.kind = kind;
+        ch.active = 1;
+        ch.status = 'playing';
+        ch.path = path;
+        ch.volume = RMOInt(row.volume, -1);
+        ch.base_volume = RMOInt(row.volume, -1);
+        ch.loop = RMOInt(row.loop, -1);
+        ch.handle = 'restored:' + kind + ':' + id;
+        ch.token_id = '';
+        ch.restored_projection = 1;
+        ch.restore_source = RMediaObjectVersion;
+        if (RMOIsMissing(ch.device_time) || RMOIsObject(ch.device_time) != 1)
+            ch.device_time = %[logical_start:-1, logical_last:-1,
+                device_start_ms:-1, device_last_ms:-1, duration_ms:-1,
+                seek_base_ms:0, max_abs_drift_ms:0, mapping:'none'];
+        ch.device_time.mapping = 'restored_projection';
+        ch.device_time.device_start_ms = RMOInt(row.position, -1);
+        ch.device_time.device_last_ms = RMOInt(row.position, -1);
+        ch.device_time.seek_base_ms = 0;
+        ch.device_time.max_abs_drift_ms = 0;
+        out.projected = RMOInt(out.projected, 0) + 1;
+        out.rows.push(%[id:id, kind:kind, path:path, created:created]);
+    }
+    return out;
+}
+
+function RMediaObjectAppendCaptureLines(lines, state, session, options)
+{
+    RMediaObjectLastErrorValue = void;
+    if (RMOIsMissing(lines) || RMOIsMissing(lines.count))
+        return RMOSetError('RMO_LINES_REQUIRED', 'capture');
+    var audio = RMOAudioCapture(RMOBaseAudioPaths(lines));
+    if (RMOIsMissing(audio) || RMOBool(audio.ok, 0) != 1)
+        return RMOSetError('RMO_AUDIO_CAPTURE_FAILED',
+            RMOIsMissing(audio) ? 'void' : (RMOString(audio.code) + ':' + RMOString(audio.detail)));
+    var async = RMOAsyncCapture();
+    if (RMOIsMissing(async) || RMOBool(async.ok, 0) != 1)
+        return async;
+    if (RMOBool(async.portable, 0) != 1)
+        return RMOSetError('RMO_ASYNC_NOT_PORTABLE', RMOString(async.reason));
+    var media = RMOMediaSnapshot();
+    var mediaLt = RMOIsMissing(media) ? -1 : RMOInt(media.logical_time, -1);
+    lines.push(RMOBuildLine('mediaobj', [
+        RMOKV('schema', RMediaObjectVersion),
+        RMOKV('version', 2),
+        RMOKV('logical_time', mediaLt),
+        RMOKV('position_tolerance_ms', RMediaObjectPositionToleranceMs),
+        RMOKV('audio_rows', audio.bgm.count + audio.se.count + (RMOIsMissing(audio.voice) ? 0 : 1)),
+        RMOKV('channel_rows', audio.channels.count),
+        RMOKV('warnings', audio.warnings.count),
+        RMOKV('warnings_text', RMOJoinList(audio.warnings)),
+        RMOKV('identity_unknown', audio.identity_unknown),
+        RMOKV('audio_errors', audio.errors.count)]));
+    for (var b = 0; b < audio.bgm.count; b++)
+    {
+        var br = audio.bgm[b];
+        lines.push(RMOBuildLine('audio2', [
+            RMOKV('kind', 'bgm'), RMOKV('slot', br.slot), RMOKV('role', br.role),
+            RMOKV('path', br.path), RMOKV('path_known', br.path_known),
+            RMOKV('status', br.status), RMOKV('position', br.position),
+            RMOKV('volume', br.volume), RMOKV('loop', br.loop),
+            RMOKV('paused', br.paused), RMOKV('loop_known', br.loop_known),
+            RMOKV('paused_known', br.paused_known), RMOKV('source', br.source)]));
+    }
+    if (!RMOIsMissing(audio.voice))
+    {
+        var vr = audio.voice;
+        lines.push(RMOBuildLine('audio2', [
+            RMOKV('kind', 'voice'), RMOKV('slot', -1), RMOKV('role', 'voice'),
+            RMOKV('path', vr.path), RMOKV('path_known', vr.path_known),
+            RMOKV('status', vr.status), RMOKV('position', vr.position),
+            RMOKV('volume', vr.volume), RMOKV('loop', vr.loop),
+            RMOKV('paused', vr.paused), RMOKV('source', vr.source)]));
+    }
+    for (var s = 0; s < audio.se.count; s++)
+    {
+        var sr = audio.se[s];
+        lines.push(RMOBuildLine('audio2', [
+            RMOKV('kind', 'se'), RMOKV('slot', sr.slot), RMOKV('role', 'se'),
+            RMOKV('path', sr.path), RMOKV('path_known', sr.path_known),
+            RMOKV('status', sr.status), RMOKV('position', sr.position),
+            RMOKV('volume', sr.volume), RMOKV('loop', sr.loop),
+            RMOKV('paused', sr.paused), RMOKV('source', sr.source)]));
+    }
+    for (var c = 0; c < audio.channels.count; c++)
+    {
+        var ch = audio.channels[c];
+        lines.push(RMOBuildLine('chan2', [
+            RMOKV('kind', ch.kind), RMOKV('id', ch.id), RMOKV('path', ch.path),
+            RMOKV('volume', ch.volume), RMOKV('loop', ch.loop),
+            RMOKV('position', ch.position), RMOKV('position_source', ch.position_source),
+            RMOKV('token_id', ch.token_id)]));
+    }
+    lines.push(RMOBuildLine('async2', [
+        RMOKV('portable', async.portable), RMOKV('frame_pending', async.frame_pending),
+        RMOKV('frame_previous', async.frame_previous),
+        RMOKV('scheduler_tokens', async.scheduler_tokens),
+        RMOKV('scheduler_nonwait', async.scheduler_nonwait),
+        RMOKV('scheduler_events', async.scheduler_events),
+        RMOKV('visual_pending', async.visual_pending),
+        RMOKV('media_tokens', async.media_tokens),
+        RMOKV('media_fades', async.media_fades),
+        RMOKV('media_callbacks', async.media_callbacks),
+        RMOKV('crossfade_present', async.crossfade_present),
+        RMOKV('crossfade_jobs', async.crossfade_jobs),
+        RMOKV('crossfade_known', async.crossfade_known),
+        RMOKV('movie_active', async.movie_active),
+        RMOKV('movie_name', async.movie_name),
+        RMOKV('movie_position', async.movie_position),
+        RMOKV('movie_known', async.movie_known),
+        RMOKV('port_required', async.port_required),
+        RMOKV('port_id', async.port_id),
+        RMOKV('old_callback_serialized', 0)]));
+    lines.push(RMOBuildLine('end2', [
+        RMOKV('audio', audio.bgm.count + audio.se.count + (RMOIsMissing(audio.voice) ? 0 : 1)),
+        RMOKV('channels', audio.channels.count),
+        RMOKV('async', 1)]));
+    return %[ok:1, audio:audio, async:async, lines_added:2 + audio.bgm.count
+        + audio.se.count + (RMOIsMissing(audio.voice) ? 0 : 1)
+        + audio.channels.count];
+}
+
+function RMOParseExtension(ext)
+{
+    var out = %[ok:1, present:0, audio:[], channels:[], async:void, marker:void, end:void];
+    var lines = RMOArray(ext.lines);
+    for (var i = 0; i < lines.count; i++)
+    {
+        var parsed = RMOParseLine(lines[i]);
+        if (RMOIsMissing(parsed)) return RMOFail('RMO_EXTENSION_LINE_INVALID', '' + i);
+        var tag = RMOString(parsed.tag);
+        if (tag == 'mediaobj')
+        {
+            if (RMOBool(out.present, 0) == 1) return RMOFail('RMO_EXTENSION_DUPLICATE_MARKER');
+            if (RMOString(parsed.kv.schema) != RMediaObjectVersion)
+                return RMOFail('RMO_EXTENSION_SCHEMA_MISMATCH', RMOString(parsed.kv.schema));
+            out.present = 1;
+            out.marker = parsed.kv;
+        }
+        else if (tag == 'audio2')
+        {
+            out.audio.push(%[kind:RMOGet(parsed.kv, 'kind'),
+                slot:RMOGetInt(parsed.kv, 'slot', -1),
+                role:RMOGet(parsed.kv, 'role'), path:RMOGet(parsed.kv, 'path'),
+                path_known:RMOGetInt(parsed.kv, 'path_known', 0),
+                status:RMOGet(parsed.kv, 'status'),
+                position:RMOGetInt(parsed.kv, 'position', -1),
+                volume:RMOGetInt(parsed.kv, 'volume', -1),
+                loop:RMOGetInt(parsed.kv, 'loop', -1),
+                loop_known:RMOGetInt(parsed.kv, 'loop_known', 0),
+                paused_known:RMOGetInt(parsed.kv, 'paused_known', 0),
+                paused:RMOGetInt(parsed.kv, 'paused', -1),
+                source:RMOGet(parsed.kv, 'source')]);
+        }
+        else if (tag == 'chan2')
+        {
+            out.channels.push(%[kind:RMOGet(parsed.kv, 'kind'),
+                id:RMOGet(parsed.kv, 'id'), path:RMOGet(parsed.kv, 'path'),
+                volume:RMOGetInt(parsed.kv, 'volume', -1),
+                loop:RMOGetInt(parsed.kv, 'loop', -1),
+                loop_known:RMOGetInt(parsed.kv, 'loop_known', 0),
+                paused_known:RMOGetInt(parsed.kv, 'paused_known', 0),
+                position:RMOGetInt(parsed.kv, 'position', -1),
+                position_source:RMOGet(parsed.kv, 'position_source'),
+                token_id:RMOGet(parsed.kv, 'token_id')]);
+        }
+        else if (tag == 'async2') out.async = parsed.kv;
+        else if (tag == 'end2') out.end = parsed.kv;
+    }
+    if (RMOBool(out.present, 0) != 1) return out;
+    if (RMOIsMissing(out.async)) return RMOFail('RMO_EXTENSION_ASYNC_MISSING');
+    if (RMOIsMissing(out.end)) return RMOFail('RMO_EXTENSION_END_MISSING');
+    var declaredAudio = RMOGetInt(out.end, 'audio', -1);
+    var declaredChannels = RMOGetInt(out.end, 'channels', -1);
+    if (declaredAudio != out.audio.count)
+        return RMOFail('RMO_EXTENSION_AUDIO_COUNT_MISMATCH', '' + declaredAudio);
+    if (declaredChannels != out.channels.count)
+        return RMOFail('RMO_EXTENSION_CHANNEL_COUNT_MISMATCH', '' + declaredChannels);
+    return out;
+}
+
+function RMediaObjectApplyExtensionLines(ext, state, options)
+{
+    RMediaObjectLastErrorValue = void;
+    if (RMOIsMissing(ext)) return RMOSetError('RMO_EXTENSION_REQUIRED');
+    var parsed = RMOParseExtension(ext);
+    if (RMOIsMissing(parsed) || RMOBool(parsed.ok, 0) != 1) return parsed;
+    if (RMOBool(parsed.present, 0) != 1)
+        return %[ok:1, present:0, old_callbacks_revived:0, audio:void, async:void, channels:void];
+    if (RMOGetInt(parsed.async, 'portable', 0) != 1)
+        return RMOFail('RMO_ASYNC_CAPTURE_NOT_PORTABLE',
+            RMOGet(parsed.async, 'reason'));
+    var audio = RMOApplyAudio(parsed.audio);
+    if (RMOIsMissing(audio) || RMOBool(audio.ok, 0) != 1)
+        return RMOFail('RMO_AUDIO_RESTORE_FAILED',
+            RMOIsMissing(audio) ? 'void'
+                : (RMOArray(audio.errors).count > 0 ? RMOString(audio.errors[0]) : ''));
+    var async = RMOApplyAsync(parsed.async);
+    if (RMOIsMissing(async) || RMOBool(async.ok, 0) != 1)
+    {
+        RMOStopAllAudio();
+        return async;
+    }
+    var channels = RMOProjectChannels(parsed.channels, audio);
+    if (RMOIsMissing(channels) || RMOBool(channels.ok, 0) != 1)
+    {
+        RMOStopAllAudio();
+        return RMOFail('RMO_MEDIA_CHANNEL_UNMATCHED',
+            RMOIsMissing(channels) ? 'void' : ('' + RMOArray(channels.unmatched).count));
+    }
+    var full = 1;
+    for (var i = 0; i < audio.rows.count; i++)
+        if (RMOBool(audio.rows[i].full_state_restored, 0) != 1) full = 0;
+    var savedLt = RMOGetInt(parsed.marker, 'logical_time', -1);
+    var clockRestored = 0;
+    if (savedLt >= 0)
+    {
+        var ps = RMOGlobal('K09ProductSession');
+        if (!RMOIsMissing(ps))
+        {
+            var current = RMOInt(ps.last_now, -1);
+            if (current < savedLt)
+            {
+                ps.last_now = savedLt;
+                clockRestored = 1;
+            }
+            var mediaState = RMOMediaState();
+            if (!RMOIsMissing(mediaState)
+                && RMOInt(mediaState.logical_time, -1) < savedLt)
+            {
+                mediaState.logical_time = savedLt;
+                clockRestored = 1;
+            }
+        }
+    }
+    return %[ok:1, present:1, audio:audio, async:async, channels:channels,
+        position_restored_rows:RMOInt(audio.position_restored, 0),
+        full_state_restored_rows:RMOInt(audio.full_state_restored, 0),
+        full_state_restored:full, old_callbacks_revived:0,
+        token_restored:0, fade_restored:0, completion_synthesized:0,
+        media_logical_time:savedLt, clock_restored:clockRestored];
+}
+
+function RMediaObjectDescribe()
+{
+    return %[ok:1, version:RMediaObjectVersion,
+        core_profile:RMediaObjectCoreProfile,
+        baseline_sha256:RMediaObjectBaselineSha,
+        extension_schema:RMediaObjectSchema,
+        tags:['mediaobj','audio2','chan2','async2','end2'],
+        position_tolerance_ms:RMediaObjectPositionToleranceMs,
+        audio:['bgm primary/secondary','voice','se 0..11'],
+        audio_state:['path','status','position','volume','loop','paused'],
+        channel_projection:1, old_callback_serialized:0,
+        async_ports:'runtime-only RMediaObjectRegisterAsyncPort',
+        movie:'fresh callback through declared port; position not written',
+        file_io:0, host_handle_serialized:0, closure_serialized:0];
+}
+
+function RMediaObjectLastError()
+{
+    return RMediaObjectLastErrorValue;
+}

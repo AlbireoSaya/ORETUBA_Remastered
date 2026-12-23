@@ -1,0 +1,501 @@
+// ============================================================
+// r_scene_sparse_initial_memory.tjs
+//
+// Strict sparse-memory adapter for the existing 52 R scene player.
+// build_r_scene_initial_state.py replaces exactly two marker lines with the
+// scene spec and generated per-region reader functions.
+//
+// Allocated but unwritten bytes throw UNKNOWN_INITIAL_MEMORY.  canonical
+// RMemoryRead8 checks dirty first, so a write followed by a read is valid and
+// does not invent old bytes.  Unproven logical values are never zero-filled.
+//
+// 57 change: the source range is a per-world writable COW execution region.
+// Its read_byte callback is bound to the immutable shared source cache; all
+// canonical writes land in that world's RMemory dirty map.  bundle.source.hex,
+// the shared cache bytes and the bundle SHA are never mutated.
+// ============================================================
+
+var RSceneSparseInitialMemoryVersion = 'r-scene-sparse-initial-memory/1';
+global.RSceneSparseInitialMemorySpec = void;
+global.RSceneSparseRegionReaders = [];
+
+//@@R_SCENE_SPARSE_SPEC@@
+//@@R_SCENE_SPARSE_READERS@@
+
+function RSceneSparseMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneSparseIsInteger(v)
+{
+    return (typeof v == 'Integer');
+}
+
+function RSceneSparseIsArrayLike(v)
+{
+    return (!RSceneSparseMissing(v) && RSceneSparseIsInteger(v.count));
+}
+
+function RSceneSparseHexNibble(c)
+{
+    if(c == '0') return 0; if(c == '1') return 1; if(c == '2') return 2; if(c == '3') return 3;
+    if(c == '4') return 4; if(c == '5') return 5; if(c == '6') return 6; if(c == '7') return 7;
+    if(c == '8') return 8; if(c == '9') return 9;
+    if(c == 'a' || c == 'A') return 10; if(c == 'b' || c == 'B') return 11;
+    if(c == 'c' || c == 'C') return 12; if(c == 'd' || c == 'D') return 13;
+    if(c == 'e' || c == 'E') return 14; if(c == 'f' || c == 'F') return 15;
+    return -1;
+}
+
+function RSceneSparseSourcePrepare(cacheKey, hex, expectedSize)
+{
+    if(RSceneSparseMissing(cacheKey) || typeof cacheKey != 'String') throw new global.Exception('SOURCE_ADAPTER_KEY_MISSING');
+    if(RSceneSparseMissing(hex) || typeof hex != 'String') throw new global.Exception('SOURCE_ADAPTER_HEX_MISSING');
+    if(!RSceneSparseIsInteger(expectedSize) || expectedSize <= 0) throw new global.Exception('SOURCE_ADAPTER_SIZE_INVALID');
+    if(typeof global.RSceneSparseSourceCache != 'Object') global.RSceneSparseSourceCache = %[];
+    var old = global.RSceneSparseSourceCache[cacheKey];
+    if(typeof old == 'Object')
+    {
+        if(!RSceneSparseIsInteger(old.size) || (0 + old.size) != (0 + expectedSize))
+            throw new global.Exception('SOURCE_ADAPTER_SIZE_MISMATCH');
+        return old;
+    }
+    var n = hex.length;
+    if((n % 2) != 0) throw new global.Exception('SOURCE_ADAPTER_HEX_ODD');
+    if((n / 2) != (0 + expectedSize)) throw new global.Exception('SOURCE_ADAPTER_HEX_SIZE_MISMATCH');
+    var bytes = [];
+    var i;
+    for(i = 0; i < n; i += 2)
+    {
+        var a = RSceneSparseHexNibble(hex.charAt(i));
+        var b = RSceneSparseHexNibble(hex.charAt(i + 1));
+        if(a < 0 || b < 0) throw new global.Exception('SOURCE_ADAPTER_HEX_DIGIT');
+        bytes.push((a << 4) | b);
+    }
+    var entry = %[size:bytes.count, bytes:bytes, readonly:1];
+    global.RSceneSparseSourceCache[cacheKey] = entry;
+    return entry;
+}
+
+function RSceneSparseSourceByte(cacheKey, offset)
+{
+    if(typeof cacheKey != 'String' || typeof global.RSceneSparseSourceCache != 'Object')
+        throw new global.Exception('SOURCE_ADAPTER_NOT_READY');
+    var entry = global.RSceneSparseSourceCache[cacheKey];
+    if(typeof entry != 'Object') throw new global.Exception('SOURCE_ADAPTER_NOT_READY:' + cacheKey);
+    if(!RSceneSparseIsInteger(offset) || offset < 0 || offset >= (0 + entry.size))
+        throw new global.Exception('SOURCE_ADAPTER_RANGE:' + cacheKey + ':' + offset);
+    var value = entry.bytes[offset];
+    if(!RSceneSparseIsInteger(value)) throw new global.Exception('SOURCE_ADAPTER_BYTE_MISSING:' + offset);
+    return value;
+}
+
+// Explicit owner-bound read_byte for the source COW region.  The owner holds the
+// immutable shared cache bytes; this function never writes them.
+function RSceneSparseReadSourceBytes(offset)
+{
+    var o = this;
+    if(RSceneSparseMissing(o) || RSceneSparseMissing(o.bytes) || !RSceneSparseIsInteger(o.size))
+        throw new global.Exception('SOURCE_ADAPTER_NOT_READY');
+    if(!RSceneSparseIsInteger(offset) || offset < 0 || offset >= (0 + o.size))
+        throw new global.Exception('SOURCE_ADAPTER_RANGE');
+    var value = o.bytes[offset];
+    if(!RSceneSparseIsInteger(value)) throw new global.Exception('UNKNOWN_INITIAL_MEMORY');
+    if(value < 0 || value > 255) throw new global.Exception('SOURCE_ADAPTER_BYTE_INVALID');
+    return value & 255;
+}
+
+function RSceneSparseRegionsOverlap(a, b)
+{
+    if(RSceneSparseMissing(a) || RSceneSparseMissing(b)) return 1;
+    if(!RSceneSparseIsInteger(a.base) || !RSceneSparseIsInteger(a.size)) return 1;
+    if(!RSceneSparseIsInteger(b.base) || !RSceneSparseIsInteger(b.size)) return 1;
+    return (a.base < b.base + b.size) && (b.base < a.base + a.size);
+}
+
+function RSceneSparseMakeRegion(regionSpec, index)
+{
+    if(RSceneSparseMissing(regionSpec)) throw new global.Exception('SPARSE_REGION_SPEC_MISSING');
+    if(!RSceneSparseIsInteger(regionSpec.base) || !RSceneSparseIsInteger(regionSpec.size)
+     || regionSpec.size <= 0 || !RSceneSparseIsInteger(regionSpec.writable))
+        throw new global.Exception('SPARSE_REGION_SPEC_INVALID:' + index);
+    if(RSceneSparseMissing(global.RSceneSparseRegionReaders)
+     || !RSceneSparseIsArrayLike(global.RSceneSparseRegionReaders))
+        throw new global.Exception('SPARSE_REGION_READERS_MISSING');
+    var reader = global.RSceneSparseRegionReaders[index];
+    if(RSceneSparseMissing(reader)) throw new global.Exception('SPARSE_REGION_READER_MISSING:' + index);
+    var owner = 'unknown';
+    if(typeof regionSpec.owner == 'String') owner = regionSpec.owner;
+    var kind = 'unknown';
+    if(typeof regionSpec.kind == 'String') kind = regionSpec.kind;
+    return %[base:regionSpec.base, size:regionSpec.size, writable:regionSpec.writable,
+             read_byte:reader, owner:owner, kind:kind];
+}
+
+function RSceneSparseNativeInvoke(addr, ctx, args, payload)
+{
+    var world = void;
+    if(!RSceneSparseMissing(payload) && !RSceneSparseMissing(payload.world)) world = payload.world;
+    if(!RSceneSparseMissing(world) && typeof world == 'Object')
+    {
+        world.partial = 1;
+        world.r_scene_block_code = 'BLOCKED_HANDLER_ACTION_UNPROVEN';
+        world.r_scene_block_handler = addr;
+    }
+    var op = -1;
+    if(!RSceneSparseMissing(payload) && RSceneSparseIsInteger(payload.opcode)) op = 0 + payload.opcode;
+    throw new global.Exception('BLOCKED_HANDLER_ACTION_UNPROVEN:opcode=' + op + ':handler=' + addr + ':action_evidence=absent:origin=observed_partial');
+}
+
+function RSceneSparseCopyIntArray(src, code)
+{
+    if(RSceneSparseMissing(src)) return void;
+    if(!RSceneSparseIsArrayLike(src)) throw new global.Exception(code);
+    var out = [];
+    var i = 0;
+    while(i < src.count)
+    {
+        if(!RSceneSparseIsInteger(src[i])) throw new global.Exception(code + ':NON_INTEGER');
+        out.push(0 + src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+function RSceneSparseCopyRelocs(src)
+{
+    if(RSceneSparseMissing(src)) return void;
+    if(!RSceneSparseIsArrayLike(src)) throw new global.Exception('SPARSE_EXPRESSION_RELOCS_INVALID');
+    var out = [];
+    var i = 0;
+    while(i < src.count)
+    {
+        var r = src[i];
+        if(RSceneSparseMissing(r)) { out.push(void); i = i + 1; continue; }
+        out.push(%[group:r.group, index:r.index, value:r.value, kind:r.kind]);
+        i = i + 1;
+    }
+    return out;
+}
+
+function RSceneSparseCopyArrays(src)
+{
+    if(RSceneSparseMissing(src)) return void;
+    if(!RSceneSparseIsArrayLike(src)) throw new global.Exception('SPARSE_ARRAYS_INVALID');
+    var out = [];
+    var i = 0;
+    while(i < src.count)
+    {
+        var row = src[i];
+        if(RSceneSparseMissing(row)) { out.push(void); i = i + 1; continue; }
+        var vals = [];
+        if(!RSceneSparseMissing(row.values) && RSceneSparseIsArrayLike(row.values))
+        {
+            var j = 0;
+            while(j < row.values.count)
+            {
+                if(!RSceneSparseIsInteger(row.values[j])) throw new global.Exception('SPARSE_ARRAY_VALUE_INVALID');
+                vals.push(0 + row.values[j]);
+                j = j + 1;
+            }
+        }
+        out.push(%[id:row.id, values:vals]);
+        i = i + 1;
+    }
+    return out;
+}
+
+function RSceneSparseCopyBanks(src)
+{
+    if(RSceneSparseMissing(src)) return void;
+    if(!RSceneSparseIsArrayLike(src)) throw new global.Exception('SPARSE_BANKS_INVALID');
+    var out = [];
+    var i = 0;
+    while(i < src.count) { out.push(src[i]); i = i + 1; }
+    return out;
+}
+
+function RSceneSparseBuildInitialState(bundle, spec)
+{
+    if(RSceneSparseMissing(global.RScenePlayerCreateWorld)) throw new global.Exception('R_SCENE_PLAYER_NOT_LOADED');
+    if(RSceneSparseMissing(bundle) || RSceneSparseMissing(bundle.source)) throw new global.Exception('R_SCENE_BUNDLE_MISSING');
+    if(RSceneSparseMissing(bundle.source.sha256) || typeof bundle.source.sha256 != 'String')
+        throw new global.Exception('R_SCENE_BUNDLE_SHA_MISSING');
+    if(!RSceneSparseIsInteger(bundle.source.size) || bundle.source.size <= 0)
+        throw new global.Exception('R_SCENE_BUNDLE_SIZE_MISSING');
+    if(RSceneSparseMissing(spec)) spec = global.RSceneSparseInitialMemorySpec;
+    if(RSceneSparseMissing(spec)) throw new global.Exception('R_SCENE_SPARSE_SPEC_MISSING');
+    if(typeof spec.source_sha256 != 'String' || ('' + bundle.source.sha256) != ('' + spec.source_sha256))
+        throw new global.Exception('BUNDLE_SOURCE_MISMATCH');
+    if(!RSceneSparseIsInteger(spec.source_size) || (0 + bundle.source.size) != (0 + spec.source_size))
+        throw new global.Exception('BUNDLE_SOURCE_SIZE_MISMATCH');
+    if(!RSceneSparseIsInteger(spec.entry) || !RSceneSparseIsInteger(spec.entry_offset)
+     || !RSceneSparseIsInteger(spec.source_load_base) || !RSceneSparseIsInteger(spec.ctx))
+        throw new global.Exception('R_SCENE_SPARSE_SPEC_INVALID');
+    var handlers = [];
+    var i;
+    if(!RSceneSparseMissing(spec.native_handlers) && RSceneSparseIsArrayLike(spec.native_handlers))
+    {
+        for(i = 0; i < spec.native_handlers.count; i++) handlers.push(spec.native_handlers[i]);
+    }
+    var observedCursor = void;
+    if(RSceneSparseIsInteger(spec.observed_entry_cursor_offset)) observedCursor = spec.observed_entry_cursor_offset;
+    var observedParam = void;
+    if(RSceneSparseIsInteger(spec.observed_param_base)) observedParam = spec.observed_param_base;
+    var observedTable = void;
+    if(RSceneSparseIsInteger(spec.observed_handler_table)) observedTable = spec.observed_handler_table;
+    var out = %[entry:spec.entry, entry_offset:spec.entry_offset,
+             source_load_base:spec.source_load_base, ctx:spec.ctx,
+             memory:[], scratch:void, native_handlers:handlers,
+             native_invoke:RSceneSparseNativeInvoke,
+             origin:'observed_partial', source_sha256:('' + bundle.source.sha256),
+             include_source_region:1, observed_partial:1,
+             observed_entry_cursor:observedCursor,
+             observed_param_base:observedParam,
+             runtime_param_base:spec.runtime_param_base,
+             observed_handler_table:observedTable,
+             runtime_handler_table:spec.runtime_handler_table];
+
+    if(!RSceneSparseMissing(spec.expr_cursor_addr))
+    {
+        if(!RSceneSparseIsInteger(spec.expr_cursor_addr)) throw new global.Exception('SPARSE_EXPR_CURSOR_ADDR_INVALID');
+        out.expr_cursor_addr = 0 + spec.expr_cursor_addr;
+    }
+    if(!RSceneSparseMissing(spec.vm_max_steps))
+    {
+        if(!RSceneSparseIsInteger(spec.vm_max_steps) || spec.vm_max_steps <= 0)
+            throw new global.Exception('SPARSE_VM_MAX_STEPS_INVALID');
+        out.vm_max_steps = 0 + spec.vm_max_steps;
+    }
+    if(!RSceneSparseMissing(spec.vm_ctx))
+    {
+        if(!RSceneSparseIsInteger(spec.vm_ctx)) throw new global.Exception('SPARSE_VM_CTX_INVALID');
+        out.vm_ctx = 0 + spec.vm_ctx;
+    }
+    if(!RSceneSparseMissing(spec.vm_stack_base))
+    {
+        if(!RSceneSparseIsInteger(spec.vm_stack_base)) throw new global.Exception('SPARSE_VM_STACK_BASE_INVALID');
+        out.vm_stack_base = 0 + spec.vm_stack_base;
+    }
+    if(!RSceneSparseMissing(spec.vm_stack_size))
+    {
+        if(!RSceneSparseIsInteger(spec.vm_stack_size) || spec.vm_stack_size <= 0)
+            throw new global.Exception('SPARSE_VM_STACK_SIZE_INVALID');
+        out.vm_stack_size = 0 + spec.vm_stack_size;
+    }
+    if(!RSceneSparseMissing(spec.vm_origin))
+    {
+        if(typeof spec.vm_origin != 'String') throw new global.Exception('SPARSE_VM_ORIGIN_INVALID');
+        out.vm_origin = '' + spec.vm_origin;
+    }
+    if(!RSceneSparseMissing(spec.expression_relocs)) out.expression_relocs = RSceneSparseCopyRelocs(spec.expression_relocs);
+    if(!RSceneSparseMissing(spec.arrays)) out.arrays = RSceneSparseCopyArrays(spec.arrays);
+    if(!RSceneSparseMissing(spec.banks)) out.banks = RSceneSparseCopyBanks(spec.banks);
+    if(!RSceneSparseMissing(spec.scratch)) out.scratch = RSceneSparseCopyIntArray(spec.scratch, 'SPARSE_SCRATCH_INVALID');
+    return out;
+}
+
+function RSceneSparseAttachWorld(state, world, spec)
+{
+    if(RSceneSparseMissing(global.RMemoryCreate)) throw new global.Exception('R_MEMORY_CREATE_NOT_LOADED');
+    if(RSceneSparseMissing(state) || RSceneSparseMissing(world)) throw new global.Exception('SPARSE_ATTACH_ARGS_MISSING');
+    if(RSceneSparseMissing(spec)) spec = global.RSceneSparseInitialMemorySpec;
+    if(RSceneSparseMissing(spec)) throw new global.Exception('R_SCENE_SPARSE_SPEC_MISSING');
+    if(!RSceneSparseIsInteger(world.initialized) || (0 + world.initialized) != 1)
+        throw new global.Exception('WORLD_NOT_INITIALIZED');
+    if(RSceneSparseMissing(world.memory) || RSceneSparseMissing(world.memory.regions)
+     || !RSceneSparseIsArrayLike(world.memory.regions))
+        throw new global.Exception('WORLD_MEMORY_MISSING');
+    if(!RSceneSparseIsInteger(world.source_base) || !RSceneSparseIsInteger(world.source_end))
+        throw new global.Exception('WORLD_SOURCE_RANGE_MISSING');
+    if(!RSceneSparseIsInteger(spec.source_load_base) || !RSceneSparseIsInteger(spec.source_size))
+        throw new global.Exception('SPARSE_SOURCE_SPEC_INVALID');
+    if((0 + world.source_base) != (0 + spec.source_load_base)) throw new global.Exception('WORLD_SOURCE_BASE_MISMATCH');
+    if((0 + world.source_end) != (0 + spec.source_load_base + spec.source_size)) throw new global.Exception('WORLD_SOURCE_END_MISMATCH');
+    var sourceRegion = void;
+    var sourceCount = 0;
+    var sourceRegionWritable = -1;
+    var i;
+    for(i = 0; i < world.memory.regions.count; i++)
+    {
+        var r = world.memory.regions[i];
+        if(RSceneSparseMissing(r) || !RSceneSparseIsInteger(r.base) || !RSceneSparseIsInteger(r.size)
+         || !RSceneSparseIsInteger(r.writable)) continue;
+        if((0 + r.base) == (0 + spec.source_load_base) && (0 + r.size) == (0 + spec.source_size)
+         && ((0 + r.writable) == 0 || (0 + r.writable) == 1))
+        {
+            sourceRegion = r;
+            sourceRegionWritable = 0 + r.writable;
+            sourceCount = sourceCount + 1;
+        }
+    }
+    if(sourceCount != 1) throw new global.Exception('SOURCE_REGION_NOT_EXACTLY_ONE:' + sourceCount);
+    if(RSceneSparseMissing(world.bundle) || RSceneSparseMissing(world.bundle.source)
+     || RSceneSparseMissing(world.bundle.source.hex) || typeof world.bundle.source.hex != 'String')
+        throw new global.Exception('WORLD_BUNDLE_SOURCE_HEX_MISSING');
+    if(typeof spec.source_cache_key != 'String' || spec.source_cache_key == '')
+        throw new global.Exception('SPARSE_SOURCE_CACHE_KEY_MISSING');
+    var srcEntry = RSceneSparseSourcePrepare(spec.source_cache_key, world.bundle.source.hex, spec.source_size);
+    var srcOwner = %[bytes:srcEntry.bytes, size:srcEntry.size, cache_key:spec.source_cache_key, readonly:1];
+    var srcReader = RSceneSparseReadSourceBytes incontextof srcOwner;
+    var regions = [];
+    var sourceMeta = %[base:spec.source_load_base, size:spec.source_size];
+    regions.push(%[base:sourceRegion.base, size:sourceRegion.size, writable:1,
+                    read_byte:srcReader,
+                    owner:spec.source_region_owner, kind:'source_adapter',
+                    source_execution_image:1, source_cache_key:spec.source_cache_key,
+                    source_original_sha256:world.bundle.source.sha256]);
+    if(!RSceneSparseMissing(spec.regions) && RSceneSparseIsArrayLike(spec.regions))
+    {
+        for(i = 0; i < spec.regions.count; i++)
+        {
+            var rr = RSceneSparseMakeRegion(spec.regions[i], i);
+            if(RSceneSparseRegionsOverlap(rr, sourceMeta)) throw new global.Exception('SPARSE_REGION_OVERLAPS_SOURCE:' + rr.owner);
+            var j;
+            for(j = 0; j < regions.count; j++)
+            {
+                if(RSceneSparseRegionsOverlap(rr, regions[j])) throw new global.Exception('SPARSE_REGION_OVERLAP:' + rr.owner);
+            }
+            regions.push(rr);
+        }
+    }
+    var mem = global.RMemoryCreate(regions);
+    if(RSceneSparseMissing(mem)) throw new global.Exception('R_MEMORY_CREATE_RETURNED_VOID');
+    mem.canonical = 1;
+    mem.r_scene_owner = spec.owner;
+    world.memory = mem;
+    world.r_scene_sparse_attached = 1;
+    world.r_scene_sparse_owner = spec.owner;
+    world.r_scene_sparse_region_count = regions.count;
+    world.observed_partial = 1;
+    world.r_scene_source_exec_writable = 1;
+    world.r_scene_source_image = 'bundle_source_cow';
+    world.r_scene_source_original_sha256 = world.bundle.source.sha256;
+    world.r_scene_source_cache_shared = 1;
+    world.r_scene_source_region_writable_before = sourceRegionWritable;
+    if(!RSceneSparseMissing(world.init) && typeof world.init == 'Object'
+     && RSceneSparseMissing(world.init.native_invoke))
+        world.init.native_invoke = RSceneSparseNativeInvoke;
+    if(!RSceneSparseMissing(global.RScenePlayerValidateVmWorkspace)
+     && !RSceneSparseMissing(world.init.vm_ctx))
+        global.RScenePlayerValidateVmWorkspace(world);
+    return %[ok:1, region_count:regions.count, source_region_reused:1,
+             source_region_owner:spec.source_region_owner, owner:spec.owner];
+}
+
+function RSceneSparseCreateWorld(state, bundle, spec)
+{
+    if(RSceneSparseMissing(global.RScenePlayerCreateWorld)) throw new global.Exception('R_SCENE_PLAYER_NOT_LOADED');
+    var initial = RSceneSparseBuildInitialState(bundle, spec);
+    var world = global.RScenePlayerCreateWorld(state, initial);
+    if(RSceneSparseMissing(world)) throw new global.Exception('R_SCENE_CREATE_WORLD_RETURNED_VOID');
+    RSceneSparseAttachWorld(state, world, spec);
+    return world;
+}
+
+function RSceneSparseStatus(state, worldOrId)
+{
+    if(RSceneSparseMissing(global.RScenePlayerStatus)) throw new global.Exception('R_SCENE_PLAYER_STATUS_MISSING');
+    var world = void;
+    var id = worldOrId;
+    if(!RSceneSparseMissing(worldOrId) && typeof worldOrId == 'Object')
+    {
+        world = worldOrId;
+        id = world.id;
+    }
+    var st = global.RScenePlayerStatus(state, id);
+    if(RSceneSparseMissing(st)) return st;
+    if(typeof st.terminal == 'String' && ('' + st.terminal) == 'blocked'
+     && RSceneSparseIsInteger(st.completed) && (0 + st.completed) == 0) st.partial = 1;
+    var origin = '';
+    if(typeof st.init_origin == 'String') origin = st.init_origin;
+    st.observed_partial = (origin == 'observed_partial') ? 1 : 0;
+    st.final_scene_success_claimed = 0;
+    st.sparse_unknown_policy = 'UNKNOWN_INITIAL_MEMORY';
+    return st;
+}
+
+function RSceneSparseFirstExpectedBlock(spec)
+{
+    if(RSceneSparseMissing(spec)) spec = global.RSceneSparseInitialMemorySpec;
+    if(RSceneSparseMissing(spec)) return void;
+    return spec.first_expected_block;
+}
+
+function RSceneSparseSpecSelfCheck(spec)
+{
+    if(RSceneSparseMissing(spec)) spec = global.RSceneSparseInitialMemorySpec;
+    var errors = [];
+    if(RSceneSparseMissing(spec)) { errors.push('spec missing'); return %[ok:0, errors:errors]; }
+    if(typeof spec.origin != 'String' || ('' + spec.origin) != 'observed_partial')
+        errors.push('origin must be observed_partial');
+    if(!RSceneSparseIsInteger(spec.complete) || (0 + spec.complete) != 0)
+        errors.push('complete must be 0 in this module');
+    if(!RSceneSparseIsInteger(spec.source_load_base) || !RSceneSparseIsInteger(spec.source_size))
+        errors.push('source range missing');
+    if(RSceneSparseMissing(spec.regions) || !RSceneSparseIsArrayLike(spec.regions))
+        errors.push('regions missing');
+    else
+    {
+        var i;
+        for(i = 0; i < spec.regions.count; i++)
+        {
+            var r = spec.regions[i];
+            if(RSceneSparseMissing(r) || !RSceneSparseIsInteger(r.base)
+             || !RSceneSparseIsInteger(r.size) || r.size <= 0)
+            {
+                errors.push('bad region ' + i);
+                continue;
+            }
+            var sourceProbe = %[base:spec.source_load_base, size:spec.source_size];
+            if(RSceneSparseRegionsOverlap(r, sourceProbe)) errors.push('region overlaps source ' + i);
+            var j;
+            for(j = 0; j < i; j++)
+            {
+                if(RSceneSparseRegionsOverlap(r, spec.regions[j])) errors.push('regions overlap ' + j + '/' + i);
+            }
+            if(!RSceneSparseMissing(r.known) && RSceneSparseIsArrayLike(r.known))
+            {
+                var k;
+                for(k = 0; k < r.known.count; k++)
+                {
+                    var item = r.known[k];
+                    if(RSceneSparseMissing(item) || !RSceneSparseIsInteger(item.offset)
+                     || item.offset < 0 || item.offset >= r.size)
+                        errors.push('known offset out of range ' + i + '/' + k);
+                }
+            }
+        }
+    }
+    if(!RSceneSparseMissing(spec.native_handlers) && RSceneSparseIsArrayLike(spec.native_handlers))
+    {
+        var h;
+        for(h = 0; h < spec.native_handlers.count; h++)
+        {
+            var handler = spec.native_handlers[h];
+            if(RSceneSparseMissing(handler)) { errors.push('handler missing ' + h); continue; }
+            if(typeof handler.action == 'String' && handler.action != '')
+                errors.push('handler action must remain empty before optional 54 registration');
+            if(!RSceneSparseIsInteger(handler.blocked) || (0 + handler.blocked) != 1)
+                errors.push('handler must be blocked before optional 54 registration');
+        }
+    }
+    if(!RSceneSparseMissing(spec.expr_cursor_addr) && !RSceneSparseIsInteger(spec.expr_cursor_addr))
+        errors.push('expr_cursor_addr must be Integer');
+    if(!RSceneSparseMissing(spec.vm_max_steps) && (!RSceneSparseIsInteger(spec.vm_max_steps) || spec.vm_max_steps <= 0))
+        errors.push('vm_max_steps must be positive Integer');
+    if(!RSceneSparseMissing(spec.vm_ctx) && !RSceneSparseIsInteger(spec.vm_ctx))
+        errors.push('vm_ctx must be Integer');
+    if(!RSceneSparseMissing(spec.vm_stack_base) && !RSceneSparseIsInteger(spec.vm_stack_base))
+        errors.push('vm_stack_base must be Integer');
+    if(!RSceneSparseMissing(spec.vm_stack_size) && (!RSceneSparseIsInteger(spec.vm_stack_size) || spec.vm_stack_size <= 0))
+        errors.push('vm_stack_size must be positive Integer');
+    if(!RSceneSparseMissing(spec.vm_origin) && typeof spec.vm_origin != 'String')
+        errors.push('vm_origin must be String');
+    return %[ok:(errors.count == 0) ? 1 : 0, errors:errors,
+             region_count:(RSceneSparseMissing(spec.regions) ? 0 : spec.regions.count),
+             handler_count:(RSceneSparseMissing(spec.native_handlers) ? 0 : spec.native_handlers.count),
+             origin:'observed_partial', complete:0];
+}

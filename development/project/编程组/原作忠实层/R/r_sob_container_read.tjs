@@ -1,0 +1,156 @@
+// r_sob_container_read.tjs
+// Independent TJS2 structure reader for SOB0/SOB2 containers.
+// Provenance: ported from the mature Python parse_container reference in
+// lucifen_sob_loader.py (loader-reference input). This is a structure-only
+// implementation for the target engine; it does not translate compiler
+// output, execute native vectors, or claim whole-game fidelity.
+// The reader is callback-only and performs no writes.
+
+function _RSOBThrow(code, detail) {
+    throw new Exception(code + ": " + detail);
+}
+
+function _RSOBRequireInteger(name, value) {
+    if (typeof value != "Integer") {
+        _RSOBThrow("RSOB_CONTAINER_BAD_ARGUMENT", name + " must be a TJS Integer");
+    }
+    // TJS2 has no separate Boolean runtime type; true/false are Integer.
+    // The Integer type gate is therefore the available non-Real check.
+    return value;
+}
+
+function _RSOBReadU32(rd, base, size, rel, where) {
+    if (rel < 0 || rel + 4 > size) {
+        _RSOBThrow("RSOB_CONTAINER_TRUNCATED", where + " u32 at relative " + rel);
+    }
+    var addr = base + rel;
+    if (addr > 0xffffffff) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDS", where + " address outside u32");
+    }
+    return rd(addr) & 0xffffffff;
+}
+
+function RSobContainerRead(rb, rd, sourceBase, sourceSize) {
+    // rb is accepted for interface parity; all structural reads use rd.
+    sourceBase = _RSOBRequireInteger("sourceBase", sourceBase);
+    sourceSize = _RSOBRequireInteger("sourceSize", sourceSize);
+
+    if (sourceBase < 0 || sourceBase > 0xffffffff) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDS", "sourceBase outside u32");
+    }
+    if (sourceSize < 0 || sourceSize > 0xffffffff) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDS", "sourceSize outside u32");
+    }
+    if (sourceSize < 16) {
+        _RSOBThrow("RSOB_CONTAINER_TRUNCATED", "sourceSize below minimum header");
+    }
+    if (sourceBase + sourceSize > 0x100000000) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDS", "sourceBase+sourceSize wraps u32 address space");
+    }
+
+    var magic = _RSOBReadU32(rd, sourceBase, sourceSize, 0, "magic");
+    if (magic == 0x31424f53) {
+        _RSOBThrow("RSOB_DECLARATIONS_ONLY", "SOB1 variable declarations are not a code container");
+    }
+    if (magic != 0x30424f53 && magic != 0x32424f53) {
+        _RSOBThrow("RSOB_CONTAINER_UNSUPPORTED_MAGIC", "unsupported magic " + magic);
+    }
+
+    var tableSize = _RSOBReadU32(rd, sourceBase, sourceSize, 4, "table size");
+    var tableEnd = 8 + tableSize;
+    if (tableEnd < 8 || tableEnd + 8 > sourceSize) {
+        _RSOBThrow("RSOB_CONTAINER_TRUNCATED", "table boundary outside file");
+    }
+
+    var maps = [];
+    var rowCounts = [];
+    var cursor = 8;
+    var ti;
+    for (ti = 0; ti < 6; ti++) {
+        if (cursor + 4 > tableEnd) {
+            _RSOBThrow("RSOB_CONTAINER_TRUNCATED", "truncated table " + ti + " count");
+        }
+        var count = _RSOBReadU32(rd, sourceBase, sourceSize, cursor, "table " + ti + " count");
+        cursor = cursor + 4;
+        var remaining = tableEnd - cursor;
+        if (remaining < 0) {
+            _RSOBThrow("RSOB_CONTAINER_TRUNCATED", "truncated table " + ti);
+        }
+        if (count > remaining / 8) {
+            _RSOBThrow("RSOB_CONTAINER_TRUNCATED", "truncated table " + ti + " rows");
+        }
+        var table = [];
+        var tableSeen = %[];
+        var rowCount = 0;
+        var rowIndex;
+        for (rowIndex = 0; rowIndex < count; rowIndex++) {
+            if (cursor + 8 > tableEnd) {
+                _RSOBThrow("RSOB_CONTAINER_TRUNCATED", "truncated table " + ti + " row");
+            }
+            var site = _RSOBReadU32(rd, sourceBase, sourceSize, cursor, "table " + ti + " site");
+            var value = _RSOBReadU32(rd, sourceBase, sourceSize, cursor + 4, "table " + ti + " value");
+            cursor = cursor + 8;
+            var key = "" + site;
+            if (tableSeen[key] == 1) {
+                _RSOBThrow("RSOB_CONTAINER_DUPLICATE_SITE", "duplicate relocation site " + site + " in table " + ti);
+            }
+            tableSeen[key] = 1;
+            table[rowCount] = [site, value];
+            rowCount = rowCount + 1;
+        }
+        maps[ti] = table;
+        rowCounts[ti] = rowCount;
+    }
+    if (cursor != tableEnd) {
+        _RSOBThrow("RSOB_CONTAINER_TABLE_LENGTH", "six-table length mismatch");
+    }
+
+    var ss = _RSOBReadU32(rd, sourceBase, sourceSize, tableEnd, "ss");
+    var se = _RSOBReadU32(rd, sourceBase, sourceSize, tableEnd + 4, "se");
+    var header = tableEnd + 8;
+    if ((ss % 4) != 0) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDARIES", "ss not divisible by 4");
+    }
+    if (ss > se) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDARIES", "ss exceeds se");
+    }
+    if (header + se != sourceSize) {
+        _RSOBThrow("RSOB_CONTAINER_BOUNDARIES", "header+se does not equal sourceSize");
+    }
+    if (rowCounts[5] != 0) {
+        _RSOBThrow("RSOB_CONTAINER_TABLE5", "nonempty table5 (loader rejects)");
+    }
+
+    var used = %[];
+    var ti2;
+    for (ti2 = 0; ti2 < 6; ti2++) {
+        var tableCheck = maps[ti2];
+        var n = rowCounts[ti2];
+        var k;
+        for (k = 0; k < n; k++) {
+            var row = tableCheck[k];
+            var siteVal = row[0];
+            if (siteVal < ss && (siteVal % 4) != 0) {
+                _RSOBThrow("RSOB_CONTAINER_UNALIGNED_CODE", "unaligned code relocation site " + siteVal);
+            }
+            if (siteVal + 4 > se) {
+                _RSOBThrow("RSOB_CONTAINER_SITE_RANGE", "relocation site outside body " + siteVal);
+            }
+            var siteKey = "" + siteVal;
+            if (used[siteKey] == 1) {
+                _RSOBThrow("RSOB_CONTAINER_DUPLICATE_SITE", "duplicate relocation site " + siteVal + " across tables");
+            }
+            used[siteKey] = 1;
+        }
+    }
+
+    return %[
+        "magic" => magic,
+        "sourceBase" => sourceBase,
+        "sourceSize" => sourceSize,
+        "header" => header,
+        "ss" => ss,
+        "se" => se,
+        "maps" => maps
+    ];
+}

@@ -1,0 +1,210 @@
+# Programmatic chapter selection and normal advances. Only the exact two approved live face windows can be retained.
+const SPEAKERS:={
+	"ban":{"scene":"s03_03e.sob","first":"line-10","prev":"line-415","step":"line-424",
+		"actor":"ban","id":"portrait:ban01","asset":"OT:CHR.LPK/ban01.elg","site":18212,"use_id":30443,
+		"voice":"res://media/68/683051b6851d9bb9710ee52c3b844821477f4c0f8b6bdb497772a20ee05f363a.ogg",
+		"face":Rect2(294,147,265,265),"name":"BAN0081"},
+	"bok":{"scene":"s03_15a.sob","first":"line-14","prev":"line-148","step":"line-156",
+		"actor":"bok","id":"portrait:bok01","asset":"OT:CHR.LPK/bok01.elg","site":7260,"use_id":41293,
+		"voice":"res://media/81/81183de003b387df10b4b9b756e68b432b1c6b6b8d46597b398f42ad38f65d80.ogg",
+		"face":Rect2(178,118,267,264),"name":"BOK1054"}
+}
+var _subject:Dictionary
+var _observations:=[]
+var _focus_frames:=[]
+var _sampled:={}
+var _quality_label:=""
+var _live_count:=0
+var _native_node_count:=0
+var _native_utterances:=[]
+var _observing:=false
+var _probe_origin:=0
+var _spoken_path:=[]
+var _discarded:=""
+
+func _spoken_guard()->bool:
+	return game.all_ages_enabled() and game._playing and not game.age_reference_locked(_ref()) \
+		and not game._age_rating.scene_locked(_ref()) and _scene()=="OT:"+str(_subject.scene)
+
+func _record_path(_incoming:Dictionary)->void:
+	if not game._playing:return
+	var place:=_location()
+	if _spoken_path.is_empty() or _spoken_path.back().position!=place:
+		_spoken_path.append({"position":place,"kind":game._state.get("kind",""),"frame":Engine.get_process_frames()})
+
+func _native_audio_node(n:Node)->void:
+	if not _observing or not n is AudioStreamPlayer or n.get_parent()!=game._presentation:return
+	var player:AudioStreamPlayer=n
+	if player.bus!=&"FormalVoice":return
+	_native_node_count+=1
+	_native_utterances.append({"audio":_channel(player),"us":Time.get_ticks_usec()-_probe_origin,"step":_step()})
+
+func _speech_request(holder:Node)->Dictionary:
+	var binding:Dictionary=holder.get_meta("_formal_portrait_request",{})
+	var a:Dictionary=binding.get("asset",{})
+	var req:Dictionary=a.get("image_selection_request",a.get("request",a))
+	if a.has("source_bookmark_picture"):
+		req=a.source_bookmark_picture.get("request",{})
+	if req.get("source")!="OT" or req.get("scene")!=_subject.scene or req.get("role")!="portrait_set":return {}
+	if req.get("asset_key")!=_subject.asset or req.get("site")!=_subject.site or req.get("use_id")!=_subject.use_id:return {}
+	return req
+
+func _visible_focus()->Dictionary:
+	for holder:Node in get_tree().get_nodes_in_group("_formal_portrait_candidates"):
+		if not holder is CanvasItem or not holder.is_visible_in_tree() or holder.modulate.a<.99 or holder.self_modulate.a>.001:continue
+		var layer=holder.get_node_or_null("MotionPortrait")
+		if not is_instance_valid(layer) or layer.is_queued_for_deletion() or not layer.is_visible_in_tree() or layer.modulate.a<.99:continue
+		var req:=_speech_request(holder)
+		if req.is_empty():continue
+		var state:=_module(layer)
+		if state.get("id")!=_subject.id or state.get("mode")!="dynamic" or not state.get("ready",false) \
+				or state.get("pose_pending",false) or state.get("target")!=_subject.id:continue
+		if layer.get_viewport()!=get_window():continue
+		var xf:Transform2D=get_window().get_stretch_transform()*layer.get_global_transform_with_canvas()
+		var face:Rect2=_subject.face
+		var area:Rect2=xf*face
+		if not area.has_area() or area.size.x<85 or area.size.y<85 or area.size.x>670 or area.size.y>670:continue
+		var rect:=Rect2i(area)
+		return {"rect":rect,"request":req.duplicate(true),"profile":state.get("face",{}),"local_to_display":str(xf)}
+	return {}
+
+func _focus_picture(row:Dictionary,reason:String)->void:
+	if reason.is_empty() or _sampled.has(reason) or not _line() or not _spoken_guard() or _step()!=_subject.step:return
+	var found:=_visible_focus()
+	if found.is_empty():return
+	if not _allowed(game._presentation._stage.snapshot()):return
+	var rect:Rect2i=found.rect
+	var image:=get_window().get_texture().get_image()
+	if not Rect2i(Vector2i.ZERO,image.get_size()).encloses(rect):return
+	var filename:="%s_%s_%s.png"%[scenario,_quality_label,reason]
+	var snap:=image.get_region(rect)
+	row.frame_file=filename
+	row.region=[rect.position.x,rect.position.y,rect.size.x,rect.size.y]
+	row.origin=found.local_to_display
+	row.request=found.request
+	row.face=found.profile
+	_sampled[reason]=row.frame
+	_focus_frames.append([filename,snap])
+
+func _observe_spoken()->void:
+	if not _observing:return
+	if not _spoken_guard():
+		_discarded="scene or age"
+		_observing=false
+		return
+	if _step()!=_subject.step:return
+	var now:=Time.get_ticks_usec()
+	var stage=game._presentation._stage
+	var pose:=_pose()
+	var speaker:=_module(game.get_node_or_null("MotionBridge/voice"))
+	var native:=voice_state()
+	var measured:=-1.0
+	var actors:=[]
+	var face:={}
+	var own_count:=0
+	for a:Dictionary in pose.actors:
+		var detail:Dictionary=a.get("face",{})
+		actors.append([a.get("key",""),a.get("id",""),a.get("character_id",""),a.get("mouth",0.0),a.get("breath",0.0),
+			a.get("blink",0.0),a.get("vertices",0),a.get("mode",""),a.get("ready",false)])
+		if a.get("id")==_subject.id and a.get("character_id")==_subject.actor:
+			own_count+=1
+			measured=float(a.get("mouth",-1))
+			face=detail
+	var playing:bool=native.get("playing",false)
+	var native_voice:String=game._presentation._audio_paths.get("voice","")
+	var on_screen:bool=_line() and own_count==1 and pose.active_mesh>0
+	var row:={"frame":Engine.get_frames_drawn(),"us":now-_probe_origin,"track":native,"voice_key":native_voice,
+		"driver":speaker,"actors":actors,"own":own_count,"mouth":measured,"speech":face.get("speech",0.0),
+		"can_speak":face.get("can_speak",false),"mesh":pose.active_mesh,"nodes":pose.live_nodes,"line":_line(),
+		"bg":_asset(stage._background_data)}
+	_observations.append(row)
+	if not on_screen:return
+	var reason:=""
+	if playing and not native.get("paused",false) and native_voice==_subject.voice and speaker.get("character_id")==_subject.actor:
+		_live_count+=1
+		if _live_count<3:return
+		var pos:=float(native.get("seconds",0))
+		var peak:=2.74 if scenario=="ban" else 7.66
+		var trough:=4.0 if scenario=="ban" else 5.1
+		if absf(pos-peak)<=.055:reason="peak"
+		elif absf(pos-trough)<=.07:reason="trough"
+		elif measured>=.85:reason="strong"
+		elif measured>=.13 and measured<.4:reason="soft"
+		elif measured>=.4 and measured<.8:reason="middle"
+		elif measured<=.025 and float(native.get("seconds",0))>.3:reason="rest"
+	elif not playing and _live_count>0 and measured<=.01 and not speaker.get("active",false):
+		reason="after"
+	_focus_picture(row,reason)
+
+func _set_real_mode(value:String)->bool:
+	var p=game._ui.preferences
+	if p.settings_snapshot().get("motion_quality")!=value:p._change("motion_quality",value)
+	await wait_s(.23)
+	var bridge:=_module(game.get_node_or_null("MotionBridge"))
+	return bridge.get("mode")==value and game._ui.values.get("motion_quality")==value and not bridge.get("paused",false)
+
+func _take_voice(quality:String)->bool:
+	var target:="OT:"+str(_subject.scene)
+	if not check(_step()==_subject.prev and _spoken_guard(),"from-"+quality):return false
+	_quality_label=quality
+	_observations=[]
+	_sampled={}
+	_native_utterances=[]
+	_native_node_count=0
+	_live_count=0
+	_discarded=""
+	_probe_origin=Time.get_ticks_usec()
+	_observing=true
+	get_tree().node_added.connect(_native_audio_node)
+	RenderingServer.frame_post_draw.connect(_observe_spoken)
+	var reached:=await _advance_to(target,_subject.step,.44)
+	var paused:=false
+	var pause:={}
+	if reached and voice_state().get("playing",false):
+		paused=await _pause_resume()
+		pause=data.get("pause",{}).duplicate(true)
+	var quiet:=false
+	if reached:quiet=await _end_of_voice()
+	_observing=false
+	get_tree().node_added.disconnect(_native_audio_node)
+	RenderingServer.frame_post_draw.disconnect(_observe_spoken)
+	var result:={"pause_checked":paused,"pause":pause,"voice_end":data.get("voice_end",{}),"settled":quiet,
+		"played":_native_node_count,"emissions":_native_utterances,"samples":_observations,"matched":_live_count,
+		"images":_sampled,"discarded":_discarded,"reached":reached}
+	data.takes[quality]=result
+	if not check(reached and _discarded=="" and _spoken_guard() and _step()==_subject.step and _line(),"reached-"+quality):return false
+	if not await mark(quality+"-settled"):return false
+	return true
+
+func speaker_run()->void:
+	_subject=SPEAKERS[scenario]
+	var target:="OT:"+str(_subject.scene)
+	data.takes={}
+	data.path=_spoken_path
+	data.request={"scene":target,"voice":_subject.name,"asset":_subject.asset,"step":_subject.step}
+	if not check(await _set_real_mode("high"),"high"):return
+	game.state_changed.connect(_record_path)
+	if not check(await _to_chapter(target) and _step()==_subject.first,"chapter"):return
+	if not check(await _advance_to(target,_subject.prev,.71),"approach"):return
+	if not check(_spoken_guard() and _allowed(game._presentation._stage.snapshot()),"safe-anchor"):return
+	if not await mark("anchor"):return
+	var slot:String=game.Storage.slot_key(1)
+	if not check(not game.Storage.has_revision(slot),"empty-slot"):return
+	var saved:Dictionary=game._write_slot(slot,game._bookmark())
+	if not check(saved.get("status")=="saved" and saved.get("slot_written",false) and saved.get("key")==slot,"wrote"):return
+	if not await _take_voice("high"):return
+	if not check(await _set_real_mode("low"),"low"):return
+	var read:Dictionary=game._read_slot(slot)
+	var loaded:bool=game._restore_slot(slot,read)
+	await wait_s(.69)
+	if not check(loaded and _step()==_subject.prev and _spoken_guard() and _line(),"reloaded"):return
+	if not await mark("restore"):return
+	if not await _take_voice("low"):return
+	game.state_changed.disconnect(_record_path)
+	for pair:Array in _focus_frames:
+		var path:=folder.path_join(str(pair[0]))
+		if FileAccess.file_exists(path) or pair[1].save_png(path)!=OK:
+			check(false,"picture-write")
+			return
+	_focus_frames.clear()
+	await home()

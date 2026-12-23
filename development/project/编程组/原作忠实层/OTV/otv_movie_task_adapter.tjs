@@ -1,0 +1,643 @@
+// ============================================================
+// otv_movie_task_adapter.tjs - OTV MoviePlay/MovieStop task backend
+//
+// Source contract observed in this issue's 13 MoviePlay tasks:
+//   :Movie N, :EndWait 0|1, :Skip -1, :Loop 0
+//   EndWait 1  -> wait for natural movie end before completing the task.
+//   EndWait 0  -> start and complete immediately; a later MovieStop
+//                 EndWait 1 keeps the movie until its natural end, then
+//                 closes it (7/7 source pairs follow this shape).
+//   MovieStop EndWait 0 -> close now, finish now (not used by this source).
+//
+// Native MoviePlay/MovieStop consumer (PCSG00299 eboot.elf, SHA-256
+// 8754708E...BBC319; read-only static + pure background CPU evidence):
+//   MoviePlay -> native id 0x48 (72); MovieStop -> 0x49 (73).
+//   Factory 0x81030CBC reads TaskList/Task%d/{Movie,EndWait,Skip,Loop}
+//   into task +0x0C/+0x10/+0x14/+0x11 and stores !EndWait at +0x08.
+//   Runtime case 0x8100F7D2 encodes
+//     value = Movie*2 + (Loop==1) + (Skip<0 ? 20000 : Skip>0 ? 10000 : 0)
+//   and passes it to the movie slot. The start method 0x81044B74 decodes
+//     class = value/10000, movie = (value%10000)/2, loop = value&1.
+//   Skip class 2 (negative, the only source value -1) is NOT "allow" or
+//   "deny": it reads the per-movie byte table at 0x814E8A58+movie
+//   (zero-init BSS, 30 entries, set to 1 when that movie starts).
+//   Class 1 (positive) forces the skip flag; class 0 is no skip.
+//   The flag at object+0x64 is consumed by vtable+0x30 (0x81044CA6) to
+//   close the movie through vtable+0x20/+0x1C. Native input-event binding is
+//   unproven. OtvMovieHandleSkipInput below is an explicit Movie 7 frontend
+//   policy; it does not claim native allow/deny behavior.
+//   MovieStop case 0x8100F880 reads EndWait at task+0x0C: 0 -> destroy the
+//   slot immediately (0x8103F59C); 1 -> no immediate destroy. MoviePlay
+//   forwards EndWait to movie object +0x44 (0x8103FD82); the reader of
+//   +0x44 is not located, so the proven task-level natural-end behavior is
+//   kept unchanged.
+//
+// Runtime: KiriKiri VideoOverlay, Media Foundation/EVR (vo.mode=3 before
+// open). This is the existing proven TVP movie ABI; no second VM or menu.
+// No fixed success: missing file, open failure, unsupported loop/skip or an
+// early position stall is logged and returned as failure, not silently
+// completed. This source uses only Skip=-1 and Loop=0; other values are
+// source-unused and remain unsupported rather than being guessed.
+//
+// Resource identity is keyed by the original CRI Movie ID. The source name,
+// archive SHA, consumer path and reference count below come from the frozen
+// H08 movie_resource_index.json; they are metadata, not copied media.
+// Normal delivery leaves movie audio at the source/default volume. The
+// test-only OtvMovieSetAudioMute(true) applies VideoOverlay.audioVolume=0
+// before and after play. It is not called by normal frontend code.
+//
+// Install:
+//   OtvMovieInit(window, width, height, logFn, wakeFn)
+//   OtvMovieTick() every frontend tick
+//   r = OtvMoviePlayTask(task);  r=1 wait, 0 immediate, -1 fail
+//   r = OtvMovieStopTask(task);  r=1 wait, 0 immediate, -1 fail
+//   consumed = OtvMovieHandleSkipInput("click"|"key:<code>") before normal
+//     frontend input dispatch; Movie 7 only, false means pass input through.
+//   OtvMovieClose(reason) on cancel/scene switch
+//   OtvMovieSetAudioMute(true) test only; false/normal default
+//
+// Resource table keys are the adv.txt [Movie] IDs (movie:<id> references).
+// The normal consumer must place prepared MP4s under movies/<name>.mp4; the
+// helper writes that layout. Archive USM conversion remains on demand.
+// ============================================================
+
+var OTV_MOVIE_ENTRIES = %[];
+OTV_MOVIE_ENTRIES[1]  = %[ id: 1,  key: "movie:1",  name: "OP01",      source_name: "OP01.usm",      source_kind: "CRI_USM", source_sha256: "9b78a2636484d9954d080f9618cc5585115e6a3de91333de635ca1d4c405ec33", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/OP01.mp4",      ms: 125133 ];
+OTV_MOVIE_ENTRIES[2]  = %[ id: 2,  key: "movie:2",  name: "OP02",      source_name: "OP02.usm",      source_kind: "CRI_USM", source_sha256: "9b0f7b6161fac1158e856b7681856798c5b01c3d8c47d3af3651b17ec006fd3c", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/OP02.mp4",      ms: 177200 ];
+OTV_MOVIE_ENTRIES[3]  = %[ id: 3,  key: "movie:3",  name: "ED_ai",     source_name: "ED_ai.usm",     source_kind: "CRI_USM", source_sha256: "c3ebb125f23144bd3394640ca635ea21949aac34824ce221dd64344cade27d99", prepared_status: "prepared_usm", prepared_sha256: "44857137a85fd308b8e202af147c040ebb30d96ad5a858d2b4dfbba0e633e612", ref_count: 1, rel: "movies/ED_ai.mp4",     ms: 130998 ];
+OTV_MOVIE_ENTRIES[4]  = %[ id: 4,  key: "movie:4",  name: "ED_asuka",  source_name: "ED_asuka.usm",  source_kind: "CRI_USM", source_sha256: "ed896aff9dbbf36fcd16fa5d9dd29ae1d53c9f915981d214aed4ffa8b9042a7e", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/ED_asuka.mp4",  ms: 121989 ];
+OTV_MOVIE_ENTRIES[5]  = %[ id: 5,  key: "movie:5",  name: "ED_hiyoko", source_name: "ED_hiyoko.usm", source_kind: "CRI_USM", source_sha256: "6e0b77f06eb8a849babece5a503bf5f8e31745efe85fc7264eaf3b981b3cd5b0", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/ED_hiyoko.mp4", ms: 225025 ];
+OTV_MOVIE_ENTRIES[6]  = %[ id: 6,  key: "movie:6",  name: "ED_kobato", source_name: "ED_kobato.usm", source_kind: "CRI_USM", source_sha256: "990283d49cfbf53ceb08b96e37eec841e117d2bfd1aafc20231aefa9a24d4c46", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/ED_kobato.mp4", ms: 264998 ];
+OTV_MOVIE_ENTRIES[7]  = %[ id: 7,  key: "movie:7",  name: "ED_misaki", source_name: "ED_misaki.usm", source_kind: "CRI_USM", source_sha256: "18d19ea967404ecc8d6896ff1438c55037c1bdc82ea6935945c808be5152cf59", prepared_status: "prepared_local", prepared_sha256: "bb4f2fe6236ddbc76de8e882dad997a558fba94f5d4738773b6cb7d16824fda2", ref_count: 1, rel: "movies/ED_misaki.mp4", ms: 121988 ];
+OTV_MOVIE_ENTRIES[8]  = %[ id: 8,  key: "movie:8",  name: "ED_miyako", source_name: "ED_miyako.usm", source_kind: "CRI_USM", source_sha256: "33f2a6cb7a81fe9440f029d94e665989a98a81750fd9ca3ce879698704668e55", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/ED_miyako.mp4", ms: 121989 ];
+OTV_MOVIE_ENTRIES[9]  = %[ id: 9,  key: "movie:9",  name: "ED_naru",   source_name: "ED_naru.usm",   source_kind: "CRI_USM", source_sha256: "5a91f5cdd7042eecdba8eeddbde845803b54986dc30f25d523c45246c0f5dd56", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/ED_naru.mp4",   ms: 130998 ];
+OTV_MOVIE_ENTRIES[10] = %[ id: 10, key: "movie:10", name: "Poem",      source_name: "Poem.usm",      source_kind: "CRI_USM", source_sha256: "9016b0044ef96d839958a39f218c2fb5c70ed66ec4c446c5f4154e8a0d412ec5", prepared_status: "archive_usm", prepared_sha256: "", ref_count: 1, rel: "movies/Poem.mp4",      ms: 156667 ];
+OTV_MOVIE_ENTRIES[11] = %[ id: 11, key: "movie:11", name: "OP03",      source_name: "OP03.usm",      source_kind: "CRI_USM", source_sha256: "2301c5b90dcaac32e4c568d2c8d555a845c5d54b33e9ec52375c8d351893f3f7", prepared_status: "prepared_local", prepared_sha256: "b7375f26b0877de9c88d5b8e74d600cf79584bd280db58e04c4351704664c7d4", ref_count: 3, rel: "movies/OP03.mp4",      ms: 188267 ];
+
+var OTV_MOVIE_WIN = null;
+var OTV_MOVIE_W = 1280;
+var OTV_MOVIE_H = 720;
+var OTV_MOVIE_LOG_FN = null;
+var OTV_MOVIE_WAKE_FN = null;
+var OTV_MOVIE_OBJ = null;
+var OTV_MOVIE_ACTIVE = false;
+var OTV_MOVIE_ID = -1;
+var OTV_MOVIE_REL = "";
+var OTV_MOVIE_EXPECT = 0;
+var OTV_MOVIE_LAST = -1;
+var OTV_MOVIE_STALL = 0;
+var OTV_MOVIE_EARLY_LOGGED = false;
+var OTV_MOVIE_WAIT_CB = null;
+var OTV_MOVIE_START_TICK = 0;
+var OTV_MOVIE_END_REASON = "";
+var OTV_MOVIE_POS_LOG_EVERY = 8;
+var OTV_MOVIE_POS_COUNT = 0;
+var OTV_MOVIE_AUDIO_MUTE = false;
+var OTV_MOVIE_TASK_SKIP = -999;
+var OTV_MOVIE_SKIP_CLASS = -1;
+var OTV_MOVIE_SKIP_FLAG = 0;
+// Mirrors the native zero-initialized, per-Movie byte table for this process.
+// The source uses only Skip=-1; this table records the lookup state and does
+// not add an input event or claim allow/deny behavior.
+var OTV_MOVIE_DEFAULT_SKIP = %[];
+var OTV_MOVIE_STOP_WAIT = false;
+var OTV_MOVIE_AUDIO_LOG = "";
+var OTV_MOVIE_PLAY_TASK_ID = -1;
+var OTV_MOVIE_WAIT_TASK_ID = -1;
+var OTV_MOVIE_WAIT_KIND = "";
+var OTV_MOVIE_COMPLETION_COUNT = 0;
+
+// Native MoviePlay Skip classes (case 0x8100F7D2 -> method 0x81044B74):
+//   2 = value < 0 : per-movie default byte table at 0x814E8A58+movie
+//   0 = value == 0: no skip
+//   1 = value > 0 : forced skip
+// This is a classification only. It does not create an input/skip path and
+// must not be reported as "allow" or "deny" for the source value -1.
+function OtvMovieSkipNativeClass(skip)
+{
+	if(skip < 0) return 2;
+	if(skip == 0) return 0;
+	return 1;
+}
+
+function OtvMovieSkipNativeName(skip)
+{
+	var c = OtvMovieSkipNativeClass(skip);
+	if(c == 2) return "default_per_movie_table";
+	if(c == 1) return "forced_skip";
+	return "no_skip";
+}
+
+// Mirror of 0x8100F802..0x8100F82A; used for logs/contract only.
+function OtvMovieSkipNativeComposite(movie, loop, skip)
+{
+	var v = movie * 2;
+	if(loop == 1) v = v + 1;
+	if(skip < 0) v = v + 20000;
+	else if(skip > 0) v = v + 10000;
+	return v;
+}
+
+function OtvMovieSkipClass()
+{
+	return OTV_MOVIE_SKIP_CLASS;
+}
+
+function OtvMovieControlContract()
+{
+	return %[
+		movie_play_native_id: 72,
+		movie_stop_native_id: 73,
+		movie_play_factory: "0x81030CBC",
+		movie_stop_factory: "0x81030DEA",
+		movie_play_case: "0x8100F7D2",
+		movie_stop_case: "0x8100F880",
+		skip_case_value_base: 20000,
+		skip_case_value_positive: 10000,
+		skip_decode_method: "0x81044B74",
+		skip_default_table: "0x814E8A58",
+		skip_default_table_len: 30,
+		skip_default_table_init: "zero-init BSS; set to 1 when a movie starts",
+		source_movie_count: 11,
+		source_movieplay_calls: 13,
+		source_moviestop_calls: 7,
+		resource_identity_key: "movie:<Movie>",
+		resource_source: "frozen H08 movie_resource_index.json",
+		prepared_resource_identity: "three prior prepared MP4 SHA-256 values from H08 verification; remaining eight unprepared",
+		loop_source_values: "0 (13/13)",
+		loop_target_mapping: "source Loop=0 maps to VideoOverlay.loop=false; Loop=1 unverified and rejected",
+		active_movie_replacement: "cancel prior overlay without waking its wait callback",
+		skip_input_implemented: false,
+		skip_input_api_implemented: true,
+		skip_input_frontend_wired: false,
+		skip_input_api: "OtvMovieHandleSkipInput(click|key:<code>) handles active Movie 7 only; consumer must route UI input",
+		skip_allow_deny_claim: false,
+		endwait_play_field: "0x44",
+		endwait_stop_field: "0x0C",
+		stop_endwait0_destroys_slot: true,
+		play_endwait_reader_proven: false,
+		target_endwait_path: "EndWait1 waits natural end; EndWait0 completes immediately; later MovieStop EndWait1 waits natural end",
+		source_skip_values: "-1 (13/13 MoviePlay)"
+	];
+}
+
+function OtvMovieLog(s)
+{
+	if(OTV_MOVIE_LOG_FN !== null)
+	{
+		try { OTV_MOVIE_LOG_FN("MOVIE " + s); return; } catch(e) { }
+	}
+	try { Debug.message("[OTV_MOVIE] " + s); } catch(e2) { }
+}
+
+function OtvMovieInit(win, w, h, logFn, wakeFn)
+{
+	OTV_MOVIE_WIN = win;
+	OTV_MOVIE_W = w;
+	OTV_MOVIE_H = h;
+	OTV_MOVIE_LOG_FN = logFn;
+	OTV_MOVIE_WAKE_FN = wakeFn;
+	OtvMovieLog("init w=" + w + " h=" + h + " entries=" + OTV_MOVIE_ENTRIES.count);
+}
+
+function OtvMovieSetEntry(id, rel, ms, sourceName, sourceSha, preparedStatus, preparedSha, refCount)
+{
+	var old = OTV_MOVIE_ENTRIES[id];
+	var nm = "";
+	if(old !== null && old !== void) nm = old.name;
+	var key = "movie:" + id;
+	var src = "";
+	var sha = "";
+	var status = "";
+	var preparedHash = "";
+	var refs = 0;
+	if(old !== null && old !== void)
+	{
+		try { key = "" + old.key; } catch(eK) { }
+		try { src = "" + old.source_name; } catch(eS) { }
+		try { sha = "" + old.source_sha256; } catch(eH) { }
+		try { status = "" + old.prepared_status; } catch(eP) { }
+		try { preparedHash = "" + old.prepared_sha256; } catch(ePH) { }
+		try { refs = 0 + old.ref_count; } catch(eR) { }
+	}
+	if(sourceName !== void && sourceName !== null) src = "" + sourceName;
+	if(sourceSha !== void && sourceSha !== null) sha = "" + sourceSha;
+	if(preparedStatus !== void && preparedStatus !== null) status = "" + preparedStatus;
+	if(preparedSha !== void && preparedSha !== null) preparedHash = "" + preparedSha;
+	if(refCount !== void && refCount !== null) refs = OtvMovieInt(refCount, refs);
+	OTV_MOVIE_ENTRIES[id] = %[ id: id, key: key, name: nm, source_name: src,
+		source_kind: "CRI_USM", source_sha256: sha, prepared_status: status,
+		prepared_sha256: preparedHash,
+		ref_count: refs, rel: rel, ms: ms ];
+	OtvMovieLog("entry id=" + id + " rel=" + rel + " ms=" + ms);
+}
+
+function OtvMovieSetAudioMute(v)
+{
+	OTV_MOVIE_AUDIO_MUTE = (v == true);
+	OtvMovieLog("audio_mute_requested=" + (OTV_MOVIE_AUDIO_MUTE ? 1 : 0));
+}
+
+function OtvMovieAudioApply(vo, stage)
+{
+	var v0 = -999, v1 = -999, n = -1, en = -1;
+	try { v0 = 0 + vo.audioVolume; } catch(e0) { v0 = -998; }
+	if(OTV_MOVIE_AUDIO_MUTE)
+	{
+		try { vo.audioVolume = 0; } catch(e1)
+		{
+			OtvMovieLog("audio_fail stage=" + stage + " err=" + e1);
+			return false;
+		}
+	}
+	try { v1 = 0 + vo.audioVolume; } catch(e2) { v1 = -998; }
+	try { n = 0 + vo.numberOfAudioStream; } catch(e3) { n = -2; }
+	try { en = 0 + vo.enabledAudioStream; } catch(e4) { en = -2; }
+	OTV_MOVIE_AUDIO_LOG = "stage=" + stage + " mute=" + (OTV_MOVIE_AUDIO_MUTE ? 1 : 0)
+		+ " vol_before=" + v0 + " vol_after=" + v1
+		+ " streams=" + n + " enabled=" + en;
+	OtvMovieLog("audio " + OTV_MOVIE_AUDIO_LOG);
+	return true;
+}
+
+function OtvMovieInt(v, d)
+{
+	var n = d;
+	try { n = Math.floor(0 + v); } catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+
+function OtvMovieField(t, key, d)
+{
+	if(t === null || t === void) return d;
+	try { if(t[key] !== void && t[key] !== null) return t[key]; } catch(e) { }
+	try
+	{
+		var ps = t.props;
+		if(ps !== null && ps !== void && ps.count > 0)
+		{
+			for(var i = 0; i < ps.count; i++)
+				if(ps[i].k == key) return ps[i].v;
+		}
+	}
+	catch(e2) { }
+	return d;
+}
+
+function OtvMovieEntry(id)
+{
+	var e = null;
+	try { e = OTV_MOVIE_ENTRIES[id]; } catch(e1) { e = null; }
+	if(e === null || e === void) return null;
+	return e;
+}
+
+function OtvMovieSkipNativeState(id, skip, loop)
+{
+	var nativeClass = OtvMovieSkipNativeClass(skip);
+	var tableBefore = 0;
+	try { tableBefore = OtvMovieInt(OTV_MOVIE_DEFAULT_SKIP[id], 0); } catch(e) { tableBefore = 0; }
+	var flag = 0;
+	if(nativeClass == 1) flag = 1;
+	else if(nativeClass == 2) flag = tableBefore;
+	return %[ native_class: nativeClass, table_before: tableBefore,
+		skip_flag: flag, native_value: OtvMovieSkipNativeComposite(id, loop, skip) ];
+}
+
+function OtvMovieSkipNativeStarted(id, skip)
+{
+	if(skip < 0) OTV_MOVIE_DEFAULT_SKIP[id] = 1;
+}
+
+function OtvMovieExists(rel)
+{
+	try { return Storages.isExistentStorage(rel); } catch(e) { return false; }
+}
+
+function OtvMovieClose(reason, callCb)
+{
+	var cb = OTV_MOVIE_WAIT_CB;
+	var was = OTV_MOVIE_ACTIVE;
+	var oldId = OTV_MOVIE_ID;
+	var oldEntry = was ? OtvMovieEntry(oldId) : null;
+	var oldSource = "";
+	if(oldEntry !== null) { try { oldSource = "" + oldEntry.source_name; } catch(eI) { } }
+	var oldRel = OTV_MOVIE_REL;
+	var oldTask = OTV_MOVIE_PLAY_TASK_ID;
+	var waitTask = OTV_MOVIE_WAIT_TASK_ID;
+	var waitKind = OTV_MOVIE_WAIT_KIND;
+	OTV_MOVIE_ACTIVE = false;
+	OTV_MOVIE_WAIT_CB = null;
+	OTV_MOVIE_WAIT_TASK_ID = -1;
+	OTV_MOVIE_WAIT_KIND = "";
+	OTV_MOVIE_STOP_WAIT = false;
+	OTV_MOVIE_LAST = -1;
+	OTV_MOVIE_STALL = 0;
+	OTV_MOVIE_EARLY_LOGGED = false;
+	if(OTV_MOVIE_OBJ !== null)
+	{
+		try { OTV_MOVIE_OBJ.stop(); } catch(eS) { }
+		try { OTV_MOVIE_OBJ.visible = false; } catch(eV) { }
+		OTV_MOVIE_OBJ = null;
+	}
+	if(was) OtvMovieLog("close reason=" + reason + " id=" + oldId
+		+ " resource_key=movie:" + oldId + " source=" + oldSource
+		+ " rel=" + oldRel + " play_task=" + oldTask
+		+ " wait_kind=" + waitKind + " wait_task=" + waitTask
+		+ " callback_requested=" + (callCb ? 1 : 0));
+	OTV_MOVIE_ID = -1;
+	OTV_MOVIE_REL = "";
+	OTV_MOVIE_EXPECT = 0;
+	OTV_MOVIE_PLAY_TASK_ID = -1;
+	OTV_MOVIE_END_REASON = reason;
+	if(callCb && cb !== null)
+	{
+		OTV_MOVIE_COMPLETION_COUNT++;
+		OtvMovieLog("completion callback=1 count=" + OTV_MOVIE_COMPLETION_COUNT
+			+ " reason=" + reason + " wait_kind=" + waitKind + " wait_task=" + waitTask);
+		try { cb(); } catch(eC) { OtvMovieLog("wake_fail " + eC); }
+	}
+	else if(callCb) OtvMovieLog("completion callback=0 reason=" + reason + " wait_kind=" + waitKind);
+}
+
+function OtvMovieOpen(e)
+{
+	if(OTV_MOVIE_ACTIVE)
+	{
+		OtvMovieLog("already_active id=" + OTV_MOVIE_ID + " new=" + e.id + " action=fail_no_replace");
+		return false;
+	}
+	var vo = null;
+	try
+	{
+		vo = new VideoOverlay(OTV_MOVIE_WIN);
+		vo.mode = 3;                                  // MF/EVR: before open
+		vo.open(e.rel);
+		try { vo.visible = true; } catch(eV) { }
+		try { vo.setSize(OTV_MOVIE_W, OTV_MOVIE_H); } catch(eS) { OtvMovieLog("setSize_fail " + eS); }
+		try { vo.left = 0; vo.top = 0; } catch(eP) { }
+		try { vo.loop = false; } catch(eL)
+		{
+			OtvMovieLog("loop_default_retained id=" + e.id + " loop=0");
+		}
+		if(!OtvMovieAudioApply(vo, "before_play"))
+		{
+			try { vo.stop(); } catch(eA) { }
+			OtvMovieLog("open_fail audio id=" + e.id);
+			return false;
+		}
+		vo.play();
+		if(!OtvMovieAudioApply(vo, "after_play"))
+		{
+			try { vo.stop(); } catch(eB) { }
+			OtvMovieLog("open_fail audio_after_play id=" + e.id);
+			return false;
+		}
+		OTV_MOVIE_OBJ = vo;
+		OTV_MOVIE_ACTIVE = true;
+		OTV_MOVIE_ID = e.id;
+		OTV_MOVIE_REL = e.rel;
+		OTV_MOVIE_EXPECT = e.ms;
+		OTV_MOVIE_LAST = -1;
+		OTV_MOVIE_STALL = 0;
+		OTV_MOVIE_EARLY_LOGGED = false;
+		OTV_MOVIE_START_TICK = -1;
+		OTV_MOVIE_POS_COUNT = 0;
+		OTV_MOVIE_STOP_WAIT = false;
+		OtvMovieLog("open id=" + e.id + " key=" + e.key + " name=" + e.name
+			+ " source=" + e.source_name + " source_kind=" + e.source_kind
+			+ " source_sha256=" + e.source_sha256 + " prepared=" + e.prepared_status
+			+ " prepared_sha256=" + e.prepared_sha256
+			+ " ref_count=" + e.ref_count + " rel=" + e.rel
+			+ " expect_ms=" + e.ms + " loop=0 mode=3");
+		return true;
+	}
+	catch(ex)
+	{
+		if(vo !== null) { try { vo.stop(); } catch(eC) { } }
+		OTV_MOVIE_OBJ = null;
+		OTV_MOVIE_ACTIVE = false;
+		OtvMovieLog("open_fail id=" + e.id + " rel=" + e.rel + " err=" + ex);
+		return false;
+	}
+}
+
+function OtvMoviePlayTask(t)
+{
+	var id = OtvMovieInt(OtvMovieField(t, "Movie", -1), -1);
+	var endWait = OtvMovieInt(OtvMovieField(t, "EndWait", 0), 0);
+	var skip = OtvMovieInt(OtvMovieField(t, "SkipSource", OtvMovieField(t, "Skip", 0)), 0);
+	if(OTV_MOVIE_TASK_SKIP != -999) skip = OTV_MOVIE_TASK_SKIP;
+	var loop = OtvMovieInt(OtvMovieField(t, "Loop", 0), 0);
+	var skipClass = OtvMovieSkipNativeClass(skip);
+	if(id < 0) { OtvMovieLog("error missing Movie id"); return -1; }
+	if(endWait != 0 && endWait != 1) { OtvMovieLog("error EndWait=" + endWait + " id=" + id); return -1; }
+	if(skip != -1)
+	{
+		OtvMovieLog("error Skip=" + skip + " native_class=" + skipClass
+			+ " source_unused_unsupported id=" + id
+			+ " note=source_uses_only_skip_minus1");
+		return -1;
+	}
+	if(loop != 0)
+	{
+		OtvMovieLog("error Loop=" + loop + " source_unused_unsupported id=" + id
+			+ " note=source_uses_only_loop_zero");
+		return -1;
+	}
+	var skipState = OtvMovieSkipNativeState(id, skip, loop);
+	var e = OtvMovieEntry(id);
+	if(e === null) { OtvMovieLog("error unknown id=" + id); return -1; }
+	if(e.key != "movie:" + id || e.source_kind != "CRI_USM"
+		|| e.source_name == "" || e.source_sha256 == "")
+	{
+		OtvMovieLog("error resource_identity id=" + id);
+		return -1;
+	}
+	if(!OtvMovieExists(e.rel))
+	{
+		OtvMovieLog("error missing id=" + id + " rel=" + e.rel);
+		return -1;
+	}
+	if(OTV_MOVIE_ACTIVE)
+	{
+		OtvMovieLog("replace_active old=" + OTV_MOVIE_ID + " new=" + id
+			+ " action=cancel_old_without_callback");
+		OtvMovieClose("replaced_by_movie:" + id, false);
+	}
+	if(!OtvMovieOpen(e))
+	{
+		return -1;
+	}
+	OTV_MOVIE_SKIP_CLASS = skipClass;
+	OTV_MOVIE_SKIP_FLAG = skipState.skip_flag;
+	OTV_MOVIE_PLAY_TASK_ID = OtvMovieInt(t.id, -1);
+	OtvMovieSkipNativeStarted(id, skip);
+	OtvMovieLog("task id=" + t.id + " movie=" + id + " end_wait=" + endWait
+		+ " resource_key=" + e.key + " source=" + e.source_name
+		+ " source_sha256=" + e.source_sha256 + " prepared=" + e.prepared_status
+		+ " prepared_sha256=" + e.prepared_sha256
+		+ " skip=" + skip + " skip_native_class=" + skipClass
+		+ " skip_native=" + OtvMovieSkipNativeName(skip)
+		+ " skip_input_impl=0"
+		+ " skip_table_index=" + id + " skip_table_before=" + skipState.table_before
+		+ " skip_flag=" + skipState.skip_flag + " skip_table_after="
+		+ OtvMovieInt(OTV_MOVIE_DEFAULT_SKIP[id], 0)
+		+ " skip_native_value=" + OtvMovieSkipNativeComposite(id, loop, skip)
+		+ " loop=" + loop
+		+ " wait=" + (endWait == 1 ? 1 : 0)
+		+ " audio_mute=" + (OTV_MOVIE_AUDIO_MUTE ? 1 : 0)
+		+ " audio=" + OTV_MOVIE_AUDIO_LOG);
+	if(endWait == 1)
+	{
+		OTV_MOVIE_WAIT_CB = OTV_MOVIE_WAKE_FN;
+		OTV_MOVIE_WAIT_TASK_ID = OtvMovieInt(t.id, -1);
+		OTV_MOVIE_WAIT_KIND = "movieplay";
+		return 1;
+	}
+	return 0;
+}
+
+function OtvMovieStopTask(t)
+{
+	var endWait = OtvMovieInt(OtvMovieField(t, "EndWait", 0), 0);
+	if(endWait != 0 && endWait != 1)
+	{
+		OtvMovieLog("error MovieStop EndWait=" + endWait + " task=" + t.id);
+		return -1;
+	}
+	if(OTV_MOVIE_ACTIVE != true)
+	{
+		OtvMovieLog("stop no_active end_wait=" + endWait + " task=" + t.id);
+		return 0;
+	}
+	if(endWait == 1)
+	{
+		OTV_MOVIE_WAIT_CB = OTV_MOVIE_WAKE_FN;
+		OTV_MOVIE_WAIT_TASK_ID = OtvMovieInt(t.id, -1);
+		OTV_MOVIE_WAIT_KIND = "moviestop";
+		OTV_MOVIE_STOP_WAIT = true;
+		OtvMovieLog("stop wait_natural_end task=" + t.id + " active=" + OTV_MOVIE_ID
+			+ " pos=" + OTV_MOVIE_LAST + " expect=" + OTV_MOVIE_EXPECT
+			+ " native_case=no_immediate_destroy");
+		return 1;
+	}
+	OtvMovieClose("movie_stop_nowait", false);
+	OtvMovieLog("stop now task=" + t.id + " native_case=destroy_slot");
+	return 0;
+}
+
+function OtvMovieFinish(reason)
+{
+	if(OTV_MOVIE_ACTIVE != true) return;
+	OtvMovieLog("natural_end reason=" + reason + " id=" + OTV_MOVIE_ID
+		+ " play_task=" + OTV_MOVIE_PLAY_TASK_ID
+		+ " last_pos=" + OTV_MOVIE_LAST + " expect=" + OTV_MOVIE_EXPECT
+		+ " stop_wait=" + (OTV_MOVIE_STOP_WAIT ? 1 : 0));
+	OtvMovieClose(reason, true);
+}
+
+function OtvMovieTick()
+{
+	if(OTV_MOVIE_ACTIVE != true || OTV_MOVIE_OBJ === null) return;
+	var p = -1;
+	try { p = Math.floor(0 + OTV_MOVIE_OBJ.position); } catch(e) { p = -1; }
+	if(OTV_MOVIE_START_TICK < 0) OTV_MOVIE_START_TICK = 0;
+	OTV_MOVIE_POS_COUNT++;
+	if(OTV_MOVIE_POS_COUNT % OTV_MOVIE_POS_LOG_EVERY == 0)
+		OtvMovieLog("pos id=" + OTV_MOVIE_ID + " p=" + p + " last=" + OTV_MOVIE_LAST
+			+ " expect=" + OTV_MOVIE_EXPECT + " stall=" + OTV_MOVIE_STALL);
+	if(p >= 0 && OTV_MOVIE_LAST >= 0 && OTV_MOVIE_EXPECT > 0
+		&& p + 1500 < OTV_MOVIE_LAST && OTV_MOVIE_LAST >= OTV_MOVIE_EXPECT - 3000)
+	{
+		OTV_MOVIE_LAST = p;
+		OtvMovieFinish("position_reset_at_end");
+		return;
+	}
+	if(p >= 0 && p == OTV_MOVIE_LAST)
+	{
+		OTV_MOVIE_STALL++;
+	}
+	else
+	{
+		OTV_MOVIE_STALL = 0;
+		OTV_MOVIE_LAST = p;
+	}
+	if(OTV_MOVIE_STALL >= 3)
+	{
+		if(OTV_MOVIE_EXPECT <= 0 || OTV_MOVIE_LAST >= OTV_MOVIE_EXPECT - 1500)
+		{
+			OtvMovieFinish("position_stall_at_end");
+			return;
+		}
+		if(!OTV_MOVIE_EARLY_LOGGED)
+		{
+			OTV_MOVIE_EARLY_LOGGED = true;
+			OtvMovieLog("stall_early id=" + OTV_MOVIE_ID + " pos=" + OTV_MOVIE_LAST
+				+ " expect=" + OTV_MOVIE_EXPECT + " action=keep_wait_no_timeout");
+		}
+	}
+}
+
+function OtvMovieRequestSkip()
+{
+	if(OTV_MOVIE_ACTIVE != true) return false;
+	OtvMovieLog("target_manual_skip_request id=" + OTV_MOVIE_ID
+		+ " source_skip=-1 native_class=" + OTV_MOVIE_SKIP_CLASS
+		+ " input_skip_impl=0 note=not_native_skip_field");
+	OtvMovieClose("skip_requested", true);
+	return true;
+}
+
+// Consumer entry for Movie 7 click/key skip. This is an explicit frontend
+// behavior for the Misaki ending movie, not a reconstruction of the native
+// Skip=-1 input binding. A true result means the event was consumed and the
+// existing close/wake path ran; false leaves normal input handling to caller.
+function OtvMovieHandleSkipInput(inputName)
+{
+	if(OTV_MOVIE_ACTIVE != true || OTV_MOVIE_ID != 7) return false;
+	if(OTV_MOVIE_SKIP_CLASS != 2)
+	{
+		OtvMovieLog("skip_input_ignored id=7 reason=source_skip_class_"
+			+ OTV_MOVIE_SKIP_CLASS);
+		return false;
+	}
+	var input = "";
+	try { input = "" + inputName; } catch(eI) { input = ""; }
+	if(input != "click" && input.indexOf("key:") != 0)
+	{
+		OtvMovieLog("skip_input_ignored id=7 reason=unsupported_input");
+		return false;
+	}
+	if(input == "key:") return false;
+	var accepted = OtvMovieRequestSkip();
+	if(accepted == true)
+		OtvMovieLog("skip_input id=7 input=" + input + " source_skip=-1");
+	return accepted == true;
+}
+
+function OtvMovieActiveId()
+{
+	if(OTV_MOVIE_ACTIVE != true) return -1;
+	return OTV_MOVIE_ID;
+}
+
+function OtvMovieStopWait()
+{
+	return OTV_MOVIE_STOP_WAIT;
+}
+
+function OtvMovieLifecycleState()
+{
+	return %[ active: OTV_MOVIE_ACTIVE, movie_id: OTV_MOVIE_ID,
+		play_task_id: OTV_MOVIE_PLAY_TASK_ID, wait_task_id: OTV_MOVIE_WAIT_TASK_ID,
+		wait_kind: OTV_MOVIE_WAIT_KIND, stop_wait: OTV_MOVIE_STOP_WAIT,
+		completion_count: OTV_MOVIE_COMPLETION_COUNT,
+		end_reason: OTV_MOVIE_END_REASON ];
+}
+
+function OtvMovieAudioLog()
+{
+	return OTV_MOVIE_AUDIO_LOG;
+}

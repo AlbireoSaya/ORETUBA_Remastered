@@ -1,0 +1,104 @@
+# Parallel work only sees validated file descriptors, never the player's
+# cursor, branch state, live texture cache or permission checks.
+class PackedJob extends OpeningBackgrounds.Job:
+	func _init(file_path: String, part: Dictionary) -> void:
+		super(file_path, part)
+
+	func decode() -> void:
+		var record := FastArt.info(path)
+		if record.is_empty():
+			super.decode()
+			return
+		if path.get_file().get_basename() != sha or int(record[0]) != bytes or Vector2i(record[1], record[2]) != raster:
+			return
+		image = FastArt.decode(path)
+
+
+var _asset_sites := {}
+var _ordered_calls := {}
+var _anticipate := ""
+var _anticipate_at := 0
+
+
+static func _cursor_number(request: Dictionary) -> int:
+	var site: Variant = request.get("site")
+	if site is Dictionary:
+		return int(site.get("pc", site.get("offset", 0)))
+	if site is String:
+		if site.begins_with("Task"):
+			return int(site.get_slice(":", 0).trim_prefix("Task"))
+		return int(site.get_slice(":", site.count(":")))
+	return int(site)
+
+
+func _index_calls(key: String, calls: Dictionary) -> void:
+	var lookup := {}
+	var ordered := []
+	for id: String in calls:
+		var row: Dictionary = calls[id]
+		var request: Dictionary = row.request
+		var points: Dictionary = lookup.get_or_add(request.asset_key, {})
+		var list: Array = points.get_or_add(_site_key(request.site), [])
+		list.append(request)
+		if row.get("status") in ["admitted_rendition", "approved_original_only"] and row.get("rendition") is Dictionary:
+			ordered.append([_cursor_number(request), id, row])
+	_asset_sites[key] = lookup
+	ordered.sort_custom(func(left, right): return left[0] < right[0] or (left[0] == right[0] and left[1] < right[1]))
+	var positions := {}
+	for i in ordered.size():
+		positions[ordered[i][1]] = i
+	_ordered_calls[key] = [ordered, positions]
+
+
+func _look_ahead(request: Dictionary) -> void:
+	if not Thread.is_main_thread() or request.is_empty() or request.get("scene") == "op.sob":
+		return
+	var key := _scene_key(request.get("source", ""), request.get("scene", ""))
+	if not _ordered_calls.has(key):
+		return
+	var bundle: Array = _ordered_calls[key]
+	var from: int = bundle[1].get(request_key(request), -1)
+	if from < 0 or (key == _anticipate and from == _anticipate_at):
+		return
+	_anticipate = key
+	_anticipate_at = from
+	FastArt.poll()
+	var ordered: Array = bundle[0]
+	# Position the next visible portrait above disposable base sheets in
+	# the existing LRU. Reverse traversal favours the closest cue.
+	if not _textures.is_empty():
+		for i in range(mini(from+6,ordered.size()-1),from,-1):
+			var next:Dictionary=ordered[i][2]
+			if next.request.get("role") not in ["portrait_set","portrait_pose","portrait_expression","portrait_image"]:continue
+			for part:Dictionary in next.rendition.parts:
+				var ref:WeakRef=_textures.get("sha256:"+part.sha256)
+				if ref==null:continue
+				var holder:Texture2D=ref.get_ref()
+				if holder!=null and holder.get_width()*holder.get_height()>=1048576:
+					FastArt.touch_picture(holder)
+	var submitted := 0
+	for i in range(from + 1, mini(from + 7, ordered.size())):
+		var row: Dictionary = ordered[i][2]
+		var spec: Dictionary = Reuse.SPECS.get(row.request.asset_key, {})
+		if not spec.is_empty():
+			# A still-live display view already owns its joined expression.
+			# A new original is always revalidated by Reuse.display on use.
+			var held:WeakRef=Reuse._live.get(row.request.asset_key)
+			if held!=null and held.get_ref()!=null:spec={}
+		for part: Dictionary in spec.get("parts", []):
+			if part.get("packed", false):
+				if FastArt.warm(Reuse.donor_path(_root,part.sha256)):
+					submitted += 1
+			elif _parts.has(part.sha256):
+				if FastArt.warm(_root.path_join(_parts[part.sha256].path)):
+					submitted += 1
+		for part: Dictionary in row.rendition.parts:
+			if part.get("bytes", 0) < 65536 or not _parts.has(part.sha256):
+				continue
+			var live: WeakRef = _textures.get("sha256:" + part.sha256)
+			if live != null and live.get_ref() != null:
+				continue
+			if FastArt.warm(_root.path_join(_parts[part.sha256].path)):
+				submitted += 1
+		if submitted >= 2:
+			return

@@ -1,0 +1,688 @@
+// ota_as_prefix_fast_input.tjs
+// Apeiria thread 194: normal-Advance fast prefix for the already-proven OTA
+// 13_4f -> 13_4g prefix, stopping before 13_5a.
+//
+// This is an input-cadence module only.  It calls the same public normal
+// Advance entry that a window click / Return uses:
+//     K09ProductDialogAdvance()
+// while the current source scene is exactly ota_13_4f or ota_13_4g and the
+// session is in a plain text wait.  It never writes PC/SP/cursor, bank/heap,
+// scene_load, task/flag/wait state; never selects a choice; never loads a
+// scene; never sends OS mouse/keyboard/global input.
+//
+// Stop boundaries (checked before every Advance):
+//   * scene ota_13_5a: stop before the first 13_5a Advance;
+//   * any scene outside the two-scene whitelist: stop;
+//   * choice_pending / blocked / stopped: stop, no auto-select;
+//   * non-text wait: ota_transition is held; any other tag stops;
+//   * timed text wait (pending_wait_ms > 0): stop;
+//   * auto/skip input mode: stop, no mode change;
+//   * scene/bundle/source pin mismatch: stop;
+//   * advance exception/miss/stall: stop and restore normal pace.
+//
+// v2 (from 155w): 13_4f natural end is held for the continuation's 13_4g
+// switch; it is not a fast-prefix exit.  One timer turn may issue the
+// typing-completion call and the following normal advance call, matching the
+// observed AS contract (first call typed / second call next).
+//
+// The existing H155 text-wake driver is suspended only while this module is
+// active and is restored on every stop, so a failure naturally falls back to
+// the original 100 ms normal input cadence.  This module does not claim AV or
+// original-speed playback; it is a machine fast prefix only.
+
+var OTAPF_VERSION = "ota-as-prefix-fast-input/2.1";
+var OTAPF_FAST_SCENES = "ota_13_4f,ota_13_4g";
+var OTAPF_UNTIL_SCENE = "ota_13_5a";
+var OTAPF_LAST_SCENE = "ota_13_4g";
+var OTAPF_INTERVAL_MS = 8;
+// 155z v2 issued K09ProductInput directly after a typed result and stopped
+// logging at the first text wait (no ADVANCE/BOUNDARY, process lived to cap).
+// Use exactly one public K09ProductDialogAdvance per timer turn: the next
+// turn gets the normal next/typed result and K09Redraw, without re-entering
+// K09ProductInput from this timer.
+var OTAPF_MAX_CALLS_PER_TICK = 1;
+var OTAPF_MAX_SCENE_MISSING = 7500;
+var OTAPF_MAX_STATUS_MISSING = 7500;
+var OTAPF_MAX_SESSION_NOT_STARTED = 7500;
+// 13_4f -> 13_4g was ~10 s in 155t; 40 s covers the observed switch without
+// turning a normal transition into a fast-prefix timeout.
+var OTAPF_MAX_SWITCH = 5000;
+var OTAPF_MAX_NATURAL_HOLD = 5000;
+var OTAPF_MAX_TRANSITION_HOLD = 5000;
+var OTAPF_MAX_WAIT_HOLD = 5000;
+var OTAPF_PIN_4F_BUNDLE = "13_4f-390b289b0f4f";
+var OTAPF_PIN_4F_SHA = "390b289b0f4f600204223f600d2a8465862e7fc5f041629c0af59ca75189c436";
+var OTAPF_PIN_4G_BUNDLE = "13_4g-0eb8ad5e16b1";
+var OTAPF_PIN_4G_SHA = "0eb8ad5e16b1c8c7e50daa5b8480e5a8590d4dd474517d868059f42ab255e054";
+var OTAPF_PIN_5A_BUNDLE = "13_5a-146f6795dfef";
+var OTAPF_PIN_5A_SHA = "146f6795dfef21c16ed932b8fd23e571636354dbc7719027570430dbd69799c0";
+
+var OTAPF_Active = 0;
+var OTAPF_Stopped = 0;
+var OTAPF_Timer = void;
+var OTAPF_Scene = "";
+var OTAPF_SceneIndex = 0;
+var OTAPF_Advances = 0;
+var OTAPF_Ticks = 0;
+var OTAPF_Calls = 0;
+var OTAPF_TypedTicks = 0;
+var OTAPF_BurstTicks = 0;
+var OTAPF_NaturalHolds = 0;
+var OTAPF_LastCalls = 0;
+var OTAPF_HoldTicks = 0;
+var OTAPF_MissTicks = 0;
+var OTAPF_SessionId = "";
+var OTAPF_LastToken = "";
+var OTAPF_LastInput = -1;
+var OTAPF_LastOffset = -1;
+var OTAPF_LastAction = "";
+var OTAPF_FirstAdvanceMs = -1;
+var OTAPF_StartMs = 0;
+var OTAPF_StopReason = "";
+var OTAPF_TextWakeWas = -1;
+var OTAPF_TextWakeSuspended = 0;
+var OTAPF_SceneAdvances = %[];
+
+function OTAPF_Missing(v)
+{
+    var t = typeof v;
+    return (t == "void" || t == "undefined" || t == "Undefined" || v === null);
+}
+
+function OTAPF_IsFn(v)
+{
+    if (OTAPF_Missing(v)) return 0;
+    try { if (v instanceof "Function") return 1; } catch (eInst) { }
+    try { if (typeof v == "Function") return 1; } catch (eType) { }
+    try { if (typeof v == "Object") return 1; } catch (eObj) { }
+    return 0;
+}
+
+function OTAPF_Num(v, d)
+{
+    try { if (!OTAPF_Missing(v)) return 0 + v; } catch (eNum) { }
+    return d;
+}
+
+function OTAPF_Str(v, d)
+{
+    try { if (!OTAPF_Missing(v)) return "" + v; } catch (eStr) { }
+    return d;
+}
+
+function OTAPF_Error(e)
+{
+    try { if (!OTAPF_Missing(e.message)) return "" + e.message; } catch (eMsg) { }
+    try { return "" + e; } catch (eVal) { }
+    return "";
+}
+
+function OTAPF_Log(message)
+{
+    try { Debug.message("[OTA][AS-PREFIX] " + message); } catch (eLog) { }
+}
+
+function OTAPF_Now()
+{
+    try { if (OTAPF_IsFn(global.K09Now)) return 0 + global.K09Now(); } catch (eNow) { }
+    try { return 0 + System.getTickCount(); } catch (eTick) { }
+    return 0;
+}
+
+function OTAPF_Norm(scene)
+{
+    var s = OTAPF_Str(scene, "");
+    if (s.length > 4 && s.substring(0, 4) == "ota_") s = s.substring(4);
+    return s;
+}
+
+function OTAPF_Count(scene)
+{
+    return OTAPF_Num(OTAPF_SceneAdvances[OTAPF_Norm(scene)], 0);
+}
+
+function OTAPF_Bump(scene)
+{
+    var key = OTAPF_Norm(scene);
+    OTAPF_SceneAdvances[key] = OTAPF_Count(key) + 1;
+}
+
+function OTAPF_IsFast(scene)
+{
+    var n = OTAPF_Norm(scene);
+    return (n == "13_4f" || n == "13_4g") ? 1 : 0;
+}
+
+function OTAPF_IsUntil(scene)
+{
+    return (OTAPF_Norm(scene) == "13_5a") ? 1 : 0;
+}
+
+function OTAPF_IsLast(scene)
+{
+    return (OTAPF_Norm(scene) == "13_4g") ? 1 : 0;
+}
+
+// The scene is the continuation's own current-scene variable; UIStoryCur is
+// an independent cross-check.  A disagreement is never guessed through.
+function OTAPF_CurrentScene()
+{
+    var s = "";
+    try { s = OTAPF_Str(global.OTAContCurrentScene, ""); } catch (eCont) { s = ""; }
+    var u = "";
+    try { u = OTAPF_Str(global.UIStoryCur, ""); } catch (eUi) { u = ""; }
+    if (s != "" && u != "" && OTAPF_Norm(s) != OTAPF_Norm(u)) return "!ambiguous";
+    if (s != "") return s;
+    if (u != "") return u;
+    return "";
+}
+
+function OTAPF_PinOf(scene)
+{
+    var n = OTAPF_Norm(scene);
+    var id = OTAPF_Str(global.K09BuildBundleId, "");
+    var sha = OTAPF_Str(global.K09BuildExpectedSourceSha, "");
+    if (n == "13_4f") return (id == OTAPF_PIN_4F_BUNDLE && sha == OTAPF_PIN_4F_SHA) ? 1 : 0;
+    if (n == "13_4g") return (id == OTAPF_PIN_4G_BUNDLE && sha == OTAPF_PIN_4G_SHA) ? 1 : 0;
+    if (n == "13_5a") return (id == OTAPF_PIN_5A_BUNDLE && sha == OTAPF_PIN_5A_SHA) ? 1 : 0;
+    return 0;
+}
+
+function OTAPF_SceneTableOk()
+{
+    var scenes = void;
+    try { scenes = global.OTAContScenes; } catch (eScenes) { scenes = void; }
+    if (OTAPF_Missing(scenes)) return 0;
+    var ok4g = 0;
+    var ok5a = 0;
+    var count = OTAPF_Num(scenes.count, 0);
+    var i = 0;
+    while (i < count)
+    {
+        var d = scenes[i];
+        var id = OTAPF_Str(d.id, "");
+        if (id == "ota_13_4g"
+            && OTAPF_Str(d.bundle, "") == OTAPF_PIN_4G_BUNDLE
+            && OTAPF_Num(d.entry, -1) == 684
+            && OTAPF_Num(d.rows, -1) == 167) ok4g = 1;
+        if (id == "ota_13_5a"
+            && OTAPF_Str(d.bundle, "") == OTAPF_PIN_5A_BUNDLE
+            && OTAPF_Num(d.entry, -1) == 420
+            && OTAPF_Num(d.rows, -1) == 101) ok5a = 1;
+        i = i + 1;
+    }
+    return (ok4g == 1 && ok5a == 1) ? 1 : 0;
+}
+
+function OTAPF_TextWakePresent()
+{
+    try { return OTAPF_Missing(global.H09InputInstallTimer) ? 0 : 1; } catch (eTwPresent) { return 0; }
+}
+
+function OTAPF_SuspendTextWake()
+{
+    var flag = -1;
+    try { flag = OTAPF_Num(global.OTA155TestTextWake, -1); } catch (eFlag) { flag = -1; }
+    OTAPF_TextWakeWas = flag;
+    if (flag == 1)
+    {
+        try
+        {
+            global.OTA155TestTextWake = 0;
+            OTAPF_TextWakeSuspended = 1;
+        }
+        catch (eSuspend)
+        {
+            OTAPF_TextWakeSuspended = 0;
+        }
+    }
+}
+
+function OTAPF_RestoreTextWake()
+{
+    var restored = 0;
+    if (OTAPF_TextWakeSuspended == 1)
+    {
+        try
+        {
+            global.OTA155TestTextWake = 1;
+            restored = 1;
+        }
+        catch (eRestore) { }
+        OTAPF_TextWakeSuspended = 0;
+    }
+    return restored;
+}
+
+function OTAPF_Stop(reason)
+{
+    if (OTAPF_Stopped == 1) return;
+    OTAPF_Stopped = 1;
+    OTAPF_Active = 0;
+    OTAPF_StopReason = OTAPF_Str(reason, "unknown");
+    try { if (!OTAPF_Missing(OTAPF_Timer)) OTAPF_Timer.enabled = false; } catch (eTimerOff) { }
+    var restored = OTAPF_RestoreTextWake();
+    var elapsed = OTAPF_Now() - OTAPF_StartMs;
+    OTAPF_Log("BOUNDARY reason=" + OTAPF_StopReason
+        + " scene=" + OTAPF_Scene
+        + " advances=" + OTAPF_Advances
+        + " scene_4f=" + OTAPF_Count("ota_13_4f")
+        + " scene_4g=" + OTAPF_Count("ota_13_4g")
+        + " ticks=" + OTAPF_Ticks
+        + " calls=" + OTAPF_Calls
+        + " typed_ticks=" + OTAPF_TypedTicks
+        + " burst_ticks=" + OTAPF_BurstTicks
+        + " natural_holds=" + OTAPF_NaturalHolds
+        + " hold_ticks=" + OTAPF_HoldTicks
+        + " elapsed_ms=" + elapsed
+        + " first_advance_ms=" + OTAPF_FirstAdvanceMs
+        + " last_offset=" + OTAPF_LastOffset
+        + " last_action=" + OTAPF_LastAction
+        + " last_calls=" + OTAPF_LastCalls
+        + " text_wake_restored=" + restored
+        + " pc_write=0 bank_write=0 scene_load=0");
+}
+
+function OTAPF_Hold(reason, limit)
+{
+    OTAPF_HoldTicks = OTAPF_HoldTicks + 1;
+    if (OTAPF_HoldTicks > limit)
+    {
+        OTAPF_Stop(reason + "_timeout");
+        return 0;
+    }
+    return 1;
+}
+
+function OTAPF_Tick()
+{
+    if (OTAPF_Active != 1 || OTAPF_Stopped == 1) return;
+    try
+    {
+        OTAPF_TickBody();
+    }
+    catch (eTick)
+    {
+        OTAPF_Stop("tick_exception:" + OTAPF_Error(eTick));
+    }
+}
+
+function OTAPF_TickBody()
+{
+    OTAPF_Ticks = OTAPF_Ticks + 1;
+
+    // During a scene switch the continuation updates UIStoryCur inside
+    // OTAContLoadTable before it updates OTAContCurrentScene.  Checking the
+    // switch first avoids treating that normal overlap as an ambiguity.
+    var switching = 0;
+    try { switching = OTAPF_Num(global.OTAContSwitching, 0); } catch (eSw) { switching = 0; }
+    if (switching == 1)
+    {
+        OTAPF_Hold("switch", OTAPF_MAX_SWITCH);
+        return;
+    }
+
+    var scene = OTAPF_CurrentScene();
+    if (scene == "")
+    {
+        OTAPF_MissTicks = OTAPF_MissTicks + 1;
+        if (OTAPF_MissTicks > OTAPF_MAX_SCENE_MISSING) OTAPF_Stop("scene_missing");
+        return;
+    }
+    if (scene == "!ambiguous")
+    {
+        OTAPF_Stop("scene_ambiguous");
+        return;
+    }
+    OTAPF_MissTicks = 0;
+
+    if (scene != OTAPF_Scene)
+    {
+        OTAPF_Scene = scene;
+        OTAPF_SceneIndex = OTAPF_SceneIndex + 1;
+        OTAPF_HoldTicks = 0;
+        OTAPF_Log("SCENE scene=" + scene
+            + " n=" + OTAPF_SceneIndex
+            + " pin=" + ((OTAPF_PinOf(scene) == 1) ? "ok" : "mismatch"));
+        if (OTAPF_IsUntil(scene) == 1)
+        {
+            OTAPF_Stop("until_scene");
+            return;
+        }
+        if (OTAPF_IsFast(scene) != 1)
+        {
+            OTAPF_Stop("outside_prefix:" + scene);
+            return;
+        }
+        if (OTAPF_PinOf(scene) != 1)
+        {
+            OTAPF_Stop("scene_pin_mismatch:" + scene);
+            return;
+        }
+    }
+
+    if (OTAPF_IsFast(scene) != 1)
+    {
+        OTAPF_Stop("outside_prefix:" + scene);
+        return;
+    }
+
+    var st = void;
+    try { st = global.K09SessionStatus(); } catch (eSt) { OTAPF_Stop("status_exception:" + OTAPF_Error(eSt)); return; }
+    if (OTAPF_Missing(st))
+    {
+        if (OTAPF_Hold("status_missing", OTAPF_MAX_STATUS_MISSING) == 0) return;
+        return;
+    }
+
+    if (OTAPF_Num(st.started, 0) != 1)
+    {
+        OTAPF_Hold("session_not_started", OTAPF_MAX_SESSION_NOT_STARTED);
+        return;
+    }
+
+    // A scene switch creates a new K09 session.  Never compare a new session's
+    // wait token/input count with the previous session's values.
+    var sid = OTAPF_Str(st.session_id, "");
+    if (sid != "" && sid != OTAPF_SessionId)
+    {
+        OTAPF_SessionId = sid;
+        OTAPF_LastToken = "";
+        OTAPF_LastInput = -1;
+        OTAPF_LastAction = "";
+        OTAPF_HoldTicks = 0;
+    }
+
+    if (OTAPF_Num(st.stopped, 0) == 1) { OTAPF_Stop("session_stopped"); return; }
+    if (OTAPF_Num(st.blocked, 0) == 1) { OTAPF_Stop("session_blocked"); return; }
+    if (OTAPF_Num(st.choice_pending, 0) == 1) { OTAPF_Stop("choice_pending"); return; }
+
+    if (OTAPF_Num(st.natural_eof, 0) == 1)
+    {
+        if (OTAPF_IsLast(scene) == 1)
+        {
+            OTAPF_Stop("natural_eof");
+            return;
+        }
+        // 13_4f natural EOF: the existing continuation switches to 13_4g.
+        OTAPF_Hold("natural_eof_switch", OTAPF_MAX_NATURAL_HOLD);
+        return;
+    }
+
+    if (OTAPF_Num(st.waiting, 0) != 1)
+    {
+        OTAPF_Hold("wait_hold", OTAPF_MAX_WAIT_HOLD);
+        return;
+    }
+
+    var tag = OTAPF_Str(st.pending_wait_tag, "");
+    if (tag != "text")
+    {
+        if (tag == "ota_transition")
+        {
+            if (OTAPF_HoldTicks == 0) OTAPF_Log("HOLD scene=" + scene + " tag=ota_transition");
+            OTAPF_Hold("transition_hold", OTAPF_MAX_TRANSITION_HOLD);
+            return;
+        }
+        OTAPF_Stop("unexpected_wait:" + tag);
+        return;
+    }
+
+    // A plain text wait ends any transition/switch hold episode.
+    OTAPF_HoldTicks = 0;
+
+    var wait_ms = OTAPF_Num(st.pending_wait_ms, 0);
+    if (wait_ms > 0)
+    {
+        OTAPF_Stop("timed_text_wait:" + wait_ms);
+        return;
+    }
+
+    var token = OTAPF_Str(st.pending_wait_token, "");
+    if (token == "")
+    {
+        OTAPF_Stop("token_missing");
+        return;
+    }
+
+    var inputs = OTAPF_Num(st.input_count, -1);
+    if (token == OTAPF_LastToken && inputs == OTAPF_LastInput && OTAPF_LastAction == "next")
+    {
+        OTAPF_Stop("advance_miss_same_token");
+        return;
+    }
+
+    // The normal Advance entry would itself honour auto/skip; this module
+    // requires the plain click path and stops instead of changing mode.
+    var kind = "";
+    try { kind = OTAPF_Str(global.K09InputKind(), ""); } catch (eKind) { OTAPF_Stop("input_kind_exception:" + OTAPF_Error(eKind)); return; }
+    if (kind != "click")
+    {
+        OTAPF_Stop("input_mode:" + kind);
+        return;
+    }
+
+    var ts = void;
+    try { ts = global.K09DialogTextState(); } catch (eTs) { OTAPF_Stop("text_state_exception:" + OTAPF_Error(eTs)); return; }
+    if (OTAPF_Missing(ts)) { OTAPF_Stop("text_state_missing"); return; }
+
+    var offset = OTAPF_Num(st.pending_wait_offset, -1);
+    var calls = 0;
+    var action = "void";
+    while (calls < OTAPF_MAX_CALLS_PER_TICK)
+    {
+        calls = calls + 1;
+        if (calls == 1)
+        {
+            var adv = void;
+            try { adv = global.K09ProductDialogAdvance(); }
+            catch (eAdv) { OTAPF_Stop("advance_exception:" + OTAPF_Error(eAdv)); return; }
+            action = "void";
+            if (!OTAPF_Missing(adv) && !OTAPF_Missing(adv.action)) action = OTAPF_Str(adv.action, "void");
+            OTAPF_Calls = OTAPF_Calls + 1;
+
+            if (action == "typed")
+            {
+                OTAPF_TypedTicks = OTAPF_TypedTicks + 1;
+                OTAPF_LastAction = "typed";
+                // The next normal click is the one K09ProductDialogAdvance
+                // itself would issue on the next turn.  Call the same public
+                // K09ProductInput click directly to avoid the wrapper's
+                // duplicate status checks and second forced redraw.
+                continue;
+            }
+        }
+        else
+        {
+            // calls == 2 after a typed result: the actual normal click.
+            var gen = OTAPF_Num(st.generation, 0);
+            var payload = %[generation:gen, channel:'dialog'];
+            var ir = void;
+            try { ir = global.K09ProductInput("click", payload); }
+            catch (eInput) { OTAPF_Stop("input_exception:" + OTAPF_Error(eInput)); return; }
+            OTAPF_Calls = OTAPF_Calls + 1;
+            var ignored = 0;
+            var code = "";
+            if (!OTAPF_Missing(ir))
+            {
+                ignored = OTAPF_Num(ir.ignored, 0);
+                code = OTAPF_Str(ir.code, "");
+            }
+            if (ignored == 1)
+            {
+                OTAPF_Stop("input_ignored:" + code);
+                return;
+            }
+            var afterInput = void;
+            try { afterInput = global.K09SessionStatus(); } catch (eAfterInput) { afterInput = void; }
+            if (!OTAPF_Missing(afterInput))
+            {
+                if (OTAPF_Num(afterInput.choice_pending, 0) == 1) { OTAPF_Stop("choice_after_advance"); return; }
+                if (OTAPF_Num(afterInput.blocked, 0) == 1) { OTAPF_Stop("blocked_after_advance"); return; }
+                if (OTAPF_Num(afterInput.natural_eof, 0) == 1 && OTAPF_IsLast(scene) == 1) { OTAPF_Stop("natural_eof_after_advance"); return; }
+                if (OTAPF_Num(afterInput.waiting, 0) == 1
+                    && OTAPF_Str(afterInput.pending_wait_token, "") == token)
+                {
+                    var afterInputCount = OTAPF_Num(afterInput.input_count, -1);
+                    if (afterInputCount == inputs) { OTAPF_Stop("advance_miss_same_token"); return; }
+                    OTAPF_Stop("advance_stalled_same_token");
+                    return;
+                }
+            }
+            OTAPF_Advances = OTAPF_Advances + 1;
+            OTAPF_Bump(scene);
+            OTAPF_LastToken = token;
+            OTAPF_LastInput = inputs;
+            OTAPF_LastOffset = offset;
+            OTAPF_LastAction = "next";
+            OTAPF_LastCalls = calls;
+            OTAPF_BurstTicks = OTAPF_BurstTicks + 1;
+            if (OTAPF_FirstAdvanceMs < 0) OTAPF_FirstAdvanceMs = OTAPF_Now() - OTAPF_StartMs;
+            if (OTAPF_Advances == 1 || (OTAPF_Advances % 32) == 0)
+            {
+                OTAPF_Log("ADVANCE scene=" + scene
+                    + " n=" + OTAPF_Advances
+                    + " scene_n=" + OTAPF_Count(scene)
+                    + " token=" + token
+                    + " offset=" + offset
+                    + " calls=" + calls
+                    + " action=next");
+            }
+            return;
+        }
+
+        if (action == "next")
+        {
+            OTAPF_Advances = OTAPF_Advances + 1;
+            OTAPF_Bump(scene);
+            OTAPF_LastToken = token;
+            OTAPF_LastInput = inputs;
+            OTAPF_LastOffset = offset;
+            OTAPF_LastAction = "next";
+            OTAPF_LastCalls = calls;
+            if (calls > 1) OTAPF_BurstTicks = OTAPF_BurstTicks + 1;
+            if (OTAPF_FirstAdvanceMs < 0) OTAPF_FirstAdvanceMs = OTAPF_Now() - OTAPF_StartMs;
+            if (OTAPF_Advances == 1 || (OTAPF_Advances % 32) == 0)
+            {
+                OTAPF_Log("ADVANCE scene=" + scene
+                    + " n=" + OTAPF_Advances
+                    + " scene_n=" + OTAPF_Count(scene)
+                    + " token=" + token
+                    + " offset=" + offset
+                    + " calls=" + calls
+                    + " action=next");
+            }
+
+            // A normal input must change the token or the input count.  If it did
+            // not, stop fast and let the existing normal pace take over.
+            var after = void;
+            try { after = global.K09SessionStatus(); } catch (eAfter) { after = void; }
+            if (!OTAPF_Missing(after))
+            {
+                if (OTAPF_Num(after.choice_pending, 0) == 1) { OTAPF_Stop("choice_after_advance"); return; }
+                if (OTAPF_Num(after.natural_eof, 0) == 1 && OTAPF_IsLast(scene) == 1) { OTAPF_Stop("natural_eof_after_advance"); return; }
+                if (OTAPF_Num(after.waiting, 0) == 1
+                    && OTAPF_Str(after.pending_wait_token, "") == token)
+                {
+                    var afterInputs = OTAPF_Num(after.input_count, -1);
+                    if (afterInputs == inputs) { OTAPF_Stop("advance_miss_same_token"); return; }
+                    OTAPF_Stop("advance_stalled_same_token");
+                    return;
+                }
+            }
+            return;
+        }
+
+        if (action == "choices") { OTAPF_Stop("choice_boundary"); return; }
+        if (action == "end")
+        {
+            if (OTAPF_IsLast(scene) == 1)
+            {
+                OTAPF_Stop("natural_eof");
+                return;
+            }
+            // 13_4f natural end: the continuation switches to 13_4g.  Keep the
+            // fast prefix armed; a second call here would be outside the source.
+            OTAPF_NaturalHolds = OTAPF_NaturalHolds + 1;
+            OTAPF_Log("HOLD scene=" + scene + " reason=natural_end_switch calls=" + calls);
+            OTAPF_Hold("natural_end_switch", OTAPF_MAX_NATURAL_HOLD);
+            return;
+        }
+        if (action == "move") { OTAPF_Stop("session_blocked_or_moved"); return; }
+        OTAPF_Stop("unexpected_action:" + action);
+        return;
+    }
+    // Both calls were typing-completion calls; retry on the next timer turn.
+    OTAPF_LastAction = "typed";
+}
+
+function OTAPF_Install()
+{
+    if (OTAPF_Active == 1) return 1;
+    if (OTAPF_IsFn(global.K09ProductDialogAdvance) != 1
+        || OTAPF_IsFn(global.K09ProductInput) != 1
+        || OTAPF_IsFn(global.K09SessionStatus) != 1
+        || OTAPF_IsFn(global.K09DialogTextState) != 1
+        || OTAPF_IsFn(global.K09InputKind) != 1)
+    {
+        OTAPF_Log("DISABLED reason=advance_api_missing");
+        return -1;
+    }
+    if (OTAPF_TextWakePresent() != 1)
+    {
+        OTAPF_Log("DISABLED reason=text_wake_missing");
+        return -1;
+    }
+    if (OTAPF_SceneTableOk() != 1)
+    {
+        OTAPF_Log("DISABLED reason=scene_table_mismatch");
+        return -1;
+    }
+    if (OTAPF_PinOf("13_4f") != 1)
+    {
+        OTAPF_Log("DISABLED reason=scene_pin_13_4f");
+        return -1;
+    }
+
+    OTAPF_SuspendTextWake();
+    OTAPF_StartMs = OTAPF_Now();
+    OTAPF_FirstAdvanceMs = -1;
+    OTAPF_Active = 1;
+    OTAPF_Stopped = 0;
+    try
+    {
+        OTAPF_Timer = new Timer(OTAPF_Tick, "");
+        OTAPF_Timer.interval = OTAPF_INTERVAL_MS;
+        OTAPF_Timer.enabled = true;
+    }
+    catch (eTimer)
+    {
+        OTAPF_Active = 0;
+        OTAPF_RestoreTextWake();
+        OTAPF_Log("DISABLED reason=timer_failed:" + OTAPF_Error(eTimer));
+        return -1;
+    }
+
+    OTAPF_Log("READY version=" + OTAPF_VERSION
+        + " fast=" + OTAPF_FAST_SCENES
+        + " until=" + OTAPF_UNTIL_SCENE
+        + " interval_ms=" + OTAPF_INTERVAL_MS
+        + " burst_calls=" + OTAPF_MAX_CALLS_PER_TICK
+        + " entry=K09ProductDialogAdvance+K09ProductInput"
+        + " pc_write=0 bank_write=0 scene_load=0"
+        + " text_wake_was=" + OTAPF_TextWakeWas
+        + " text_wake_suspended=" + OTAPF_TextWakeSuspended);
+    return 1;
+}
+
+try
+{
+    if (OTAPF_IsFn(global.K09ProductDialogAdvance) == 1)
+        OTAPF_Install();
+    else
+        OTAPF_Log("DISABLED reason=advance_api_missing_at_load");
+}
+catch (eTop)
+{
+    OTAPF_Log("DISABLED reason=install_exception:" + OTAPF_Error(eTop));
+}

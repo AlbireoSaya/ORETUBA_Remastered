@@ -1,0 +1,215 @@
+// NP start_oretuba with retained source-owned choice and message progression.
+Scripts.execStorage(UHConfig.request.choice);
+var NPSChoiceApply = NPWApply;
+
+function NPSPrepare(host, request) {
+    NPWPrepare(host, request);
+    Scripts.execStorage(request.textRenderer);
+    Scripts.execStorage(request.bgmDevice);
+    var layer = host.text;
+    layer.font.face = "ＭＳ ゴシック";
+    layer.font.height = 24;
+    layer.font.bold = false;
+    layer.font.italic = false;
+    layer.onPaint = NPSPaint;
+    host.source.story = %[
+        model:new NP3018Text(layer), page:0, latestPage:0, inputIndex:1, leftHeld:false,
+        phase:"waiting_source", painted:%[], paintedPage:0, paintedPhase:void
+    ];
+}
+
+function NPSPaint() {
+    var story = UHHost.source.story;
+    if (!UHHost.text.visible || !story.page) return;
+    if (story.paintedPage != story.page || story.paintedPhase != story.phase) {
+        story.paintedPage = story.page;
+        story.paintedPhase = story.phase;
+        UHHost.services.log("NP_STORY_LAYER_DRAWN", story.page + "|" + story.phase);
+    }
+}
+
+function NPSStart(host, request) {
+    NPWStart(host);
+    NPSBgmStart(host, request);
+}
+
+function NPSCloseMessage(host, page) {
+    var state = host.source, story = state.story;
+    if (page !== story.page) {
+        if (page <= story.latestPage) host.services.log("NP_STORY_STALE_MESSAGE", "close|" + page);
+        else throw new Exception("NP_STORY_CLOSE_BEFORE_MESSAGE");
+        return;
+    }
+    var layer = host.text;
+    layer.fillRect(0, 0, layer.imageWidth, layer.imageHeight, 0);
+    if (host.request.audit) layer.saveLayerImage(state.inbox + "text-" + page + "-closed.png", "png");
+    layer.visible = false;
+    story.page = 0;
+    story.paintedPage = 0;
+    story.phase = "waiting_source";
+    host.services.log("NP_STORY_MESSAGE_CLOSED", page);
+}
+
+function NPSGeometryKey(row) {
+    var key = row[5].join(",") + "|" + row[6].join(",");
+    if (row.count >= 11) {
+        var points = row[10];
+        if (points.count != row[4].length) throw new Exception("NP_STORY_POSITION_COUNT");
+        for (var i = 0; i < points.count; i++) {
+            var xy = points[i];
+            if (xy.count != 2 || typeof xy[0] != "Integer" || typeof xy[1] != "Integer")
+                throw new Exception("NP_STORY_GLYPH_POSITION");
+            key += "|" + xy.join(",");
+        }
+    }
+    return key;
+}
+
+function NPSBeginMessage(host, row) {
+    var story = host.source.story, layer = host.text, clip = row[5], origin = row[6];
+    if (story.page) throw new Exception("NP_STORY_MESSAGE_OVERLAP");
+    if (clip.count != 4 || origin.count != 2 || clip[0] < 0 || clip[1] < 0 ||
+        clip[2] < 1 || clip[3] < 1 || clip[0] + clip[2] > host.width || clip[1] + clip[3] > host.height)
+        throw new Exception("NP_STORY_MESSAGE_CLIP");
+    layer.left = clip[0];
+    layer.top = clip[1];
+    layer.setImageSize(clip[2], clip[3]);
+    layer.setSizeToImageSize();
+    if (row.count >= 11) {
+        var positions = row[10], geometry = [];
+        for (var i = 0; i < positions.count; i++) geometry.push([positions[i][0], positions[i][1], i * 30, 94]);
+        story.model.begin(row[4], geometry, 0);
+    } else {
+        story.model.beginPlain(row[4], %[x:origin[0], y:origin[1], cell:24, delay:30, duration:94], 0);
+    }
+    story.page = row[1];
+    story.latestPage = row[1];
+    story.module = row[2];
+    story.code = row[3];
+    story.text = row[4];
+    story.geometry = NPSGeometryKey(row);
+
+    host.services.log("NP_STORY_MESSAGE", [story.page, story.module, story.code, story.geometry, story.text.length].join("|"));
+}
+
+function NPSRender(host, row) {
+    var story = host.source.story, model = story.model;
+    var coverage = row[8], opacity = row[7], phase = row[9], erased = row.count == 12 && row[11] === true;
+    // While the original clears its cached message bitmap, it no longer
+    // reports live glyph nodes. Preserve their previous raster coverage.
+    var fading = phase == "clearing" && coverage.count == 0;
+    if (typeof opacity != "Integer" || opacity < 0 || opacity > 256 ||
+        (!fading && coverage.count != model.nodes.count) || (fading && row.count != 12))
+        throw new Exception("NP_STORY_MESSAGE_COVERAGE");
+    if (phase != "revealing" && phase != "setup" && phase != "waiting" && phase != "clearing")
+        throw new Exception("NP_STORY_MESSAGE_PHASE");
+    var maxCoverage = 0, visibleCount = 0;
+    for (var i = 0; i < model.nodes.count; i++) {
+        var value = fading ? model.nodes[i].coverage : coverage[i];
+        if (typeof value != "Integer" || value < 0 || value > 256) throw new Exception("NP_STORY_GLYPH_COVERAGE");
+        model.nodes[i].coverage = value;
+        maxCoverage = Math.max(maxCoverage, value);
+        if (value > 0) visibleCount++;
+    }
+    model.clearLevel = (256 - opacity) / 64;
+    model.erased = opacity == 0 || erased;
+    model.render();
+    host.text.visible = !host.source.activeEpoch;
+    if (phase != story.phase) {
+        story.phase = phase;
+        if (host.text.visible) host.text.update();
+        host.services.log("NP_STORY_MESSAGE_PHASE", [story.page, phase, opacity, visibleCount, maxCoverage].join("|"));
+    }
+    if (!host.request.audit) return;
+    var label = phase;
+    if (phase == "revealing") {
+        if (visibleCount == 0) return;
+        label = "part";
+    }
+    if (phase == "clearing") label = erased ? "erased" : "clear" + opacity;
+    var key = story.page + "-" + label;
+    if (story.painted[key] === void) {
+        host.text.saveLayerImage(host.source.inbox + "text-" + key + ".png", "png");
+        story.painted[key] = true;
+    }
+}
+
+function NPSApply(host, row) {
+    if (typeof row != "Object" || row.count < 2) throw new Exception("NP_STORY_EVENT_INVALID");
+    var story = host.source.story, kind = row[0], page = row[1];
+    if (kind == "choice" || kind == "choiceClosed") {
+        NPSChoiceApply(host, row);
+        story.paintedPage = 0;
+        host.text.visible = !host.source.activeEpoch && story.page != 0;
+        if (host.text.visible) host.text.update();
+        return;
+    }
+    if (typeof page != "Integer" || page < 1) throw new Exception("NP_STORY_PAGE_ID");
+    if (kind == "messageClosed") {
+        if (row.count != 2) throw new Exception("NP_STORY_MESSAGE_CLOSE_INVALID");
+        NPSCloseMessage(host, page);
+        return;
+    }
+    if (kind != "message" || (row.count < 10 || row.count > 12)) throw new Exception("NP_STORY_EVENT_KIND");
+    if (page !== story.page) {
+        if (page <= story.latestPage) {
+            host.services.log("NP_STORY_STALE_MESSAGE", "draw|" + page);
+            return;
+        }
+        NPSBeginMessage(host, row);
+    }
+    if (row[2] !== story.module || row[3] !== story.code || row[4] !== story.text ||
+        NPSGeometryKey(row) !== story.geometry)
+        throw new Exception("NP_STORY_MESSAGE_IDENTITY_CHANGED");
+    NPSRender(host, row);
+}
+
+function NPSInput(host, event) {
+    var state = host.source, story = state.story, drawnPage = story.paintedPage;
+    var left = event.button == mbLeft;
+    var down = left && event.kind == "mouseDown", up = left && event.kind == "mouseUp";
+    var edge = down && !story.leftHeld;
+    if (down) story.leftHeld = true;
+    if (up) story.leftHeld = false;
+    if (state.activeEpoch) {
+        NPWInput(host, event);
+        return;
+    }
+    NPWEvents(host);
+    if (!edge || state.activeEpoch || !drawnPage || drawnPage !== story.page || story.phase == "clearing") return;
+    if (event.x < 0 || event.x >= host.width || event.y < 0 || event.y >= host.height) return;
+    var record = story.page + "|mouseDown|end";
+    [record].save(state.inbox + "message-input-" + story.inputIndex + ".txt", "w");
+    host.services.log("NP_STORY_EDGE", [story.inputIndex, story.page, story.phase, event.x, event.y].join("|"));
+    story.inputIndex++;
+}
+
+function NPSPoll(host) {
+    NPSBgmPoll(host);
+    var status = NPWPoll(host);
+    var story = host.source.story;
+    if (status.state == "completed" && status.reason == "NP_STORY_OPENING_NEXT_WAIT" &&
+        (!story.page || story.phase != "waiting" || story.paintedPage != story.page || story.paintedPhase != "waiting"))
+        return %[state:"waiting", position:"next_message_paint"];
+    if (status.state == "waiting" && story.page)
+        status.position = "message:" + story.page + ":" + story.phase;
+    return status;
+}
+
+function NPSStop(host, reason) {
+    var story = host.source.story;
+    if (story !== void) {
+        if (story.page) NPSCloseMessage(host, story.page);
+        story.leftHeld = false;
+    }
+    if (host.source.bgm !== void) NPASB2806Shutdown();
+    NPWStop(host, reason);
+}
+
+global.NPWApply = NPSApply;
+UHAdapter.version = "np-story-window-20261121-r01";
+UHAdapter.prepare = NPSPrepare;
+UHAdapter.start = NPSStart;
+UHAdapter.poll = NPSPoll;
+UHAdapter.input = NPSInput;
+UHAdapter.stop = NPSStop;

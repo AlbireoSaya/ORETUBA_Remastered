@@ -1,0 +1,131 @@
+# Additional independent passes. Keep the original relay's regular, restore and fast paths unmodified.
+var _key_down:=false
+var _ending_emitted:=false
+var _checking_inputs:=false
+
+func _policy_sample()->Dictionary:
+	var owner=game.get_node("MotionBridge")
+	var action=game._state.get("action")
+	return {"frame":Engine.get_frames_drawn(),"playing":game._playing,"where":_location(),
+		"command":action.get("command","") if action is Dictionary else "","np_fast":game._np_fast_input.size(),
+		"applying":game._applying_route,"epoch":game._progress_epoch,"accepted_epoch":owner._accepted_epoch,
+		"fresh_cut":owner._fresh_cut,"quick":game._quick_load_owner,"pre_pending":game._prelude_restore_pending,
+		"kind":game._state.get("kind"),"mode":game._ui.mode,"ctrl":game._force_skip_keys.size(),
+		"chapter_modifier":game._chapter_modifier_keys.size(),"advanced":game._force_skip_advanced,
+		"held":game._ui.system_hub._skip_holds.size(),"fast":owner._fast(),"seeking":owner._seeking,
+		"stock":owner._stock_context(),"cut":owner._stock_context(true),"live":owner._story_live(),
+		"paused":owner._paused,"transition":owner._transition,"restoring":game._restoring,
+		"stock_layers":owner._stock_nodes.size(),"overlay":game._overlay!=null}
+
+func _key_ctrl(down:bool)->void:
+	var ev:=InputEventKey.new()
+	ev.keycode=KEY_CTRL
+	ev.physical_keycode=KEY_CTRL
+	ev.location=KEY_LOCATION_LEFT
+	ev.ctrl_pressed=down
+	ev.pressed=down
+	_key_down=down
+	get_window().push_input(ev)
+
+func _toolbar_release()->void:
+	var button:Control=game._ui.actions._buttons[3]
+	var w:=get_window()
+	var place:=w.get_stretch_transform()*w.global_canvas_transform*button.get_global_rect().get_center()
+	for down:bool in [true,false]:
+		var event:=InputEventMouseButton.new()
+		event.button_index=MOUSE_BUTTON_LEFT
+		event.pressed=down
+		event.position=place
+		event.global_position=place
+		w.push_input(event)
+
+func _first_target(row:Dictionary)->void:
+	if _ending_emitted or _segment not in ["button","ctrl"]:return
+	_ending_emitted=true
+	var result:Dictionary=data.inputs[_segment]
+	result.at_draw=row.frame
+	result.before_release=_policy_sample()
+	if _segment=="button" and game._ui.mode=="快进":_toolbar_release()
+	elif _segment=="ctrl" and _key_down:_key_ctrl(false)
+	result.after_release=_policy_sample()
+	result.emergency_stop=game._ui.mode=="快进"
+	# Only if a real release failed. Such a sample is explicitly rejected.
+	if game._ui.mode=="快进":game._ui.stop_fast_reading()
+
+func _io_pass(tag:String)->bool:
+	if not _read_ticket_slot("anchor"):return false
+	await wait_s(.64)
+	if not await mark("pre-"+tag):return false
+	var button:Control=game._ui.actions._buttons[3]
+	if tag=="button" and not button.is_visible_in_tree():return false
+	var header:={"origin":_policy_sample()}
+	data.inputs[tag]=header
+	_ending_emitted=false
+	_start_segment(tag)
+	await RenderingServer.frame_post_draw
+	if tag=="button":await click(button.get_global_rect().get_center())
+	else:_key_ctrl(true)
+	header.pressed=_policy_sample()
+	var arrived:=await _end_segment()
+	if _key_down:_key_ctrl(false)
+	header.done=_policy_sample()
+	header.accepted=_ending_emitted and not header.get("emergency_stop",true) and header.done.ctrl==0 \
+		and header.done.mode=="" and header.done.held==0 and header.done.chapter_modifier==0 \
+		and (header.before_release.mode=="快进" if tag=="button" else header.before_release.ctrl>0)
+	if not arrived:return false
+	return await mark("post-"+tag)
+
+func _pause_point()->Dictionary:
+	var state:=_policy_sample()
+	var stage=game._presentation._stage
+	state.clock=_read_clock(stage)
+	state.audio=voice_state()
+	state.layers={}
+	for k:String in stage._sprite_nodes:
+		state.layers[k]=_surface(stage._sprite_nodes[k])
+	state.actors=_relay_actors()
+	state.at=Time.get_ticks_usec()
+	return state
+
+func _hold_and_jump()->bool:
+	if not data.saved.has("early") or not _read_ticket_slot("early"):return false
+	var paused:={"entry":_pause_point()}
+	data.suspension=paused
+	game._open_navigation(false)
+	paused.open=_pause_point()
+	await wait_s(.12)
+	paused.middle=_pause_point()
+	await wait_s(.32)
+	paused.end=_pause_point()
+	if game._overlay!=game._navigation:return false
+	game._close_overlay()
+	paused.resumed=_pause_point()
+	_start_segment("resume")
+	if not await _end_segment():return false
+	if not await mark("resume"):return false
+	if not _read_ticket_slot("late"):return false
+	paused.before_jump=_pause_point()
+	if not _read_ticket_slot("anchor"):return false
+	paused.returned=_pause_point()
+	await wait_s(.58)
+	paused.end_jump=_pause_point()
+	return await mark("return-previous")
+
+func _accepted_passes()->bool:
+	_checking_inputs=true
+	data.inputs={}
+	data.input_changes=[]
+	game.state_changed.connect(_on_input_change)
+	for tag:String in ["button","ctrl"]:
+		if not check(await _io_pass(tag),"capture-"+tag):return false
+		report()
+	if data.saved.has("early") and data.saved.has("late"):
+		if not check(await _hold_and_jump(),"suspend-and-back"):return false
+	_checking_inputs=false
+	game.state_changed.disconnect(_on_input_change)
+	return true
+
+func _on_input_change(_state:Dictionary)->void:
+	var change:=_policy_sample()
+	change.phase=_segment
+	data.input_changes.append(change)

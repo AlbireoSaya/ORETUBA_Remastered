@@ -1,0 +1,405 @@
+// ot_source_audio_demand_native.tjs
+// Normal-host demand adapter for archive-only OT source voices.
+//
+// This layer owns one thing only: when the already-installed real source map
+// and the real text/voice consumer reach an archive_entry token that has no
+// exported path and no materialized cache file, ask the existing Python
+// materializer for exactly that one token through source_audio_service.py and
+// wait a strictly bounded time for the identity-named cache file to appear.
+//
+// It never opens VOICE.LPK, never decodes audio, never creates a player and
+// never invents a token/entry/offset/size.  The Python service re-verifies the
+// token identity against the real 412 sidecars and the real LPK index before
+// writing one shared-cache entity.  A timeout or a failed launch is reported
+// as a failure and is never converted into silence or a fake success.
+//
+// The cache contract is the existing one:
+//   <token>_<entry_offset>_<stored_bytes>_<plain_bytes><.ogg|.wav>
+//
+// Roots:
+//   * H cache root  : writable, one entity per demanded token;
+//   * A cache root  : frozen read-only reuse, never copied or rewritten.
+//
+// No scene is pre-scanned, no 20k import and no developer console is needed.
+
+var OTK10SourceAudioVersion = "ot-source-audio-demand-native/1";
+var OTK10SourceAudioEnabled = 1;
+var OTK10SourceAudioPython = "E:/Tools/Python/pythonw.exe";
+var OTK10SourceAudioServicePath =
+    "E:/ZCode Workspace/Galgame/工程/我们没有翅膀——格雷塔迦露德与柳木原/编程组/工具/ot_source_audio_service.py";
+var OTK10SourceAudioCacheRoot =
+    "D:/E盘暂存/codex借用/临时/ready-story-families-production-20261101-62/cache/voice";
+var OTK10SourceAudioReadRoot =
+    "E:/ZCode Workspace/Galgame/子代理工作区/ISSUE-20261011-02/" +
+    "dispatch-20261101-node6-ot-normal-source-host/shared-cache/voice";
+var OTK10SourceAudioReceiptRoot =
+    "D:/E盘暂存/codex借用/临时/ready-story-families-production-20261101-62/logs/demand";
+var OTK10SourceAudioControlRoot =
+    "D:/E盘暂存/codex借用/临时/ready-story-families-production-20261101-62/cache/voice/.control";
+var OTK10SourceAudioWaitMs = 4000;
+var OTK10SourceAudioCooldownMs = 8000;
+var OTK10SourceAudioMaxAttempts = 3;
+var OTK10SourceAudioAttempts = %[];
+var OTK10SourceAudioLastTick = %[];
+var OTK10SourceAudioDemandCount = 0;
+var OTK10SourceAudioReadyCount = 0;
+var OTK10SourceAudioTimeoutCount = 0;
+var OTK10SourceAudioLaunchCount = 0;
+var OTK10SourceAudioDisabledCount = 0;
+var OTK10SourceAudioLastAction = "none";
+var OTK10SourceAudioLastToken = "";
+var OTK10SourceAudioLastElapsed = 0;
+var OTK10SourceAudioInstalled = 0;
+
+function OTK10SourceAudioLog(code, message)
+{
+    OTK10Log("AUDIO_" + code, message);
+}
+
+function OTK10SourceAudioExists(path)
+{
+    if (path == "") return 0;
+    var exists = 0;
+    try { exists = Storages.isExistentStorage(path) ? 1 : 0; }
+    catch (eExists) { exists = 0; }
+    return exists;
+}
+
+function OTK10SourceAudioTick()
+{
+    try { return 0 + System.getTickCount(); }
+    catch (eTick) { return 0; }
+}
+
+function OTK10SourceAudioValidToken(token)
+{
+    if (typeof token != "String") token = "" + token;
+    if (token.length < 1 || token.length > 32) return 0;
+    var allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+    for (var i = 0; i < token.length; i++)
+    {
+        if (allowed.indexOf(token.charAt(i)) < 0) return 0;
+    }
+    return 1;
+}
+
+function OTK10SourceAudioIdentityReady(token, row)
+{
+    if (OTK10Missing(row)) return 0;
+    if (OTK10SourceAudioValidToken(token) != 1) return 0;
+    if (row.status != "archive_entry") return 0;
+    if (row.archive != "VOICE.LPK") return 0;
+    if (OTK10Missing(row.entry) || "" + row.entry == "") return 0;
+    if (typeof row.entry_offset != "Integer" || row.entry_offset <= 0) return 0;
+    if (typeof row.stored_bytes != "Integer" || row.stored_bytes <= 0) return 0;
+    if (typeof row.plain_bytes != "Integer" || row.plain_bytes <= 0) return 0;
+    return 1;
+}
+
+function OTK10SourceAudioBase(token, row)
+{
+    return "" + token + "_" + row.entry_offset + "_" +
+           row.stored_bytes + "_" + row.plain_bytes;
+}
+
+function OTK10SourceAudioJoin(root, base)
+{
+    if (root == "") return base;
+    if (root.charAt(root.length - 1) == "/") return root + base;
+    return root + "/" + base;
+}
+
+function OTK10SourceAudioPathInRoot(token, row, root)
+{
+    if (root == "") return "";
+    var base = OTK10SourceAudioJoin(root, OTK10SourceAudioBase(token, row));
+    if (OTK10SourceAudioExists(base + ".ogg") == 1) return base + ".ogg";
+    if (OTK10SourceAudioExists(base + ".wav") == 1) return base + ".wav";
+    return "";
+}
+
+function OTK10SourceAudioWritablePath(token, row)
+{
+    return OTK10SourceAudioPathInRoot(token, row, OTK10SourceAudioCacheRoot);
+}
+
+function OTK10SourceAudioReadOnlyPath(token, row)
+{
+    return OTK10SourceAudioPathInRoot(token, row, OTK10SourceAudioReadRoot);
+}
+
+function OTK10SourceAudioAnyPath(token, row)
+{
+    var path = OTK10SourceAudioWritablePath(token, row);
+    if (path != "") return path;
+    return OTK10SourceAudioReadOnlyPath(token, row);
+}
+
+function OTK10SourceAudioQuote(value)
+{
+    var text = "" + value;
+    // Paths/tokens/numbers used by this layer never contain a double quote,
+    // CR or LF.  Refuse rather than build an ambiguous command line.
+    if (text.indexOf("\"") >= 0 || text.indexOf("\r") >= 0 ||
+        text.indexOf("\n") >= 0) return "";
+    return "\"" + text + "\"";
+}
+
+function OTK10SourceAudioConfigure(python, service, cacheRoot, readRoot,
+                                  receiptRoot, waitMs)
+{
+    if (typeof python != "void" && "" + python != "")
+        OTK10SourceAudioPython = "" + python;
+    if (typeof service != "void" && "" + service != "")
+        OTK10SourceAudioServicePath = "" + service;
+    if (typeof cacheRoot != "void" && "" + cacheRoot != "")
+        OTK10SourceAudioCacheRoot = "" + cacheRoot;
+    if (typeof readRoot != "void" && "" + readRoot != "")
+        OTK10SourceAudioReadRoot = "" + readRoot;
+    if (typeof receiptRoot != "void" && "" + receiptRoot != "")
+        OTK10SourceAudioReceiptRoot = "" + receiptRoot;
+    if (typeof waitMs != "void" && 0 + waitMs > 0)
+        OTK10SourceAudioWaitMs = 0 + waitMs;
+    OTK10SourceAudioLog("CONFIG", "python=" + OTK10SourceAudioPython +
+                       " cache=" + OTK10SourceAudioCacheRoot +
+                       " read=" + OTK10SourceAudioReadRoot +
+                       " wait_ms=" + OTK10SourceAudioWaitMs);
+    return 1;
+}
+
+function OTK10SourceAudioOffPath()
+{
+    return OTK10SourceAudioControlRoot + "/consumer_off";
+}
+
+function OTK10SourceAudioReadyPath()
+{
+    return OTK10SourceAudioControlRoot + "/consumer_ready.json";
+}
+
+function OTK10SourceAudioDisabledReason()
+{
+    if (OTK10SourceAudioEnabled != 1) return "disabled_by_config";
+    if (OTK10SourceAudioExists(OTK10SourceAudioOffPath()) == 1)
+        return "consumer_off";
+    var shell = void;
+    try { shell = System.shellExecute; } catch (eShell) { shell = void; }
+    if (OTK10IsFunction(shell) != 1) return "shell_execute_missing";
+    if (OTK10SourceAudioExists(OTK10SourceAudioServicePath) != 1)
+        return "service_missing";
+    if (OTK10SourceAudioExists(OTK10SourceAudioReadyPath()) != 1)
+        return "preflight_missing";
+    return "";
+}
+
+function OTK10SourceAudioAvailable()
+{
+    return (OTK10SourceAudioDisabledReason() == "") ? 1 : 0;
+}
+
+function OTK10SourceAudioReceiptPath(hash, token)
+{
+    return OTK10SourceAudioReceiptRoot + "/" + hash + "_" + token + ".json";
+}
+
+function OTK10SourceAudioBuildCommand(hash, token, row)
+{
+    var service = OTK10SourceAudioQuote(OTK10SourceAudioServicePath);
+    var cache = OTK10SourceAudioQuote(OTK10SourceAudioCacheRoot);
+    var read = OTK10SourceAudioQuote(OTK10SourceAudioReadRoot);
+    var receipt = OTK10SourceAudioQuote(
+        OTK10SourceAudioReceiptPath(hash, token));
+    if (service == "" || cache == "" || read == "" || receipt == "")
+        return "";
+    return service +
+           " --demand --request-hash " + hash +
+           " --token " + token +
+           " --entry-offset " + row.entry_offset +
+           " --stored-bytes " + row.stored_bytes +
+           " --plain-bytes " + row.plain_bytes +
+           " --cache-root " + cache +
+           " --read-root " + read +
+           " --receipt " + receipt;
+}
+
+function OTK10SourceAudioWait(token, row, timeoutMs)
+{
+    var started = OTK10SourceAudioTick();
+    while (1)
+    {
+        if (OTK10SourceAudioAnyPath(token, row) != "") return 1;
+        var now = OTK10SourceAudioTick();
+        if (now - started >= timeoutMs) return 0;
+        // Bounded host-side wait.  The service is a separate short-lived
+        // process; there is no engine sleep primitive in this host.
+    }
+    return 0;
+}
+
+function OTK10SourceAudioDemand(token)
+{
+    var key = "" + token;
+    if (OTK10SourceAudioValidToken(key) != 1)
+    {
+        OTK10SourceAudioLastAction = "invalid_token";
+        OTK10SourceAudioLog("DEMAND_BLOCKED", "token_len=" + key.length +
+                            " reason=invalid_token");
+        return 0;
+    }
+    var row = void;
+    if (OTK10IsFunction(OTK10SourceVoiceLookup))
+        row = OTK10SourceVoiceLookup(key);
+    if (OTK10SourceAudioIdentityReady(key, row) != 1)
+    {
+        OTK10SourceAudioLastAction = "identity_blocked";
+        OTK10SourceAudioLog("DEMAND_BLOCKED", "token=" + key +
+                            " reason=identity_not_archive_entry");
+        return 0;
+    }
+    var existing = OTK10SourceAudioAnyPath(key, row);
+    if (existing != "")
+    {
+        OTK10SourceAudioLastAction = "already_present";
+        OTK10SourceAudioLastToken = key;
+        return 1;
+    }
+
+    var reason = OTK10SourceAudioDisabledReason();
+    if (reason != "")
+    {
+        OTK10SourceAudioDisabledCount = OTK10SourceAudioDisabledCount + 1;
+        OTK10SourceAudioLastAction = "disabled";
+        OTK10SourceAudioLog("DEMAND_DISABLED", "token=" + key +
+                            " reason=" + reason);
+        return 0;
+    }
+
+    var hash = 0;
+    if (typeof OTK10SourceMapHash != "void") hash = 0 + OTK10SourceMapHash;
+    if (hash == 0 && typeof OTK10SourceRequestLastHash != "void")
+        hash = 0 + OTK10SourceRequestLastHash;
+    if (hash == 0)
+    {
+        OTK10SourceAudioLastAction = "no_request_hash";
+        OTK10SourceAudioLog("DEMAND_BLOCKED", "token=" + key +
+                            " reason=no_request_hash");
+        return 0;
+    }
+
+    var attempts = 0;
+    if (!OTK10Missing(OTK10SourceAudioAttempts[key]))
+        attempts = 0 + OTK10SourceAudioAttempts[key];
+    if (attempts >= OTK10SourceAudioMaxAttempts)
+    {
+        OTK10SourceAudioLastAction = "attempt_limit";
+        OTK10SourceAudioLog("DEMAND_COOLDOWN", "token=" + key +
+                            " reason=attempt_limit attempts=" + attempts);
+        return 0;
+    }
+    var now = OTK10SourceAudioTick();
+    if (!OTK10Missing(OTK10SourceAudioLastTick[key]) &&
+        now - (0 + OTK10SourceAudioLastTick[key]) < OTK10SourceAudioCooldownMs)
+    {
+        OTK10SourceAudioLastAction = "cooldown";
+        OTK10SourceAudioLog("DEMAND_COOLDOWN", "token=" + key +
+                            " reason=recent_attempt attempts=" + attempts);
+        return 0;
+    }
+
+    var command = OTK10SourceAudioBuildCommand(hash, key, row);
+    if (command == "")
+    {
+        OTK10SourceAudioLastAction = "command_blocked";
+        OTK10SourceAudioLog("DEMAND_BLOCKED", "token=" + key +
+                            " reason=command_build");
+        return 0;
+    }
+
+    OTK10SourceAudioAttempts[key] = attempts + 1;
+    OTK10SourceAudioLastTick[key] = now;
+    OTK10SourceAudioDemandCount = OTK10SourceAudioDemandCount + 1;
+    OTK10SourceAudioLastToken = key;
+    OTK10SourceAudioLastAction = "launching";
+
+    var launched = 0;
+    try { launched = System.shellExecute(OTK10SourceAudioPython, command) ? 1 : 0; }
+    catch (eLaunch)
+    {
+        launched = 0;
+        OTK10SourceAudioLog("DEMAND_LAUNCH_EXCEPTION", "token=" + key +
+                            " error=" + eLaunch.message);
+    }
+    if (launched != 1)
+    {
+        OTK10SourceAudioTimeoutCount = OTK10SourceAudioTimeoutCount + 1;
+        OTK10SourceAudioLastAction = "launch_failed";
+        OTK10SourceAudioLog("DEMAND_LAUNCH_FAILED", "token=" + key +
+                            " hash=" + hash +
+                            " attempts=" + (attempts + 1) + " playable=0");
+        return 0;
+    }
+    OTK10SourceAudioLaunchCount = OTK10SourceAudioLaunchCount + 1;
+    OTK10SourceAudioLog("DEMAND_LAUNCH", "token=" + key +
+                        " hash=" + hash +
+                        " entry_offset=" + row.entry_offset +
+                        " stored_bytes=" + row.stored_bytes +
+                        " plain_bytes=" + row.plain_bytes +
+                        " attempts=" + (attempts + 1) +
+                        " wait_ms=" + OTK10SourceAudioWaitMs);
+
+    var waited = OTK10SourceAudioWait(key, row, OTK10SourceAudioWaitMs);
+    var elapsed = OTK10SourceAudioTick() - now;
+    OTK10SourceAudioLastElapsed = elapsed;
+    if (waited == 1)
+    {
+        OTK10SourceAudioReadyCount = OTK10SourceAudioReadyCount + 1;
+        OTK10SourceAudioLastAction = "ready";
+        OTK10SourceAudioLog("DEMAND_READY", "token=" + key +
+                            " hash=" + hash +
+                            " elapsed_ms=" + elapsed + " playable=1");
+        return 1;
+    }
+    OTK10SourceAudioTimeoutCount = OTK10SourceAudioTimeoutCount + 1;
+    OTK10SourceAudioLastAction = "timeout";
+    OTK10SourceAudioLog("DEMAND_TIMEOUT", "token=" + key +
+                        " hash=" + hash +
+                        " elapsed_ms=" + elapsed +
+                        " attempts=" + (attempts + 1) +
+                        " playable=0");
+    return 0;
+}
+
+function OTK10SourceAudioStatus()
+{
+    return %[version: OTK10SourceAudioVersion,
+             installed: OTK10SourceAudioInstalled,
+             enabled: OTK10SourceAudioEnabled,
+             available: OTK10SourceAudioAvailable(),
+             disabled_reason: OTK10SourceAudioDisabledReason(),
+             python: OTK10SourceAudioPython,
+             service: OTK10SourceAudioServicePath,
+             cache_root: OTK10SourceAudioCacheRoot,
+             read_root: OTK10SourceAudioReadRoot,
+             wait_ms: OTK10SourceAudioWaitMs,
+             demand: OTK10SourceAudioDemandCount,
+             ready: OTK10SourceAudioReadyCount,
+             timeout: OTK10SourceAudioTimeoutCount,
+             launched: OTK10SourceAudioLaunchCount,
+             disabled: OTK10SourceAudioDisabledCount,
+             last_action: OTK10SourceAudioLastAction,
+             last_token: OTK10SourceAudioLastToken,
+             last_elapsed_ms: OTK10SourceAudioLastElapsed];
+}
+
+function OTK10SourceAudioInstall()
+{
+    if (OTK10SourceAudioInstalled == 1) return OTK10SourceAudioAvailable();
+    OTK10SourceAudioInstalled = 1;
+    OTK10SourceAudioLog("INSTALLED", "version=" + OTK10SourceAudioVersion +
+                        " available=" + OTK10SourceAudioAvailable() +
+                        " reason=" + OTK10SourceAudioDisabledReason() +
+                        " cache=" + OTK10SourceAudioCacheRoot +
+                        " read=" + OTK10SourceAudioReadRoot +
+                        " wait_ms=" + OTK10SourceAudioWaitMs);
+    return OTK10SourceAudioAvailable();
+}

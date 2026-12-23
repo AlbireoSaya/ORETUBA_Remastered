@@ -1,0 +1,558 @@
+// OTA op59 bg_rast/bg_haze and op60 bg_cross transition provider.
+//
+// Native class dispatch and public replacement contract are recorded in
+// ota_raster_cross_contract.json.  The native per-pixel raster/haze routines
+// are not claimed to be reproduced.  This provider keeps the three observed
+// paths distinct and drives real KiriKiri Layer output:
+//   * mode 0 uses progressive Layer clip-width updates;
+//   * mode 1 uses the public Layer.beginTransition("scroll") provider, matching
+//     the native profile string "scroll";
+//   * mode 2 uses progressive clip-height updates (native profile is present
+//     in PE but absent from the frozen source corpus);
+//   * op60 uses the public Layer.beginTransition("crossfade") provider.
+// The existing OTA object Layer, owner hooks, TJS Timer, and scene-player wait
+// scheduler remain the owners.  No new VM, renderer, object manager, or player
+// is created here.
+
+var OTARasterCrossVersion = 'ota-raster-cross-native/1';
+var OTARasterCrossFrameMs = 25;
+var OTARasterCrossDefaultRasterMs = 1000;
+var OTARasterCrossStates = [];
+var OTARasterCrossWaiters = [];
+var OTARasterCrossTimer = void;
+var OTARasterCrossStartCount = 0;
+var OTARasterCrossCompleteCount = 0;
+var OTARasterCrossFailCount = 0;
+var OTARasterCrossQueryCount = 0;
+var OTARasterCrossLastError = '';
+var OTARasterCrossLastStart = '';
+
+function OTARasterCrossMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTARasterCrossText(v) {
+    if (OTARasterCrossMissing(v)) return '';
+    return '' + v;
+}
+
+function OTARasterCrossErrorText(e) {
+    if (OTARasterCrossMissing(e)) return 'void';
+    try { if (!OTARasterCrossMissing(e.message)) return '' + e.message; }
+    catch (e2) {}
+    return '' + e;
+}
+
+function OTARasterCrossLog(line) {
+    try { Debug.message('[OTA][RASTER_CROSS] ' + line); } catch (e) {}
+}
+
+function OTARasterCrossNow() {
+    try { return 0 + System.getTickCount(); } catch (e) { return 0; }
+}
+
+function OTARasterCrossIsFunc(v) {
+    if (OTARasterCrossMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e) { }
+    return 0;
+}
+
+function OTARasterCrossInt(v, fallback) {
+    if (OTARasterCrossMissing(v)) return 0 + fallback;
+    try { return 0 + v; } catch (e) { return 0 + fallback; }
+}
+
+function OTARasterCrossStateFor(manager, index) {
+    for (var i = OTARasterCrossStates.count - 1; i >= 0; i = i - 1) {
+        var s = OTARasterCrossStates[i];
+        if (s.manager == manager && (0 + s.index) == (0 + index)) return s;
+    }
+    return void;
+}
+
+function OTARasterCrossObject(manager, index) {
+    // These owner APIs are top-level TJS functions.  Consume them in the same
+    // direct-call form as ota_object_effects_native.tjs; do not impose an
+    // additional global-property Function-type preflight here.
+    var obj = OTAObjectLayerEffectObject(manager, index);
+    if (OTARasterCrossMissing(obj))
+        throw new global.Exception('OTA_RASTER_CROSS_OBJECT_MISSING:' + index);
+    return obj;
+}
+
+function OTARasterCrossLayer(manager, index) {
+    var layer = OTAObjectLayerEffectSource(manager, index);
+    if (OTARasterCrossMissing(layer))
+        throw new global.Exception('OTA_RASTER_CROSS_SOURCE_LAYER_MISSING:' + index);
+    return layer;
+}
+
+function OTARasterCrossHost(manager, index) {
+    var host = OTAObjectLayerEffectHost(manager, index);
+    if (OTARasterCrossMissing(host) || OTARasterCrossMissing(host.win) ||
+        OTARasterCrossMissing(host.host))
+        throw new global.Exception('OTA_RASTER_CROSS_HOST_MISSING:' + index);
+    return host;
+}
+
+function OTARasterCrossLayerState(layer) {
+    var w = 0;
+    var h = 0;
+    var clipW = 0;
+    var clipH = 0;
+    var clipL = 0;
+    var clipT = 0;
+    var left = 0;
+    var top = 0;
+    var opacity = 255;
+    var visible = 1;
+    try { w = 0 + layer.imageWidth; } catch (eW) {}
+    try { h = 0 + layer.imageHeight; } catch (eH) {}
+    try { clipW = 0 + layer.clipWidth; } catch (eCW) { clipW = w; }
+    try { clipH = 0 + layer.clipHeight; } catch (eCH) { clipH = h; }
+    try { clipL = 0 + layer.clipLeft; } catch (eCL) {}
+    try { clipT = 0 + layer.clipTop; } catch (eCT) {}
+    try { left = 0 + layer.left; } catch (eL) {}
+    try { top = 0 + layer.top; } catch (eT) {}
+    try { opacity = 0 + layer.opacity; } catch (eO) {}
+    try { visible = (layer.visible == 1) ? 1 : 0; } catch (eV) {}
+    if (w <= 0 || h <= 0)
+        throw new global.Exception('OTA_RASTER_CROSS_LAYER_SIZE_INVALID:' + w + 'x' + h);
+    if (clipW <= 0 || clipW > w) clipW = w;
+    if (clipH <= 0 || clipH > h) clipH = h;
+    return %[image_w: w, image_h: h, clip_left: clipL, clip_top: clipT,
+        clip_width: clipW, clip_height: clipH, left: left, top: top,
+        opacity: opacity, visible: visible];
+}
+
+function OTARasterCrossRestoreLayer(state) {
+    if (OTARasterCrossMissing(state) || OTARasterCrossMissing(state.layer)) return 0;
+    var l = state.layer;
+    var p = state.original;
+    if (OTARasterCrossMissing(p)) return 0;
+    try { l.clipLeft = p.clip_left; } catch (eCL) {}
+    try { l.clipTop = p.clip_top; } catch (eCT) {}
+    try { l.clipWidth = p.clip_width; } catch (eCW) {}
+    try { l.clipHeight = p.clip_height; } catch (eCH) {}
+    try { l.left = p.left; } catch (eL) {}
+    try { l.top = p.top; } catch (eT) {}
+    try { l.opacity = p.opacity; } catch (eO) {}
+    try { l.visible = (p.visible == 1); } catch (eV) {}
+    return 1;
+}
+
+function OTARasterCrossDropSnapshot(state) {
+    if (OTARasterCrossMissing(state) || OTARasterCrossMissing(state.snapshot)) return 0;
+    UOTAReleaseLayer(state.snapshot, 'ota_raster_cross_native.tjs');
+    state.snapshot = void;
+    return 1;
+}
+
+function OTARasterCrossFlushWaiters() {
+    var resume = void;
+    try { resume = global.RScenePlayerResumeWait; } catch (e0) { resume = void; }
+    if (OTARasterCrossIsFunc(resume) != 1) return 0;
+    var resumed = 0;
+    for (var i = OTARasterCrossWaiters.count - 1; i >= 0; i = i - 1) {
+        var w = OTARasterCrossWaiters[i];
+        var ready = 0;
+        var resumeOk = 1;
+        if ((0 + w.index) < 0) {
+            ready = (OTARasterCrossAnyActive(w.manager) == 0) ? 1 : 0;
+            for (var k = 0; k < w.states.count; k = k + 1)
+                if (w.states[k].complete != 1) resumeOk = 0;
+        }
+        else {
+            var q = OTARasterCrossQuery(w.manager, w.index);
+            ready = (q.state == 'active') ? 0 : 1;
+            resumeOk = (q.complete == 1) ? 1 : 0;
+        }
+        if (ready == 1) {
+            try {
+                var rc = resume(w.state, w.world_id, w.token, resumeOk);
+                if (!OTARasterCrossMissing(rc) && (0 + rc) != 0) resumed = resumed + 1;
+            } catch (e1) {
+                OTARasterCrossLastError = OTARasterCrossErrorText(e1);
+                OTARasterCrossLog('wait_resume_fail token=' + w.token +
+                    ' detail=' + OTARasterCrossLastError);
+            }
+            for (var j = i; j < OTARasterCrossWaiters.count - 1; j = j + 1)
+                OTARasterCrossWaiters[j] = OTARasterCrossWaiters[j + 1];
+            OTARasterCrossWaiters.pop();
+        }
+    }
+    return resumed;
+}
+
+function OTARasterCrossAddWaiter(manager, index, state, worldId, token, tag) {
+    for (var i = 0; i < OTARasterCrossWaiters.count; i = i + 1)
+        if (OTARasterCrossWaiters[i].token == ('' + token)) return 0;
+    var tracked = [];
+    if ((0 + index) < 0) {
+        for (var j = 0; j < OTARasterCrossStates.count; j = j + 1) {
+            var s = OTARasterCrossStates[j];
+            if (s.manager == manager && s.active == 1) tracked.push(s);
+        }
+    } else {
+        var target = OTARasterCrossStateFor(manager, index);
+        if (!OTARasterCrossMissing(target) && target.active == 1)
+            tracked.push(target);
+    }
+    OTARasterCrossWaiters.push(%[
+        manager: manager, index: 0 + index, state: state,
+        world_id: '' + worldId, token: '' + token, tag: '' + tag,
+        states: tracked
+    ]);
+    return 1;
+}
+
+function OTARasterCrossComplete(state, reason) {
+    if (OTARasterCrossMissing(state) || state.finished == 1) return 0;
+    state.finished = 1;
+    state.active = 0;
+    state.complete = (reason == 'owner_release' || reason == 'source_replaced') ? 0 : 1;
+    state.end_ms = OTARasterCrossNow();
+    state.elapsed_ms = state.end_ms - state.start_ms;
+    state.completion_reason = '' + reason;
+    if (state.engine_transition == 1 && state.handler_installed == 1) {
+        try { state.layer.onTransitionCompleted = state.previous_handler; } catch (eH) {}
+    }
+    if (state.owner_releasing != 1 && reason != 'source_replaced')
+        OTARasterCrossRestoreLayer(state);
+    OTARasterCrossDropSnapshot(state);
+    OTARasterCrossCompleteCount = OTARasterCrossCompleteCount +
+        ((state.complete == 1) ? 1 : 0);
+    OTARasterCrossLog('complete kind=' + state.kind + ' slot=' + state.index +
+        ' mode=' + state.mode + ' duration_ms=' + state.duration_ms +
+        ' elapsed_ms=' + state.elapsed_ms + ' reason=' + reason);
+    OTARasterCrossStopTimerIfIdle();
+    OTARasterCrossFlushWaiters();
+    return 1;
+}
+
+function OTARasterCrossFail(state, code, detail) {
+    if (!OTARasterCrossMissing(state)) {
+        state.active = 0;
+        state.complete = 0;
+        state.finished = 1;
+        state.failure_code = '' + code;
+        state.failure_detail = OTARasterCrossText(detail);
+        if (state.engine_transition == 1 && state.handler_installed == 1) {
+            try { state.layer.onTransitionCompleted = state.previous_handler; } catch (eH) {}
+        }
+        OTARasterCrossRestoreLayer(state);
+        OTARasterCrossDropSnapshot(state);
+    }
+    OTARasterCrossFailCount = OTARasterCrossFailCount + 1;
+    OTARasterCrossLastError = '' + code + ':' + OTARasterCrossText(detail);
+    OTARasterCrossLog('fail code=' + code + ' detail=' + OTARasterCrossText(detail));
+    OTARasterCrossStopTimerIfIdle();
+    OTARasterCrossFlushWaiters();
+    return 0;
+}
+
+function OTARasterCrossStopTimerIfIdle() {
+    var clipActive = 0;
+    for (var i = 0; i < OTARasterCrossStates.count; i = i + 1) {
+        var s = OTARasterCrossStates[i];
+        if (s.active == 1 && s.animation == 'clip') clipActive = 1;
+    }
+    if (clipActive == 0 && !OTARasterCrossMissing(OTARasterCrossTimer)) {
+        try { OTARasterCrossTimer.enabled = false; } catch (e) {}
+    }
+}
+
+function OTARasterCrossEnsureTimer() {
+    if (!OTARasterCrossMissing(OTARasterCrossTimer)) {
+        OTARasterCrossTimer.enabled = true;
+        return 1;
+    }
+    try {
+        OTARasterCrossTimer = UOTANewTimer(OTARasterCrossTimerTick, '');
+        OTARasterCrossTimer.interval = OTARasterCrossFrameMs;
+        OTARasterCrossTimer.enabled = true;
+        return 1;
+    } catch (e) {
+        OTARasterCrossTimer = void;
+        throw new global.Exception('OTA_RASTER_CROSS_TIMER_FAILED:' +
+            OTARasterCrossErrorText(e));
+    }
+}
+
+function OTARasterCrossTick(now) {
+    var t = OTARasterCrossMissing(now) ? OTARasterCrossNow() : (0 + now);
+    var updates = 0;
+    for (var i = 0; i < OTARasterCrossStates.count; i = i + 1) {
+        var s = OTARasterCrossStates[i];
+        if (s.active != 1 || s.animation != 'clip') continue;
+        var current = void;
+        try { current = OTARasterCrossLayer(s.manager, s.index); }
+        catch (eCurrent) { current = void; }
+        if (current != s.layer) {
+            OTARasterCrossComplete(s, 'source_replaced');
+            continue;
+        }
+        var elapsed = t - s.start_ms;
+        if (elapsed < 0) elapsed = 0;
+        var p = (s.duration_ms <= 0) ? 1 : (elapsed * 1.0 / s.duration_ms);
+        if (p > 1) p = 1;
+        try {
+            if (s.axis == 'horizontal')
+                s.layer.clipWidth = OTARasterCrossRound(s.original.clip_width * p);
+            else
+                s.layer.clipHeight = OTARasterCrossRound(s.original.clip_height * p);
+            s.last_fraction = p;
+            s.frame_updates = s.frame_updates + 1;
+            updates = updates + 1;
+        } catch (eWrite) {
+            OTARasterCrossFail(s, 'OTA_RASTER_CROSS_FRAME_WRITE_FAILED',
+                OTARasterCrossErrorText(eWrite));
+            continue;
+        }
+        if (p >= 1) OTARasterCrossComplete(s, 'duration_reached');
+    }
+    OTARasterCrossStopTimerIfIdle();
+    return updates;
+}
+
+function OTARasterCrossRound(v) {
+    var n = 0 + v;
+    return (n >= 0) ? Math.floor(n + 0.5) : -Math.floor(-n + 0.5);
+}
+
+function OTARasterCrossTimerTick() {
+    try { OTARasterCrossTick(OTARasterCrossNow()); }
+    catch (e) {
+        OTARasterCrossLastError = OTARasterCrossErrorText(e);
+        OTARasterCrossLog('timer_tick_fail detail=' + OTARasterCrossLastError);
+    }
+}
+
+function OTARasterCrossMakeState(manager, index, kind, mode, params,
+                                  layer, duration, animation) {
+    var old = OTARasterCrossStateFor(manager, index);
+    if (!OTARasterCrossMissing(old) && old.active == 1)
+        throw new global.Exception('OTA_RASTER_CROSS_SLOT_BUSY:' + index);
+    var original = OTARasterCrossLayerState(layer);
+    var state = %[
+        manager: manager, index: 0 + index, kind: '' + kind, mode: 0 + mode,
+        params: params, layer: layer, original: original,
+        snapshot: void, animation: '' + animation, axis: '',
+        duration_ms: 0 + duration, start_ms: OTARasterCrossNow(), end_ms: 0,
+        elapsed_ms: 0, last_fraction: 0, frame_updates: 0,
+        active: 1, complete: 0, finished: 0, engine_transition: 0,
+        handler_installed: 0, previous_handler: void, owner_releasing: 0,
+        completion_reason: '', failure_code: '', failure_detail: ''
+    ];
+    OTARasterCrossStates.push(state);
+    return state;
+}
+
+function OTARasterCrossStartClip(manager, index, mode, params, axis) {
+    var obj = OTARasterCrossObject(manager, index);
+    var layer = OTARasterCrossLayer(manager, index);
+    var p = OTARasterCrossInt(params.duration_ms, OTARasterCrossDefaultRasterMs);
+    if (p <= 0) p = OTARasterCrossDefaultRasterMs;
+    var state = OTARasterCrossMakeState(manager, index, 'raster', mode,
+        params, layer, p, 'clip');
+    state.object = obj;
+    state.axis = '' + axis;
+    try {
+        layer.visible = true;
+        if (axis == 'horizontal') layer.clipWidth = 0;
+        else layer.clipHeight = 0;
+        OTARasterCrossEnsureTimer();
+    } catch (e) {
+        OTARasterCrossFail(state, 'OTA_RASTER_CROSS_START_FAILED',
+            OTARasterCrossErrorText(e));
+        throw new global.Exception('OTA_RASTER_CROSS_START_FAILED:' +
+            OTARasterCrossErrorText(e));
+    }
+    OTARasterCrossStartCount = OTARasterCrossStartCount + 1;
+    OTARasterCrossLastStart = 'kind=raster mode=' + mode + ' slot=' + index +
+        ' duration_ms=' + p + ' animation=layer_clip_' + axis;
+    OTARasterCrossLog('start ' + OTARasterCrossLastStart +
+        ' native_class=' + ((mode == 0) ? 'bg_rast' : 'bg_haze') +
+        ' pixel_exact=0');
+    return %[ok: 1, kind: 'raster', mode: 0 + mode, index: 0 + index,
+        duration_ms: p, animation: 'layer_clip_' + axis,
+        exact_native_pixels: 0];
+}
+
+function OTARasterCrossStartLayerTransition(manager, index, kind, mode,
+                                            params, transitionName, duration) {
+    var obj = OTARasterCrossObject(manager, index);
+    var layer = OTARasterCrossLayer(manager, index);
+    var host = OTARasterCrossHost(manager, index);
+    var dims = OTARasterCrossLayerState(layer);
+    var state = OTARasterCrossMakeState(manager, index, kind, mode,
+        params, layer, duration, 'engine_transition');
+    state.object = obj;
+    state.engine_transition = 1;
+    state.transition_name = '' + transitionName;
+    var snapshot = void;
+    try {
+        snapshot = UOTANewLayer(host.win, host.host);
+        snapshot.visible = false;
+        try { snapshot.type = ltAlpha; } catch (eType) {}
+        snapshot.setImageSize(dims.image_w, dims.image_h);
+        snapshot.setSizeToImageSize();
+        snapshot.left = dims.left;
+        snapshot.top = dims.top;
+        snapshot.opacity = dims.opacity;
+        snapshot.copyRect(0, 0, layer, 0, 0, dims.image_w,
+            dims.image_h, 255);
+        snapshot.visible = true;
+        state.snapshot = snapshot;
+        try { state.previous_handler = layer.onTransitionCompleted; }
+        catch (ePrev) { state.previous_handler = void; }
+        var completeFn = function(dest, src) {
+            OTARasterCrossComplete(state,
+                (state.owner_releasing == 1) ? 'owner_release' : 'engine_completed');
+            if (OTARasterCrossIsFunc(state.previous_handler) == 1) {
+                try { state.previous_handler(dest, src); }
+                catch (ePrevCall) {
+                    OTARasterCrossLastError = OTARasterCrossErrorText(ePrevCall);
+                }
+            }
+        };
+        layer.onTransitionCompleted = completeFn;
+        state.handler_installed = 1;
+        var options = %[time: 0 + duration];
+        layer.beginTransition('' + transitionName, false, snapshot, options);
+    } catch (eStart) {
+        OTARasterCrossFail(state, 'OTA_RASTER_CROSS_TRANSITION_START_FAILED',
+            OTARasterCrossErrorText(eStart));
+        throw new global.Exception('OTA_RASTER_CROSS_TRANSITION_START_FAILED:' +
+            OTARasterCrossErrorText(eStart));
+    }
+    OTARasterCrossStartCount = OTARasterCrossStartCount + 1;
+    OTARasterCrossLastStart = 'kind=' + kind + ' mode=' + mode +
+        ' slot=' + index + ' duration_ms=' + duration +
+        ' backend=Layer.beginTransition provider=' + transitionName;
+    OTARasterCrossLog('start ' + OTARasterCrossLastStart +
+        ' native_pixels_exact=0');
+    return %[ok: 1, kind: '' + kind, mode: 0 + mode, index: 0 + index,
+        duration_ms: 0 + duration, backend: 'Layer.beginTransition',
+        transition: '' + transitionName, exact_native_pixels: 0];
+}
+
+function OTARasterCrossStartRaster(manager, index, params) {
+    var mode = OTARasterCrossInt(params.mode, 0);
+    if (mode < 0 || mode > 2)
+        throw new global.Exception('OTA_RASTER_CROSS_MODE_UNSUPPORTED:' + mode);
+    var duration = OTARasterCrossInt(params.duration_ms,
+                                     OTARasterCrossDefaultRasterMs);
+    if (duration <= 0) duration = OTARasterCrossDefaultRasterMs;
+    if (mode == 1) {
+        // The native profile table names this mode "scroll".  KiriKiri's
+        // public scroll provider supplies engine-driven frame updates.
+        return OTARasterCrossStartLayerTransition(manager, index, 'haze', mode,
+            params, 'scroll', duration);
+    }
+    // Native mode 0 is bg_rast; mode 2 is a PE-known bg_haze profile absent
+    // from the frozen source corpus.  Both use a real clipped Layer animation
+    // until their native pixel tables are independently mapped.
+    return OTARasterCrossStartClip(manager, index, mode, params,
+        (mode == 0) ? 'horizontal' : 'vertical');
+}
+
+function OTARasterCrossStartCross(manager, index, params) {
+    var duration = OTARasterCrossInt(params.duration_ms, 2000);
+    if (duration <= 0) duration = 2000;
+    return OTARasterCrossStartLayerTransition(manager, index, 'cross',
+        OTARasterCrossInt(params.mode, 0), params, 'crossfade', duration);
+}
+
+function OTARasterCrossQuery(manager, index) {
+    OTARasterCrossQueryCount = OTARasterCrossQueryCount + 1;
+    var s = OTARasterCrossStateFor(manager, index);
+    if (OTARasterCrossMissing(s))
+        return %[ok: 0, index: 0 + index, state: 'idle', active: 0,
+            complete: 0, native_ret: 0];
+    return %[ok: 1, index: 0 + index,
+        state: (s.active == 1) ? 'active' : ((s.complete == 1) ? 'complete' : 'idle'),
+        active: 0 + s.active, complete: 0 + s.complete,
+        native_ret: (s.active == 1) ? -1 : 0,
+        kind: '' + s.kind, mode: 0 + s.mode, duration_ms: 0 + s.duration_ms,
+        elapsed_ms: 0 + ((s.active == 1) ?
+            (OTARasterCrossNow() - s.start_ms) : s.elapsed_ms),
+        transition: OTARasterCrossText(s.transition_name),
+        frame_updates: 0 + s.frame_updates,
+        completion_reason: OTARasterCrossText(s.completion_reason),
+        failure_code: OTARasterCrossText(s.failure_code)];
+}
+
+function OTARasterCrossWait(manager, index) {
+    var q = OTARasterCrossQuery(manager, index);
+    return (q.state == 'active') ? -1 : 0;
+}
+
+function OTARasterCrossAnyActive(manager) {
+    for (var i = 0; i < OTARasterCrossStates.count; i = i + 1) {
+        var s = OTARasterCrossStates[i];
+        if ((OTARasterCrossMissing(manager) || s.manager == manager) &&
+            s.active == 1) return 1;
+    }
+    return 0;
+}
+
+function OTARasterCrossRelease(manager, index) {
+    var s = OTARasterCrossStateFor(manager, index);
+    if (OTARasterCrossMissing(s)) return 0;
+    s.owner_releasing = 1;
+    if (s.active == 1 && s.engine_transition == 1) {
+        try { s.layer.stopTransition(); } catch (eStop) {}
+    }
+    if (s.active == 1) OTARasterCrossComplete(s, 'owner_release');
+    else {
+        OTARasterCrossDropSnapshot(s);
+        s.complete = 0;
+    }
+    s.layer = void;
+    s.object = void;
+    s.manager = void;
+    OTARasterCrossLog('release slot=' + index + ' owner=OTAObjectLayerRelease');
+    return 1;
+}
+
+function OTARasterCrossDescribe() {
+    var rows = [];
+    for (var i = 0; i < OTARasterCrossStates.count; i = i + 1) {
+        var s = OTARasterCrossStates[i];
+        rows.push(%[
+            index: 0 + s.index, kind: '' + s.kind, mode: 0 + s.mode,
+            state: (s.active == 1) ? 'active' :
+                ((s.complete == 1) ? 'complete' : 'idle'),
+            duration_ms: 0 + s.duration_ms, elapsed_ms: 0 + s.elapsed_ms,
+            animation: '' + s.animation,
+            transition: OTARasterCrossText(s.transition_name),
+            axis: OTARasterCrossText(s.axis),
+            frame_updates: 0 + s.frame_updates,
+            completion_reason: OTARasterCrossText(s.completion_reason),
+            failure_code: OTARasterCrossText(s.failure_code)
+        ]);
+    }
+    return %[
+        schema: 'ota-raster-cross-native/1', version: OTARasterCrossVersion,
+        starts: 0 + OTARasterCrossStartCount,
+        completes: 0 + OTARasterCrossCompleteCount,
+        failures: 0 + OTARasterCrossFailCount,
+        queries: 0 + OTARasterCrossQueryCount,
+        timer: OTARasterCrossMissing(OTARasterCrossTimer) ? 0 :
+            ((OTARasterCrossTimer.enabled == true) ? 1 : 0),
+        frame_ms: OTARasterCrossFrameMs,
+        pending_waiters: OTARasterCrossWaiters.count,
+        last_start: OTARasterCrossText(OTARasterCrossLastStart),
+        last_error: OTARasterCrossText(OTARasterCrossLastError),
+        effects: rows
+    ];
+}
+
+function OTARasterCrossInstall() {
+    OTARasterCrossLog('provider_ready=1 backends=layer_clip,scroll,crossfade');
+    return 1;
+}
+
+OTARasterCrossInstall();

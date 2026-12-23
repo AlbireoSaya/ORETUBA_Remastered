@@ -1,0 +1,148 @@
+# Restricted OT controls only. No original story textures, Dummy audio driver only, no pixel readbacks.
+class _RecallMask extends "res://formal/gallery_catalog.gd":
+	func texture_for(row:Dictionary)->Texture2D:
+		if row.get("kind")!="recall":return null
+		var dims:Array=row.get("image",{}).get("size",[])
+		if dims.size()!=2 or mini(int(dims[0]),int(dims[1]))<1 or maxi(int(dims[0]),int(dims[1]))>4096:return null
+		var im:=Image.create(int(dims[0]),int(dims[1]),false,Image.FORMAT_RGB8)
+		im.fill(Color("#185279"))
+		return ImageTexture.create_from_image(im)
+
+class _OTMask extends "res://formal/presentation_catalog.gd":
+	var blanks:={}
+	var refs:=[]
+	var rejected:=0
+	var errors:=[]
+	func paint(dims:Variant,key:String)->Texture2D:
+		if not dims is Array or dims.size()!=2 or mini(int(dims[0]),int(dims[1]))<1 or maxi(int(dims[0]),int(dims[1]))>8192:
+			rejected+=1
+			errors.append(str(dims)+":"+key)
+			return null
+		var sz:=Vector2i(dims[0],dims[1])
+		if refs.is_empty() or refs.back().key!=key:refs.append({"key":key,"size":str(sz)})
+		if not blanks.has(sz):
+			var im:=Image.create(sz.x,sz.y,false,Image.FORMAT_RGB8)
+			im.fill(Color("#256aa3"))
+			blanks[sz]=ImageTexture.create_from_image(im)
+		return blanks[sz]
+	# Original decoders are consulted, but their textures never enter the stage.
+	func measured(tex:Texture2D, key:String)->Texture2D:
+		if tex==null:
+			errors.append(key)
+			return null
+		var dim:=tex.get_size()
+		return paint([dim.x,dim.y],key)
+	func picture_selection_texture(selection:Dictionary)->Texture2D:
+		var parts:Array=selection.get("rendition",{}).get("parts",[])
+		var key:String=str(parts[0].get("sha256","")).left(12) if not parts.is_empty() else "selection-empty"
+		return measured(super.picture_selection_texture(selection),key)
+	func texture(asset:Dictionary,picture_context:Dictionary={})->Texture2D:
+		var req:Dictionary=asset.get("image_selection_request",{})
+		var file:String=asset.get("files",{}).get("main","")
+		var key:String=req.get("asset_key",file.get_file().left(12))
+		return measured(super.texture(asset,picture_context),key)
+	func verified_picture_texture(uri:String,sha:String,byte_count:Variant,raster:Variant)->Texture2D:
+		return measured(super.verified_picture_texture(uri,sha,byte_count,raster),sha.left(12))
+	func picture_parts_texture(parts:Dictionary,operation:String,rect:Variant=null)->Texture2D:
+		return measured(super.picture_parts_texture(parts,operation,rect),str(parts.get("main",parts.get("base",{})).get("sha256","part")).left(12))
+	func movie(_location:Dictionary,_wanted:Dictionary,_native:bool)->Dictionary:
+		return {}
+
+var _mask_box:_OTMask
+var _mask_steps:=[]
+var _mask_enabled:=false
+func _mask_snapshot()->Dictionary:
+	var s=game._presentation._stage
+	var a:Dictionary=s._background_data.get("asset",{})
+	var host=s._ot_approx_host
+	var bg=s._background
+	var pending:Dictionary=s._chapter01._pending.get("background",{}).get("asset",{}) if s._chapter01!=null else {}
+	var visible_sprites:=[]
+	for slot in s._sprite_nodes:
+		var node=s._sprite_nodes[slot]
+		if is_instance_valid(node) and node.is_visible_in_tree():visible_sprites.append(str(slot))
+	return {"kind":game._state.get("kind",""),"step":_step(),"cmd":game._state.get("action",{}).get("command",""),
+		"bg":a.get("asset_key",""),"solid":a.get("solid_color",-1),"file":str(a.get("files",{}).get("main","")).get_file().left(12),
+		"next":pending.get("asset_key",""),"next_fill":pending.get("solid_color",-1),"fade":s._fade.color.a,
+		"layers":visible_sprites,"layer_visible":s._layers.is_visible_in_tree(),"bg_visible":bg.is_visible_in_tree(),
+		"opacity":bg.modulate.a,"approx":host!=null and host.active(),"active":game._gallery_recall.active(),
+		"refs":_mask_box.refs.size(),"rejected":_mask_box.rejected,"text_length":game._ui.reader.pages.full().length(),"bg_has_tex":bg.texture!=null,"source":_scene(),"fade_visible":s._fade.is_visible_in_tree(),"fade_rgb":s._fade.color.to_html(),"bg_rect":str(bg.get_global_rect()),"stage_visible":s.is_visible_in_tree(),"age":game.all_ages_enabled()}
+func _mask_trace(_state:Dictionary)->void:
+	if _mask_enabled and game._gallery_recall.active():_mask_steps.append(_mask_snapshot())
+
+func run_recall()->void:
+	var album=game._ui.gallery
+	if not check(not armed and not game.all_ages_enabled() and not game._playing and game._navigation._history.progress_mode=="cleared" and AudioServer.get_driver_name()=="Dummy","mask-cleared"):return
+	var cover:=CanvasLayer.new()
+	cover.layer=128
+	add_child(cover)
+	var shield:=ColorRect.new()
+	shield.color=Color.BLACK
+	shield.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	cover.add_child(shield)
+	shield.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	album._originals=_RecallMask.new()
+	if not check(game._ensure_full_presentation(),"full-presentation"):return
+	var pr=game._presentation
+	var original=pr._catalog
+	_mask_box=_OTMask.new()
+	for field in original.get_property_list():
+		if (int(field.usage)&PROPERTY_USAGE_SCRIPT_VARIABLE)!=0:_mask_box.set(field.name,original.get(field.name))
+	pr._catalog=_mask_box
+	AudioServer.set_bus_mute(0,true)
+	if not check(pr._catalog is _OTMask and pr._catalog.picture_library_status()=="active" and pr._catalog.root==original.root and AudioServer.is_bus_mute(0),"masked-supplies"):return
+	game.state_changed.connect(_mask_trace)
+	data.recall={"errors":_mask_box.errors,"silenced":true,"masked":true,"cases":{}}
+	await press(game._ui.artwork.get_node("Menu/Button5"))
+	if not check(game._overlay==album and album.visible and not album._all_ages and album._domain=="cleared","gallery-open"):return
+	album._tab_click("recall")
+	for target in [[2,"s01_14k.sob",21],[13,"s04_03b.sob",40],[1,"s01_02f2.sob",54]]:
+		var idx:int=int(target[0])-1
+		var tag:=str(idx+1)
+		var id:String="recall:OT:"+str(target[1])
+		var page:=floori(idx/9.0)
+		if page!=album._view().page:album._step_page(page-int(album._view().page))
+		await wait_s(.44)
+		if not check(album._items.size()==27 and album._items[idx].id==id and album._view().page==page and not album.recall_entry(id).is_empty(),"allowed-"+tag):return
+		var tile=album._content.get_node_or_null("Card"+str(idx%9))
+		if not check(tile!=null and tile.is_visible_in_tree() and not tile.disabled,"card-"+tag):return
+		await press(tile)
+		var sheet=game.get_node_or_null("SystemSheet")
+		if not check(sheet!=null and sheet.visible and album._view().picked==id and sheet.accept!=null and pr._catalog==_mask_box and AudioServer.is_bus_mute(0) and shield.is_visible_in_tree(),"confirm-"+tag):return
+		_mask_steps=[]
+		_mask_box.refs=[]
+		_mask_enabled=true
+		var row:={"from_error":_mask_box.errors.size(),"id":id,"trace":_mask_steps,"refs":_mask_box.refs}
+		data.recall.cases[tag]=row
+		await press(sheet.accept)
+		var first:=await wait_until(func()->bool:return game._gallery_recall.active() and game._state.get("kind") in ["line","blocked"],16000)
+		await wait_s(.55)
+		row.open=_mask_snapshot()
+		if not check(first and _line() and _scene()=="OT:"+str(target[1]),"opened-"+tag):return
+		
+		var expiry:=Time.get_ticks_msec()+18500
+		while game._gallery_recall.active() and Time.get_ticks_msec()<expiry:
+			if _line():
+				if _scene()!="OT:"+str(target[1]) or pr._catalog!=_mask_box or not AudioServer.is_bus_mute(0):
+					check(false,"scope-"+tag)
+					return
+				if int(_step().trim_prefix("line-"))>=int(target[2]):break
+				for down:bool in [true,false]:
+					var e:=InputEventKey.new()
+					e.pressed=down
+					e.keycode=KEY_ENTER
+					e.physical_keycode=KEY_ENTER
+					get_window().push_input(e)
+			elif game._state.get("kind") in ["blocked","choice"]:break
+			await wait_s(.085)
+		await wait_s(.45)
+		row.last=_mask_snapshot()
+		row.to_error=_mask_box.errors.size()
+		_mask_enabled=false
+		report()
+		var button=game.get_node_or_null("Story/ChoiceJumps/EndReplay")
+		if not check(game._gallery_recall.active() and button!=null and button.is_visible_in_tree(),"exit-"+tag):return
+		await press(button)
+		var returned:=await wait_until(func()->bool:return game._overlay==album and album.visible and not game._playing and not game._gallery_recall.active())
+		if not check(returned and album._tab=="recall","returned-"+tag):return
+	check(_mask_box.rejected==0,"known-dimensions")

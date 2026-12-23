@@ -1,0 +1,501 @@
+// OTA native argument construction for the frozen script-control family.
+//
+// Proven source chain (13_5a standalone expression at 455..903):
+//   op40 @ code offset 200 writes VM SP into codeBase+228;
+//   op8  @ 212 pushes codeBase+252 (the C string "eyecatch");
+//   op5  @ 220 calls handler 0x421760 with arg0 = VM SP, dest = codeBase+261;
+//   the handler copies *(DWORD*)arg0 into native buffer 0x52e1f4, sets
+//   native mode 0x52e2f8 = 2, returns 0;
+//   op12 drops 4; op0 returns 1; the existing standalone bridge retains
+//   pending_standalone and the K09 resume sets next_rel=903.
+//
+// This module owns only the argument/request construction and the hand-off to
+// the existing consumer through ota_system_sob_native.tjs.  It does not
+// execute the child SOB and does not replace RSceneSystemSobDispatch.
+//
+// A request created while the standalone expression is still pending is
+// deliberately queued: world.pending_standalone must be gone before the
+// consumer can save the correct parent cursor (903).  Jump and Return are
+// explicit blocks, never silently converted into a call or return 0.
+
+var OTANativeArgsVersion = 'ota-native-arguments/3';
+var OTANativeArgsInstalled = 0;
+var OTANativeArgsCalls = 0;
+var OTANativeArgsHandled = 0;
+var OTANativeArgsBlocked = 0;
+var OTANativeArgsLast = '';
+var OTANativeArgsLastError = '';
+var OTANativeArgsSequence = 0;
+var OTANativeArgsConsumeCalls = 0;
+var OTANativeArgsConsumeCompleted = 0;
+var OTANativeArgsConsumeBlocked = 0;
+var OTANativeArgsConsumeDeferred = 0;
+var OTANativeArgsPendingWorldId = '';
+var OTANativeArgsPendingSequence = 0;
+
+var OTANativeArgsBufferAddress = 0x52e1f4;
+var OTANativeArgsModeAddress = 0x52e2f8;
+var OTANativeArgsDepthAddress = 0x52e1f0;
+var OTANativeArgsBufferSize = 260;
+
+var OTANativeArgsFamily = [
+    %[address:0x421740, mode:1, intent:'jump', copy:1, depth_delta:0,
+      evidence:'PE 0x421740: mode=1; lstrcpyA(0x52e1f4, *(DWORD*)arg0); return 0; 0x521238 jump load error; 0x522670 system-script jump rejection'],
+    %[address:0x421760, mode:2, intent:'call', copy:1, depth_delta:1,
+      evidence:'PE 0x421760: mode=2; lstrcpyA(0x52e1f4, *(DWORD*)arg0); return 0; 0x521214 call load error; 0x432cfe inc ebp'],
+    %[address:0x421780, mode:3, intent:'return', copy:0, depth_delta:-1,
+      evidence:'PE 0x421780: mode=3; no copy; return 0; 0x432de4 returns -1 to the consumer caller']
+];
+
+function OTANativeArgsGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTANativeArgsMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTANativeArgsLog(line) {
+    try { OTASceneLog('[OTA][NARGS] ' + line); }
+    catch (e) { try { Debug.message('[OTA][NARGS] ' + line); } catch (e2) {} }
+}
+
+function OTANativeArgsError(e) {
+    if (OTANativeArgsMissing(e)) return 'void';
+    try { if (!OTANativeArgsMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTANativeArgsFindFamily(addr) {
+    var a = 0 + addr;
+    for (var i = 0; i < OTANativeArgsFamily.count; i = i + 1) {
+        if ((0 + OTANativeArgsFamily[i].address) == a) return OTANativeArgsFamily[i];
+    }
+    return void;
+}
+
+function OTANativeArgsRead32(world, addr) {
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTANativeArgsMissing(fn)) fn = global.RSourceTextRecordMemRead32;
+    if (OTANativeArgsMissing(fn))
+        throw new global.Exception('OTA_NATIVE_ARGS_READ32_MISSING');
+    return fn(world.memory, (0 + addr) & 0xffffffff) & 0xffffffff;
+}
+
+function OTANativeArgsRead8(world, addr) {
+    var fn = void;
+    try { fn = global.RSceneMemRead8; } catch (e0) { fn = void; }
+    if (OTANativeArgsMissing(fn)) fn = global.RSourceTextRecordMemRead8;
+    if (OTANativeArgsMissing(fn))
+        throw new global.Exception('OTA_NATIVE_ARGS_READ8_MISSING');
+    return fn(world.memory, (0 + addr) & 0xffffffff) & 0xff;
+}
+
+// Byte-preserving read of the proven 260-byte native buffer.  The existing R
+// code represents a one-byte character as ($b); no Unicode decoding is done
+// here and no original text is copied into diagnostics.
+function OTANativeArgsReadCString(world, addr, maxBytes) {
+    var a = (0 + addr) & 0xffffffff;
+    if (a == 0) return %[ok:0, code:'OTA_NATIVE_ARGS_SOURCE_NULL',
+                         text:'', bytes:0, source_pointer:0];
+    var out = '';
+    var n = 0;
+    while (n < maxBytes) {
+        var b = OTANativeArgsRead8(world, (a + n) & 0xffffffff);
+        if (b == 0)
+            return %[ok:1, code:'', text:out, bytes:n, source_pointer:a];
+        out = out + ($b);
+        n = n + 1;
+    }
+    return %[ok:0, code:'OTA_NATIVE_ARGS_SOURCE_UNTERMINATED',
+             text:out, bytes:n, source_pointer:a];
+}
+
+// The existing RSceneCbVmNative callback passes the VM argument array as the
+// third provider parameter.  A numeric value remains supported only for the
+// regular record path; 13_5a uses the array path.
+//
+// TJS2 typeof() reports an Array as 'Object', so the array must be detected
+// with instanceof 'Array' (the same test the existing R modules use).
+function OTANativeArgsIsArray(value) {
+    if (OTANativeArgsMissing(value)) return 0;
+    try { if (value instanceof 'Array') return 1; } catch (e0) {}
+    return 0;
+}
+
+function OTANativeArgsArg0Shape(args) {
+    var shape = typeof args;
+    if (OTANativeArgsIsArray(args) == 1) {
+        try { shape = 'Array(' + args.count + ')'; } catch (e1) {}
+    }
+    return '' + shape;
+}
+
+function OTANativeArgsResolveArg0(args, payload) {
+    var t = typeof args;
+    if (OTANativeArgsIsArray(args) == 1) {
+        try {
+            if (args.count > 0)
+                return %[ok:1, arg0:(0 + args[0]) & 0xffffffff,
+                         source:'vm_args_array', code:''];
+        } catch (e0) {}
+    }
+    if (t == 'Integer' || t == 'integer')
+        return %[ok:1, arg0:(0 + args) & 0xffffffff, source:'integer', code:''];
+    var desc = void;
+    try { desc = payload.record_desc; } catch (e1) { desc = void; }
+    var marshal = void;
+    try { marshal = global.OTAParamMarshal; } catch (e2) { marshal = void; }
+    if (!OTANativeArgsMissing(desc) && !OTANativeArgsMissing(marshal)) {
+        try {
+            var base = marshal(payload.world, desc, payload.ctx);
+            if (typeof base == 'Integer' || typeof base == 'integer')
+                return %[ok:1, arg0:(0 + base) & 0xffffffff,
+                         source:'record_param_marshal', code:''];
+        } catch (e3) {}
+    }
+    return %[ok:0, arg0:0, source:'', code:'OTA_NATIVE_ARGS_ARG0_MISSING',
+             detail:OTANativeArgsArg0Shape(args)];
+}
+
+function OTANativeArgsProviderInvoke(addr, ctx, args, payload) {
+    var info = OTANativeArgsFindFamily(addr);
+    if (OTANativeArgsMissing(info)) return %[handled:0, value:0];
+
+    OTANativeArgsCalls = (0 + OTANativeArgsCalls) + 1;
+    var world = void;
+    try { world = payload.world; } catch (e0) { world = void; }
+    if (OTANativeArgsMissing(world) || OTANativeArgsMissing(world.memory))
+        throw new global.Exception('OTA_NATIVE_ARGS_WORLD_MISSING');
+
+    var r = OTANativeArgsResolveArg0(args, payload);
+    if (r.ok != 1) throw new global.Exception(r.code + (OTANativeArgsMissing(r.detail) ? '' : (':' + r.detail)));
+    var arg0 = (0 + r.arg0) & 0xffffffff;
+    if (arg0 == 0) throw new global.Exception('OTA_NATIVE_ARGS_ARG0_ZERO');
+
+    var sourcePointer = 0;
+    var text = '';
+    var textBytes = 0;
+    if ((0 + info.copy) == 1) {
+        sourcePointer = OTANativeArgsRead32(world, arg0);
+        if (sourcePointer == 0)
+            throw new global.Exception('OTA_NATIVE_ARGS_SOURCE_NULL');
+        var cs = OTANativeArgsReadCString(world, sourcePointer,
+                                          OTANativeArgsBufferSize);
+        if (cs.ok != 1) throw new global.Exception(cs.code);
+        text = cs.text;
+        textBytes = 0 + cs.bytes;
+    }
+
+    // A control call inside an active system SOB cannot be queued to the
+    // same-world dispatcher: it would reject the reentry.  Do not silently
+    // continue the child VM past the native call.
+    var frames = 0;
+    try { frames = 0 + world.system_sob_frames.count; } catch (eFrames) { frames = 0; }
+    if (frames > 0)
+        throw new global.Exception('RSOB_SYSTEM_NESTED_CONTROL_UNPROVEN:' + info.intent);
+
+    // Lazy-load the system bridge and the provider bundles.  The bridge owns
+    // the mode-to-intent mapping and the pending lifecycle; this module only
+    // constructs the proven argument and the request.
+    if (OTANativeArgsMissing(OTANativeArgsGlobal('OTASystemSobInstall'))) {
+        try { Scripts.execStorage('ota_system_sob_native.tjs'); }
+        catch (eSys) {
+            OTANativeArgsLog('system_module_load_failed=' + OTANativeArgsError(eSys));
+        }
+    }
+    if (!OTANativeArgsMissing(OTANativeArgsGlobal('OTASystemSobInstall'))) {
+        try { global.OTASystemSobInstall(); }
+        catch (eSysInstall) {
+            OTANativeArgsLog('system_module_install_failed=' +
+                OTANativeArgsError(eSysInstall));
+        }
+    }
+
+    var nativeName = text;
+    var providerKey = '';
+    if ((0 + info.copy) == 1) {
+        var keyResult = void;
+        if (!OTANativeArgsMissing(OTANativeArgsGlobal('OTASystemSobProviderKey'))) {
+            try { keyResult = global.OTASystemSobProviderKey(nativeName); }
+            catch (eKey) { keyResult = void; }
+        }
+        if (OTANativeArgsMissing(keyResult) || OTANativeArgsMissing(keyResult.ok)
+            || (0 + keyResult.ok) != 1) {
+            var keyCode = 'RSOB_SYSTEM_SOURCE_EMPTY';
+            if (!OTANativeArgsMissing(keyResult)
+                && !OTANativeArgsMissing(keyResult.code)
+                && ('' + keyResult.code) != '')
+                keyCode = '' + keyResult.code;
+            throw new global.Exception(keyCode);
+        }
+        providerKey = '' + keyResult.key;
+    }
+
+    var nativeDepth = 0;
+    if (!OTANativeArgsMissing(OTANativeArgsGlobal('OTASystemSobDepth'))) {
+        try { nativeDepth = 0 + global.OTASystemSobDepth(world); }
+        catch (eDepth) { nativeDepth = 0; }
+    }
+
+    OTANativeArgsSequence = (0 + OTANativeArgsSequence) + 1;
+    var seq = 0 + OTANativeArgsSequence;
+    var req = %[
+        schema:'ota-native-script-request/3',
+        sequence:seq,
+        handler:(0 + addr) & 0xffffffff,
+        mode:(0 + info.mode),
+        intent:'' + info.intent,
+        name:text,
+        native_name:(('' + nativeName) == '' ? '' : ('SCRIPT\\' + nativeName + '.SOB')),
+        provider_key:providerKey,
+        bytes:textBytes,
+        arg0:arg0,
+        arg0_source:'' + r.source,
+        source_pointer:sourcePointer,
+        native_buffer_address:OTANativeArgsBufferAddress,
+        native_mode_address:OTANativeArgsModeAddress,
+        native_depth_address:OTANativeArgsDepthAddress,
+        return_value:0,
+        world_id:world.id,
+        world_id_text:OTANativeArgsWorldId(world),
+        bundle_id:(OTANativeArgsMissing(payload.bundle_id) ? '' : ('' + payload.bundle_id)),
+        source_sha256:(OTANativeArgsMissing(payload.source_sha256) ? '' : ('' + payload.source_sha256)),
+        offset:(OTANativeArgsMissing(payload.offset) ? -1 : (0 + payload.offset)),
+        opcode:(OTANativeArgsMissing(payload.opcode) ? -1 : (0 + payload.opcode)),
+        consumer:'RSceneSystemSobDispatch',
+        consumer_status:'pending',
+        consumer_error:'',
+        consumer_terminal:0,
+        depth_before:nativeDepth,
+        depth_after:(nativeDepth + (0 + info.depth_delta)),
+        native_depth_delta:(0 + info.depth_delta),
+        depth_effect:((0 + info.depth_delta) > 0 ? '+1'
+            : ((0 + info.depth_delta) < 0 ? '-1' : '0')),
+        depth_effect_proven:1,
+        dispatch_after_standalone:1,
+        expected_return_offset:903,
+        blocker_owner:'',
+        created_at_seq:seq
+    ];
+
+    // Derived model of the proven native writes.  Native addresses are
+    // recorded as metadata; they are not fabricated as guest pointers.
+    world.ota_native_script = req;
+    world.ota_native_script_pending = req;
+    world.ota_native_text_mode = 0 + info.mode;
+    world.ota_native_text_buffer = text;
+    world.ota_native_text_buffer_bytes = textBytes;
+    world.ota_native_text_source_pointer = sourcePointer;
+    world.ota_native_text_arg0 = arg0;
+    world.ota_native_text_handler = (0 + addr) & 0xffffffff;
+    world.ota_native_text_return = 0;
+
+    OTANativeArgsPendingWorldId = '' + req.world_id_text;
+    OTANativeArgsPendingSequence = seq;
+    OTANativeArgsHandled = (0 + OTANativeArgsHandled) + 1;
+    OTANativeArgsLast = 'handler=' + (0 + addr) + ' mode=' + (0 + info.mode) +
+        ' intent=' + info.intent + ' arg0=' + arg0 + ' src=' + sourcePointer +
+        ' len=' + textBytes + ' name=' + text + ' native=' + req.native_name +
+        ' key=' + providerKey + ' depth=' + nativeDepth + '->' + req.depth_after +
+        ' return=0';
+
+    OTANativeArgsLog('constructed ' + OTANativeArgsLast +
+        ' arg0_source=' + r.source + ' consumer=pending');
+
+    return %[handled:1, value:0, mode:(0 + info.mode),
+             intent:'' + info.intent, name:text, bytes:textBytes,
+             native_name:req.native_name, provider_key:providerKey,
+             arg0:arg0, source_pointer:sourcePointer, request:req];
+}
+
+// The continuation tick passes the product session, whose player state is
+// session.player_state and whose world id is session.world_id.  The existing
+// RSceneSystemSobDispatch expects the player state, not the session.
+function OTANativeArgsResolveActiveContext(state, status) {
+    var playerState = state;
+    try {
+        if (!OTANativeArgsMissing(state.player_state))
+            playerState = state.player_state;
+    } catch (e0) {}
+    var wid = void;
+    try { wid = state.world_id; } catch (e1) { wid = void; }
+    if (OTANativeArgsMissing(wid)) {
+        try { wid = status.world_id; } catch (e2) { wid = void; }
+    }
+    var w = void;
+    try { w = global.RSceneActiveOwner.world; } catch (e3) { w = void; }
+    var get = void;
+    try { get = global.RScenePlayerGetWorld; } catch (e4) { get = void; }
+    if (!OTANativeArgsMissing(w)) {
+        if (OTANativeArgsMissing(wid) || ('' + w.id) == ('' + wid))
+            return %[ok:1, player_state:playerState, world:w,
+                     world_id:w.id];
+        // The active owner is a different world; resolve the request's world
+        // explicitly instead of silently using the wrong one.
+        if (!OTANativeArgsMissing(get)) {
+            var exact = void;
+            try { exact = get(playerState, wid); } catch (e5) { exact = void; }
+            if (!OTANativeArgsMissing(exact))
+                return %[ok:1, player_state:playerState, world:exact,
+                         world_id:exact.id];
+        }
+        return %[ok:1, player_state:playerState, world:w,
+                 world_id:w.id];
+    }
+    if (OTANativeArgsMissing(wid) || OTANativeArgsMissing(get))
+        return %[ok:0, player_state:playerState, world:void, world_id:''];
+    try { w = get(playerState, wid); } catch (e6) { w = void; }
+    if (OTANativeArgsMissing(w))
+        return %[ok:0, player_state:playerState, world:void, world_id:''];
+    return %[ok:1, player_state:playerState, world:w, world_id:w.id];
+}
+
+function OTANativeArgsSafeField(obj, name) {
+    if (OTANativeArgsMissing(obj)) return void;
+    try { return obj[name]; } catch (e) { return void; }
+}
+
+function OTANativeArgsWorldId(world) {
+    try { return '' + world.id; } catch (e) { return ''; }
+}
+
+function OTANativeArgsStandalonePending(world) {
+    var p = void;
+    try { p = world.pending_standalone; } catch (e) { p = void; }
+    return OTANativeArgsMissing(p) ? 0 : 1;
+}
+
+function OTANativeArgsHasPending() {
+    if ((0 + OTANativeArgsPendingSequence) == 0) return 0;
+    var world = void;
+    try { world = global.RSceneActiveOwner.world; } catch (e0) { world = void; }
+    if (!OTANativeArgsMissing(world)) {
+        var req = void;
+        try { req = world.ota_native_script_pending; } catch (e1) { req = void; }
+        if (!OTANativeArgsMissing(req)) return 1;
+        if (OTANativeArgsPendingWorldId != ''
+            && ('' + world.id) != OTANativeArgsPendingWorldId) return 1;
+        return 0;
+    }
+    return (OTANativeArgsPendingWorldId != '') ? 1 : 0;
+}
+
+function OTANativeArgsClearPending() {
+    OTANativeArgsPendingWorldId = '';
+    OTANativeArgsPendingSequence = 0;
+    return 1;
+}
+
+// Consume the pending request at a quiescent product tick.  The system-SOB
+// bridge owns the mode-to-intent mapping, provider bundles, the existing
+// RSceneSystemSobDispatch call and the completed/pending/blocked lifecycle.
+// The standalone resume is the only place allowed to dispatch the 13_5a Call:
+// if world.pending_standalone still exists, this function returns a deferred
+// result and leaves the request pending.  It never generates a next scene and
+// never converts an unknown intent into success.
+function OTANativeArgsConsumePending(state, status) {
+    var tick = void;
+    try { tick = global.OTASystemSobTick; } catch (e0) { tick = void; }
+    if (OTANativeArgsMissing(tick)) {
+        var ctx0 = OTANativeArgsResolveActiveContext(state, status);
+        if (!OTANativeArgsMissing(ctx0) && (0 + ctx0.ok) == 1) {
+            var req0 = void;
+            try { req0 = ctx0.world.ota_native_script_pending; }
+            catch (e1) { req0 = void; }
+            if (!OTANativeArgsMissing(req0)) {
+                req0.consumer_status = 'blocked';
+                req0.consumer_error = 'RSOB_SYSTEM_CONTROL_MODULE_MISSING';
+                req0.consumer_terminal = 1;
+                req0.blocker_owner = 'ota-system-sob';
+                ctx0.world.ota_native_script_pending = req0;
+                OTANativeArgsConsumeBlocked = (0 + OTANativeArgsConsumeBlocked) + 1;
+                OTANativeArgsLog('system_module_missing source=' +
+                    ('' + req0.provider_key));
+                return %[handled:1, pending:1, completed:0, blocked:1,
+                         terminal:1, error:'RSOB_SYSTEM_CONTROL_MODULE_MISSING',
+                         blocker_owner:'ota-system-sob'];
+            }
+        }
+        return %[handled:0, pending:0];
+    }
+    var ctx = OTANativeArgsResolveActiveContext(state, status);
+    if (!OTANativeArgsMissing(ctx) && (0 + ctx.ok) == 1
+        && OTANativeArgsStandalonePending(ctx.world) == 1) {
+        OTANativeArgsConsumeDeferred = (0 + OTANativeArgsConsumeDeferred) + 1;
+        var preq = void;
+        try { preq = ctx.world.ota_native_script_pending; } catch (eP) { preq = void; }
+        var pkey = '';
+        if (!OTANativeArgsMissing(preq)) {
+            try { pkey = '' + preq.provider_key; } catch (eK) {}
+        }
+        OTANativeArgsLog('consume deferred standalone_pending source=' + pkey);
+        return %[handled:1, pending:1, completed:0, blocked:0, deferred:1,
+                 error:'RSOB_SYSTEM_STANDALONE_RESUME_PENDING',
+                 source_id:pkey, blocker_owner:'K09-standalone-resume'];
+    }
+    OTANativeArgsConsumeCalls = (0 + OTANativeArgsConsumeCalls) + 1;
+    var out = tick(state, status);
+    if (!OTANativeArgsMissing(out) && !OTANativeArgsMissing(out.completed)
+        && (0 + out.completed) == 1) {
+        OTANativeArgsConsumeCompleted = (0 + OTANativeArgsConsumeCompleted) + 1;
+        OTANativeArgsClearPending();
+    } else if (!OTANativeArgsMissing(out) && !OTANativeArgsMissing(out.blocked)
+        && (0 + out.blocked) == 1) {
+        OTANativeArgsConsumeBlocked = (0 + OTANativeArgsConsumeBlocked) + 1;
+    }
+    return out;
+}
+
+function OTANativeArgsDescribe() {
+    return %[
+        schema:'ota-native-arguments/3', version:OTANativeArgsVersion,
+        installed:OTANativeArgsInstalled,
+        calls:OTANativeArgsCalls, handled:OTANativeArgsHandled,
+        blocked:OTANativeArgsBlocked, last:OTANativeArgsLast,
+        last_error:OTANativeArgsLastError,
+        sequence:OTANativeArgsSequence,
+        consume_calls:OTANativeArgsConsumeCalls,
+        consume_completed:OTANativeArgsConsumeCompleted,
+        consume_blocked:OTANativeArgsConsumeBlocked,
+        consume_deferred:OTANativeArgsConsumeDeferred,
+        pending_world_id:OTANativeArgsPendingWorldId,
+        pending_sequence:OTANativeArgsPendingSequence,
+        buffer_address:OTANativeArgsBufferAddress,
+        mode_address:OTANativeArgsModeAddress,
+        depth_address:OTANativeArgsDepthAddress,
+        buffer_size:OTANativeArgsBufferSize,
+        family:OTANativeArgsFamily,
+        policy:'proven family only; unknown standalone remains unbound; dispatch after standalone resume; no fake return'
+    ];
+}
+
+function OTANativeArgsInstall() {
+    if (OTANativeArgsInstalled == 1) return 1;
+    global.OTANativeArgsProviderInvoke = OTANativeArgsProviderInvoke;
+    global.OTANativeArgsConsumePending = OTANativeArgsConsumePending;
+    global.OTANativeArgsHasPending = OTANativeArgsHasPending;
+    global.OTANativeArgsClearPending = OTANativeArgsClearPending;
+    global.OTANativeArgsDescribe = OTANativeArgsDescribe;
+    global.OTANativeArgsFindFamily = OTANativeArgsFindFamily;
+    global.OTANativeArgsResolveActiveContext = OTANativeArgsResolveActiveContext;
+    if (OTANativeArgsMissing(OTANativeArgsGlobal('OTASystemSobInstall'))) {
+        try { Scripts.execStorage('ota_system_sob_native.tjs'); }
+        catch (eSys) {
+            OTANativeArgsLog('system_module_load_failed=' + OTANativeArgsError(eSys));
+        }
+    }
+    if (!OTANativeArgsMissing(OTANativeArgsGlobal('OTASystemSobInstall'))) {
+        try { global.OTASystemSobInstall(); }
+        catch (eSysInstall) {
+            OTANativeArgsLog('system_module_install_failed=' +
+                OTANativeArgsError(eSysInstall));
+        }
+    }
+    OTANativeArgsInstalled = 1;
+    OTANativeArgsLog('install version=' + OTANativeArgsVersion +
+        ' family=0x421740/0x421760/0x421780 buffer=0x52e1f4 mode=0x52e2f8 depth=0x52e1f0');
+    return 1;
+}

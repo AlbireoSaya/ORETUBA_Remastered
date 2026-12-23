@@ -1,0 +1,785 @@
+// ============================================================
+// ui_scene_layers.tjs —— 编程组 · 场景层（CG / 插图 ＋ 背景准备-提交 ＋ 位移）
+//
+// 契约来源（唯一依据）：
+//   临时\wt-hw\工程\我们没有翅膀——格雷塔迦露德与柳木原\编程组\演出链路\
+//     ISSUE-20261009-12_接口与派单.md  §1「M2 · ui_scene_layers.tjs」
+//   主代理补充：额外消费 bg_prepare / bg_commit（prepare 只缓存、commit 原子应用）。
+//
+// 职责：
+//   * CG / 插图 → **独立 slot 命名空间**（`cgl.slot0..N`），与角色槽（`stg.slot0..19`）**分离**，
+//     互不抢占；运行期追加 `kind:"image"` 元素到 dialog 屏（同 ui_staging 的运行期追加法），
+//     **不改 UI 组任何磁盘布局 / 文件**。
+//   * 背景「准备 / 提交」：`bg_prepare` **只缓存**待背景（t / 几何 / z），**绝不改当前前景**；
+//     `bg_commit` 才**原子应用**（瞬时；过渡交 M4 / 集成层），应用后清空 pending。
+//   * 移位：`cg_move` / `bg_move` 带 `dur` 时按**真实毫秒**推进；`replay=true`（读档重建）
+//     **直接到最终态**；快进（UIStorySkipOn）与 reset 一律不残留。
+//   * `cg_cover`：**仅按显式 `on` 字段**抑制角色「显示」（由集成层经 `uiSceneLayersCharsCovered()`
+//     取用），**不删除任何角色逻辑状态**。
+//
+// 明确不猜（接口 §1 红线）：
+//   * **全屏 / 局部透明插图之别由数据显式提供**——本模块**绝不**按目录名或图像长宽推断
+//     「清场 / 覆盖」；局部插图**绝不自动 cover**。
+//   * `cg_cover` 的**发射**属上游（源侧证据）；本模块只**消费**，不主动产生。
+//   * **不写「同 fam 必单槽」**：CG 同槽只做更新；是否多槽、落哪个槽由事件显式 `slot` 决定。
+//   * 全屏判定权归主代理源证据，本模块不替其下结论。
+//
+// 本模块**不修改** ui_story / ui_staging / ui_boot / build_story 及任何 UI 组文件；
+//   背景沿用既有 `dlg.content` 元素（只改写其字段，不新建背景元素）；
+//   CG 只写自己的 `cgl.*` 槽，**绝不触碰** `stg.*` 角色槽。
+//
+// TJS2 纪律（`引擎工作原理.md` §5）：无 for...in / in / closure / call / apply；
+//   数值判类型不得写 `typeof x != "number"`；数组/字典字面量不留尾逗号；
+//   内联字典键不带引号；Timer 必须**全局持有**；嵌套函数取不到外层局部变量 ⇒ 状态一律模块级全局。
+// ============================================================
+
+var UISceneWin          = null;     // 窗口引用（Timer 的 owner；扩展点①可能尚为 null）
+var UISceneInstalled    = false;
+var UISceneSlots        = [];       // CG 槽元素引用（下标 = slot）
+var UISceneSlotId       = [];       // CG 槽 id（"cgl.slot0"…）
+var UISceneCgFam        = [];       // 每槽当前族（"" = 空）
+var UISceneCgFile       = [];       // 每槽当前实件 basename（日志 / 摘要）
+var UISceneCgMaxSlots   = 16;       // CG 独立槽上限（与角色槽 UIStageMaxSlots=20 分离、互不占用）
+var UISceneCgZBase      = 12;       // 事件未给 z 时的缺省层序（背景 1 < CG 12 < 遮罩 15 < 文字 22）
+var UISceneApplyCount   = 0;        // 本模块已消费 op 数
+var UISceneRejectCount  = 0;        // 拒绝数（缺件 / 越界 / 无前景等；**拒绝 ≠ 异常**）
+
+// ------------------------------------------------------------
+// 动画状态（真实毫秒基准）
+//   · CG：每槽 %[ fx, fy, tx, ty, t0, total ]（void = 无动画）
+//   · 背景：单条 UISceneBgAnim（同一形状），作用于 `dlg.content`
+// ------------------------------------------------------------
+var UISceneAnim         = [];       // 每 CG 槽动画
+var UISceneBgAnim       = null;     // 背景位移动画
+var UISceneAnimTimer    = null;     // ★ 全局持有：动画驱动 Timer（惰性创建、空闲 disable）
+var UISceneAnimTickMs   = 16;       // Timer 节拍（ms）
+var UISceneAnimDbg      = 0;
+
+// ------------------------------------------------------------
+// 覆盖（角色显示抑制；**不删角色逻辑状态**）
+// ------------------------------------------------------------
+var UISceneCoverOn      = false;
+
+// ------------------------------------------------------------
+// 背景 prepare / commit（可读摘要供 M0 fixture 验 prepare 前后）
+// ------------------------------------------------------------
+var UISceneBgPend       = %[ has: false, t: "", x: 0, y: 0, w: 0, h: 0, z: 0 ];
+
+// ============================================================
+// 基础工具（值级；调用方用字面量键取值，规避 TJS2 动态键的不确定性）
+// ============================================================
+function uiSceneLayersInt(v, def)
+{
+	var d = def;
+	try { if(v !== void && v !== null) d = 0 + v; } catch(e0) { d = def; }
+	if(d != d) d = def;          // NaN 兜底（TJS2 无 isNaN；用 d != d 自检）
+	return d;
+}
+
+function uiSceneLayersStr(v, def)
+{
+	var d = def;
+	try { if(v !== void && v !== null) d = "" + v; } catch(e1) { d = def; }
+	return d;
+}
+
+// 真值判定（cg_cover 的 `on` 字段可能为 bool / 数字 / 字符串）
+function uiSceneLayersTruthy(v)
+{
+	if(v === true) return true;
+	if(v === false) return false;
+	try
+	{
+		var s = "" + v;
+		if(s == "true" || s == "on" || s == "1" || s == "yes") return true;
+		if(s == "false" || s == "off" || s == "0" || s == "no" || s == "") return false;
+	} catch(eS) { return false; }
+	// 其余：数值非零为真；非数值串（NaN）一律按假（不猜）
+	try { var n = 0 + v; if(n != n) return false; if(n != 0) return true; } catch(eN) { return false; }
+	return false;
+}
+
+// 真实毫秒时钟（可被 fixture 覆写以求确定性）
+function uiSceneLayersNow()
+{
+	var t = 0;
+	try { t = 0 + System.getTickCount(); } catch(e0) { t = 0; }
+	return t;
+}
+
+function uiSceneLayersBase(p)
+{
+	// ⚠️ TJS2 无 String.lastIndexOf；`substring(start,len)` 第二参是长度 ⇒ 只用 `charAt` + `substring(start)`
+	var s = "" + p;
+	for(var i = s.length - 1; i >= 0; i--)
+		if(s.charAt(i) == "/" || s.charAt(i) == "\\") return s.substring(i + 1);
+	return s;
+}
+
+// 素材存在性（**先拒绝而非异常**）：候选名与 ui_asset.tjs 同口径，取不到任何一路 ⇒ false。
+//   fixture 可覆写本函数以隔离文件系统。
+function uiSceneLayersAssetExists(p)
+{
+	var s = "" + p;
+	if(s == "") return false;
+	var cands = [];
+	try { if(uiAssetCandidates !== void) cands = uiAssetCandidates(s); } catch(e0) { cands = []; }
+	if(cands === void || cands.count == 0)
+	{
+		cands = [];
+		cands.push(s);
+		cands.push("assets/" + s);
+	}
+	for(var i = 0; i < cands.count; i++)
+	{
+		var ok = false;
+		try { ok = Storages.isExistentStorage(cands[i]); } catch(e1) { ok = false; }
+		if(ok) return true;
+	}
+	return false;
+}
+
+function uiSceneLayersReject(what)
+{
+	UISceneRejectCount++;
+	Debug.message("[CGLAYER][REJECT] " + what);
+}
+
+function uiSceneLayersLog(msg)
+{
+	try { Debug.message("[CGLAYER] " + msg); } catch(e0) { }
+}
+
+// ============================================================
+// 屏与元素
+// ============================================================
+function uiSceneLayersDialogScreen()
+{
+	if(UILayoutData === void || UILayoutData === null) return void;
+	if(UILayoutData.screens === void || UILayoutData.screens === null) return void;
+	return UILayoutData.screens.dialog;
+}
+
+// 本模块自己的查找器（不依赖 ui_story，保证可独立装载）
+function uiSceneLayersFindEl(sc, id)
+{
+	if(sc === void || sc === null || sc.elements === void) return void;
+	for(var i = 0; i < sc.elements.count; i++)
+	{
+		var e = sc.elements[i];
+		if(e === void || e === null || e.id === void) continue;
+		if(("" + e.id) == ("" + id)) return e;
+	}
+	return void;
+}
+
+// 当前前景背景元素（既有 `dlg.content`，本模块只改字段、不新建）
+function uiSceneLayersBgEl()
+{
+	return uiSceneLayersFindEl(uiSceneLayersDialogScreen(), "dlg.content");
+}
+
+// ============================================================
+// 安装 / 槽位
+// ============================================================
+// 幂等：在 dialog 屏追加 `cgl.slot0..N`（纯追加；缺 layout 时返回 false，可在首个事件时重试）
+function uiSceneLayersEnsureSlots()
+{
+	if(UISceneSlots.count >= UISceneCgMaxSlots) return true;
+	var sc = uiSceneLayersDialogScreen();
+	if(sc === void || sc.elements === void)
+	{
+		uiSceneLayersLog("dialog 屏未就绪，CG 槽位**未建**");
+		return false;
+	}
+	var added = 0;
+	for(var i = 0; i < UISceneCgMaxSlots; i++)
+	{
+		var id = "cgl.slot" + i;
+		var el = uiSceneLayersFindEl(sc, id);
+		if(el === void)
+		{
+			// 每个元素**显式**给尺寸 / 可见性 / alpha（默认隐藏、无件、零尺寸 ⇒ 不绘制、不占渲染）
+			el = %[
+				id: id,
+				kind: "image",
+				z: UISceneCgZBase,
+				visible_default: false,
+				asset: void,
+				opacity: 255,
+				x: 0, y: 0, w: 0, h: 0,
+				source: "ISSUE-20261009-12 M2 运行期追加：场景层 CG/插图独立槽（编程组 ui_scene_layers.tjs）"
+			];
+			try { sc.elements.push(el); }
+			catch(eP) { uiSceneLayersLog("追加 CG 槽 " + id + " 失败：" + eP.message); return false; }
+			added++;
+		}
+		UISceneSlots[i] = el;
+		UISceneSlotId[i] = id;
+		if(UISceneCgFam.count <= i) { UISceneCgFam.push(""); UISceneCgFile.push(""); }
+	}
+	if(added > 0)
+		uiSceneLayersLog("已追加 " + added + " 个 CG 独立槽（cgl.slot0.." + (UISceneCgMaxSlots - 1) + "，kind=image z=" + UISceneCgZBase + "）");
+	return true;
+}
+
+function uiSceneLayersInstall(win)
+{
+	if(UISceneInstalled) return true;
+	UISceneWin = win;
+	uiSceneLayersEnsureSlots();          // layout 未就绪时静默延后；首个事件会重试
+	UISceneInstalled = true;
+	uiSceneLayersLog("场景层已安装（CG 槽 " + UISceneSlots.count + " / 背景槽沿用 dlg.content / Timer="
+		+ ((UISceneAnimTimer === null) ? "未建" : "在") + "）");
+	return true;
+}
+
+// ============================================================
+// 复位（换场景 / 读档重建）
+//   · 清 CG/插图状态与动画；取消覆盖；清 bg pending
+//   · **背景仅按场景现有规则继承**（不触碰 dlg.content ⇒ 由 ui_story 的场景规则继续管理）
+// ============================================================
+function uiSceneLayersReset()
+{
+	for(var i = 0; i < UISceneSlots.count; i++)
+		uiSceneLayersHideSlot(i);
+	for(var j = 0; j < UISceneCgFam.count; j++) { UISceneCgFam[j] = ""; UISceneCgFile[j] = ""; }
+	uiSceneLayersAnimCancelAll();        // CG + 背景动画全作废，停表（**不残留**）
+	UISceneCoverOn = false;              // 取消覆盖（角色显示恢复由集成层按逻辑状态处理）
+	UISceneBgPend = %[ has: false, t: "", x: 0, y: 0, w: 0, h: 0, z: 0 ];   // 清 pending
+	uiSceneLayersLog("已复位（CG/插图清空、动画作废、覆盖取消、bg pending 清空；背景不触碰）");
+	return true;
+}
+
+// ============================================================
+// CG 槽操作
+// ============================================================
+function uiSceneLayersHideSlot(slot)
+{
+	if(slot < 0 || slot >= UISceneSlots.count) return false;
+	uiSceneLayersAnimCancel(slot);
+	var el = UISceneSlots[slot];
+	if(el !== void && el !== null)
+	{
+		try { el.visible_default = false; el.asset = void; } catch(e) { }
+	}
+	if(UISceneCgFam.count > slot) { UISceneCgFam[slot] = ""; UISceneCgFile[slot] = ""; }
+	return true;
+}
+
+function uiSceneLayersClearCg()
+{
+	for(var i = 0; i < UISceneSlots.count; i++) uiSceneLayersHideSlot(i);
+	uiSceneLayersLog("已清空全部 CG 槽（**不动角色槽**）");
+}
+
+// 取 alpha：事件给 `alpha`/`opacity`（0..255）则钳位采用，否则 255
+function uiSceneLayersAlpha(e)
+{
+	var a = 255;
+	var has = false;
+	try { if(e.alpha !== void && e.alpha !== null) { a = 0 + e.alpha; has = true; } } catch(e0) { has = false; }
+	if(!has) { try { if(e.opacity !== void && e.opacity !== null) { a = 0 + e.opacity; has = true; } } catch(e1) { has = false; } }
+	if(a < 0) a = 0;
+	if(a > 255) a = 255;
+	if(a != a) a = 255;          // NaN 兜底
+	return a;
+}
+
+// ============================================================
+// 消费入口（唯一分派）
+//   返回 true ＝ 本模块**已认领**该 op（含「认领后拒绝」）；返回 false ＝ 未处理（交集成层）。
+//   ★ 认领后因缺件/越界而拒绝时**仍返回 true**——否则集成层会把它当未知 op 落入默认角色显示路径。
+// ============================================================
+function uiSceneLayersConsume(e, replay)
+{
+	if(e === void || e === null) return false;
+	var op = "";
+	try { op = "" + e.op; } catch(e0) { return false; }
+	if(op == "") return false;
+	var rp = (replay === true);
+
+	if(op == "cg_add" || op == "cg_expr") { uiSceneLayersDoCgSet(e); return true; }
+	if(op == "cg_move")   { uiSceneLayersDoCgMove(e, rp); return true; }
+	if(op == "cg_remove") { uiSceneLayersDoCgRemove(e); return true; }
+	if(op == "cg_z")      { uiSceneLayersDoCgZ(e); return true; }
+	if(op == "bg_move")   { uiSceneLayersDoBgMove(e, rp); return true; }
+	if(op == "bg_remove") { uiSceneLayersDoBgRemove(e); return true; }
+	if(op == "bg_z")      { uiSceneLayersDoBgZ(e); return true; }
+	if(op == "cg_cover")  { uiSceneLayersDoCover(e); return true; }
+	if(op == "bg_prepare"){ uiSceneLayersDoBgPrepare(e); return true; }
+	if(op == "bg_commit") { uiSceneLayersDoBgCommit(e, rp); return true; }
+	return false;
+}
+
+function uiSceneLayersDoCgSet(e)
+{
+	var slot = uiSceneLayersInt(e.slot, -1);
+	if(slot < 0 || slot >= UISceneCgMaxSlots)
+	{
+		uiSceneLayersReject("cg_add/cg_expr slot 越界（slot=" + slot + "）");
+		return;
+	}
+	if(!uiSceneLayersEnsureSlots())
+	{
+		uiSceneLayersReject("cg_add/cg_expr 槽位未就绪（layout 缺）");
+		return;
+	}
+	var el = UISceneSlots[slot];
+	if(el === void || el === null) { uiSceneLayersReject("cg_add/cg_expr 槽 " + slot + " 元素缺"); return; }
+
+	var t = uiSceneLayersStr(e.t, "");
+	if(t == "") { uiSceneLayersReject("cg_add/cg_expr 无实件路径（slot=" + slot + "）"); return; }
+	if(!uiSceneLayersAssetExists(t))
+	{
+		uiSceneLayersReject("cg_add/cg_expr 缺件，拒绝：" + t + "（slot=" + slot + "）");
+		return;
+	}
+
+	try
+	{
+		el.asset = t;
+		el.x = uiSceneLayersInt(e.x, 0);
+		el.y = uiSceneLayersInt(e.y, 0);
+		el.w = uiSceneLayersInt(e.w, 0);
+		el.h = uiSceneLayersInt(e.h, 0);
+		var z = uiSceneLayersInt(e.z, 0);
+		el.z = (z > 0) ? z : UISceneCgZBase;
+		el.opacity = uiSceneLayersAlpha(e);
+		el.visible_default = true;
+	}
+	catch(eS) { uiSceneLayersReject("cg_add/cg_expr 写槽异常：" + eS.message); return; }
+
+	uiSceneLayersAnimCancel(slot);
+	UISceneCgFam[slot] = uiSceneLayersStr(e.fam, "");
+	UISceneCgFile[slot] = uiSceneLayersBase(t);
+	UISceneApplyCount++;
+	uiSceneLayersLog("cg 槽" + slot + " fam=" + UISceneCgFam[slot] + " t=" + UISceneCgFile[slot]
+		+ " " + el.x + "," + el.y + " " + el.w + "x" + el.h + " z=" + el.z + " a=" + el.opacity
+		+ ((e.op == "cg_expr") ? "（换表情）" : ""));
+}
+
+function uiSceneLayersDoCgMove(e, rp)
+{
+	var slot = uiSceneLayersInt(e.slot, -1);
+	if(slot < 0 || slot >= UISceneSlots.count || UISceneSlots[slot] === void)
+	{
+		uiSceneLayersReject("cg_move slot 无效（slot=" + slot + "）");
+		return;
+	}
+	var el = UISceneSlots[slot];
+	var fx = uiSceneLayersInt(el.x, 0), fy = uiSceneLayersInt(el.y, 0);
+	var tx = uiSceneLayersInt(e.x, fx), ty = uiSceneLayersInt(e.y, fy);
+	var dur = uiSceneLayersInt(e.dur, 0);
+	UISceneApplyCount++;
+	// replay（读档重建）/ 无 dur / 快进 ⇒ 直接到最终态，不留动画
+	if(rp || dur <= 0 || uiSceneLayersSkip())
+	{
+		uiSceneLayersAnimCancel(slot);
+		try { el.x = tx; el.y = ty; } catch(eX) { }
+		uiSceneLayersLog("cg_move 槽" + slot + " → " + tx + "," + ty + "（瞬时）");
+		return;
+	}
+	uiSceneLayersAnimStart(slot, tx, ty, dur);
+	uiSceneLayersLog("cg_move 槽" + slot + " " + fx + "," + fy + " → " + tx + "," + ty + "（" + dur + "ms）");
+}
+
+function uiSceneLayersDoCgRemove(e)
+{
+	var slot = uiSceneLayersInt(e.slot, -1);
+	UISceneApplyCount++;
+	if(slot < 0)
+	{
+		uiSceneLayersClearCg();          // slot<0 ⇒ 清空 CG，**不清空角色**
+		return;
+	}
+	uiSceneLayersHideSlot(slot);
+	uiSceneLayersLog("cg_remove 槽" + slot + "（隐藏）");
+}
+
+function uiSceneLayersDoCgZ(e)
+{
+	var slot = uiSceneLayersInt(e.slot, -1);
+	if(slot < 0 || slot >= UISceneSlots.count || UISceneSlots[slot] === void)
+	{
+		uiSceneLayersReject("cg_z slot 无效（slot=" + slot + "）");
+		return;
+	}
+	var z = uiSceneLayersInt(e.z, UISceneCgZBase);
+	try { UISceneSlots[slot].z = z; } catch(e0) { uiSceneLayersReject("cg_z 写层序异常：" + e0.message); return; }
+	UISceneApplyCount++;
+	uiSceneLayersLog("cg_z 槽" + slot + " z=" + z);
+}
+
+// ============================================================
+// 背景（沿用 dlg.content；prepare 只缓存、commit 才原子应用）
+// ============================================================
+function uiSceneLayersDoBgPrepare(e)
+{
+	var t = uiSceneLayersStr(e.t, "");
+	if(t == "") { uiSceneLayersReject("bg_prepare 无实件路径"); return; }
+	if(!uiSceneLayersAssetExists(t)) { uiSceneLayersReject("bg_prepare 缺件，拒绝：" + t); return; }
+	// ★ 只缓存，**绝不改当前前景**
+	UISceneBgPend.has = true;
+	UISceneBgPend.t   = t;
+	UISceneBgPend.x   = uiSceneLayersInt(e.x, 0);
+	UISceneBgPend.y   = uiSceneLayersInt(e.y, 0);
+	UISceneBgPend.w   = uiSceneLayersInt(e.w, 0);
+	UISceneBgPend.h   = uiSceneLayersInt(e.h, 0);
+	UISceneBgPend.z   = uiSceneLayersInt(e.z, 0);
+	UISceneApplyCount++;
+	uiSceneLayersLog("bg_prepare 缓存待背景 t=" + uiSceneLayersBase(t) + "（当前前景不变，等 commit）");
+}
+
+function uiSceneLayersDoBgCommit(e, rp)
+{
+	UISceneApplyCount++;
+	if(UISceneBgPend.has !== true)
+	{
+		uiSceneLayersLog("bg_commit 无待背景（pending 空）⇒ 无操作");
+		return;
+	}
+	var el = uiSceneLayersBgEl();
+	if(el === void || el === null)
+	{
+		uiSceneLayersReject("bg_commit 找不到前景元素 dlg.content ⇒ 保留 pending");
+		return;
+	}
+	var t = UISceneBgPend.t, x = UISceneBgPend.x, y = UISceneBgPend.y;
+	var w = UISceneBgPend.w, h = UISceneBgPend.h, z = UISceneBgPend.z;
+	uiSceneLayersBgAnimCancel();         // commit 原子应用，先作废背景旧动画
+	uiSceneLayersApplyBgEl(el, t, x, y, w, h, z);
+	// 应用后清空 pending
+	UISceneBgPend = %[ has: false, t: "", x: 0, y: 0, w: 0, h: 0, z: 0 ];
+	uiSceneLayersLog("bg_commit 原子应用待背景：" + uiSceneLayersBase(t)
+		+ " 框 " + el.x + "," + el.y + " " + el.w + "x" + el.h + " z=" + el.z);
+}
+
+// 把背景写到 dlg.content（几何：事件显式 x/y/w/h 直接用；否则复用 ui_story 的 contain 适配）
+function uiSceneLayersApplyBgEl(el, t, x, y, w, h, z)
+{
+	try
+	{
+		el.asset = t;
+		var src = "";
+		try { if(UIStoryScene !== void && UIStoryScene !== null) src = "" + UIStoryScene.src; } catch(e0) { src = ""; }
+		var framed = false;
+		if(w > 0 && h > 0)
+		{
+			el.x = x; el.y = y; el.w = w; el.h = h;
+			framed = true;
+		}
+		else
+		{
+			try
+			{
+				if(uiStoryFrameBgElement !== void)
+				{
+					uiStoryFrameBgElement(el, 0 + w, 0 + h, src);
+					framed = true;
+				}
+			}
+			catch(e1) { framed = false; }
+			if(!framed) { el.x = x; el.y = y; el.w = w; el.h = h; }
+		}
+		if(z > 0) el.z = z;
+		el.visible_default = true;
+	}
+	catch(eW) { uiSceneLayersReject("写背景元素异常：" + eW.message); }
+}
+
+function uiSceneLayersDoBgMove(e, rp)
+{
+	var el = uiSceneLayersBgEl();
+	if(el === void || el === null) { uiSceneLayersReject("bg_move 找不到前景元素 dlg.content"); return; }
+	var fx = uiSceneLayersInt(el.x, 0), fy = uiSceneLayersInt(el.y, 0);
+	var tx = uiSceneLayersInt(e.x, fx), ty = uiSceneLayersInt(e.y, fy);
+	var dur = uiSceneLayersInt(e.dur, 0);
+	UISceneApplyCount++;
+	if(rp || dur <= 0 || uiSceneLayersSkip())
+	{
+		uiSceneLayersBgAnimCancel();
+		try { el.x = tx; el.y = ty; } catch(eX) { }
+		uiSceneLayersLog("bg_move → " + tx + "," + ty + "（瞬时）");
+		return;
+	}
+	UISceneBgAnim = %[ fx: fx, fy: fy, tx: tx, ty: ty, t0: uiSceneLayersNow(), total: dur ];
+	uiSceneLayersEnsureTimerOn();
+	uiSceneLayersLog("bg_move " + fx + "," + fy + " → " + tx + "," + ty + "（" + dur + "ms）");
+}
+
+function uiSceneLayersDoBgRemove(e)
+{
+	var el = uiSceneLayersBgEl();
+	if(el === void || el === null) { uiSceneLayersReject("bg_remove 找不到前景元素 dlg.content"); return; }
+	uiSceneLayersBgAnimCancel();
+	try { el.visible_default = false; el.asset = void; } catch(e0) { }
+	UISceneApplyCount++;
+	uiSceneLayersLog("bg_remove 隐藏前景背景（dlg.content）");
+}
+
+function uiSceneLayersDoBgZ(e)
+{
+	var el = uiSceneLayersBgEl();
+	if(el === void || el === null) { uiSceneLayersReject("bg_z 找不到前景元素 dlg.content"); return; }
+	var z = uiSceneLayersInt(e.z, 1);
+	try { el.z = z; } catch(e0) { uiSceneLayersReject("bg_z 写层序异常：" + e0.message); return; }
+	UISceneApplyCount++;
+	uiSceneLayersLog("bg_z 前景背景 z=" + z);
+}
+
+// ============================================================
+// 覆盖（角色显示抑制；**仅按显式 on 字段**、**不删角色逻辑状态**）
+// ============================================================
+function uiSceneLayersDoCover(e)
+{
+	var has = false, on = false;
+	try { if(e.on !== void && e.on !== null) { on = uiSceneLayersTruthy(e.on); has = true; } } catch(e0) { has = false; }
+	if(!has)
+	{
+		// 接口明定 `cg_cover` 用**显式 on** 字段；缺字段不猜（不自动全 CG 遮盖）
+		uiSceneLayersReject("cg_cover 缺显式 on 字段（不猜，按未处理语义记拒绝）");
+		return;
+	}
+	UISceneCoverOn = on;
+	UISceneApplyCount++;
+	uiSceneLayersLog("cg_cover on=" + (on ? "true" : "false")
+		+ "（仅抑制角色显示；角色逻辑状态不动）");
+}
+
+// 供集成层（M5 show 过滤）判断：返回 true ⇒ 角色本轮**不显示**（逻辑状态照常更新）
+function uiSceneLayersCharsCovered()
+{
+	return (UISceneCoverOn === true);
+}
+
+// ============================================================
+// 动画推进（真实毫秒；Tick(now) 由集成层 / Timer 驱动）
+// ============================================================
+function uiSceneLayersSkip()
+{
+	var s = false;
+	try { if(UIStorySkipOn === true) s = true; } catch(e0) { s = false; }
+	return s;
+}
+
+function uiSceneLayersAnimStart(slot, tx, ty, dur)
+{
+	var el = UISceneSlots[slot];
+	if(el === void || el === null) return false;
+	var fx = uiSceneLayersInt(el.x, 0), fy = uiSceneLayersInt(el.y, 0);
+	if(fx == tx && fy == ty) { UISceneAnim[slot] = void; return false; }
+	UISceneAnim[slot] = %[ fx: fx, fy: fy, tx: tx, ty: ty, t0: uiSceneLayersNow(), total: dur ];
+	uiSceneLayersEnsureTimerOn();
+	return true;
+}
+
+function uiSceneLayersAnimCancel(slot)
+{
+	if(slot < 0 || slot >= UISceneAnim.count) return;
+	UISceneAnim[slot] = void;
+}
+
+function uiSceneLayersBgAnimCancel()
+{
+	UISceneBgAnim = null;
+}
+
+function uiSceneLayersAnimCancelAll()
+{
+	for(var i = 0; i < UISceneAnim.count; i++) UISceneAnim[i] = void;
+	UISceneBgAnim = null;
+	if(UISceneAnimTimer !== null && UISceneAnimTimer !== void)
+	{
+		try { UISceneAnimTimer.enabled = false; } catch(e) { }
+	}
+}
+
+function uiSceneLayersAnimPending()
+{
+	for(var i = 0; i < UISceneAnim.count; i++)
+		if(UISceneAnim[i] !== void && UISceneAnim[i] !== null) return true;
+	if(UISceneBgAnim !== null && UISceneBgAnim !== void) return true;
+	return false;
+}
+
+// easeInOutQuad（与 ui_staging 同式）
+function uiSceneLayersEase(p)
+{
+	if(p < 0) p = 0;
+	if(p > 1) p = 1;
+	if(p < 0.5) return 2 * p * p;
+	return (1 - (2 - 2 * p) * (2 - 2 * p) / 2);
+}
+
+// 推进一帧；返回 true ⇒ 仍有未完成动画
+function uiSceneLayersAnimAdvance(now)
+{
+	var any = false;
+	for(var i = 0; i < UISceneAnim.count; i++)
+	{
+		var a = UISceneAnim[i];
+		if(a === void || a === null) continue;
+		var p = 0.0;
+		if(a.total > 0) p = (now - a.t0) / (0.0 + a.total);
+		var fin = (p >= 1) || (a.total <= 0);      // total<=0 视为即刻到位（防卡死）
+		if(a.total <= 0) p = 1;
+		var e = uiSceneLayersEase(p);
+		var el = UISceneSlots[i];
+		if(el !== void && el !== null)
+		{
+			try
+			{
+				el.x = Math.floor(a.fx + (a.tx - a.fx) * e + 0.5);
+				el.y = Math.floor(a.fy + (a.ty - a.fy) * e + 0.5);
+			}
+			catch(eW) { }
+		}
+		if(fin)
+		{
+			UISceneAnim[i] = void;
+			uiSceneLayersLog("cg_move 槽" + i + " 到位 " + a.tx + "," + a.ty);
+		}
+		else any = true;
+	}
+	// 背景动画
+	if(UISceneBgAnim !== null && UISceneBgAnim !== void)
+	{
+		var b = UISceneBgAnim;
+		var pb = 0.0;
+		if(b.total > 0) pb = (now - b.t0) / (0.0 + b.total);
+		var finb = (pb >= 1) || (b.total <= 0);
+		if(b.total <= 0) pb = 1;
+		var eb = uiSceneLayersEase(pb);
+		var elb = uiSceneLayersBgEl();
+		if(elb !== void && elb !== null)
+		{
+			try
+			{
+				elb.x = Math.floor(b.fx + (b.tx - b.fx) * eb + 0.5);
+				elb.y = Math.floor(b.fy + (b.ty - b.fy) * eb + 0.5);
+			}
+			catch(eWb) { }
+		}
+		if(finb) { UISceneBgAnim = null; uiSceneLayersLog("bg_move 到位 " + b.tx + "," + b.ty); }
+		else any = true;
+	}
+	return any;
+}
+
+// 推进到当前时刻；返回 true ⇒ 仍有未完成动画
+function uiSceneLayersTick(now)
+{
+	var t = uiSceneLayersInt(now, 0);
+	if(t <= 0) t = uiSceneLayersNow();
+	return uiSceneLayersAnimAdvance(t);
+}
+
+// ============================================================
+// Timer（全局持有；惰性创建；空闲 disable）
+// ============================================================
+function uiSceneLayersEnsureTimer()
+{
+	if(UISceneAnimTimer !== null && UISceneAnimTimer !== void) return true;
+	if(UISceneWin === null || UISceneWin === void) return false;    // 无窗口 ⇒ 退化为瞬时（优雅降级）
+	try
+	{
+		UISceneAnimTimer = new Timer(uiSceneLayersTimerFire, '');
+		UISceneAnimTimer.interval = UISceneAnimTickMs;
+		UISceneAnimTimer.enabled = false;
+		uiSceneLayersLog("动画 Timer 已建立（interval=" + UISceneAnimTickMs + "ms）");
+		return true;
+	}
+	catch(eT) { UISceneAnimTimer = null; uiSceneLayersLog("动画 Timer 建立失败：" + eT.message); return false; }
+}
+
+function uiSceneLayersEnsureTimerOn()
+{
+	if(!uiSceneLayersEnsureTimer()) return false;
+	try { UISceneAnimTimer.enabled = true; } catch(e0) { return false; }
+	return true;
+}
+
+function uiSceneLayersTimerFire()
+{
+	if(UISceneAnimDbg < 3)
+	{
+		UISceneAnimDbg++;
+		uiSceneLayersLog("anim tick#" + UISceneAnimDbg);
+	}
+	var busy = uiSceneLayersTick(0);
+	if(UISceneWin !== null && UISceneWin !== void)
+	{
+		try { UISceneWin.redraw(); } catch(eR) { }
+	}
+	if(!busy)
+	{
+		try { if(UISceneAnimTimer !== null && UISceneAnimTimer !== void) UISceneAnimTimer.enabled = false; } catch(eD) { }
+	}
+}
+
+// ============================================================
+// 只读摘要（供集成层 / M0 fixture）
+// ============================================================
+// 背景 pending 摘要（fixture 验 prepare 前后）
+function uiSceneLayersBgPending()
+{
+	return %[ has: UISceneBgPend.has, t: UISceneBgPend.t,
+		x: UISceneBgPend.x, y: UISceneBgPend.y, w: UISceneBgPend.w, h: UISceneBgPend.h, z: UISceneBgPend.z ];
+}
+
+// 当前前景背景摘要（读 dlg.content；无元素 ⇒ ok:false）
+function uiSceneLayersBgCurrent()
+{
+	var el = uiSceneLayersBgEl();
+	if(el === void || el === null) return %[ ok: false, asset: "", x: 0, y: 0, w: 0, h: 0, z: 0, visible: false ];
+	return %[ ok: true,
+		asset: (el.asset === void) ? "" : ("" + el.asset),
+		x: uiSceneLayersInt(el.x, 0), y: uiSceneLayersInt(el.y, 0),
+		w: uiSceneLayersInt(el.w, 0), h: uiSceneLayersInt(el.h, 0),
+		z: uiSceneLayersInt(el.z, 0),
+		visible: (el.visible_default === true) ];
+}
+
+// 第 i 个 CG 槽摘要（无元素 ⇒ ok:false）
+function uiSceneLayersCgAt(i)
+{
+	if(i < 0 || i >= UISceneSlots.count || UISceneSlots[i] === void || UISceneSlots[i] === null)
+		return %[ ok: false, id: "", fam: "", file: "", x: 0, y: 0, w: 0, h: 0, z: 0, opacity: 0, visible: false ];
+	var el = UISceneSlots[i];
+	var asset = "";
+	try { if(el.asset !== void && el.asset !== null) asset = "" + el.asset; } catch(e0) { asset = ""; }
+	return %[ ok: true, id: (UISceneSlotId.count > i) ? ("" + UISceneSlotId[i]) : "",
+		fam: (UISceneCgFam.count > i) ? ("" + UISceneCgFam[i]) : "",
+		file: (UISceneCgFile.count > i) ? ("" + UISceneCgFile[i]) : "",
+		asset: asset,
+		x: uiSceneLayersInt(el.x, 0), y: uiSceneLayersInt(el.y, 0),
+		w: uiSceneLayersInt(el.w, 0), h: uiSceneLayersInt(el.h, 0),
+		z: uiSceneLayersInt(el.z, 0),
+		opacity: uiSceneLayersInt(el.opacity, 255),
+		visible: (el.visible_default === true) ];
+}
+
+// 有件且可见的 CG 槽数
+function uiSceneLayersCgCount()
+{
+	var n = 0;
+	for(var i = 0; i < UISceneSlots.count; i++)
+	{
+		var s = uiSceneLayersCgAt(i);
+		if(s.ok === true && s.visible === true && s.asset != "") n++;
+	}
+	return n;
+}
+
+function uiSceneLayersBusy()
+{
+	return uiSceneLayersAnimPending();
+}
+
+function uiSceneLayersStats()
+{
+	return "op " + UISceneApplyCount + " / 拒绝 " + UISceneRejectCount
+		+ " / CG 可见槽 " + uiSceneLayersCgCount() + " / 覆盖 " + (UISceneCoverOn ? "on" : "off")
+		+ " / busy " + (uiSceneLayersAnimPending() ? "1" : "0");
+}

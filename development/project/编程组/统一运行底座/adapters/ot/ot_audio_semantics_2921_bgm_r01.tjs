@@ -1,0 +1,200 @@
+// S2921 BGM candidate. Reuse the existing H657 two-child/segment backend and
+// timed crossfade model; this file adds source-correct ASCII/segment order,
+// direct/fade-in/fade-out entry points and one existing-scheduler hook.
+var OTAudio2921BgmInstalled = 0;
+var OTAudio2921BgmBackend = void;
+var OTAudio2921BgmRecords = [];
+var OTAudio2921BgmOldOpenSegments = void;
+var OTAudio2921BgmAscii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+function OTAudio2921ReadAscii(pointer, limit)
+{
+    if (pointer === void || pointer === null || pointer == 0) return "";
+    var out = "", max = (limit === void || limit === null) ? 512 : limit;
+    for (var i = 0; i < max; i++)
+    {
+        var value = OTK10Read8(pointer + i);
+        if (value == 0) return out;
+        if (value < 32 || value > 126) throw new Exception("OT_AUDIO_2921_BGM_PATH_BYTE_GAP:" + value);
+        out += OTAudio2921BgmAscii.charAt(value - 32);
+    }
+    throw new Exception("OT_AUDIO_2921_BGM_PATH_LENGTH");
+}
+function OTAudio2921BgmOwnBuffers()
+{
+    var host = OTAudio2921BgmBackend;
+    for (var i = 0; i < host.streams.count; i++)
+        if (!OTAudio2921Missing(host.streams[i].buffer)) OTAudio2921Own(host.streams[i].buffer);
+    if (!OTAudio2921Missing(host.format_probe_buffer)) OTAudio2921Own(host.format_probe_buffer);
+}
+function OTAudio2921BgmOpenSegments(stream, primary, secondary, probe)
+{
+    // Actual func_lib source frame: primary=B/loop, secondary=A/intro.
+    // Original 452DC0/4BA570 push primary then secondary for 48FFD0, so its
+    // first argument is secondary. Preserve source metadata for duplicates,
+    // while reusing the established physical A -> B chain implementation.
+    var paired = secondary !== void && secondary !== null && secondary != "";
+    var result = OTAudio2921BgmOldOpenSegments(stream, paired ? secondary : primary, paired ? primary : "", probe);
+    stream.primary_path = primary; stream.secondary_path = paired ? secondary : "";
+    OTAudio2921BgmOwnBuffers();
+    return result;
+}
+function OTAudio2921BgmHost()
+{
+    if (OTAudio2921Missing(OTAudio2921BgmBackend)) throw new Exception("OT_AUDIO_2921_BGM_BACKEND_UNBOUND");
+    return OTAudio2921BgmBackend;
+}
+function OTAudio2921BgmState(value)
+{
+    var host = OTAudio2921BgmHost(); host.manager_state = value;
+    var manager = OTK10SourceAudioManagerState;
+    if (!OTAudio2921Missing(manager)) OTK10Write8(manager.native_pointer + 0x204, value);
+}
+function OTAudio2921BgmClose(record)
+{
+    if (record.closed == 1) return;
+    record.closed = 1;
+    var host = OTAudio2921BgmHost();
+    if (record.kind == "fade-out") host.stop(record.stream);
+    host.setVolume(record.stream, record.initial, -1, 1);
+    OTAudio2921BgmState(0);
+}
+function OTAudio2921BgmCancel(includeFadeOut)
+{
+    var keep = [];
+    for (var i = 0; i < OTAudio2921BgmRecords.count; i++)
+    {
+        var record = OTAudio2921BgmRecords[i];
+        if (record.kind == "fade-out" && includeFadeOut != 1) keep.push(record);
+        else OTAudio2921BgmClose(record);
+    }
+    OTAudio2921BgmRecords = keep;
+    var host = OTAudio2921BgmHost();
+    // Existing H657 owns its precise close/swap operation. Do not replace it
+    // with stopping all buffers or dropping pending work without close.
+    for (var j = 0; j < host.queue.count; j++)
+    {
+        var cross = host.queue[j].record;
+        OTK10SourceController657Close(cross);
+        OTK10SourceController657Destroy(cross);
+    }
+    host.queue = [];
+}
+function OTAudio2921BgmDuplicate(primary, secondary)
+{
+    var host = OTAudio2921BgmHost(), index = host.getActiveIndex(), stream = host.getStream(index);
+    return stream.primary_path.toLowerCase() == primary.toLowerCase() &&
+        (secondary == "" || stream.secondary_path.toLowerCase() == secondary.toLowerCase()) && host.isAlive(index) != 0;
+}
+function OTAudio2921BgmDirect(primary, secondary, loop)
+{
+    OTAudio2921BgmCancel(1);
+    var host = OTAudio2921BgmHost(), index = host.getActiveIndex();
+    if (OTAudio2921BgmDuplicate(primary, secondary)) return -1;
+    var enabled = host.getFadeEnabled() != 0;
+    if (enabled)
+    {
+        var result = host.openPair(index, primary, secondary);
+        if (result != 0) return result;
+    }
+    host.setPaths(index, primary, secondary, loop);
+    if (!enabled) return -2;
+    host.prepare(index);
+    if (loop != 0) host.playLoop(index); else host.playOnce(index);
+    return 0;
+}
+function OTAudio2921BgmFrame(frame, offset)
+{
+    var loop = OTK10Read32(frame + offset + 4), secondary = "";
+    if (loop == 0xFFFF) loop = 1;
+    else { loop = loop != 0 ? 1 : 0; secondary = OTAudio2921ReadAscii(OTK10Read32(frame + offset + 8), 512); }
+    return %[primary:OTAudio2921ReadAscii(OTK10Read32(frame + offset),512), secondary:secondary, loop:loop];
+}
+function OTAudio2921H650(frame)
+{
+    if (OTK10Read32(frame) == 0) return 1;
+    var request = OTAudio2921BgmFrame(frame, 0);
+    return OTAudio2921BgmDirect(request.primary, request.secondary, request.loop);
+}
+function OTAudio2921H651(frame)
+{
+    OTAudio2921BgmCancel(1);
+    var host = OTAudio2921BgmHost(); host.stop(host.getActiveIndex());
+    return 0;
+}
+function OTAudio2921H655(frame)
+{
+    OTAudio2921BgmCancel(0);
+    if (OTK10Read32(frame + 4) == 0) return 1;
+    var request = OTAudio2921BgmFrame(frame, 4), host = OTAudio2921BgmHost();
+    if (OTAudio2921BgmDuplicate(request.primary, request.secondary)) return -1;
+    var index = host.getActiveIndex(), initial = host.getStream(index).volume100;
+    host.setVolume(index, 0, -1, 1);
+    var result = OTAudio2921BgmDirect(request.primary, request.secondary, request.loop);
+    if (result != 0) { host.setVolume(index, initial, -1, 1); return result > 0 ? 2 : result; }
+    OTAudio2921BgmRecords.push(%[kind:"fade-in",stream:index,initial:initial,duration:OTK10Read32(frame),started:0,start:0,closed:0]);
+    OTAudio2921BgmState(2);
+    return 0;
+}
+function OTAudio2921H656(frame)
+{
+    OTAudio2921BgmCancel(0);
+    var host = OTAudio2921BgmHost(), index = host.getActiveIndex();
+    if (host.isAlive(index) == 0) { OTAudio2921H651(frame); return -1; }
+    // A second live fade-out is an explicit boundary until its list ordering
+    // is independently checked; it is never silently converted to success.
+    if (OTAudio2921BgmRecords.count != 0) throw new Exception("OT_AUDIO_2921_BGM_OVERLAPPING_FADEOUT_GAP");
+    OTAudio2921BgmRecords.push(%[kind:"fade-out",stream:index,initial:host.getStream(index).volume100,duration:OTK10Read32(frame),started:0,start:0,closed:0]);
+    OTAudio2921BgmState(3);
+    return 0;
+}
+function OTAudio2921H657(frame)
+{
+    OTAudio2921BgmCancel(0);
+    return OTK10SourceController657H657(frame);
+}
+function OTAudio2921BgmTick(now)
+{
+    var host = OTAudio2921BgmHost(), keep = [];
+    for (var i = 0; i < OTAudio2921BgmRecords.count; i++)
+    {
+        var record = OTAudio2921BgmRecords[i];
+        if (record.started == 0) { record.start = now; record.started = 1; }
+        var elapsed = (now - record.start) & 0xFFFFFFFF;
+        if (host.isAlive(record.stream) == 0 || record.duration == 0 || elapsed >= record.duration)
+        { OTAudio2921BgmClose(record); continue; }
+        var amount = ((record.initial * elapsed) / record.duration) | 0;
+        host.setVolume(record.stream, record.kind == "fade-in" ? amount : record.initial - amount, -1, 1);
+        keep.push(record);
+    }
+    OTAudio2921BgmRecords = keep;
+    return 0;
+}
+function OTAudio2921BgmInstall(commonHost, backend)
+{
+    if (OTAudio2921BgmInstalled == 1) return 1;
+    if (OTAudio2921Installed != 1) throw new Exception("OT_AUDIO_2921_SE_INSTALL_REQUIRED");
+    var indices=[650,651,655,656,657],vas=[0x4316C0,0x431700,0x4317D0,0x431880,0x431910];
+    for(var i=0;i<indices.count;i++) if(OTK10Bundle.native.vector[indices[i]]!=vas[i]) throw new Exception("OT_AUDIO_2921_BGM_BUILD_MISMATCH:"+indices[i]);
+    if (OTAudio2921Missing(backend))
+    {
+        OTK10SourceCharacterAdapterBindAudioProvider("ot-audio-2921");
+        OTK10SourceController657AdapterBindAudioProvider("ot-audio-2921");
+        backend = OTK10SourceController657AdapterHost;
+        commonHost.services.own(OTK10SourceCharacterAdapterTimer,"timer");
+    }
+    OTK10SourceController657RequireHost(backend);
+    OTAudio2921BgmBackend=backend;
+    OTAudio2921BgmOldOpenSegments=OTK10SourceController657AdapterOpenSegments;
+    OTK10SourceController657AdapterOpenSegments=OTAudio2921BgmOpenSegments;
+    OTK10SourceController657AdapterReadCString=OTAudio2921ReadAscii;
+    OTK10NativeHandlers[""+0x4316C0]=OTAudio2921H650;
+    OTK10NativeHandlers[""+0x431700]=OTAudio2921H651;
+    OTK10NativeHandlers[""+0x4317D0]=OTAudio2921H655;
+    OTK10NativeHandlers[""+0x431880]=OTAudio2921H656;
+    OTK10NativeHandlers[""+0x431910]=OTAudio2921H657;
+    OTK10SourceAudioSchedulerRegisterHook("ot-audio-2921-fades",OTAudio2921BgmTick);
+    OTAudio2921BgmInstalled=1;
+    commonHost.services.log("OT_AUDIO_2921_BGM_INSTALLED","650,651,655,656,657; source-ASCII; intro-before-loop");
+    return 1;
+}

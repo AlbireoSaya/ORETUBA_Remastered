@@ -1,0 +1,286 @@
+// H39C OTA renderer-transition action adapter.
+//
+// Loads after H39B's op48/op91 wrapper.  It preserves op34/op48 and replaces
+// op91 with the transition completion query/wait:
+//   95 -> OTAAction95Transition       (0x4411D0 -> 0x438560)
+//   91 -> OTAAction91TransitionQuery  (0x441160 -> 0x438280 shape)
+// Other opcodes fall through to the H39B/H39/H35H mapping.
+//
+// The TJS source player treats a non-zero action dispatch result as a hard
+// blocked record.  Therefore op91 returns dispatch 0 while installing the
+// existing RScenePlayerRequestWait token when the transition is active; the
+// native-shaped query result (-1) is logged separately.  This is the existing
+// mature wait scheduler, not a second player.
+
+var OTATransitionActionVersion = 'ota-renderer-transition-action/1';
+var OTATrActionOriginalFor = void;
+var OTATrActionInstallCount = 0;
+var OTATrAction95Count = 0;
+var OTATrAction91Count = 0;
+var OTATrActionLast = '';
+var OTATrActionLastError = '';
+var OTATrResumeTimer = void;
+var OTATrResumeState = void;
+var OTATrResumeWorldId = '';
+var OTATrResumeToken = '';
+var OTATrResumeDue = 0;
+var OTATrResumeCount = 0;
+
+function OTATrActMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTATrActText(v) {
+    if (OTATrActMissing(v)) return '';
+    return '' + v;
+}
+
+function OTATrActErrorText(e) {
+    if (OTATrActMissing(e)) return 'void';
+    try { if (!OTATrActMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTATrActLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTATrActRead8(world, address) {
+    return global.RSceneMemRead8(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTATrActRead32(world, address) {
+    return global.RSceneMemRead32(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTATrActContext(a, b, c, d, e) {
+    if (!OTATrActMissing(a) && !OTATrActMissing(a.param_base) &&
+        !OTATrActMissing(a.world))
+        return a;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTATrActMissing(fn))
+        throw new global.Exception('OTA_TRANSITION_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTATrActCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTATrActMissing(cx) && !OTATrActMissing(cx.frame)) {
+        try {
+            if (!OTATrActMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_TRANSITION_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+// op95: [param+4]=type, [param+0xC]=duration, byte[param+0x14]=flag.
+function OTAAction95Transition(a, b, c, d, e) {
+    var cx = OTATrActContext(a, b, c, d, e);
+    if (OTATrActMissing(cx) || OTATrActMissing(cx.world) ||
+        OTATrActMissing(cx.ctx) || OTATrActMissing(cx.param_base))
+        throw new global.Exception('OTA_TRANSITION_CALL_CONTEXT_INVALID');
+    OTATrActCheckOpcode(cx, 95);
+    var world = cx.world;
+    if (OTATrActMissing(world.memory))
+        throw new global.Exception('OTA_TRANSITION_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var type = OTATrActRead32(world, (pb + 4) & 0xffffffff);
+    var duration = OTATrActRead32(world, (pb + 0xc) & 0xffffffff);
+    var flag = OTATrActRead8(world, (pb + 0x14) & 0xffffffff);
+    var r = OTATransitionStart(type, duration, flag);
+    OTATrAction95Count = OTATrAction95Count + 1;
+    OTATrActionLast = 'op95 type=' + type + ' duration=' + duration +
+        ' flag=' + flag;
+    OTATrActLog('[OTA][TRANS] op95 dispatch type=' + type +
+        ' duration_ms=' + duration + ' flag=' + flag +
+        ' native_abi=0x4411D0->0x438560 backend=' + r.backend +
+        ' exact_native_rule=0 ret=0');
+    return 0;
+}
+
+function OTATrActFallbackTick() {
+    if (OTATrActMissing(OTATrResumeTimer)) return;
+    var now = OTATrNow();
+    if (now < OTATrResumeDue) return;
+    try { OTATrResumeTimer.enabled = false; } catch (e0) {}
+    var fn = void;
+    try { fn = global.RScenePlayerResumeWait; } catch (e1) { fn = void; }
+    if (OTATrActMissing(fn)) {
+        OTATrActionLastError = 'RScenePlayerResumeWait_MISSING';
+        OTATrActLog('[OTA][TRANS] resume_fail code=RScenePlayerResumeWait_MISSING');
+        return;
+    }
+    try {
+        fn(OTATrResumeState, OTATrResumeWorldId, OTATrResumeToken, 1);
+        OTATrResumeCount = OTATrResumeCount + 1;
+        OTATrActLog('[OTA][TRANS] resume fallback token=' + OTATrResumeToken +
+            ' count=' + OTATrResumeCount);
+    } catch (e2) {
+        OTATrActionLastError = OTATrActErrorText(e2);
+        OTATrActLog('[OTA][TRANS] resume_fail detail=' + OTATrActionLastError);
+    }
+}
+
+function OTATrActEnsureFallback(state, worldId, token, ms) {
+    OTATrResumeState = state;
+    OTATrResumeWorldId = '' + worldId;
+    OTATrResumeToken = '' + token;
+    OTATrResumeDue = OTATrNow() + (0 + ms);
+    if (!OTATrActMissing(OTATrResumeTimer)) {
+        try { OTATrResumeTimer.enabled = false; } catch (e0) {}
+    }
+    try {
+        OTATrResumeTimer = UOTANewTimer(OTATrActFallbackTick, '');
+        OTATrResumeTimer.interval = 33;
+        OTATrResumeTimer.enabled = true;
+        OTATrActLog('[OTA][TRANS] resume fallback timer token=' + token +
+            ' ms=' + ms);
+        return 1;
+    } catch (e1) {
+        OTATrActionLastError = OTATrActErrorText(e1);
+        OTATrActLog('[OTA][TRANS] resume fallback timer_fail detail=' +
+            OTATrActionLastError);
+        return 0;
+    }
+}
+
+// op91: native query shape is -1 while busy, 0 when complete.  The TJS player
+// needs dispatch 0; the existing wait token carries the completion dependency.
+function OTAAction91TransitionQuery(a, b, c, d, e) {
+    var cx = OTATrActContext(a, b, c, d, e);
+    if (OTATrActMissing(cx) || OTATrActMissing(cx.world) ||
+        OTATrActMissing(cx.param_base))
+        throw new global.Exception('OTA_TRANSITION_CALL_CONTEXT_INVALID');
+    OTATrActCheckOpcode(cx, 91);
+    var world = cx.world;
+    var pb = cx.param_base & 0xffffffff;
+    var cond = OTATrActRead32(world, (pb + 4) & 0xffffffff);
+    var q = OTATransitionQuery();
+    OTATrAction91Count = OTATrAction91Count + 1;
+    if (q.state == 'active') {
+        var state = void;
+        try { state = cx.state; } catch (e0) { state = void; }
+        if (OTATrActMissing(state)) {
+            // The canonical record dispatch sets RSceneActiveState around the
+            // action call; it is the existing player state, not a new owner.
+            try { state = global.RSceneActiveState; } catch (e1) { state = void; }
+        }
+        if (OTATrActMissing(state))
+            throw new global.Exception('OTA_TRANSITION_PLAYER_STATE_MISSING');
+        OTATransitionWaitState = state;
+        var waitFn = void;
+        try { waitFn = global.RScenePlayerRequestWait; } catch (e2) { waitFn = void; }
+        if (OTATrActMissing(waitFn))
+            throw new global.Exception('OTA_TRANSITION_WAIT_SCHEDULER_MISSING');
+        var ms = OTATransitionWaitMs();
+        // Create the pending wait without letting the product backend's K05
+        // wrapper schedule it (that wrapper advanced the source ahead of the
+        // visual completion in the first run).  The existing public host
+        // scheduler below owns the actual timer and RScenePlayerResumeWait.
+        var token = waitFn(state, world.id, 0, 'ota_transition');
+        OTATransitionWaitCount = OTATransitionWaitCount + 1;
+        var scheduleOk = 0;
+        try {
+            if (!OTATrActMissing(state.pending_wait)) {
+                state.pending_wait.ms = 0 + ms;
+                state.pending_wait.tag = 'ota_transition';
+                state.pending_wait.schedule_requested = 1;
+                if (OTATrActMissing(state.pending_wait.token) ||
+                    ('' + state.pending_wait.token) == '')
+                    state.pending_wait.token = '' + token;
+            }
+        } catch (e2) { scheduleOk = 0; }
+        if (!OTATrActMissing(token) && ('' + token) != '') {
+            var publicSched = void;
+            try { publicSched = global.RSceneEngineHostScheduleWait; }
+            catch (e3) { publicSched = void; }
+            if (!OTATrActMissing(publicSched)) {
+                try {
+                    var sr = publicSched(state, world.id, token, ms);
+                    scheduleOk = (OTATrActMissing(sr) ? 0 :
+                                  (((0 + sr) != 0) ? 1 : 0));
+                    OTATrActLog('[OTA][TRANS] public scheduler token=' + token +
+                        ' ms=' + ms + ' ok=' + scheduleOk +
+                        ' backend_schedule_bypassed=1');
+                } catch (e4) {
+                    scheduleOk = 0;
+                    OTATrActLog('[OTA][TRANS] public scheduler_fail detail=' +
+                        OTATrActErrorText(e4));
+                }
+            }
+        }
+        try {
+            if (!OTATrActMissing(state.pending_wait))
+                state.pending_wait.schedule_ok = scheduleOk;
+        } catch (e5) { }
+        if (scheduleOk == 0 && !OTATrActMissing(token) && ('' + token) != '')
+            OTATrActEnsureFallback(state, world.id, token, ms);
+        OTATrActionLast = 'op91 active native_ret=-1 wait_ms=' + ms +
+            ' schedule_ok=' + scheduleOk;
+        OTATrActLog('[OTA][TRANS] op91 query cond=' + cond +
+            ' state=active native_ret=-1 dispatch_ret=0' +
+            ' wait_ms=' + ms + ' token=' + token +
+            ' schedule_ok=' + scheduleOk +
+            ' native_abi=0x441160->0x438280');
+        return 0;
+    }
+    OTATrActionLast = 'op91 state=' + q.state + ' native_ret=' + q.native_ret;
+    OTATrActLog('[OTA][TRANS] op91 query cond=' + cond +
+        ' state=' + q.state + ' native_ret=' + q.native_ret +
+        ' dispatch_ret=0 complete=' + q.complete +
+        ' phase=' + q.phase + ' alpha=' + q.alpha +
+        ' native_abi=0x441160->0x438280');
+    return 0;
+}
+
+function OTATransitionActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 95) return OTAAction95Transition;
+    if (code == 91) return OTAAction91TransitionQuery;
+    if (OTATrActMissing(OTATrActionOriginalFor))
+        throw new global.Exception('OTA_TRANSITION_ACTION_FALLBACK_MISSING');
+    return OTATrActionOriginalFor(0 + op);
+}
+
+function OTATransitionActionInstall(register) {
+    var reg = register;
+    if (OTATrActMissing(reg)) {
+        try { reg = global.RSceneEngineHostRegisterAction; } catch (e) { reg = void; }
+    }
+    if (OTATrActMissing(global.OTAActionForOpcode))
+        throw new global.Exception('OTA_TRANSITION_ACTION_MAP_MISSING');
+    if (OTATrActMissing(OTATrActionOriginalFor)) {
+        OTATrActionOriginalFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTATransitionActionForOpcode;
+    }
+    if (!OTATrActMissing(reg)) {
+        var rc1 = reg('ota95_renderer_transition', OTAAction95Transition);
+        var rc2 = reg('ota91_transition_query', OTAAction91TransitionQuery);
+        OTATrActLog('[OTA][TRANS] action register op95=' + rc1 +
+            ' op91=' + rc2);
+    }
+    OTATrActionInstallCount = OTATrActionInstallCount + 1;
+    OTATrActLog('[OTA][TRANS] action install op95/op91 wrapped=1');
+    return 1;
+}
+
+function OTATransitionActionDescribe() {
+    return %[
+        schema: 'ota-renderer-transition-action/1',
+        version: OTATransitionActionVersion,
+        installed: OTATrActionInstallCount,
+        op95_count: OTATrAction95Count,
+        op91_count: OTATrAction91Count,
+        last: OTATrActionLast,
+        last_error: OTATrActionLastError,
+        fallback_resume_count: OTATrResumeCount,
+        transition: OTATransitionDescribe()
+    ];
+}
+
+OTATransitionActionInstall();
+OTATrActLog('[OTA][TRANS] adapter ready version=' + OTATransitionActionVersion);

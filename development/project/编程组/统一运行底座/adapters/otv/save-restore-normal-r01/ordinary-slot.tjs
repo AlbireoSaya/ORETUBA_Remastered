@@ -1,0 +1,288 @@
+/*
+ * Scoped OTV ordinary-slot adapter. The host supplies a trusted, versioned
+ * route anchor. A slot records accepted input boundaries and a finished
+ * Message wait. The source dispatcher recreates the scene in a new process.
+ */
+var OtvSlotState = null;
+
+function OtvSlotInteger(v, max)
+{
+    if(v === null || v === void) return -1;
+    var s = "" + v;
+    if(s.length < 1 || s.length > 9) return -1;
+    for(var i = 0; i < s.length; i++)
+        if("0123456789".indexOf(s.charAt(i)) < 0) return -1;
+    var n = int(s);
+    return n <= max && "" + n == s ? n : -1;
+}
+
+function OtvSlotLoadLines(path)
+{
+    if(!Storages.isExistentStorage(path)) return null;
+    var lines = new Array();
+    lines.load(path);
+    return lines;
+}
+
+function OtvSlotReadFile(path, scope)
+{
+    var lines = OtvSlotLoadLines(path);
+    if(lines === null || lines.count < 8 || lines.count > 1024
+        || lines[0] != "otv-ordinary-slot/1" || lines[1] != scope.anchor
+        || lines[2] != scope.scene || lines[3] != scope.sourceSha) return null;
+    var revision = OtvSlotInteger(lines[4],999999998);
+    var task = OtvSlotInteger(lines[5],99999999);
+    var age = OtvSlotInteger(lines[6],36000);
+    if(revision < 1 || task < 0 || age < 0 || lines[lines.count - 1] != "end:" + revision) return null;
+    var steps = [];
+    for(var i = 7; i < lines.count - 1; i++)
+    {
+        var fields = lines[i].split(":");
+        if(fields.count != 4 || (fields[0] != "choice" && fields[0] != "message")
+            || (fields[3] != "reveal" && fields[3] != "advance")
+            || (fields[0] == "choice" && fields[3] != "advance")) return null;
+        var id = OtvSlotInteger(fields[1],99999999);
+        var delay = OtvSlotInteger(fields[2],36000);
+        if(id < 0 || delay < 0) return null;
+        steps.push(%[kind:fields[0], task:id, age:delay, action:fields[3]]);
+    }
+    return %[revision:revision, task:task, age:age, steps:steps];
+}
+
+function OtvSlotPath(root, slot, part)
+{
+    if(OtvSlotInteger(slot,2) < 1 || (part != 0 && part != 1))
+        throw new Exception("OTV_SLOT_NUMBER");
+    return root + "otv-slot-" + slot + "-" + part + ".sav";
+}
+
+function OtvSlotRead(root, slot, scope)
+{
+    var best = null;
+    for(var part = 0; part < 2; part++)
+    {
+        var candidate = null;
+        var path = OtvSlotPath(root,slot,part);
+        try { candidate = OtvSlotReadFile(path,scope); } catch(e) { }
+        if(candidate !== null && (best === null || candidate.revision > best.revision))
+        {
+            candidate.part = part;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+function OtvSlotProfilePath(root, part)
+{
+    return root + "otv-message-read-" + part + ".sav";
+}
+
+function OtvSlotProfileFile(path, scope)
+{
+    var lines = OtvSlotLoadLines(path);
+    if(lines === null || lines.count < 5 || lines.count > 1024
+        || lines[0] != "otv-message-read/1" || lines[1] != scope.scene
+        || lines[2] != scope.sourceSha) return null;
+    var revision = OtvSlotInteger(lines[3],999999998);
+    if(revision < 1 || lines[lines.count-1] != "end:"+revision) return null;
+    var tasks = [], known = %[];
+    for(var i = 4; i < lines.count-1; i++)
+    {
+        var task = OtvSlotInteger(lines[i],99999999);
+        if(task < 0 || known[""+task] == true) return null;
+        known[""+task] = true;
+        tasks.push(task);
+    }
+    return %[revision:revision, tasks:tasks, known:known];
+}
+
+function OtvSlotProfileRead(root,scope)
+{
+    var best = %[revision:0, part:1, known:%[], tasks:[]];
+    for(var part=0; part<2; part++)
+    {
+        var file = null;
+        try { file = OtvSlotProfileFile(OtvSlotProfilePath(root,part),scope); } catch(e) { }
+        if(file !== null && file.revision > best.revision)
+        {
+            file.part = part;
+            best = file;
+        }
+    }
+    return best;
+}
+
+function OtvSlotProfileCommit()
+{
+    var s = OtvSlotState, profile = s.profile;
+    if(!s.readDirty) return;
+    var revision = profile.revision + 1, part = 1-profile.part;
+    var lines = ["otv-message-read/1", s.scope.scene, s.scope.sourceSha, ""+revision];
+    if(profile.tasks.count > 1019 || revision > 999999998)
+        throw new Exception("OTV_SLOT_READ_PROFILE_LIMIT");
+    for(var i=0; i<profile.tasks.count; i++) lines.push(""+profile.tasks[i]);
+    lines.push("end:"+revision);
+    var path = OtvSlotProfilePath(s.root,part);
+    lines.save(path,"w");
+    var reloaded = OtvSlotProfileFile(path,s.scope);
+    if(reloaded === null || reloaded.revision != revision || reloaded.tasks.count != profile.tasks.count)
+        throw new Exception("OTV_SLOT_READ_PROFILE_WRITE_UNCONFIRMED");
+    profile.part = part;
+    profile.revision = revision;
+    s.readDirty = false;
+}
+
+function OtvSlotMessageWasRead(sourceTask)
+{
+    return OtvSlotState.profile.known[""+sourceTask] == true;
+}
+
+function OtvSlotMarkCurrentMessage()
+{
+    var s=OtvSlotState;
+    if(s.selected !== null || !OtvSlotInScope() || OTV_WAIT === null
+        || OTV_STATE != "waiting" || OTV_WAIT.kind != "message") return;
+    var task=OtvSlotSourceTask();
+    if(task < 0 || OtvSlotMessageWasRead(task)) return;
+    s.profile.known[""+task] = true;
+    s.profile.tasks.push(task);
+    s.readDirty = true;
+}
+
+function OtvSlotInit(root, scope, slot)
+{
+    if(root === void || root === null || root == "" || root.charAt(root.length-1) != "/")
+        throw new Exception("OTV_SLOT_ROOT");
+    var selected = null;
+    if(slot != 0)
+    {
+        selected = OtvSlotRead(root,slot,scope);
+        if(selected === null) throw new Exception("OTV_SLOT_EMPTY_OR_INCOMPATIBLE");
+    }
+    OtvSlotState = %[root:root, scope:scope, selected:selected, rows:[], cursor:0,
+        wait:null, since:0, enabled:true, profile:OtvSlotProfileRead(root,scope), readDirty:false];
+}
+
+function OtvSlotObserveWait()
+{
+    var s = OtvSlotState;
+    if(s.wait !== OTV_WAIT)
+    {
+        s.wait = OTV_WAIT;
+        s.since = OTV_TICK;
+    }
+}
+
+function OtvSlotInScope()
+{
+    var s = OtvSlotState;
+    return s.enabled && OTV_SCENE !== null && OTV_SCENE.id == s.scope.scene
+        && OTV_SCENE.source.sha256 == s.scope.sourceSha;
+}
+
+function OtvSlotSourceTask()
+{
+    if(OTV_WAIT === null || OTV_INDEX < 1) return -1;
+    var task = OTV_RUN[OTV_INDEX-1];
+    if(task.id != OTV_WAIT.id || task.name.substring(0,4) != "Task") return -1;
+    return OtvSlotInteger(task.name.substring(4),99999999);
+}
+
+function OtvSlotInput(host, event)
+{
+    var s = OtvSlotState;
+    if(s.selected !== null) return;
+    OtvSlotObserveWait();
+    var w = OTV_WAIT;
+    var isChoice = w !== null && w.kind == "choice" && OtvSlotSourceTask() == s.scope.anchorChoice;
+    var isMessage = w !== null && w.kind == "message" && OTV_MSG !== null;
+    var sourceTask = OtvSlotSourceTask();
+    var keep = sourceTask >= 0 && OtvSlotInScope() && (isChoice || isMessage);
+    var wasDone = isMessage && OTV_MSG.done == true;
+    OtvUnifiedInput(host,event);
+    if(!keep) return;
+    if(w !== OTV_WAIT)
+    {
+        if(isChoice && w.choice != 0) { s.enabled = false; return; }
+        s.rows.push(%[kind:w.kind, task:sourceTask, age:OTV_TICK-s.since, action:"advance"]);
+    }
+    else if(isMessage && !wasDone && OTV_MSG.done == true)
+        s.rows.push(%[kind:w.kind, task:sourceTask, age:OTV_TICK-s.since, action:"reveal"]);
+}
+
+function OtvSlotSave(slot)
+{
+    var s = OtvSlotState;
+    OtvSlotObserveWait();
+    if(!OtvSlotInScope() || s.selected !== null || OTV_STATE != "waiting"
+        || OTV_WAIT === null || OTV_WAIT.kind != "message"
+        || OTV_MSG === null || OTV_MSG.done != true || OTV_MSG.task_id != OTV_WAIT.id)
+        throw new Exception("OTV_SLOT_REQUIRES_REVEALED_MESSAGE");
+    OtvSlotMarkCurrentMessage();
+    OtvSlotProfileCommit();
+    var sourceTask = OtvSlotSourceTask();
+    if(sourceTask < 0) throw new Exception("OTV_SLOT_SOURCE_TASK");
+    if(s.rows.count > 1016 || OTV_TICK-s.since > 36000)
+        throw new Exception("OTV_SLOT_JOURNAL_LIMIT");
+    var previous = OtvSlotRead(s.root,slot,s.scope);
+    var revision = previous === null ? 1 : previous.revision + 1;
+    if(revision > 999999998) throw new Exception("OTV_SLOT_REVISION_LIMIT");
+    var part = previous === null ? 0 : 1 - previous.part;
+    var path = OtvSlotPath(s.root,slot,part);
+    var lines = ["otv-ordinary-slot/1",s.scope.anchor,s.scope.scene,s.scope.sourceSha,
+        ""+revision,""+sourceTask,""+(OTV_TICK-s.since)];
+    for(var i = 0; i < s.rows.count; i++)
+    {
+        var r = s.rows[i];
+        if(r.age > 36000) throw new Exception("OTV_SLOT_JOURNAL_LIMIT");
+        lines.push(r.kind + ":" + r.task + ":" + r.age + ":" + r.action);
+    }
+    lines.push("end:" + revision);
+    lines.save(path,"w");
+    var readback = OtvSlotReadFile(path,s.scope);
+    if(readback === null || readback.revision != revision || readback.task != sourceTask
+        || readback.steps.count != s.rows.count) throw new Exception("OTV_SLOT_WRITE_UNCONFIRMED");
+    return readback;
+}
+
+/* Return true exactly once, on the restored ordinary message boundary. */
+function OtvSlotPollRestore(host)
+{
+    var s = OtvSlotState;
+    OtvSlotObserveWait();
+    var selected = s.selected;
+    if(selected === null)
+    {
+        OtvSlotMarkCurrentMessage();
+        return false;
+    }
+    if(OTV_STATE != "waiting" || OTV_WAIT === null) return false;
+    if(!OtvSlotInScope()) throw new Exception("OTV_SLOT_REPLAY_SCENE");
+    var w = OTV_WAIT;
+    if(w.kind != "choice" && w.kind != "message") return false;
+    if(s.cursor < selected.steps.count)
+    {
+        var r = selected.steps[s.cursor];
+        if(r.kind != w.kind || r.task != OtvSlotSourceTask()) throw new Exception("OTV_SLOT_REPLAY_SEQUENCE");
+        if(OTV_TICK-s.since < r.age) return false;
+        var wasDone = w.kind == "message" && OTV_MSG !== null && OTV_MSG.done == true;
+        if(r.action == "reveal" && wasDone)
+        {
+            s.cursor++;
+            return false;
+        }
+        if(r.action == "advance" && w.kind == "message" && !wasDone) return false;
+        OtvUnifiedInput(host,%[kind:"keyDown",key:13]);
+        var advanced = OTV_WAIT !== w;
+        if((r.action == "advance") != advanced) throw new Exception("OTV_SLOT_REPLAY_INPUT");
+        s.cursor++;
+        return false;
+    }
+    if(w.kind != "message" || OtvSlotSourceTask() != selected.task) throw new Exception("OTV_SLOT_REPLAY_DESTINATION");
+    if(OTV_TICK-s.since < selected.age || OTV_MSG === null || OTV_MSG.done != true) return false;
+    s.rows = selected.steps;
+    s.selected = null;
+    OtvSlotMarkCurrentMessage();
+    return true;
+}

@@ -1,0 +1,37 @@
+# One main-thread submission at a time. A worker is given only a detached
+# value and the static storage methods. No scene, timer, audio or UI calls.
+static var _pending_file:Thread
+static var _report_file:Callable
+static var saves:={"accepted":0,"reaped":0,"fenced":0,"wait_us":0,"failures":0,"partial":0,"peak_us":0}
+
+static func launch_autosave(work:Callable,report:Callable)->bool:
+	if not Thread.is_main_thread() or _pending_file!=null or not work.is_valid() or not report.is_valid():
+		return false
+	var writer:=Thread.new()
+	if writer.start(work)!=OK:return false
+	_pending_file=writer
+	_report_file=report
+	saves.accepted+=1
+	return true
+
+
+static func finish_autosave(block:=true,notify:=true)->void:
+	# Main-thread fences precede all domain mutex acquisitions. A worker
+	# must never try to join itself or signal anything on the scene tree.
+	if not Thread.is_main_thread() or _pending_file==null:return
+	if _pending_file.is_alive():
+		if not block:return
+		saves.fenced+=1
+	var tick:=Time.get_ticks_usec()
+	var receipt:Variant=_pending_file.wait_to_finish()
+	var deliver:=_report_file
+	_pending_file=null
+	_report_file=Callable()
+	saves.reaped+=1
+	saves.wait_us+=Time.get_ticks_usec()-tick
+	if not receipt is Dictionary or not receipt.has("slot") or not receipt.has("profile"):
+		receipt={"slot":false,"profile":false}
+	if not receipt.slot:saves.failures+=1
+	elif not receipt.profile:saves.partial+=1
+	saves.peak_us=maxi(saves.peak_us,receipt.get("us",0))
+	if deliver.is_valid():deliver.call(receipt,notify)

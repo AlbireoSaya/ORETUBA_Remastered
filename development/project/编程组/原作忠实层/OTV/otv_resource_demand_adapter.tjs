@@ -1,0 +1,1172 @@
+// otv_resource_demand_adapter.tjs
+// Production OTV namespace adapter: scene/task/field -> one-shot pythonw
+// demand service -> bounded wait for the service's data-only binding TJS ->
+// apply/restore the resource field on the caller's task object.
+//
+// Boundaries:
+//   * 33 remains the only frontend/runtime owner.  This file is loaded by an
+//     optional 33 hook; it never selects a choice, never changes NextScene,
+//     never writes entry_state/loadable and never starts TVP or a player.
+//   * The default hook is disabled (OtvResEnabled = 0); 33 must explicitly
+//     enable it or call OtvResDemand/OtvResBindTask itself.
+//   * A failed service receipt (missing/deferred/semantic/movie/timeout) is
+//     returned as ok=0 and the target task is not modified.
+//   * The service and all receipts/requests/cache live in the production G
+//     tool and this task's D root; no H module source, H default out or old
+//     resource_delta.json is read or written.
+//
+// One completed result is cached by (scene,task,field) and by request id.  A
+// second demand for the same binding reuses the completed result and does not
+// launch a second process.  The service remains the authority for binding
+// identity; this adapter never invents key/entry/offset values.
+
+var OtvResVersion = "otv-resource-demand-adapter/5";
+var OtvResEnabled = 0;
+var OtvResPython = "E:/Tools/Python/pythonw.exe";
+var OtvResService =
+	"E:/ZCode Workspace/Galgame/工程/我们没有翅膀——格雷塔迦露德与柳木原/编程组/工具/otv_resource_demand_service.py";
+var OtvResCacheRoot =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-resource-demand-production/cache";
+var OtvResSharedRoot =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-library-resource-binding/" +
+	"materialized/choice-body/assets/otv";
+var OtvResResponseRoot =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-resource-demand-production/responses";
+var OtvResRequestRoot =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-resource-demand-production/requests";
+var OtvResIndex =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-resource-demand-production/" +
+	"index/resource_binding_index.json";
+var OtvResMaterializer =
+	"E:/ZCode Workspace/Galgame/工程/我们没有翅膀——格雷塔迦露德与柳木原/编程组/工具/materialize_otv_audio.py";
+var OtvResTaskRoot =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-resource-demand-production";
+var OtvResControlRoot = OtvResCacheRoot + "/control";
+var OtvResWaitMs = 6000;
+var OtvResCooldownMs = 8000;
+var OtvResMaxAttempts = 2;
+var OtvResWaitCacheClearMs = 200;
+
+// Thread 122 control/resource projection.  Only the small runtime index is
+// opened once; one scene shard replaces the previous shard on demand.
+var OtvResControlMapIndexState = 0;
+var OtvResControlMapIndex = null;
+var OtvResControlMapSceneId = "";
+var OtvResControlMapScene = null;
+
+var OtvResResults = %[];
+var OtvResByBinding = %[];
+var OtvResFailures = %[];
+var OtvResAttempts = %[];
+var OtvResLastTick = %[];
+var OtvResSaved = %[];
+var OtvResSavedOrder = [];
+var OtvResCounter = 0;
+var OtvResDemandCount = 0;
+var OtvResReadyCount = 0;
+var OtvResBlockedCount = 0;
+var OtvResTimeoutCount = 0;
+var OtvResLaunchCount = 0;
+var OtvResWaitCacheClearCount = 0;
+var OtvResLastAction = "none";
+var OtvResLastKey = "";
+var OtvResLastStatus = "";
+var OtvResInstalled = 0;
+
+function OtvResLog(code, message)
+{
+	try { otvLog("RES_DEMAND " + code + " " + message); return; }
+	catch(eLog) { }
+	try { Debug.message("[OTV-RES] " + code + " " + message); } catch(eDbg) { }
+}
+
+function OtvResInt(value, fallback)
+{
+	try { return 0 + value; } catch(eInt) { return fallback; }
+}
+
+function OtvResEmpty(value)
+{
+	if(value === void || value === null) return 1;
+	return ("" + value == "") ? 1 : 0;
+}
+
+function OtvResExists(path)
+{
+	if(path === void || path === null) return 0;
+	var p = "" + path;
+	if(p == "") return 0;
+	var ok = 0;
+	try { ok = Storages.isExistentStorage(p) ? 1 : 0; } catch(eExists) { ok = 0; }
+	return ok;
+}
+
+function OtvResIsFunction(value)
+{
+	if(value === void || value === null) return 0;
+	try { return (value instanceof "Function") ? 1 : 0; }
+	catch(eType) { return 0; }
+}
+
+function OtvResTick()
+{
+	try { return 0 + System.getTickCount(); } catch(eTick) { return 0; }
+}
+
+function OtvResQuote(value)
+{
+	var text = "" + value;
+	if(text.indexOf("\"") >= 0 || text.indexOf("\r") >= 0 ||
+		text.indexOf("\n") >= 0) return "";
+	return "\"" + text + "\"";
+}
+
+function OtvResSafeId(value)
+{
+	var text = "" + value;
+	var out = "";
+	var allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.-";
+	for(var i = 0; i < text.length && i < 96; i++)
+	{
+		var c = text.charAt(i);
+		if(allowed.indexOf(c) >= 0) out += c;
+		else out += "_";
+	}
+	if(out == "") out = "otv";
+	return out;
+}
+
+function OtvResBindingKey(scene, task, field, key)
+{
+	var k = "" + scene + "|" + task + "|" + field;
+	// Multi-spec Character tasks request several explicit keys on the same
+	// parent task/field.  Without the key suffix the second member would reuse
+	// the first member's cached result.
+	if(key !== void && key !== null && "" + key != "") k += "|" + ("" + key);
+	return k;
+}
+
+function OtvResReceiptPath(id)
+{
+	return OtvResResponseRoot + "/" + id + ".receipt.json";
+}
+
+function OtvResBindingPath(id)
+{
+	return OtvResResponseRoot + "/" + id + ".binding.tjs";
+}
+
+function OtvResRequestPath(id)
+{
+	return OtvResRequestRoot + "/" + id + ".request.json";
+}
+
+function OtvResReadyPath()
+{
+	return OtvResControlRoot + "/consumer_ready.json";
+}
+
+function OtvResDisabledReason()
+{
+	if(OtvResEnabled != 1) return "disabled_by_config";
+	if(OtvResExists(OtvResReadyPath()) != 1) return "preflight_missing";
+	var shell = void;
+	try { shell = System.shellExecute; } catch(eShell) { shell = void; }
+	if(OtvResIsFunction(shell) != 1) return "shell_execute_missing";
+	if(OtvResExists(OtvResPython) != 1) return "pythonw_missing";
+	if(OtvResExists(OtvResService) != 1) return "service_missing";
+	return "";
+}
+
+function OtvResAvailable()
+{
+	return (OtvResDisabledReason() == "") ? 1 : 0;
+}
+
+function OtvResDeriveTaskRoot(cacheRoot)
+{
+	var p = "" + cacheRoot;
+	while(p.length > 1 && (p.charAt(p.length - 1) == "/" ||
+		p.charAt(p.length - 1) == "\\"))
+		p = p.substring(0, p.length - 1);
+	var slash = p.lastIndexOf("/");
+	var back = p.lastIndexOf("\\");
+	if(back > slash) slash = back;
+	if(slash <= 0) return "";
+	if(p.substring(slash + 1) != "cache") return "";
+	return p.substring(0, slash);
+}
+
+function OtvResConfigure(python, service, cacheRoot, sharedRoot,
+	responseRoot, requestRoot, waitMs, taskRoot)
+{
+	if(typeof python != "void" && "" + python != "") OtvResPython = "" + python;
+	if(typeof service != "void" && "" + service != "") OtvResService = "" + service;
+	if(typeof cacheRoot != "void" && "" + cacheRoot != "") OtvResCacheRoot = "" + cacheRoot;
+	if(typeof sharedRoot != "void" && "" + sharedRoot != "") OtvResSharedRoot = "" + sharedRoot;
+	if(typeof responseRoot != "void" && "" + responseRoot != "") OtvResResponseRoot = "" + responseRoot;
+	if(typeof requestRoot != "void" && "" + requestRoot != "") OtvResRequestRoot = "" + requestRoot;
+	if(typeof waitMs != "void" && OtvResInt(waitMs, 0) > 0) OtvResWaitMs = OtvResInt(waitMs, 6000);
+	if(typeof taskRoot != "void" && "" + taskRoot != "")
+		OtvResTaskRoot = "" + taskRoot;
+	else
+	{
+		var derivedRoot = OtvResDeriveTaskRoot(OtvResCacheRoot);
+		if(derivedRoot != "") OtvResTaskRoot = derivedRoot;
+	}
+	OtvResControlRoot = OtvResCacheRoot + "/control";
+	OtvResLog("CONFIG", "python=" + OtvResPython +
+		" cache=" + OtvResCacheRoot +
+		" shared=" + OtvResSharedRoot +
+		" task_root=" + OtvResTaskRoot +
+		" wait_ms=" + OtvResWaitMs +
+		" enabled=" + OtvResEnabled);
+	return 1;
+}
+
+function OtvResNewRequestId(scene, task, field, key)
+{
+	OtvResCounter = OtvResCounter + 1;
+	var raw = "otv_" + OtvResSafeId(scene) + "_" + task + "_" +
+		OtvResSafeId(field);
+	if(key !== void && key !== null && "" + key != "")
+		raw += "_" + OtvResSafeId(key);
+	raw += "_" + OtvResTick() + "_" + OtvResCounter;
+	return OtvResSafeId(raw);
+}
+
+function OtvResBuildCommand(scene, task, field, key, id)
+{
+	var service = OtvResQuote(OtvResService);
+	var cache = OtvResQuote(OtvResCacheRoot);
+	var shared = OtvResQuote(OtvResSharedRoot);
+	var taskRoot = OtvResQuote(OtvResTaskRoot);
+	var receipt = OtvResQuote(OtvResReceiptPath(id));
+	var binding = OtvResQuote(OtvResBindingPath(id));
+	var request = OtvResQuote(OtvResRequestPath(id));
+	var sceneQ = OtvResQuote(scene);
+	var fieldQ = OtvResQuote(field);
+	if(service == "" || cache == "" || shared == "" || taskRoot == "" ||
+		receipt == "" || binding == "" || request == "" ||
+		sceneQ == "" || fieldQ == "") return "";
+	var command = service +
+		" --demand --scene " + sceneQ +
+		" --task " + task +
+		" --field " + fieldQ +
+		" --request-id " + OtvResQuote(id) +
+		" --task-root " + taskRoot +
+		" --cache-root " + cache +
+		" --shared-root " + shared +
+		" --receipt " + receipt +
+		" --binding-out " + binding +
+		" --request-out " + request +
+		" --json";
+	if(key !== void && key !== null && "" + key != "")
+		command += " --key " + OtvResQuote(key);
+	return command;
+}
+
+function OtvResClearPathCache()
+{
+	try
+	{
+		System.doCompact(10);
+		OtvResWaitCacheClearCount = OtvResWaitCacheClearCount + 1;
+		return 1;
+	}
+	catch(eClear) { return 0; }
+}
+
+function OtvResWaitFor(path, timeoutMs)
+{
+	var started = OtvResTick();
+	var spins = 0;
+	var lastClear = 0;
+	var clears = 0;
+	var firstClearAt = 0;
+	while(1)
+	{
+		if(OtvResExists(path) == 1)
+		{
+			if(clears > 0)
+				OtvResLog("WAIT_READY", "path_len=" + ("" + path).length +
+					" clears=" + clears + " first_clear_ms=" + firstClearAt);
+			return 1;
+		}
+		var now = OtvResTick();
+		if(now > 0 && started > 0 && now - started >= timeoutMs)
+		{
+			OtvResLog("WAIT_TIMEOUT", "path_len=" + ("" + path).length +
+				" clears=" + clears + " wait_ms=" + timeoutMs);
+			return 0;
+		}
+		// TVPGetPlacedPath stores the first negative lookup in
+		// TVPAutoPathCache.  The one-shot service writes the binding shortly
+		// afterwards, so clear the path cache before each bounded re-check.
+		// This is the production wait path; the frontend no longer needs a
+		// global OtvResExists monkeypatch.
+		if(now > 0 && (lastClear == 0 ||
+			now - lastClear >= OtvResWaitCacheClearMs))
+		{
+			lastClear = now;
+			if(OtvResClearPathCache() == 1)
+			{
+				clears = clears + 1;
+				if(clears == 1)
+				{
+					firstClearAt = (started > 0 && now >= started) ?
+						now - started : 0;
+					OtvResLog("WAIT_CACHE_CLEAR",
+						"path_len=" + ("" + path).length +
+						" after_ms=" + firstClearAt +
+						" interval_ms=" + OtvResWaitCacheClearMs);
+				}
+			}
+		}
+		spins = spins + 1;
+		if(now == 0 && spins > 4000000) return 0;
+	}
+	return 0;
+}
+
+function OtvResReadResult(path, id)
+{
+	var got = void;
+	try
+	{
+		Scripts.execStorage(path);
+		got = OtvResourceDemandResult;
+	}
+	catch(eExec) { got = void; }
+	if(got === void || got === null) return void;
+	try
+	{
+		if(("" + got.request_id) != ("" + id)) return void;
+		if(("" + got.schema) != "otv-resource-demand-binding/1") return void;
+	}
+	catch(eShape) { return void; }
+	return got;
+}
+
+function OtvResFail(scene, task, field, key, id, status, detail)
+{
+	return %[schema: "otv-resource-demand-binding/1",
+		request_id: id, ok: 0, status: status,
+		scene: scene, task: task, line: -1, field: field, key: key,
+		kind: "", mode: "", path: "", consumer: "", bytes: 0, sha256: "",
+		root: "", scene_state: "", scene_ready: 0, scene_gaps: [],
+		semantic: 0, movie: 0, error: status, detail: detail, receipt: "",
+		target: %[res_field: "", res_path: "", char_name: "", char_key: ""]];
+}
+
+function OtvResResultFail(bindingKey, result)
+{
+	if(result === void || result === null) return;
+	var status = "blocked";
+	var detail = "";
+	try { status = "" + result.status; } catch(eS) { status = "blocked"; }
+	try { detail = "" + result.detail; } catch(eD) { detail = ""; }
+	OtvResFailures[bindingKey] = %[at: OtvResTick(), status: status, detail: detail];
+}
+
+function OtvResDemand(scene, task, field, key)
+{
+	scene = "" + scene;
+	field = "" + field;
+	if(key === void || key === null) key = "";
+	key = "" + key;
+	task = OtvResInt(task, -1);
+	if(scene == "" || task < 0 || field == "")
+	{
+		OtvResLastAction = "invalid_request";
+		OtvResLog("DEMAND_BLOCKED", "reason=invalid_request");
+		return OtvResFail(scene, task, field, key, "", "invalid_request", "");
+	}
+	var bindingKey = OtvResBindingKey(scene, task, field, key);
+	var prior = OtvResByBinding[bindingKey];
+	if(prior !== void && prior !== null)
+	{
+		if(OtvResExists(prior.path) == 1)
+		{
+			OtvResLastAction = "completed_cache";
+			OtvResLastKey = bindingKey;
+			OtvResLastStatus = "" + prior.status;
+			return prior;
+		}
+		OtvResByBinding[bindingKey] = void;
+	}
+	var failed = OtvResFailures[bindingKey];
+	if(failed !== void && failed !== null)
+	{
+		var now0 = OtvResTick();
+		if(now0 - OtvResInt(failed.at, 0) < OtvResCooldownMs)
+		{
+			OtvResLastAction = "cooldown";
+			OtvResLastKey = bindingKey;
+			OtvResLastStatus = "" + failed.status;
+			return OtvResFail(scene, task, field, key, "", "cooldown",
+				"" + failed.status);
+		}
+	}
+	var disabled = OtvResDisabledReason();
+	if(disabled != "")
+	{
+		OtvResBlockedCount = OtvResBlockedCount + 1;
+		OtvResLastAction = "disabled";
+		OtvResLastKey = bindingKey;
+		OtvResLastStatus = disabled;
+		OtvResLog("DEMAND_DISABLED", "scene=" + scene + " task=" + task +
+			" field=" + field + " reason=" + disabled);
+		return OtvResFail(scene, task, field, key, "", "disabled", disabled);
+	}
+	var attempts = OtvResInt(OtvResAttempts[bindingKey], 0);
+	if(attempts >= OtvResMaxAttempts)
+	{
+		OtvResLastAction = "attempt_limit";
+		OtvResLastKey = bindingKey;
+		OtvResLastStatus = "attempt_limit";
+		return OtvResFail(scene, task, field, key, "", "attempt_limit",
+			"attempts=" + attempts);
+	}
+	var id = OtvResNewRequestId(scene, task, field, key);
+	var command = OtvResBuildCommand(scene, task, field, key, id);
+	if(command == "")
+	{
+		OtvResBlockedCount = OtvResBlockedCount + 1;
+		OtvResLastAction = "command_blocked";
+		OtvResLastKey = bindingKey;
+		OtvResLastStatus = "command_blocked";
+		return OtvResFail(scene, task, field, key, id, "command_blocked", "");
+	}
+	OtvResAttempts[bindingKey] = attempts + 1;
+	OtvResLastTick[bindingKey] = OtvResTick();
+	OtvResDemandCount = OtvResDemandCount + 1;
+	OtvResLastAction = "launching";
+	OtvResLastKey = bindingKey;
+	var launched = 0;
+	try { launched = System.shellExecute(OtvResPython, command) ? 1 : 0; }
+	catch(eLaunch)
+	{
+		launched = 0;
+		OtvResLog("DEMAND_LAUNCH_EXCEPTION", "scene=" + scene +
+			" task=" + task + " field=" + field + " error=" + eLaunch.message);
+	}
+	if(launched != 1)
+	{
+		OtvResBlockedCount = OtvResBlockedCount + 1;
+		OtvResLastAction = "launch_failed";
+		OtvResLastStatus = "launch_failed";
+		var launchFail = OtvResFail(scene, task, field, key, id,
+			"launch_failed", "shellExecute");
+		OtvResResultFail(bindingKey, launchFail);
+		OtvResLog("DEMAND_LAUNCH_FAILED", "scene=" + scene + " task=" + task +
+			" field=" + field + " id=" + id);
+		return launchFail;
+	}
+	OtvResLaunchCount = OtvResLaunchCount + 1;
+	OtvResLog("DEMAND_LAUNCH", "scene=" + scene + " task=" + task +
+		" field=" + field + " key=" + key + " id=" + id + " wait_ms=" + OtvResWaitMs);
+	var bindingPath = OtvResBindingPath(id);
+	if(OtvResWaitFor(bindingPath, OtvResWaitMs) != 1)
+	{
+		OtvResTimeoutCount = OtvResTimeoutCount + 1;
+		OtvResLastAction = "timeout";
+		OtvResLastStatus = "timeout";
+		var timeoutFail = OtvResFail(scene, task, field, key, id,
+			"timeout", "binding_not_written");
+		OtvResResultFail(bindingKey, timeoutFail);
+		OtvResLog("DEMAND_TIMEOUT", "scene=" + scene + " task=" + task +
+			" field=" + field + " id=" + id + " wait_ms=" + OtvResWaitMs);
+		return timeoutFail;
+	}
+	var result = OtvResReadResult(bindingPath, id);
+	if(result === void || result === null)
+	{
+		OtvResBlockedCount = OtvResBlockedCount + 1;
+		OtvResLastAction = "receipt_unreadable";
+		OtvResLastStatus = "receipt_unreadable";
+		var readFail = OtvResFail(scene, task, field, key, id,
+			"receipt_unreadable", bindingPath);
+		OtvResResultFail(bindingKey, readFail);
+		OtvResLog("DEMAND_RECEIPT_UNREADABLE", "id=" + id + " path_len=" +
+			bindingPath.length);
+		return readFail;
+	}
+	OtvResResults[id] = result;
+	if(OtvResInt(result.ok, 0) == 1)
+	{
+		OtvResByBinding[bindingKey] = result;
+		OtvResFailures[bindingKey] = void;
+		OtvResReadyCount = OtvResReadyCount + 1;
+		OtvResLastAction = "ready";
+		OtvResLastStatus = "" + result.status;
+		OtvResLog("DEMAND_READY", "scene=" + scene + " task=" + task +
+			" field=" + field + " key=" + result.key +
+			" status=" + result.status + " root=" + result.root);
+		return result;
+	}
+	OtvResBlockedCount = OtvResBlockedCount + 1;
+	OtvResLastAction = "blocked";
+	OtvResLastStatus = "" + result.status;
+	OtvResResultFail(bindingKey, result);
+	OtvResLog("DEMAND_BLOCKED", "scene=" + scene + " task=" + task +
+		" field=" + field + " status=" + result.status +
+		" detail=" + result.detail);
+	return result;
+}
+
+function OtvResHasMultiSpecs(t, ty)
+{
+	if(ty != "CharacterOpen" && ty != "CharacterOpenBS" && ty != "CharacterAction")
+		return 0;
+	var specs = null;
+	try { specs = t.char_specs; } catch(eSpecs) { specs = null; }
+	if(specs === null || specs === void) return 0;
+	var n = 0;
+	try { n = specs.count; } catch(eCount) { n = 0; }
+	if(n <= 1) return 0;
+	try { if(OtvResInt(t.char_specs_bound, 0) == 1) return 0; } catch(eBound) { }
+	return 1;
+}
+
+function OtvResFieldForTask(t)
+{
+	var ty = "" + t.task_type;
+	// Texture is a live sprite-record pair key for SpriteQuake, never a file
+	// demand. The scene frontend resolves that typed target against live slots.
+	if(ty == "SpriteQuake") return "";
+	if(ty == "BgmPlay" && OtvResEmpty(t.bgm_res) && OtvResInt(t.bgm_id, -1) >= 0)
+		return "BGM";
+	if(ty == "SePlay" && OtvResEmpty(t.se_res) && OtvResInt(t.se_id, -1) >= 0)
+		return "SE";
+	if(ty == "Message" && OtvResEmpty(t.voice_res) && OtvResInt(t.voice_id, 0) > 0)
+		return "Voice";
+	if((ty == "Sprite" || ty == "SpriteBS" || ty == "SpriteBG" ||
+		ty == "LoadTexture") && OtvResEmpty(t.texture_res)) return "Texture";
+	// Source :Image 0,-1 is a no-file sentinel. The scene gate and otvEyeCatch
+	// already preserve it as a source-colour veil; this per-task hook must not
+	// turn it back into a file request.
+	if(ty == "EyeCatch" && OtvResEmpty(t.eyecatch_res) &&
+		("" + t.eyecatch_index) != "-1") return "Image";
+	// Source Type 0 is Simple (no RULE file); Type 8 consumer semantics are
+	// unresolved and must not alias RULE008.  Neither is a file demand.
+	// Scene libraries built before the source-ordinal fix still carry the old
+	// RULE{N} path, so the current control map must be consulted for every
+	// Type N>0 even when rule_res is non-empty; a missing map row keeps it.
+	if(ty == "InOut" &&
+		OtvResInt(t.arg_type, -1) > 0 && OtvResInt(t.arg_type, -1) != 8)
+		return "Type";
+	if((ty == "CharacterOpen" || ty == "CharacterOpenBS" ||
+		ty == "CharacterAction" || ty == "CharacterActionEnd" ||
+		ty == "CharacterMove") &&
+		(OtvResEmpty(t.char_res) || OtvResHasMultiSpecs(t, ty)))
+	{
+		// Number=0 with no name is the source character:id:0 slot reference,
+		// not a standalone character image to materialize.
+		if(("" + t.char_number) == "0" && OtvResEmpty(t.char_name)) return "";
+		return "Number";
+	}
+	return "";
+}
+
+function OtvResBindTask(t, scene, taskId, field, key)
+{
+	if(t === void || t === null) return 0;
+	var result = OtvResDemand(scene, taskId, field, key);
+	if(result === void || result === null || OtvResInt(result.ok, 0) != 1) return 0;
+	var resField = "";
+	try { resField = "" + result.target.res_field; } catch(eField) { resField = ""; }
+	if(resField == "")
+	{
+		var name = "" + field;
+		if(name == "BGM") resField = "bgm_res";
+		else if(name == "SE") resField = "se_res";
+		else if(name == "Voice") resField = "voice_res";
+		else if(name == "Texture") resField = "texture_res";
+		else if(name == "Image" || name == "EyeCatch") resField = "eyecatch_res";
+		else if(name == "Rule" || name == "Type") resField = "rule_res";
+		else if(name == "Number" || name == "Character") resField = "char_res";
+		else if(name == "SpriteNumber") resField = "sprite_tex_res";
+	}
+	if(resField == "") return 0;
+	var path = "";
+	try { path = "" + result.target.res_path; } catch(ePath) { path = ""; }
+	if(path == "") { try { path = "" + result.path; } catch(ePath2) { path = ""; } }
+	if(path == "") return 0;
+	var keys = [resField];
+	if(field == "Rule" || field == "Type") { keys.push("trans_kind"); keys.push("rule_missing"); }
+	if(field == "Number" || field == "Character") { keys.push("char_name"); keys.push("char_key"); }
+	var saveKey = "" + scene + "|" + taskId + "|" + resField;
+	if(key !== void && key !== null && ("" + key) != "") saveKey += "|" + ("" + key);
+	if(OtvResSaved[saveKey] === void || OtvResSaved[saveKey] === null)
+	{
+		var values = %[];
+		for(var i = 0; i < keys.count; i++)
+		{
+			try { values[keys[i]] = t[keys[i]]; }
+			catch(eSave) { values[keys[i]] = void; }
+		}
+		OtvResSaved[saveKey] = %[task: t, keys: keys, values: values];
+		OtvResSavedOrder.push(saveKey);
+	}
+	t[resField] = path;
+	if(field == "Rule" || field == "Type")
+	{
+		try
+		{
+			if(("" + t.task_type) == "InOut" && OtvResEmpty(t.trans_kind))
+				t.trans_kind = "rule";
+			t.rule_missing = 0;
+		}
+		catch(eRule) { }
+	}
+	if(field == "Number" || field == "Character")
+	{
+		try
+		{
+			t.char_name = "" + result.target.char_name;
+			t.char_key = "" + result.target.char_key;
+		}
+		catch(eChar) { }
+	}
+	OtvResLog("BIND", "scene=" + scene + " task=" + taskId +
+		" field=" + field + " key=" + result.key +
+		" status=" + result.status + " path_len=" + path.length +
+		" scene_ready=" + result.scene_ready);
+	return 1;
+}
+
+function OtvResLooksSha256(value)
+{
+	var s = "" + value;
+	if(s.length != 64) return 0;
+	var hex = "0123456789abcdef";
+	for(var i = 0; i < s.length; i++)
+	{
+		if(hex.indexOf(s.charAt(i).toLowerCase()) < 0) return 0;
+	}
+	return 1;
+}
+
+function OtvResControlMapLoadIndex()
+{
+	if(OtvResControlMapIndexState == 1) return OtvResControlMapIndex;
+	if(OtvResControlMapIndexState < 0) return null;
+	OtvResControlMapIndexState = -1;
+	try { OTV_CONTROL_RESOURCE_INDEX = null; } catch(eClearMapIndex) { }
+	try { Scripts.execStorage("otv_control_resource_map/index.tjs"); }
+	catch(eMapIndex) { OtvResLog("MAP_INDEX", "status=load_failed"); return null; }
+	var idx = null;
+	try { idx = OTV_CONTROL_RESOURCE_INDEX; } catch(eReadMapIndex) { idx = null; }
+	// The package pins the exact map in its manifest; the runtime only needs
+	// the index and shards to agree.  Keeping a literal SHA here made every
+	// new map build unusable without editing this adapter again.
+	if(idx === null || idx === void ||
+		("" + idx.schema) != "otv-control-resource-runtime-index/1" ||
+		OtvResLooksSha256(idx.source_map_sha256) != 1 ||
+		OtvResLooksSha256(idx.source_index_sha256) != 1)
+	{
+		OtvResLog("MAP_INDEX", "status=contract_mismatch");
+		return null;
+	}
+	var rows = null;
+	try { rows = idx.scenes; } catch(eMapRows) { rows = null; }
+	if(rows === null || rows === void || rows.count != 463)
+	{
+		OtvResLog("MAP_INDEX", "status=scene_count_mismatch");
+		return null;
+	}
+	OtvResControlMapIndex = idx;
+	OtvResControlMapIndexState = 1;
+	OtvResLog("MAP_INDEX", "status=ready scenes=" + rows.count
+		+ " source_sha=" + idx.source_map_sha256);
+	return idx;
+}
+
+function OtvResControlMapLoadScene(scene)
+{
+	var sid = "" + scene;
+	if(sid == "") return null;
+	if(OtvResControlMapSceneId == sid &&
+		OtvResControlMapScene !== null && OtvResControlMapScene !== void)
+		return OtvResControlMapScene;
+	var idx = OtvResControlMapLoadIndex();
+	if(idx === null || idx === void) return null;
+	var rows = idx.scenes;
+	var path = "";
+	for(var i = 0; i < rows.count; i++)
+	{
+		if(("" + rows[i].id) != sid) continue;
+		path = "" + rows[i].path;
+		break;
+	}
+	if(path == "") return null;
+	if(path.indexOf("otv_control_resource_map/shards/") != 0 ||
+		path.indexOf("..") >= 0)
+	{
+		OtvResLog("MAP_SCENE", "scene=" + sid + " status=path_rejected");
+		return null;
+	}
+	OtvResControlMapSceneId = "";
+	OtvResControlMapScene = null;
+	try { OTV_CONTROL_RESOURCE_SCENE = null; } catch(eClearMapScene) { }
+	try { Scripts.execStorage(path); }
+	catch(eMapScene) { OtvResLog("MAP_SCENE", "scene=" + sid + " status=load_failed"); return null; }
+	var data = null;
+	try { data = OTV_CONTROL_RESOURCE_SCENE; } catch(eReadMapScene) { data = null; }
+	if(data === null || data === void ||
+		("" + data.schema) != "otv-control-resource-runtime-shard/1" ||
+		("" + data.source_map_sha256) != ("" + idx.source_map_sha256) ||
+		("" + data.id) != sid)
+	{
+		OtvResLog("MAP_SCENE", "scene=" + sid + " status=identity_mismatch");
+		return null;
+	}
+	OtvResControlMapScene = data;
+	OtvResControlMapSceneId = sid;
+	var edgeCount = 0;
+	var bindingCount = 0;
+	try { edgeCount = data.control_edges.count; } catch(eMapEdgeCount) { }
+	try { bindingCount = data.resource_bindings.count; } catch(eMapBindingCount) { }
+	OtvResLog("MAP_SCENE", "scene=" + sid + " status=ready edges="
+		+ edgeCount + " bindings=" + bindingCount);
+	return data;
+}
+
+function OtvResControlMapEdgeSupported(scene, taskId, targetScene)
+{
+	var data = OtvResControlMapLoadScene(scene);
+	if(data === null || data === void || taskId < 0) return 0;
+	var edges = null;
+	try { edges = data.control_edges; } catch(eMapEdges) { edges = null; }
+	if(edges === null || edges === void) return 0;
+	for(var i = 0; i < edges.count; i++)
+	{
+		var e = edges[i];
+		if(("" + e.kind) != "next_scene") continue;
+		if(("" + e.source_scene) != ("" + scene)) continue;
+		if(("" + e.source_task_id) != ("" + taskId)) continue;
+		if(OtvResInt(e.target_resolved, 0) != 1) continue;
+		if(("" + e.target_scene) == ("" + targetScene))
+		{
+			OtvResLog("MAP_EDGE", "from=" + scene + " task=" + taskId
+				+ " to=" + targetScene + " status=exact_static_match");
+			return 1;
+		}
+	}
+	return 0;
+}
+
+function OtvResControlMapBinding(scene, taskId, field)
+{
+	var data = OtvResControlMapLoadScene(scene);
+	if(data === null || data === void) return null;
+	var bindings = null;
+	try { bindings = data.resource_bindings; } catch(eMapBindings) { bindings = null; }
+	if(bindings === null || bindings === void) return null;
+	var key = "" + scene + "|" + taskId + "|" + ("" + field).toLowerCase();
+	var row = null;
+	try { row = bindings[key]; } catch(eMapBindingLookup) { row = null; }
+	if(row === void) row = null;
+	return row;
+}
+
+function OtvResControlMapResourceChoice(scene, taskId, field)
+{
+	var row = OtvResControlMapBinding(scene, taskId, field);
+	if(row === null || row === void) return %[found: 0, action: "base_index", key: ""];
+	var keys = null;
+	var classes = null;
+	var entries = null;
+	try { keys = row.keys; } catch(eMapKeys) { keys = null; }
+	try { classes = row.source_classes; } catch(eMapClasses) { classes = null; }
+	try { entries = row.entries; } catch(eMapEntries) { entries = null; }
+	var status = "";
+	try { status = "" + row.status; } catch(eMapStatus) { status = "unknown"; }
+	var typedRole = "";
+	var assetId = -1;
+	var assetPath = "";
+	var assetName = "";
+	try { typedRole = "" + row.typed_role; } catch(eTypedRole) { typedRole = ""; }
+	try { assetId = OtvResInt(row.asset_resource_id, -1); } catch(eAssetId) { assetId = -1; }
+	try { assetPath = "" + row.asset_resource_path; } catch(eAssetPath) { assetPath = ""; }
+	try { assetName = "" + row.asset_resource_name; } catch(eAssetName) { assetName = ""; }
+	if(typedRole == "live_sprite_record_key" || typedRole == "character_selector")
+		return %[found: 1, action: "preserve", key: "", status: "known_non_file",
+			typed_role: typedRole];
+	var assetKey = "";
+	var sourceTextureId = -1;
+	try { assetKey = "" + row.asset_resource_key; } catch(eAssetKey) { assetKey = ""; }
+	try { sourceTextureId = OtvResInt(row.source_texture_id, -1); } catch(eSourceTextureId) { sourceTextureId = -1; }
+	if(typedRole == "drawable_asset_selector")
+	{
+		if(assetId == 197 && assetName == "bg41d" &&
+		   assetPath == "assets/otv/images/cg/BG41D.png")
+		{
+			// Existing confirmed BG41D route; continue to the normal unique-key
+			// request path below.
+		}
+		else if(sourceTextureId == 197 && assetKey == "texture:bg40d" &&
+		        assetId == 192 && assetName == "bg40d" &&
+		        assetPath == "assets/otv/images/cg/BG40D.png")
+			return %[found: 1, action: "request", key: "texture:bg40d",
+				status: "typed_source_name_override", typed_role: typedRole];
+		else if(sourceTextureId == 197 && assetKey == "texture:bg41" &&
+		        assetId == 193 && assetName == "bg41" &&
+		        assetPath == "assets/otv/images/cg/BG41.png")
+			return %[found: 1, action: "request", key: "texture:bg41",
+				status: "typed_source_name_override", typed_role: typedRole];
+		else
+			return %[found: 1, action: "preserve", key: "",
+				status: "typed_asset_identity_mismatch", typed_role: typedRole];
+	}
+	var can = 0;
+	try { can = OtvResInt(row.can_request, 0); } catch(eMapCan) { can = 0; }
+	if(status == "unique_key" && can == 1 && keys !== null && keys !== void && keys.count == 1 &&
+		classes !== null && classes !== void && classes.count == 1 &&
+		("" + classes[0]) == "static_bindable" &&
+		entries !== null && entries !== void && entries.count == 1 &&
+		("" + entries[0].key) == ("" + keys[0]))
+	{
+		var mode = "";
+		var availabilityStatus = "";
+		try { mode = "" + entries[0].availability.mode; } catch(eMapMode) { mode = ""; }
+		try { availabilityStatus = "" + entries[0].availability.status; }
+		catch(eMapAvailability) { availabilityStatus = ""; }
+		if((mode == "local" || mode == "local_cache" || mode == "archive_audio") &&
+			(availabilityStatus == "source_file_indexed_for_lazy_copy" ||
+			 availabilityStatus == "archive_identity_indexed_for_on_demand_materialization"))
+			return %[found: 1, action: "request", key: "" + keys[0], status: status];
+	}
+	// 122 multi-spec Character groups: one parent task has several child
+	// Number references, each line-anchored and independently requestable.
+	// Only accept the complete all_keys shape; a malformed group stays
+	// ambiguous and is never partially assigned.
+	if(status == "multi_spec_requestable" && can == 1)
+	{
+		var requestMode = "";
+		var members = null;
+		try { requestMode = "" + row.request_mode; } catch(eMode0) { requestMode = ""; }
+		try { members = row.members; } catch(eMembers) { members = null; }
+		if(requestMode == "all_keys" &&
+			keys !== null && keys !== void && keys.count > 0 &&
+			entries !== null && entries !== void && entries.count == keys.count &&
+			members !== null && members !== void && members.count == keys.count)
+		{
+			var allOk = 1;
+			for(var mi = 0; mi < keys.count; mi++)
+			{
+				var mode = "";
+				var availabilityStatus = "";
+				try { mode = "" + entries[mi].availability.mode; } catch(eMode) { mode = ""; }
+				try { availabilityStatus = "" + entries[mi].availability.status; }
+				catch(eAvail) { availabilityStatus = ""; }
+				try { if(("" + entries[mi].key) != ("" + keys[mi])) allOk = 0; }
+				catch(eEntryKey) { allOk = 0; }
+				try { if(("" + members[mi].key) != ("" + keys[mi])) allOk = 0; }
+				catch(eMemberKey) { allOk = 0; }
+				try { if(OtvResInt(members[mi].index, -1) != mi) allOk = 0; }
+				catch(eMemberIndex) { allOk = 0; }
+				if(!(mode == "local" || mode == "local_cache" || mode == "archive_audio")) allOk = 0;
+				if(!(availabilityStatus == "source_file_indexed_for_lazy_copy" ||
+					 availabilityStatus == "archive_identity_indexed_for_on_demand_materialization"))
+					allOk = 0;
+				if(allOk == 0) break;
+			}
+			if(allOk == 1)
+				return %[found: 1, action: "request_all", key: "",
+					status: status, keys: keys, members: members];
+		}
+	}
+	if(status == "ambiguous_keys" || (keys !== null && keys !== void && keys.count > 1))
+		return %[found: 1, action: "ambiguous", key: "", status: status];
+	return %[found: 1, action: "preserve", key: "", status: status];
+}
+
+function OtvResTargetValue(result, name, fallback)
+{
+	var value = "";
+	try { value = "" + result.target[name]; } catch(eTarget) { value = ""; }
+	if(value == "" && fallback !== void && fallback !== null) value = "" + fallback;
+	return value;
+}
+
+function OtvResSaveSpec(t, spec, scene, taskId, index)
+{
+	if(t === void || t === null || spec === void || spec === null) return;
+	var saveKey = "" + scene + "|" + taskId + "|char_specs|" + index;
+	if(OtvResSaved[saveKey] !== void && OtvResSaved[saveKey] !== null) return;
+	var keys = ["res", "name", "key"];
+	var values = %[];
+	for(var i = 0; i < keys.count; i++)
+	{
+		try { values[keys[i]] = spec[keys[i]]; }
+		catch(eSaveSpec) { values[keys[i]] = void; }
+	}
+	OtvResSaved[saveKey] = %[task: t, spec: spec, keys: keys, values: values];
+	OtvResSavedOrder.push(saveKey);
+}
+
+function OtvResSaveTaskChar(t, scene, taskId)
+{
+	var saveKey = "" + scene + "|" + taskId + "|char_base";
+	if(OtvResSaved[saveKey] !== void && OtvResSaved[saveKey] !== null) return;
+	var keys = ["char_res", "char_name", "char_key"];
+	var values = %[];
+	for(var i = 0; i < keys.count; i++)
+	{
+		try { values[keys[i]] = t[keys[i]]; }
+		catch(eSaveBase) { values[keys[i]] = void; }
+	}
+	OtvResSaved[saveKey] = %[task: t, spec: null, keys: keys, values: values];
+	OtvResSavedOrder.push(saveKey);
+}
+
+// Bind one parent Character task with N source Number members.  Every member
+// has its own key-scoped demand result; the resolved path/name/key is written
+// to the matching char_specs entry only after all members resolve.  A count or
+// member-index mismatch is a hard failure, never a base-index fallback.
+function OtvResBindMultiSpec(t, scene, taskId, field, mapChoice)
+{
+	var ty = "" + t.task_type;
+	if(ty != "CharacterOpen" && ty != "CharacterOpenBS" && ty != "CharacterAction")
+	{
+		OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+			+ " field=" + field + " action=request_all_rejected type=" + ty);
+		return 0;
+	}
+	var specs = null;
+	try { specs = t.char_specs; } catch(eSpecs) { specs = null; }
+	var keys = null;
+	var members = null;
+	try { keys = mapChoice.keys; } catch(eKeys) { keys = null; }
+	try { members = mapChoice.members; } catch(eMembers) { members = null; }
+	if(specs === null || specs === void || keys === null || keys === void ||
+		members === null || members === void || keys.count != members.count)
+	{
+		OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+			+ " field=" + field + " action=request_all_rejected shape");
+		return 0;
+	}
+	if(specs.count != members.count)
+	{
+		OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+			+ " field=" + field + " action=request_all_rejected specs="
+			+ specs.count + " members=" + members.count);
+		return 0;
+	}
+	var paths = [];
+	var names = [];
+	var ckeys = [];
+	for(var i = 0; i < members.count; i++)
+	{
+		var member = members[i];
+		var index = -1;
+		var memberKey = "";
+		try { index = OtvResInt(member.index, -1); } catch(eIndex) { index = -1; }
+		try { memberKey = "" + member.key; } catch(eMemberKey) { memberKey = ""; }
+		if(index != i || memberKey == "" || memberKey != ("" + keys[i]))
+		{
+			OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+				+ " field=" + field + " action=request_all_rejected member=" + i);
+			return 0;
+		}
+		var result = OtvResDemand(scene, taskId, field, memberKey);
+		if(result === void || result === null || OtvResInt(result.ok, 0) != 1)
+		{
+			var status = "blocked";
+			try { status = "" + result.status; } catch(eStatus) { status = "blocked"; }
+			OtvResLog("MULTI_BLOCK", "scene=" + scene + " task=" + taskId
+				+ " field=" + field + " index=" + i + " key=" + memberKey
+				+ " status=" + status);
+			return 0;
+		}
+		var path = OtvResTargetValue(result, "res_path", result.path);
+		if(path == "")
+		{
+			OtvResLog("MULTI_BLOCK", "scene=" + scene + " task=" + taskId
+				+ " field=" + field + " index=" + i + " key=" + memberKey
+				+ " status=no_path");
+			return 0;
+		}
+		paths.push(path);
+		names.push(OtvResTargetValue(result, "char_name", ""));
+		ckeys.push(OtvResTargetValue(result, "char_key", ""));
+	}
+	OtvResSaveTaskChar(t, scene, taskId);
+	for(var j = 0; j < specs.count; j++)
+	{
+		var sp = specs[j];
+		OtvResSaveSpec(t, sp, scene, taskId, j);
+		sp.res = paths[j];
+		sp.name = names[j];
+		sp.key = ckeys[j];
+	}
+	try
+	{
+		t.char_res = paths[0];
+		t.char_name = names[0];
+		t.char_key = ckeys[0];
+	}
+	catch(eBaseChar) { }
+	try { t.char_specs_bound = 1; } catch(eBound) { }
+	OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+		+ " field=" + field + " action=request_all members=" + members.count
+		+ " status=" + mapChoice.status);
+	return 1;
+}
+
+function OtvResBindMappedTask(t, scene, taskId, field)
+{
+	var mapChoice = OtvResControlMapResourceChoice(scene, taskId, field);
+	if(mapChoice.action == "request")
+	{
+		OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+			+ " field=" + field + " action=static_key");
+		return OtvResBindTask(t, scene, taskId, field, mapChoice.key);
+	}
+	if(mapChoice.action == "request_all")
+		return OtvResBindMultiSpec(t, scene, taskId, field, mapChoice);
+	if(mapChoice.action == "ambiguous")
+	{
+		OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+			+ " field=" + field + " action=ambiguous status=" + mapChoice.status);
+		return OtvResBindTask(t, scene, taskId, field, "");
+	}
+	if(mapChoice.action == "preserve")
+	{
+		OtvResLog("MAP_BIND", "scene=" + scene + " task=" + taskId
+			+ " field=" + field + " action=preserve status=" + mapChoice.status);
+		return 1;
+	}
+	return OtvResBindTask(t, scene, taskId, field, "");
+}
+
+function OtvResRestoreAll()
+{
+	var count = 0;
+	for(var i = OtvResSavedOrder.count - 1; i >= 0; i--)
+	{
+		var saveKey = OtvResSavedOrder[i];
+		var rec = OtvResSaved[saveKey];
+		if(rec === void || rec === null) continue;
+		var target = rec.task;
+		try { if(rec.spec !== void && rec.spec !== null) target = rec.spec; }
+		catch(eSpecRestore) { target = rec.task; }
+		if(target === null || target === void) continue;
+		var keys = rec.keys;
+		var values = rec.values;
+		for(var j = 0; j < keys.count; j++)
+		{
+			try { target[keys[j]] = values[keys[j]]; } catch(eRestore) { }
+		}
+		count = count + 1;
+	}
+	OtvResSaved = %[];
+	OtvResSavedOrder = [];
+	if(count > 0) OtvResLog("RESTORE", "count=" + count);
+	return count;
+}
+
+function OtvResRestoreTask(t)
+{
+	if(t === void || t === null) return 0;
+	var count = 0;
+	for(var i = 0; i < OtvResSavedOrder.count; i++)
+	{
+		var saveKey = OtvResSavedOrder[i];
+		var rec = OtvResSaved[saveKey];
+		if(rec === void || rec === null) continue;
+		if(rec.task !== t) continue;
+		var target = t;
+		try { if(rec.spec !== void && rec.spec !== null) target = rec.spec; }
+		catch(eSpecRestoreTask) { target = t; }
+		var keys = rec.keys;
+		var values = rec.values;
+		for(var j = 0; j < keys.count; j++)
+		{
+			try { target[keys[j]] = values[keys[j]]; } catch(eRestore) { }
+		}
+		count = count + 1;
+	}
+	if(count > 0) OtvResLog("RESTORE_TASK", "count=" + count);
+	return count;
+}
+
+function OtvResHookTask(t)
+{
+	if(OtvResEnabled != 1) return 0;
+	if(t === void || t === null) return 0;
+	var scene = "";
+	try { scene = "" + OTV_SCENE.id; } catch(eScene) { return 0; }
+	if(scene == "") return 0;
+	var taskId = OtvResInt(t.id, -1);
+	if(taskId < 0) return 0;
+	var field = OtvResFieldForTask(t);
+	if(field != "")
+	{
+		if(OtvResBindMappedTask(t, scene, taskId, field) != 1) return 0;
+	}
+	var ty = "" + t.task_type;
+	// A pre-fix scene bundle embeds the old RULE{N} mask.  The current map row
+	// is authoritative for rule tasks, so try it even when rule_res is set;
+	// if the map has no requestable row the embedded value is kept.
+	if((ty == "SpriteBG" || ty == "SpriteBS") &&
+		OtvResInt(t.rule_id, -1) >= 0)
+	{
+		if(OtvResBindMappedTask(t, scene, taskId, "Rule") != 1) return 0;
+	}
+	return 1;
+}
+
+function OtvResStatus()
+{
+	return %[version: OtvResVersion,
+		installed: OtvResInstalled,
+		enabled: OtvResEnabled,
+		available: OtvResAvailable(),
+		disabled_reason: OtvResDisabledReason(),
+		python: OtvResPython,
+		service: OtvResService,
+		cache_root: OtvResCacheRoot,
+		shared_root: OtvResSharedRoot,
+		response_root: OtvResResponseRoot,
+		request_root: OtvResRequestRoot,
+		task_root: OtvResTaskRoot,
+		index: OtvResIndex,
+		materializer: OtvResMaterializer,
+		wait_ms: OtvResWaitMs,
+		wait_cache_clear_ms: OtvResWaitCacheClearMs,
+		demand: OtvResDemandCount,
+		ready: OtvResReadyCount,
+		blocked: OtvResBlockedCount,
+		timeout: OtvResTimeoutCount,
+		launched: OtvResLaunchCount,
+		wait_cache_clears: OtvResWaitCacheClearCount,
+		last_action: OtvResLastAction,
+		last_key: OtvResLastKey,
+		last_status: OtvResLastStatus,
+		saved: OtvResSavedOrder.count,
+		results: OtvResResults.count];
+}
+
+function OtvResInstall()
+{
+	if(OtvResInstalled == 1) return OtvResAvailable();
+	OtvResInstalled = 1;
+	OtvResLog("INSTALLED", "version=" + OtvResVersion +
+		" enabled=" + OtvResEnabled +
+		" available=" + OtvResAvailable() +
+		" reason=" + OtvResDisabledReason() +
+		" service=" + OtvResService +
+		" cache=" + OtvResCacheRoot +
+		" task_root=" + OtvResTaskRoot +
+		" shared=" + OtvResSharedRoot);
+	return OtvResAvailable();
+}

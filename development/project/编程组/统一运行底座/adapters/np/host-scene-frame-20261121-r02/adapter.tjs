@@ -1,0 +1,117 @@
+// Layer bridge for explicit source-owned 1280×720 frame events.
+Scripts.execStorage(UHConfig.request.chapterAdapter);
+var NPSFrameBasePrepare = UHAdapter.prepare;
+var NPSFrameBaseApply = NPWApply;
+
+function NPSFramePaint() {
+    var frame = UHHost.source.sceneFrame;
+    if (frame.layer.visible && frame.seq != frame.painted) {
+        frame.painted = frame.seq;
+        UHHost.services.log("NP_CHAPTER_SCENE_PAINT", frame.seq + "|" + frame.mode);
+    }
+}
+
+function NPSFramePrepare(host, request) {
+    if (request.eventWatermark !== true) throw new Exception("NP_CHAPTER_WATERMARK_REQUIRED");
+    NPSFrameBasePrepare(host, request);
+    host.source.eventWatermark = 0;
+    host.source.eventTerminal = -1;
+    var layer = host.services.own(new Layer(host.window, host.stage), "layer");
+    layer.type = ltOpaque;
+    layer.visible = false;
+    layer.bringToBack();
+    layer.onPaint = NPSFramePaint;
+    host.source.sceneFrame = %[layer:layer, seq:0, painted:0, mode:""];
+}
+
+function NPSFrameApply(host, row) {
+    if (typeof row != "Object" || row[0] != "sceneFrame") {
+        NPSFrameBaseApply(host, row);
+        return;
+    }
+    var frame = host.source.sceneFrame, seq = row[1], leaf = row[2], mode = row[5];
+    if (row.count != 6 || typeof seq != "Integer" || seq !== frame.seq + 1 ||
+        leaf !== "scene-frame-" + seq + ".png" || row[3] !== host.width || row[4] !== host.height ||
+        typeof mode != "String" || mode.length < 1 || mode.length > 40)
+        throw new Exception("NP_CHAPTER_SCENE_FRAME_BINDING");
+    frame.layer.loadImages(host.source.inbox + leaf);
+    if (frame.layer.imageWidth !== host.width || frame.layer.imageHeight !== host.height)
+        throw new Exception("NP_CHAPTER_SCENE_FRAME_DIMENSIONS");
+    frame.layer.setSizeToImageSize();
+    frame.mode = mode;
+    frame.seq = seq;
+    frame.layer.visible = true;
+    frame.layer.update();
+    [seq + "|end"].save(host.source.inbox + "scene-frame-ack.txt", "w");
+    host.services.log("NP_CHAPTER_SCENE_FRAME", seq + "|" + mode + "|" + host.width + "x" + host.height);
+}
+
+global.NPWApply = NPSFrameApply;
+UHAdapter.prepare = NPSFramePrepare;
+UHAdapter.version = "np-host-scene-frame-20261121-r02";
+
+function NPSFrameReadIndex(path) {
+    var rows = [];
+    try {
+        rows.load(path);
+    } catch (e) {
+        // The publisher may be replacing this fixed marker during the read.
+        return void;
+    }
+    if (rows.count != 1) throw new Exception("NP_CHAPTER_WATERMARK_ROWS");
+    var line = rows[0], split = line.indexOf("|"), value = 0;
+    if (split < 1 || split > 9 || line.substr(split) != "|end")
+        throw new Exception("NP_CHAPTER_WATERMARK_FORMAT");
+    if (line == "-1|end") return -1;
+    for (var i = 0; i < split; i++) {
+        var digit = "0123456789".indexOf(line.charAt(i));
+        if (digit < 0) throw new Exception("NP_CHAPTER_WATERMARK_DIGIT");
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+function NPSFrameEvents(host) {
+    var state = host.source;
+    if (state.eventTerminal < 0) {
+        var watermark = NPSFrameReadIndex(state.inbox + "events-ready.txt");
+        if (watermark !== void) {
+            if (watermark < state.eventWatermark)
+                throw new Exception("NP_CHAPTER_EVENT_WATERMARK_REGRESSED");
+            state.eventWatermark = watermark;
+        }
+    }
+    for (var i = 0; i < 16 && state.eventIndex <= state.eventWatermark; i++) {
+        NPStoryMessage = void;
+        Scripts.execStorage(state.inbox + "event-" + state.eventIndex + ".tjs");
+        NPWApply(host, NPStoryMessage);
+        NPStoryMessage = void;
+        state.eventIndex++;
+    }
+}
+
+function NPSFramePoll(host) {
+    var state = host.source;
+    if (state.eventTerminal < 0) {
+        var terminal = NPSFrameReadIndex(state.inbox + "terminal-ready.txt");
+        if (terminal !== void && terminal >= 0) {
+            if (terminal < state.eventWatermark)
+                throw new Exception("NP_CHAPTER_TERMINAL_WATERMARK_REGRESSED");
+            state.eventTerminal = terminal;
+            state.eventWatermark = terminal;
+        }
+    }
+    NPWEvents(host);
+    var busy = state.soundEnabled ? global.NPChoiceSoundPoll() : false;
+    if (state.terminal === void && state.eventTerminal >= 0 && state.eventIndex > state.eventTerminal) {
+        Scripts.execStorage(state.inbox + "terminal.tjs");
+        var row = global.NPWindowTerminal;
+        state.terminal = %[state:row[0], reason:row[1], position:row[2]];
+        host.services.log("NP_CHAPTER_EVENT_DRAINED", state.eventTerminal);
+    }
+    if (state.terminal !== void && !busy) return state.terminal;
+    return %[state:"waiting", position:state.activeEpoch ? "choice:" + state.activeEpoch : "source"];
+}
+
+global.NPWEvents = NPSFrameEvents;
+global.NPWPoll = NPSFramePoll;

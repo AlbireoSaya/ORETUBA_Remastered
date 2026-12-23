@@ -1,0 +1,184 @@
+// r_scene_target_vm_workspace.tjs
+// ISSUE-20261011-02 / target VM stack capacity.
+//
+// Canonical target-owned VM workspace for the preview R59 path.
+//
+// Load order:
+//   continuous_target_vm_fixture.tjs
+//   r_scene_target_vm_workspace.tjs
+//   r_first_scene_product_composition.tjs
+//
+// The previous R59TAddTargetWorkspace provided a 1 KiB VM stack.  The real
+// EyeCatch path legitimately reaches offset 0x400 of that stack (observed
+// unmapped write 0x60001400 with stack [0x60001000, 0x400)).  This module
+// keeps the same target-owned VM, real PC/SP, same-world call/return and
+// canonical memory, but gives the target VM a 64 KiB stack.
+//
+// The stack reader is a constant-zero provider.  No 65536-entry known
+// dictionary is materialized.  Writes still go through canonical
+// RMemoryWrite8 and live in memory.dirty.  Only the new VM ctx/stack/cursor
+// are initialized; original business memory is never cleared or synthesized.
+//
+// Compatibility: three appended regions in the same order (ctx, stack,
+// cursor), the same reader order, the same spec.runtime_workspace and
+// R59TWorkspace fields, and the same global.R59TAddTargetWorkspace call site.
+// Callers continue to use R59TCloneSpec before invoking this mutator, exactly
+// as the previous R59TAddTargetWorkspace path did.
+
+var RSceneTargetVmWorkspaceVersion = 'r59-target-vm-workspace/2';
+var RSceneTargetVmWorkspaceSpan = 0x12000;
+var RSceneTargetVmWorkspaceCtxOffset = 0x0;
+var RSceneTargetVmWorkspaceCtxSize = 0x20;
+var RSceneTargetVmWorkspaceStackOffset = 0x1000;
+var RSceneTargetVmWorkspaceStackSize = 0x10000;
+var RSceneTargetVmWorkspaceCursorOffset = 0x11000;
+var RSceneTargetVmWorkspaceCursorSize = 0x10;
+
+function RSceneTargetVmSelectWorkspaceBase(ranges, span)
+{
+    if (global.R59TIsMissing(ranges) || !global.R59TIsInteger(ranges.count))
+        throw new global.Exception('R59T_TARGET_WORKSPACE_RANGES_INVALID');
+    if (!global.R59TIsInteger(span) || span <= 0 || span > 0x7fffffff)
+        throw new global.Exception('R59T_TARGET_WORKSPACE_SPAN_INVALID');
+    var candidate = 0x60000000;
+    var loops = 0;
+    while (loops < 512)
+    {
+        var end = candidate + span;
+        if (candidate < 0 || end < 0 || candidate > 0x7fffffff || end > 0x7fffffff)
+            throw new global.Exception('R59T_WORKSPACE_32BIT_OVERFLOW');
+        var hit = 0;
+        var next = candidate;
+        var i = 0;
+        while (i < ranges.count)
+        {
+            var r = ranges[i];
+            if (!global.R59TIsMissing(r) && global.R59TIsInteger(r.base) && global.R59TIsInteger(r.size))
+            {
+                var rBase = 0 + r.base;
+                var rSize = 0 + r.size;
+                if (rBase >= 0 && rSize > 0)
+                {
+                    var rEnd = rBase + rSize;
+                    if (rEnd < rBase || rEnd > 0x7fffffff)
+                        throw new global.Exception('R59T_WORKSPACE_RANGE_32BIT_OVERFLOW:' + r.label);
+                    if (candidate < rEnd && rBase < end)
+                    {
+                        hit = 1;
+                        if (rEnd > next) next = rEnd;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if (hit == 0) return candidate;
+        var rem = next % 0x1000;
+        if (rem != 0) next = next + (0x1000 - rem);
+        if (next <= candidate)
+            throw new global.Exception('R59T_WORKSPACE_ALLOC_NO_PROGRESS');
+        candidate = next;
+        loops = loops + 1;
+    }
+    throw new global.Exception('R59T_WORKSPACE_NO_FREE_RANGE');
+}
+
+function RSceneTargetVmZeroRead(offset)
+{
+    var o = this;
+    if (global.R59TIsMissing(o) || !global.R59TIsInteger(o.size) || global.R59TIsMissing(o.label))
+        throw new global.Exception('R59T_TARGET_VM_ZERO_READER_CONTEXT_INVALID');
+    if (!global.R59TIsInteger(offset) || offset < 0 || offset >= (0 + o.size))
+        throw new global.Exception('R59T_TARGET_VM_READ_RANGE:' + o.label + ':' + offset);
+    return 0;
+}
+
+// Mirrors R59TAppendWorkspaceRegion's region/reader split: the region carries
+// the sparse known metadata and the parallel reader array carries read_byte.
+// The stack uses a constant-zero reader instead of a per-byte known array.
+function RSceneTargetVmAppendZeroRegion(spec, base, size, owner, kind, name)
+{
+    var region = %[base:base, size:size, writable:1, owner:owner, kind:kind,
+                   known:[], region_name:name];
+    spec.regions.push(region);
+    var readerOwner = %[size:size, label:name];
+    var reader = RSceneTargetVmZeroRead incontextof readerOwner;
+    global.RSceneSparseRegionReaders.push(reader);
+    return region;
+}
+
+function RSceneTargetVmAddWorkspace(spec)
+{
+    if (global.R59TIsMissing(spec) || global.R59TIsMissing(spec.regions)
+     || !global.R59TIsInteger(spec.regions.count))
+        throw new global.Exception('R59T_TARGET_SPEC_REGIONS_MISSING');
+    if (global.R59TIsMissing(global.RSceneSparseRegionReaders)
+     || !global.R59TIsInteger(global.RSceneSparseRegionReaders.count))
+        throw new global.Exception('R59T_TARGET_READERS_MISSING');
+    var originalCount = 0 + spec.regions.count;
+    if ((0 + global.RSceneSparseRegionReaders.count) != originalCount)
+        throw new global.Exception('R59T_TARGET_READER_REGION_MISMATCH');
+    if (typeof spec.origin != 'String' || ('' + spec.origin) != 'observed_partial')
+        throw new global.Exception('R59T_TARGET_ORIGIN_NOT_OBSERVED_PARTIAL');
+
+    var workspaceBase = RSceneTargetVmSelectWorkspaceBase(
+        global.R59TCollectRanges(spec), RSceneTargetVmWorkspaceSpan);
+    var ctxBase = global.R59TSafeAdd(workspaceBase, RSceneTargetVmWorkspaceCtxOffset,
+        RSceneTargetVmWorkspaceCtxSize, 'vm_ctx');
+    var stackBase = global.R59TSafeAdd(workspaceBase, RSceneTargetVmWorkspaceStackOffset,
+        RSceneTargetVmWorkspaceStackSize, 'vm_stack');
+    var cursorBase = global.R59TSafeAdd(workspaceBase, RSceneTargetVmWorkspaceCursorOffset,
+        RSceneTargetVmWorkspaceCursorSize, 'vm_expr_cursor');
+
+    var ctxKnown = [];
+    global.R59TAddU32Known(ctxKnown, 8, 0);
+    global.R59TAddU32Known(ctxKnown, 12, stackBase);
+    // +16 is the RVMExtraCtrl2/3 scratch slot; +24..+31 are the byte flag
+    // and reserved tail.  These are target-VM-owned fields, not original
+    // business memory; the zero values are the explicit synthetic VM
+    // initial state, and business_state_initialized remains 0.
+    global.R59TAddU32Known(ctxKnown, 16, 0);
+    global.R59TAddU32Known(ctxKnown, 20, 0);
+    global.R59TAddU32Known(ctxKnown, 24, 0);
+    global.R59TAddU32Known(ctxKnown, 28, 0);
+
+    var cursorKnown = [];
+    global.R59TAddU32Known(cursorKnown, 0, 0);
+
+    global.R59TAppendWorkspaceRegion(spec, ctxBase, RSceneTargetVmWorkspaceCtxSize,
+        'target_vm', 'target_vm_ctx', ctxKnown, 'vm_ctx');
+    RSceneTargetVmAppendZeroRegion(spec, stackBase, RSceneTargetVmWorkspaceStackSize,
+        'target_vm', 'target_vm_stack', 'vm_stack');
+    global.R59TAppendWorkspaceRegion(spec, cursorBase, RSceneTargetVmWorkspaceCursorSize,
+        'target_vm', 'target_vm_expr_cursor', cursorKnown, 'vm_expr_cursor');
+
+    spec.expr_cursor_addr = cursorBase;
+    spec.vm_max_steps = 100000;
+    spec.vm_ctx = ctxBase;
+    spec.vm_stack_base = stackBase;
+    spec.vm_stack_size = RSceneTargetVmWorkspaceStackSize;
+    spec.vm_origin = 'target_runtime_initialized';
+    spec.target_runtime_initialized = 1;
+    spec.runtime_workspace = %[origin:'target_runtime_initialized',
+        vm_ctx:ctxBase, vm_stack_base:stackBase,
+        vm_stack_size:RSceneTargetVmWorkspaceStackSize,
+        expr_cursor_addr:cursorBase, vm_max_steps:100000,
+        workspace_base:workspaceBase, region_count:3,
+        original_region_count:originalCount, source_regions_unchanged:1,
+        business_state_initialized:0, writes_to_disk:0, writes_to_original_ctx:0];
+
+    var workspaceResult = %[origin:'target_runtime_initialized', vm_ctx:ctxBase,
+        vm_stack_base:stackBase, vm_stack_size:RSceneTargetVmWorkspaceStackSize,
+        expr_cursor_addr:cursorBase, vm_max_steps:100000,
+        workspace_base:workspaceBase, original_region_count:originalCount,
+        appended_regions:3, original_reader_count:originalCount,
+        reader_count_after:0 + global.RSceneSparseRegionReaders.count];
+    // Keep the existing global variable name for R59TOriginalSpecUnchanged
+    // and any external status readers.
+    R59TWorkspace = workspaceResult;
+    global.R59TWorkspace = workspaceResult;
+    return workspaceResult;
+}
+
+// Replace the old 1 KiB builder without redefining its name in this file.
+// A same-name top-level declaration would be hoisted and could recurse.
+global.R59TAddTargetWorkspace = RSceneTargetVmAddWorkspace;

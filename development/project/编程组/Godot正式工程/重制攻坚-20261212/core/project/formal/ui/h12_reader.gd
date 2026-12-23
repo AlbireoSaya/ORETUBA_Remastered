@@ -1,0 +1,273 @@
+extends RefCounted
+const H := preload("res://formal/ui/h12.gd")
+const Notes := preload("res://formal/ui/h12_notes.gd")
+const Bindings := preload("res://system/bindings.gd")
+const Pages := preload("res://dialogue/h12_pages.gd")
+var host
+var ui
+var pages := Pages.new()
+var paper:ShaderMaterial
+var seen := false
+var wait_last := false
+var _prompt_press := ""
+var _seen_ids := {}
+var _seen_count := 0
+var _seen_owner := ""
+var _seen_stamp := ""
+var _chapter_title := ""
+var _last_node := ""
+var _last_recall := false
+var boku := false
+
+func attach(interface) -> void:
+	ui = interface
+	host = ui.host
+	var window:Control = host._dialogue
+	window.pivot_offset = Vector2(576,121)
+	window.rotation_degrees = -.65
+	var shadow := Panel.new()
+	shadow.name = "PaperShadow"
+	window.add_child(shadow)
+	window.move_child(shadow,0)
+	shadow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var cast := H.box(Color.TRANSPARENT,Color.TRANSPARENT,0,0,22)
+	cast.shadow_color = Color("#161a3360")
+	cast.shadow_offset = Vector2(0,9)
+	cast.draw_center = false
+	shadow.add_theme_stylebox_override("panel",cast)
+	H.rect(shadow,0,0,1152,242)
+	paper = H.sheet(ui.ink_glass,2,Color("#fffaf0"),8,15,49)
+	pages.attach(host._message,ui.actions._marker)
+	var plate:Label = host._speaker
+	var tag := H.box(Color("#fff3ce"),Color.TRANSPARENT,0,0,5)
+	tag.content_margin_left = 33
+	tag.content_margin_right = 33
+	plate.add_theme_stylebox_override("normal",tag)
+	plate.add_theme_color_override("font_color",Color("#ab414d"))
+	plate.add_theme_font_override("font",H.tracked(H.hui(),4))
+	plate.add_theme_font_size_override("font_size",34)
+	plate.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	plate.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	plate.rotation_degrees = -4
+	H.font(host._status_heading,31,H.RED)
+	H.font(host._status_note,20,H.INK,"sans")
+	H.button(host._return,"dark")
+	host._status.add_theme_stylebox_override("panel",H.box(H.PAPER,H.RULE,1,3,16))
+	H.font(host.get_node("Story/Choice/Prompt"),26,H.INK)
+	var vignette := GradientTexture2D.new()
+	vignette.gradient = Gradient.new()
+	vignette.gradient.offsets = PackedFloat32Array([0.,.35,.58,.80])
+	vignette.gradient.colors = PackedColorArray([Color.TRANSPARENT,Color("#100d2a0c"),Color("#21163332"),Color.TRANSPARENT])
+	vignette.fill_to = Vector2(0,1)
+	var tint := H.pic(host._story,vignette,Rect2(0,0,1280,960))
+	tint.name = "Wash"
+	host._story.move_child(tint,0)
+	window.visibility_changed.connect(func() -> void: tint.visible = window.visible)
+	tint.visible = window.visible
+
+func plate() -> void:
+	var label:Label = host._speaker
+	if label.text.strip_edges().is_empty():
+		label.hide()
+	if label.visible:
+		label.size = Vector2(0,50)
+		label.pivot_offset = label.size*.5
+		label.position = Vector2(47,-31)
+	ui.actions.nameplate(label)
+
+func apply() -> void:
+	var v:Dictionary = ui.values
+	H.reduced = v.get("reduce_motion",false)
+	H.contrast = v.get("high_contrast",false)
+	var tone := str(v.get("dialogue_color","信纸"))
+	var bg := Color("#12293e" if tone=="夜蓝" else ("#f5fbff" if tone=="月白" else "#fffaf0"))
+	bg.a = 1.0 if H.contrast else 1.-float(v.dialogue_transparency)
+	paper.set_shader_parameter("stock",bg)
+	host._dialogue.get_node("PaperShadow").modulate.a = bg.a
+	ui.actions._night = tone=="夜蓝"
+	ui.actions.set_selection(ui.favorites.has(ui._favorite_key()),ui.mode)
+	ui.sidebar.edge_menu = v.get("edge_menu",true)
+	for i in 8:
+		var bind: int = [6,12,13,7,8,9,10,11][i]
+		var keys: Array = v.get("bindings",Bindings.defaults()).keyboard
+		ui.sidebar._rows[i].get_node("Shortcut").text = Bindings.describe("keyboard",keys[bind])
+	if host._state.get("kind") in ["line","choice"]:
+		_refresh_note(host._state,host._reference(host._state))
+		host._speaker.visible = v.get("show_name",true) and not host._raw_speaker.is_empty()
+	plate()
+	var msg:RichTextLabel = host._message
+	var old_base := pages.base_px
+	var old_size := msg.get_theme_font_size("normal_font_size")
+	var old_count := msg.visible_characters
+	var pos := pages.cursor()
+	var old_body := pages.full()
+	if pages.style(v,seen) and not old_body.is_empty() and host._state.get("kind") in ["line","choice"]:
+		if not host._source_dialogue_font_saved.is_empty():
+			host._source_dialogue_font_saved.size = pages.base_px
+			msg.add_theme_font_size_override("normal_font_size",maxi(1,pages.base_px+old_size-old_base))
+		if msg.has_meta("ota_local_body_font"):
+			msg.set_meta("ota_local_body_font",pages.base_px)
+			msg.add_theme_font_size_override("normal_font_size",roundi(float(old_size)*pages.base_px/old_base))
+		pages.begin(old_body,pos+maxi(0,old_count))
+		var offset := maxi(0,pos+old_count-pages.cursor())
+		if old_count >= 0:
+			msg.visible_characters = mini(offset,msg.get_total_character_count())
+			host._revealed = float(msg.visible_characters)
+		if not host._chapter_line.is_empty():
+			host._chapter_text.count = msg.get_total_character_count()
+			host._chapter_text.visible_count = host._chapter_text.count if old_count<0 else msg.visible_characters
+		if host._state.get("kind") == "choice":
+			wait_last = pages.more() or (wait_last and pages.page_count()>1)
+			host._choice.visible = not pending_choice()
+
+func prepare_line(state:Dictionary,chapter:Dictionary) -> void:
+	seen = chapter.get("was_read",false) == true or state.get("was_read",false) == true
+	if not seen and (ui.values.get("read_tint",false) or ui.values.get("skip_read_only",false)):
+		seen = _already_logged(state)
+	pages.style(ui.values,seen)
+	pages.begin(host._message.text)
+	plate()
+	if not can_skip():
+		host._force_skip_keys.clear()
+		host._chapter_modifier_keys.clear()
+		host._np_fast_input.clear()
+		ui.stop_fast_reading()
+
+func _already_logged(state:Dictionary) -> bool:
+	var history = host._navigation._history
+	var total:int = history.history_size()
+	var domain := str(history.progress_mode)
+	if _seen_owner!=domain or total<_seen_count or (_seen_count>0 and history.log_row_id(_seen_count-1)!=_seen_stamp):
+		_seen_ids.clear()
+		_seen_count = 0
+	_seen_owner = domain
+	while _seen_count < total:
+		_seen_stamp = history.log_row_id(_seen_count)
+		var parts:Variant = JSON.parse_string(_seen_stamp)
+		if parts is Array and parts.size()>=4:
+			_seen_ids[JSON.stringify([parts[2],parts[3]])] = true
+		_seen_count += 1
+	var ref:Dictionary = host._reference(state)
+	return _seen_ids.has(JSON.stringify([host._node_id(ref),ref.get("step","")]))
+
+func can_skip() -> bool:
+	return not ui.values.get("skip_read_only",false) or seen
+
+func rate() -> float:
+	var speed := float(ui.values.get("text_speed",.65))
+	return 1000000. if speed>=.999 else lerpf(7.,100.,speed*speed)
+
+func skip_interval() -> float:
+	return lerpf(.32,.02,float(ui.values.get("skip_speed",.8)))
+
+func delay() -> float:
+	var wait := float(ui.values.get("auto_delay",3.5))
+	if ui.values.get("auto_length",true):
+		wait *= clampf(float(host._message.get_total_character_count())/38.,.5,2.5)
+	return wait
+
+func wait_for_voice() -> bool:
+	return ui.values.get("auto_voice",true) and host._chapter_voice_busy()
+
+func pending_choice() -> bool:
+	return wait_last or pages.more()
+
+func start_prompt(saved_pending:bool) -> void:
+	_prompt_press = ""
+	wait_last = pages.more() or (saved_pending and pages.page_count()>1)
+
+func advance_page() -> bool:
+	if not pages.turn_readable():
+		if not wait_last or host._state.get("kind")!="choice":
+			return false
+		wait_last=false
+	ui.elapsed = 0.
+	host._revealed = 0.
+	if host._state.get("kind")=="choice":
+		host._message.visible_characters = -1
+		host._choice.visible = not pending_choice()
+		if host._choice.visible and ui.values.get("auto_focus",true):
+			host._focus_first(host._choice_rows)
+	else:
+		host._message.visible_characters = 0
+		if not host._chapter_line.is_empty():
+			var book = host._chapter_text
+			book.begin(host._message.get_total_character_count(),false,false,book._burst,roundi(book._delay*1000.))
+	return true
+
+func state_changed(state:Dictionary) -> void:
+	var kind:String = state.get("kind","")
+	if kind!="choice":
+		wait_last = false
+		_prompt_press = ""
+	if kind=="title":
+		_last_node = ""
+		_chapter_title = ""
+		return
+	if kind not in ["line","choice"]:
+		return
+	var ref:Dictionary = host._reference(state)
+	var node:String = host._node_id(ref)
+	var recall:bool = host._gallery_recall.active() or host._replay_projection_active()
+	if node!=_last_node or recall!=_last_recall or _chapter_title.is_empty():
+		_last_node = node
+		_last_recall = recall
+		var hist = host._navigation._history
+		var label:String = hist.chapter_title(node)
+		if label.is_empty():
+			label = host._product_labels.get(host._current_product,"")
+		elif not recall:
+			var number := H.chapter_number(host._navigation,node)
+			if not number.is_empty():
+				label = number+"　／　"+label
+		_chapter_title = label
+	var title := _chapter_title
+	if host._gallery_recall.active() and ui.gallery.has_method("selected_recall_label"):
+		var item:String = ui.gallery.selected_recall_label()
+		if not item.is_empty():
+			title = item
+	_refresh_note(state,ref)
+	ui.actions.set_context(title,recall,ui.actions._hint,not host._replay.disabled,not recall,kind)
+	ui.actions._buttons[5].disabled = host._save_button.disabled
+	for pair:Array in [[4,"Log"],[6,"Load"],[7,"Flow"]]:
+		ui.actions._buttons[pair[0]].disabled = host.get_node("Story/Toolbar/"+pair[1]).disabled or recall
+	if kind=="choice" and pending_choice():
+		host._choice.hide()
+		host._focus_dialogue()
+	plate()
+
+func _refresh_note(state:Dictionary,ref:Dictionary) -> void:
+	var details:Dictionary = state.get("line",state)
+	var source:Variant = details.get("annotation",state.get("annotation",""))
+	var note := Notes.lookup(ref,source) if ui.values.get("dialogue_notes",true) else ""
+	boku = Notes.key(ref)==Notes.BOKU and note==Notes.NOTES[Notes.BOKU]
+	ui.actions.set_note(note)
+
+func toggle_page(event:InputEvent) -> bool:
+	if not host._playing or host._overlay!=null or host._confirm.visible or ui.sidebar._target_open or host._state.get("kind")!="choice" or not pending_choice():
+		return false
+	var key := event.is_action("ui_accept")
+	var click:bool = event is InputEventMouseButton and event.button_index in [MOUSE_BUTTON_LEFT,MOUSE_BUTTON_WHEEL_DOWN]
+	if not (key or click or event is InputEventScreenTouch):
+		return false
+	var hover:Control = host.get_viewport().gui_get_hovered_control()
+	if click and hover!=null and (ui.feedback.is_ancestor_of(hover) or ui.actions.is_ancestor_of(hover) or ui.sidebar.is_ancestor_of(hover) or ui.actions.owns_choice_jump_focus(hover)):
+		return false
+	var focus:Control=host.get_viewport().gui_get_focus_owner()
+	if key and focus!=null and (ui.actions.is_ancestor_of(focus) or ui.actions.owns_choice_jump_focus(focus)):
+		return false
+	var button:String=host._physical_gesture(event)
+	if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_WHEEL_DOWN:
+		if event.is_pressed() and not event.is_canceled():advance_page()
+	elif event.is_pressed() and not event.is_canceled():
+		if not event.is_echo():_prompt_press=button
+	else:
+		var fresh:bool = not button.is_empty() and _prompt_press==button and not event.is_canceled()
+		_prompt_press=""
+		host._held_gestures.erase(button)
+		if fresh:advance_page()
+	return true
+
+
+func chapter_caption() -> String:
+	return _chapter_title if not _chapter_title.is_empty() else "当前阅读位置"

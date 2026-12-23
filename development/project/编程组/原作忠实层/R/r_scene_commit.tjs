@@ -1,0 +1,268 @@
+// r_scene_commit.tjs
+// Production numeric RSceneCommit counterpart for native 0x4382C0 / RET16.
+// Opaque resource/move/manager bodies remain host callbacks. This module owns
+// bank slot selection, selected re-read after callbacks, reorder, init status,
+// resource/move assignment, and the optional FX gate.
+// Canonical metadata: kind1 count3 base10000 off0x4D64; kind2 count3 base30000
+// off0x585C; other count6 base20000 off0x549C.
+var RSCM_KIND1_BASE = 10000; var RSCM_KIND1_COUNT = 3;
+var RSCM_KIND2_BASE = 30000; var RSCM_KIND2_COUNT = 3;
+var RSCM_OTHER_BASE = 20000; var RSCM_OTHER_COUNT = 6;
+var RSCM_UNSET;
+var RSCM_VOID_TYPE = typeof RSCM_UNSET;
+var RSCM_OBJ_TYPE = typeof %[];
+function RSCM_IsVoid(v){ return typeof v == RSCM_VOID_TYPE; }
+function RSCM_IsNullish(v){ return RSCM_IsVoid(v) || v == null; }
+function RSCM_N(v){ if(RSCM_IsNullish(v)) return 0; return v & 0xffffffff; }
+function RSCM_B(v){ if(RSCM_IsNullish(v)) return 0; return v & 0xff; }
+function RSCM_Unsigned(v){ var x = RSCM_N(v); if(x < 0) x = x + 0x100000000; return x; }
+function RSCM_Has(o,name){
+  if(RSCM_IsNullish(o)) throw new Exception('unsupported state field ' + name);
+  var t = typeof o[name];
+  if(t == 'undefined') throw new Exception('unsupported state field ' + name);
+  var v = o[name];
+  if(RSCM_IsVoid(v) || v == null) throw new Exception('unsupported state field ' + name);
+}
+function RSCM_Missing(o,name){
+  if(RSCM_IsNullish(o)) return true;
+  var t = typeof o[name];
+  if(t == 'undefined') return true;
+  var v = o[name];
+  return RSCM_IsVoid(v) || v == null;
+}
+function RSCM_OptB(o,name){
+  if(RSCM_IsNullish(o)) return 0;
+  var t = typeof o[name];
+  if(t == 'undefined') return 0;
+  var v = o[name];
+  if(RSCM_IsVoid(v) || v == null) return 0;
+  return v & 0xff;
+}
+function RSCM_Meta(kind){
+  var k = RSCM_N(kind);
+  if(k == 1) return %['key'=>'kind1','count'=>3,'base'=>10000,'off'=>0x4D64];
+  if(k == 2) return %['key'=>'kind2','count'=>3,'base'=>30000,'off'=>0x585C];
+  return %['key'=>'other','count'=>6,'base'=>20000,'off'=>0x549C];
+}
+function RSCM_CheckBackend(backend){
+  if(RSCM_IsNullish(backend) || typeof backend != RSCM_OBJ_TYPE) throw new Exception('missing backend');
+  var fs = ['link437F90','getManager','insert459890','queryMoveEnabled','disableMove','allocResource','initResource','releaseResource','resourceWidth','resourceHeight','allocMove','initMove','enableMove','insert4596B0','call438820'];
+  for(var i = 0; i < fs.count; i++){
+    var nm = fs[i];
+    var t = typeof backend[nm];
+    if(t == 'undefined') throw new Exception('missing ' + nm);
+    var fn = backend[nm];
+    if(RSCM_IsNullish(fn) || !(fn instanceof 'Function')) throw new Exception('missing ' + nm);
+  }
+}
+function RSCM_StateArray(state,m){
+  if(RSCM_IsNullish(state)) return null;
+  var banks = null;
+  try{ banks = state.banks; }catch(e){ banks = null; }
+  if(!RSCM_IsNullish(banks)){
+    var bp = null;
+    try{ bp = banks[m.key]; }catch(e){ bp = null; }
+    if(!RSCM_IsNullish(bp)) return bp;
+  }
+  var arr = null;
+  try{ arr = state[m.key]; }catch(e){ arr = null; }
+  if(!RSCM_IsNullish(arr)) return arr;
+  return null;
+}
+function RSCM_StateCanonical(state,m){
+  var arr = RSCM_StateArray(state,m);
+  if(RSCM_IsNullish(arr) || typeof arr != RSCM_OBJ_TYPE) throw new Exception('unsupported state array');
+  if(arr.count == 2){
+    var b0 = arr[0];
+    var b1 = arr[1];
+    if(!RSCM_IsNullish(b0) && !RSCM_IsNullish(b1) && b0.count == m.count && b1.count == m.count) return true;
+    throw new Exception('unsupported state banks');
+  }
+  if(arr.count == m.count * 2) return false;
+  throw new Exception('unsupported state slots');
+}
+function RSCM_RequireSelected(o,canonical){
+  var fs = ['byte0','field20','field2C','field30','depth','byte38','field3C','byte40','field44','field54','resource','moveObject'];
+  for(var i = 0; i < fs.count; i++) RSCM_Has(o,fs[i]);
+  if(canonical){
+    RSCM_Has(o,'targetX');
+    RSCM_Has(o,'targetY');
+    RSCM_Has(o,'inlinePath');
+  }else{
+    RSCM_Has(o,'field24');
+    RSCM_Has(o,'field28');
+  }
+}
+function RSCM_RequireDest(o){ RSCM_Has(o,'resource'); RSCM_Has(o,'moveObject'); }
+function RSCM_RequireSlot(o){ RSCM_Has(o,'depth'); RSCM_Has(o,'moveObject'); }
+function RSCM_GetX(o,canonical){
+  if(canonical){ RSCM_Has(o,'targetX'); return RSCM_N(o.targetX); }
+  RSCM_Has(o,'field24');
+  return RSCM_N(o.field24);
+}
+function RSCM_GetY(o,canonical){
+  if(canonical){ RSCM_Has(o,'targetY'); return RSCM_N(o.targetY); }
+  RSCM_Has(o,'field28');
+  return RSCM_N(o.field28);
+}
+function RSCM_SetX(o,canonical,v){
+  if(canonical){ RSCM_Has(o,'targetX'); o.targetX = RSCM_N(v); return; }
+  RSCM_Has(o,'field24');
+  o.field24 = RSCM_N(v);
+}
+function RSCM_SetY(o,canonical,v){
+  if(canonical){ RSCM_Has(o,'targetY'); o.targetY = RSCM_N(v); return; }
+  RSCM_Has(o,'field28');
+  o.field28 = RSCM_N(v);
+}
+function RSCM_ReorderSlots(arr,start,end,oldU,manager,backend){
+  for(var i = start; i < end; i++){
+    var slot = arr[i];
+    if(RSCM_IsNullish(slot)) throw new Exception('unsupported state slot');
+    RSCM_RequireSlot(slot);
+    var d = RSCM_N(slot.depth);
+    if(RSCM_Unsigned(d) < oldU){
+      var nd = (d + 100) & 0xffffffff;
+      slot.depth = nd;
+      var mv = slot.moveObject;
+      if(!RSCM_IsNullish(mv) && mv != 0){
+        var wasEnabled = backend.queryMoveEnabled(mv) & 0xff;
+        var ins = backend.insert459890(manager,mv,nd,1) & 0xff;
+        var alt = null;
+        if(!RSCM_Missing(manager,'alternate')) alt = manager.alternate;
+        if(ins == 0 && !RSCM_IsNullish(alt) && alt != 0) ins = backend.insert459890(alt,mv,nd,1) & 0xff;
+        if(wasEnabled == 0) backend.disableMove(mv);
+      }
+    }
+  }
+}
+function RSceneCommit(state,kind,id,bankRaw,reorderRaw,backend){
+  if(RSCM_IsNullish(state) || typeof state != RSCM_OBJ_TYPE) throw new Exception('unsupported state');
+  RSCM_CheckBackend(backend);
+  var m = RSCM_Meta(kind);
+  var canonical = RSCM_StateCanonical(state,m);
+  var arr = RSCM_StateArray(state,m);
+  if(RSCM_IsNullish(arr) || typeof arr != RSCM_OBJ_TYPE) throw new Exception('unsupported state array');
+  var id32 = RSCM_N(id);
+  if((id32 & 0x80000000) != 0 || id32 >= m.count) return 1;
+  var bank = RSCM_B(bankRaw) != 0 ? 1 : 0;
+  var selected = null;
+  var dest = null;
+  var selIndex = 0;
+  var dstIndex = 0;
+  if(canonical){
+    var sb = arr[bank];
+    var ob = arr[1 - bank];
+    if(RSCM_IsNullish(sb) || RSCM_IsNullish(ob) || sb.count != m.count || ob.count != m.count) throw new Exception('unsupported state banks');
+    selIndex = id32;
+    dstIndex = id32;
+    selected = sb[id32];
+    dest = ob[id32];
+  }else{
+    if(arr.count != m.count * 2) throw new Exception('unsupported state slots');
+    selIndex = id32 + (bank ? m.count : 0);
+    dstIndex = id32 + (bank ? 0 : m.count);
+    selected = arr[selIndex];
+    dest = arr[dstIndex];
+  }
+  if(RSCM_IsNullish(selected) || RSCM_IsNullish(dest)) throw new Exception('unsupported state objects');
+  RSCM_RequireSelected(selected,canonical);
+  RSCM_RequireDest(dest);
+  if(!RSCM_IsNullish(selected.moveObject) && selected.moveObject != 0) backend.link437F90(state,selected,dest);
+  var manager = backend.getManager(state,bank);
+  if(RSCM_IsNullish(manager)) throw new Exception('unsupported manager');
+  if(canonical){
+    var sb2 = arr[bank];
+    if(RSCM_IsNullish(sb2)) throw new Exception('unsupported state banks');
+    selected = sb2[id32];
+  }else{
+    selected = arr[selIndex];
+  }
+  if(RSCM_IsNullish(selected)) throw new Exception('unsupported state objects');
+  RSCM_RequireSelected(selected,canonical);
+  var reorder = RSCM_B(reorderRaw) != 0;
+  if(reorder){
+    var oldU = RSCM_Unsigned(selected.depth);
+    if(canonical) RSCM_ReorderSlots(arr[bank],0,m.count,oldU,manager,backend);
+    else RSCM_ReorderSlots(arr,bank ? m.count : 0,bank ? m.count * 2 : m.count,oldU,manager,backend);
+    selected.depth = m.base;
+  }
+  var R = backend.allocResource(0x88);
+  if(RSCM_IsNullish(R)) R = 0;
+  var initResult = backend.initResource(R,selected,0,0,0) & 0xffffffff;
+  if(initResult != 0){
+    if(R != 0) backend.releaseResource(R);
+    selected.byte0 = 0;
+    selected.field20 = 0xffffffff;
+    RSCM_SetX(selected,canonical,0);
+    RSCM_SetY(selected,canonical,0);
+    selected.byte38 = 0;
+    selected.field3C = 0;
+    selected.byte40 = 0xff;
+    selected.field44 = 0;
+    selected.field54 = 0;
+    if(canonical) selected.inlinePath = '';
+    return 2;
+  }
+  var width = backend.resourceWidth(R) & 0xffffffff;
+  selected.field2C = (400 - width) & 0xffffffff;
+  var height = backend.resourceHeight(R) & 0xffffffff;
+  selected.field30 = (600 - height) & 0xffffffff;
+  selected.resource = R;
+  var T = backend.allocMove(0xC0);
+  if(RSCM_IsNullish(T)) T = 0;
+  selected.moveObject = T;
+  var dx = (RSCM_GetX(selected,canonical) - RSCM_N(selected.field2C)) & 0xffffffff;
+  var dy = (RSCM_GetY(selected,canonical) - RSCM_N(selected.field30)) & 0xffffffff;
+  backend.initMove(T,R,dx,dy);
+  backend.enableMove(T);
+  backend.insert4596B0(manager,T,selected.depth,0);
+  if(RSCM_N(selected.field20) != 40 && RSCM_OptB(state,'byte48E') != 0){
+    var cfgs = null;
+    try{ cfgs = state.fxConfigs; }catch(e){ cfgs = null; }
+    if(RSCM_IsNullish(cfgs) || typeof cfgs != RSCM_OBJ_TYPE) throw new Exception('unsupported fx configs');
+    var cfg = cfgs[bank];
+    if(RSCM_IsNullish(cfg) || typeof cfg != RSCM_OBJ_TYPE) throw new Exception('unsupported fx config');
+    RSCM_Has(cfg,'byte40');
+    var b40 = RSCM_B(cfg.byte40);
+    if(b40 != 0){
+      var style = (b40 + 4) & 0xff;
+      backend.call438820(state,id32,style,0,0,RSCM_N(bankRaw),RSCM_N(kind));
+    }
+  }
+  return 0;
+}
+class RSCM_RSceneChangeCommitBackend{
+  var state;
+  var sceneBackend;
+  var commitBackend;
+  var reorderOverride;
+  var hasReorderOverride;
+  function RSCM_RSceneChangeCommitBackend(state,sceneBackend,commitBackend,reorderRaw){
+    this.state = state;
+    this.sceneBackend = sceneBackend;
+    this.commitBackend = commitBackend;
+    if(RSCM_IsNullish(reorderRaw)){
+      this.hasReorderOverride = false;
+      this.reorderOverride = null;
+    }else{
+      this.hasReorderOverride = true;
+      this.reorderOverride = RSCM_N(reorderRaw);
+    }
+  }
+  function prepare435430(){ return this.sceneBackend.prepare435430(); }
+  function link437F90(a,b,c){ return this.sceneBackend.link437F90(a,b,c); }
+  function cancel432FF0(sel){ return this.sceneBackend.cancel432FF0(sel); }
+  function compare(p,i){ return this.sceneBackend.compare(p,i); }
+  function memcpy518188(dst,src,count){ return this.sceneBackend.memcpy518188(dst,src,count); }
+  function rowMemcpy4(i,v){ return this.sceneBackend.rowMemcpy4(i,v); }
+  function strlen5182EC(v){ return this.sceneBackend.strlen5182EC(v); }
+  function parse494150(p){ return this.sceneBackend.parse494150(p); }
+  function commit4382C0(kind,id,bank,one){
+    var r = this.hasReorderOverride ? this.reorderOverride : RSCM_N(one);
+    return RSceneCommit(this.state,kind,id,bank,r,this.commitBackend);
+  }
+}
+function RSCM_MakeRSceneChangeCommitBackend(state,sceneBackend,commitBackend,reorderRaw){
+  return new RSCM_RSceneChangeCommitBackend(state,sceneBackend,commitBackend,reorderRaw);
+}

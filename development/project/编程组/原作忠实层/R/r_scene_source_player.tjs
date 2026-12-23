@@ -1,0 +1,430 @@
+// r_scene_source_player.tjs closure04 + private-execution-image/1 + canonical-source-relocation-bridge/1 + standalone-expression/1 + cross-source-payload/1
+// Bounded R source-record player. Optional global reads go through RScenePlayerGlobal.
+// Every canonical callback runs under an explicit per-step owner and the owner is
+// saved and restored on every success and exception path. No shared world cursor.
+//
+// 60 behavior retained: bundle source COW execution image, owner-bound region
+// readers, optional init.vm_ctx, explicit expression relocations first and the
+// canonical RLiveRelocationValue/RLiveBankWord fallback second.
+//
+// 73 adds one standalone-expression branch before literal handling.  It matches
+// coverage.kind = standalone_expression, requires a bundle.standalone_expressions
+// row at the same start, enters the existing owner context, and calls
+// RSceneStandaloneExpressionExecute.  Yield keeps PC/SP and source cursor, and
+// recovery is only through RScenePlayerResumeStandalone with controlOk=1.
+// The old 60 record/literal/condition paths and the canonical resolver are kept.
+//
+// B118 adds the evaluated live record to the native payload so the cross-source
+// script-op layer can follow the VM result instead of a raw metadata.value
+// placeholder.  RScenePlayerRun follows a bundle change on the same world object,
+// not only a world-id change.
+var RScenePlayerVersion = 'r-scene-source-player/1';
+var RScenePlayerClosure = 'closure04';
+var RScenePlayerExecutionImageVersion = 'r-scene-private-execution-image/1';
+var RScenePlayerRelocationBridgeVersion = 'canonical-source-relocation-bridge/1';
+var RScenePlayerStandaloneVersion = 'r-scene-source-player/standalone/1';
+var RSceneActiveWorld = void;
+var RSceneActiveState = void;
+var RSceneActiveMemory = void;
+var RSceneActiveRecord = void;
+var RSceneActiveRecordDesc = void;
+var RSceneActiveOwner = void;
+var RSceneActiveDepth = 0;
+var RSceneOwnerSeq = 0;
+// Set only by the read-only host-owner probe.  An explicit ambiguity/read
+// failure blocks instead of being interpreted as "no pending effect".
+var RScenePlayerTransitionEffectOwnerError = '';
+var RScenePlayerTransitionEffectOwnerSource = 'adapter-current';
+function RScenePlayerGlobal(name){try{return global[name];}catch(e){return void;}}
+function RScenePlayerIsMissing(v){var t=typeof v;return (t=='void'||t=='undefined'||t=='Undefined'||v===null);}
+function RScenePlayerIsInteger(v){return (typeof v)=='Integer';}
+function RScenePlayerAsBool(v){return (v==1||v==true)?1:0;}
+function RScenePlayerU32(v){return (0+v)&0xffffffff;}
+function RScenePlayerExceptionText(e){if(RScenePlayerIsMissing(e))return 'void';try{if(!RScenePlayerIsMissing(e.message))return ''+e.message;}catch(e2){}return ''+e;}
+function RScenePlayerRaise(msg){throw new global.Exception(''+msg);}
+function RScenePlayerGetBundle(id){var data=RScenePlayerGlobal('RSceneBundleData');if(RScenePlayerIsMissing(data))RScenePlayerRaise('R_SCENE_BUNDLE_DATA_MISSING');var n=RScenePlayerIsMissing(data.count)?0:(0+data.count);for(var i=0;i<n;i++){var b=data[i];if(!RScenePlayerIsMissing(b)&&(''+b.id)==(''+id))return b;}RScenePlayerRaise('R_SCENE_BUNDLE_NOT_FOUND:'+id);}
+function RScenePlayerValidateBundle(bundle){if(RScenePlayerIsMissing(bundle)||RScenePlayerIsMissing(bundle.source)||RScenePlayerIsMissing(bundle.source.hex)||RScenePlayerIsMissing(bundle.records)||!RScenePlayerIsInteger(bundle.source.size))RScenePlayerRaise('INVALID_R_SCENE_BUNDLE');if((0+bundle.source.size)<=0||bundle.source.hex.length!=(0+bundle.source.size)*2)RScenePlayerRaise('INVALID_R_SCENE_SOURCE_HEX');if(RScenePlayerIsMissing(bundle.records.count)||(0+bundle.records.count)<0)RScenePlayerRaise('INVALID_R_SCENE_RECORDS');return 1;}
+function RScenePlayerCreate(bundle,backend,options){RScenePlayerValidateBundle(bundle);if(RScenePlayerIsMissing(backend))RScenePlayerRaise('R_SCENE_BACKEND_REQUIRED');var opt=RScenePlayerIsMissing(options)?%[]:options;var st=%[version:RScenePlayerVersion,closure:RScenePlayerClosure,bundle:bundle,backend:backend,options:opt,worlds:[],active_world:-1,world_seq:0,created_tick:0];try{st.created_tick=0+System.getTickCount();}catch(e){st.created_tick=0;}return st;}
+
+function RScenePlayerHandlerTableResult(v)
+{
+    if (RScenePlayerIsInteger(v)) return 0 + v;
+    if (typeof v == 'Object')
+    {
+        if (!RScenePlayerIsMissing(v.table_addr) && RScenePlayerIsInteger(v.table_addr))
+            return 0 + v.table_addr;
+        if (!RScenePlayerIsMissing(v.table) && RScenePlayerIsInteger(v.table))
+            return 0 + v.table;
+    }
+    throw new Exception('HANDLER_TABLE_LOCATOR_RESULT_INVALID');
+}
+
+function RScenePlayerResolveHandlerTable(w)
+{
+    var init = w.init;
+    var hasLocator = !RScenePlayerIsMissing(init.handler_table_locator);
+    var hasAddr = !RScenePlayerIsMissing(init.handler_table_addr);
+    var hasOffset = !RScenePlayerIsMissing(init.handler_table_ctx_offset);
+    var sources = (hasLocator ? 1 : 0) + (hasAddr ? 1 : 0) + (hasOffset ? 1 : 0);
+    if (sources > 1) throw new Exception('HANDLER_TABLE_SOURCE_AMBIGUOUS');
+    if (hasLocator)
+    {
+        var loc = init.handler_table_locator;
+        if (typeof loc == 'Object' && !RScenePlayerIsMissing(loc.Resolve))
+            return RScenePlayerHandlerTableResult(loc.Resolve(w));
+        if (loc instanceof 'Function') return RScenePlayerHandlerTableResult(loc(w));
+        throw new Exception('HANDLER_TABLE_LOCATOR_INVALID');
+    }
+    if (hasAddr)
+    {
+        if (!RScenePlayerIsInteger(init.handler_table_addr))
+            throw new Exception('HANDLER_TABLE_ADDR_INVALID');
+        return 0 + init.handler_table_addr;
+    }
+    var off = 0x653c;
+    if (hasOffset)
+    {
+        if (!RScenePlayerIsInteger(init.handler_table_ctx_offset))
+            throw new Exception('HANDLER_TABLE_CTX_OFFSET_INVALID');
+        off = 0 + init.handler_table_ctx_offset;
+    }
+    return RSceneMemRead32(w.memory, (w.ctx + off) & 0xffffffff);
+}
+
+function RScenePlayerCloneInit(init){if(RScenePlayerIsMissing(init))return void;var o=%[];o.entry=init.entry;o.entry_offset=init.entry_offset;o.source_load_base=init.source_load_base;o.ctx=init.ctx;o.vm_ctx=init.vm_ctx;o.vm_stack_base=init.vm_stack_base;o.vm_stack_size=init.vm_stack_size;o.vm_origin=init.vm_origin;o.native_invoke=init.native_invoke;o.expression_relocs=void;o.expr_cursor_addr=init.expr_cursor_addr;o.vm_max_steps=init.vm_max_steps;o.origin=init.origin;o.source_sha256=init.source_sha256;o.include_source_region=init.include_source_region;o.format_handler_addr=init.format_handler_addr;o.handler_table_addr=init.handler_table_addr;o.handler_table_ctx_offset=init.handler_table_ctx_offset;o.handler_table_locator=init.handler_table_locator;o.handler_table_count=init.handler_table_count;o.memory=void;o.scratch=void;o.native_handlers=void;o.arrays=void;o.banks=void;var i;if(!RScenePlayerIsMissing(init.memory)){var m=[];for(i=0;i<init.memory.count;i++)m.push(init.memory[i]);o.memory=m;}if(!RScenePlayerIsMissing(init.scratch)){var s=[];for(i=0;i<init.scratch.count;i++)s.push(0+init.scratch[i]);o.scratch=s;}if(!RScenePlayerIsMissing(init.native_handlers)){var h=[];for(i=0;i<init.native_handlers.count;i++)h.push(init.native_handlers[i]);o.native_handlers=h;}if(!RScenePlayerIsMissing(init.arrays)){var a=[];for(i=0;i<init.arrays.count;i++){var row=init.arrays[i];if(RScenePlayerIsMissing(row)){a.push(void);continue;}var vals=[];if(!RScenePlayerIsMissing(row.values))for(var j=0;j<row.values.count;j++)vals.push(0+row.values[j]);a.push(%[id:row.id,values:vals]);}o.arrays=a;}if(!RScenePlayerIsMissing(init.banks)){var bk=[];for(i=0;i<init.banks.count;i++)bk.push(init.banks[i]);o.banks=bk;}if(!RScenePlayerIsMissing(init.expression_relocs)){var er=[];for(i=0;i<init.expression_relocs.count;i++){var r=init.expression_relocs[i];if(RScenePlayerIsMissing(r)){er.push(void);continue;}er.push(%[group:r.group,index:r.index,value:r.value,kind:r.kind]);}o.expression_relocs=er;}return o;}
+function RScenePlayerCreateWorld(state,initState,bundleArg){if(RScenePlayerIsMissing(state)||RScenePlayerIsMissing(state.bundle))RScenePlayerRaise('INVALID_PLAYER_STATE');var b=RScenePlayerIsMissing(bundleArg)?state.bundle:bundleArg;RScenePlayerValidateBundle(b);state.world_seq=(0+state.world_seq)+1;var idx=state.worlds.count;var w=%[id:'w'+state.world_seq,index:idx,owner:state,bundle:b,initialized:0,init:void,init_origin:'unspecified',init_source_match:0,memory:void,source_base:0,source_end:0,source_exec_writable:0,source_image_origin:'unspecified',source_original_sha256:void,ctx:0,cursor:0,steps:0,dispatched:0,texts:0,terminal:'uninitialized',completed:0,blocked:0,waiting:0,partial:0,exec_depth:0,first_block:void,block:void,pending_wait:void,wait_seq:0,pending_standalone:void,standalone_seq:0,standalone_bindings:[],current_record:void,current_desc:void,init_missing:[],completion_kind:void,last_error:void];state.worlds.push(w);state.active_world=idx;if(!RScenePlayerIsMissing(initState))RScenePlayerInitializeWorld(state,w,initState);return w;}
+function RScenePlayerGetWorld(state,worldId){if(RScenePlayerIsMissing(state)||RScenePlayerIsMissing(state.worlds))return void;if(RScenePlayerIsMissing(worldId)){if(state.active_world<0||state.active_world>=state.worlds.count)return void;return state.worlds[state.active_world];}for(var i=0;i<state.worlds.count;i++)if((''+state.worlds[i].id)==(''+worldId))return state.worlds[i];return void;}
+function RScenePlayerSelectWorld(state,worldId){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w))return 0;state.active_world=w.index;return 1;}
+function RScenePlayerNextBlockWorld(w,code,msg,extra){var b=%[code:code,message:msg,bundle_id:w.bundle.id,source_sha256:w.bundle.source.sha256,source_offset:-1,opcode:-1,param_count:0,param_end:-1,address:-1,record_start:-1,record_end:-1,raw_sha256:'',missing:void,details:void,params:void];if(!RScenePlayerIsMissing(extra)){if(!RScenePlayerIsMissing(extra.source_offset))b.source_offset=extra.source_offset;if(!RScenePlayerIsMissing(extra.opcode))b.opcode=extra.opcode;if(!RScenePlayerIsMissing(extra.param_count))b.param_count=extra.param_count;if(!RScenePlayerIsMissing(extra.param_end))b.param_end=extra.param_end;if(!RScenePlayerIsMissing(extra.address))b.address=extra.address;if(!RScenePlayerIsMissing(extra.record_start))b.record_start=extra.record_start;if(!RScenePlayerIsMissing(extra.record_end))b.record_end=extra.record_end;if(!RScenePlayerIsMissing(extra.raw_sha256))b.raw_sha256=extra.raw_sha256;if(!RScenePlayerIsMissing(extra.missing))b.missing=extra.missing;if(!RScenePlayerIsMissing(extra.details))b.details=extra.details;if(!RScenePlayerIsMissing(extra.params))b.params=extra.params;}if(RScenePlayerIsMissing(w.first_block))w.first_block=b;w.block=b;w.blocked=1;w.waiting=0;w.partial=0;w.terminal='blocked';w.completed=0;w.last_error=code;return b;}
+function RScenePlayerRecordExtra(rec){return %[source_offset:rec.start,opcode:rec.opcode,param_count:rec.param_count,param_end:rec.param_end,record_start:rec.start,record_end:rec.end,raw_sha256:rec.raw_sha256,params:rec.items];}
+function RScenePlayerBlockRecord(w,rec,code,msg,extra){var ex=RScenePlayerRecordExtra(rec);if(!RScenePlayerIsMissing(extra)){if(!RScenePlayerIsMissing(extra.address))ex.address=extra.address;if(!RScenePlayerIsMissing(extra.missing))ex.missing=extra.missing;if(!RScenePlayerIsMissing(extra.details))ex.details=extra.details;}return RScenePlayerNextBlockWorld(w,code,msg,ex);}
+function RScenePlayerTransitionEffectCurrent(w)
+{
+    global.RScenePlayerTransitionEffectOwnerError = '';
+    global.RScenePlayerTransitionEffectOwnerSource = 'adapter-current';
+    var adapter = RScenePlayerGlobal('RSceneTransitionEffectsAdapterCurrent');
+    var effect = void;
+    if (!RScenePlayerIsMissing(adapter))
+    {
+        try { effect = adapter.active; } catch (eAdapterActive) { effect = void; }
+        if (RScenePlayerIsMissing(effect) && !RScenePlayerIsMissing(adapter.frame_adapter))
+        {
+            try { effect = adapter.frame_adapter.active; } catch (eFrameActive) { effect = void; }
+        }
+        if (RScenePlayerIsMissing(effect) && !RScenePlayerIsMissing(adapter.driver))
+        {
+            try { effect = adapter.driver.active; } catch (eDriverActive) { effect = void; }
+        }
+    }
+    if (!RScenePlayerIsMissing(effect)) return effect;
+    // op94 (story-display rule/cross) creates its effect directly in the
+    // story-display native's lifecycle controller.  That owner is not
+    // published through TransitionEffectsAdapterCurrent.  Observe the real
+    // host lifecycle by the live FrameRuntime handle/Layer pair; this is a
+    // read-only lookup and never starts or completes an effect.
+    var hostLookup = RScenePlayerGlobal('RSceneFrameEffectActiveForRuntime');
+    var runtime = RScenePlayerGlobal('RSceneFrameRuntimeCurrent');
+    if (RScenePlayerIsMissing(hostLookup))
+    {
+        global.RScenePlayerTransitionEffectOwnerSource = 'host-api-absent';
+        return effect;
+    }
+    if (RScenePlayerIsMissing(runtime))
+    {
+        // No frame runtime has been installed yet.  This is a legitimate
+        // "nothing to observe" state; a first op101 may create it during
+        // dispatch.  A present runtime with unreadable fields is different and
+        // is reported by the observer as an explicit error below.
+        global.RScenePlayerTransitionEffectOwnerSource = 'host-runtime-absent';
+        return effect;
+    }
+    var host = void;
+    try { host = hostLookup(runtime); }
+    catch (eHost)
+    {
+        global.RScenePlayerTransitionEffectOwnerError =
+            'SOURCE_EFFECT_HOST_OWNER_READ_EXCEPTION';
+        return effect;
+    }
+    if (RScenePlayerIsMissing(host))
+    {
+        global.RScenePlayerTransitionEffectOwnerError =
+            'SOURCE_EFFECT_HOST_OWNER_RESULT_MISSING';
+        return effect;
+    }
+    if (!RScenePlayerIsInteger(host.ok))
+    {
+        global.RScenePlayerTransitionEffectOwnerError =
+            'SOURCE_EFFECT_HOST_OWNER_RESULT_INVALID';
+        return effect;
+    }
+    if (host.ok == 1)
+    {
+        effect = host.effect;
+        if (!RScenePlayerIsMissing(effect))
+        {
+            if (typeof effect != 'Object')
+            {
+                global.RScenePlayerTransitionEffectOwnerError =
+                    'SOURCE_EFFECT_HOST_OWNER_EFFECT_INVALID';
+                return void;
+            }
+            global.RScenePlayerTransitionEffectOwnerSource =
+                'host-lifecycle-runtime-handles';
+        }
+        else
+        {
+            global.RScenePlayerTransitionEffectOwnerSource = 'host-none';
+        }
+        return effect;
+    }
+    global.RScenePlayerTransitionEffectOwnerError =
+        RScenePlayerIsMissing(host.code)
+            ? 'SOURCE_EFFECT_HOST_OWNER_REJECTED'
+            : ('' + host.code);
+    return effect;
+}
+function RScenePlayerTransitionEffectState(effect)
+{
+    if (RScenePlayerIsMissing(effect)) return '';
+    var value = void;
+    try { value = effect.state; } catch (eState) { value = void; }
+    return RScenePlayerIsMissing(value) ? '' : ('' + value);
+}
+function RScenePlayerTransitionEffectLog(event, sourceOffset, effect, detail)
+{
+    try {
+        var id = '?';
+        var family = '?';
+        var state = '?';
+        var handler = '';
+        if (!RScenePlayerIsMissing(effect))
+        {
+            if (!RScenePlayerIsMissing(effect.id)) id = '' + effect.id;
+            if (!RScenePlayerIsMissing(effect.family)) family = '' + effect.family;
+            if (!RScenePlayerIsMissing(effect.state)) state = '' + effect.state;
+            if (!RScenePlayerIsMissing(effect.handler)) handler = '' + effect.handler;
+        }
+        Debug.message('[R][SOURCE-EFFECT][' + event + '] source_offset='
+            + sourceOffset + ' id=' + id + ' family=' + family
+            + ' handler=' + handler + ' state=' + state
+            + (RScenePlayerIsMissing(detail) ? '' : (' ' + detail)));
+    } catch (eLog) { }
+}
+function RScenePlayerTransitionEffectFailure(w, rec, code, effect, originOffset)
+{
+    var state = RScenePlayerTransitionEffectState(effect);
+    var id = '?';
+    var completion = '';
+    var handler = '';
+    if (!RScenePlayerIsMissing(effect))
+    {
+        if (!RScenePlayerIsMissing(effect.id)) id = '' + effect.id;
+        if (!RScenePlayerIsMissing(effect.completion)) completion = '' + effect.completion;
+        if (!RScenePlayerIsMissing(effect.handler)) handler = '' + effect.handler;
+    }
+    var message = 'effect_id=' + id + ' state=' + state
+        + ' handler=' + handler + ' completion=' + completion
+        + ' origin_offset=' + originOffset;
+    RScenePlayerBlockRecord(w, rec, code, message,
+        %[details:%[effect_id:id, effect_state:state,
+            effect_handler:handler, effect_completion:completion,
+            effect_origin_offset:originOffset]]);
+    return 1;
+}
+function RScenePlayerTransitionEffectOpcode(rec)
+{
+    if (RScenePlayerIsMissing(rec) || !RScenePlayerIsInteger(rec.opcode)) return 0;
+    var opcode = 0 + rec.opcode;
+    return (opcode == 100 || opcode == 101 || opcode == 102) ? 1 : 0;
+}
+function RScenePlayerTransitionEffectTrack(state, w, rec)
+{
+    if (RScenePlayerTransitionEffectOpcode(rec) != 1) return 0;
+    var effect = RScenePlayerTransitionEffectCurrent(w);
+    if (RScenePlayerIsMissing(effect))
+    {
+        if (global.RScenePlayerTransitionEffectOwnerError != '')
+            return RScenePlayerTransitionEffectFailure(w, rec,
+                global.RScenePlayerTransitionEffectOwnerError, void, rec.start);
+        return 0;
+    }
+    var effectState = RScenePlayerTransitionEffectState(effect);
+    if (effectState != 'starting' && effectState != 'running')
+        return RScenePlayerTransitionEffectFailure(w, rec,
+            'SOURCE_EFFECT_START_STATE_INVALID', effect, rec.start);
+    if (!RScenePlayerIsMissing(w.transition_effect_pending))
+    {
+        if (w.transition_effect_pending === effect) return 0;
+        return RScenePlayerTransitionEffectFailure(w, rec,
+            'SOURCE_EFFECT_TRACK_OWNER_CHANGED', effect,
+            w.transition_effect_origin);
+    }
+    w.transition_effect_pending = effect;
+    w.transition_effect_origin = rec.start;
+    w.transition_effect_wait_logged = 0;
+    RScenePlayerTransitionEffectLog('TRACK', rec.start, effect,
+        'opcode=' + rec.opcode);
+    return 0;
+}
+function RScenePlayerTransitionEffectBarrier(state, w, rec)
+{
+    var visualRecord = RScenePlayerTransitionEffectOpcode(rec) == 1;
+    var effect = RScenePlayerTransitionEffectCurrent(w);
+    if (RScenePlayerIsMissing(effect)
+        && global.RScenePlayerTransitionEffectOwnerError != '')
+        return RScenePlayerTransitionEffectFailure(w, rec,
+            global.RScenePlayerTransitionEffectOwnerError, void, rec.start);
+    var pending = w.transition_effect_pending;
+    if (!RScenePlayerIsMissing(pending))
+    {
+        var pendingState = RScenePlayerTransitionEffectState(pending);
+        if (pendingState == 'starting' || pendingState == 'running')
+        {
+            if (effect !== pending)
+                return RScenePlayerTransitionEffectFailure(w, rec,
+                    RScenePlayerIsMissing(effect)
+                        ? 'SOURCE_EFFECT_ACTIVE_SLOT_LOST'
+                        : 'SOURCE_EFFECT_ACTIVE_SLOT_REPLACED',
+                    pending, w.transition_effect_origin);
+            if (visualRecord == 1)
+            {
+                if (w.transition_effect_wait_logged != 1)
+                {
+                    RScenePlayerTransitionEffectLog('WAIT', rec.start, pending,
+                        'next_opcode=' + rec.opcode
+                        + ' origin_offset=' + w.transition_effect_origin);
+                    w.transition_effect_wait_logged = 1;
+                }
+                return 1;
+            }
+            return 0;
+        }
+        if (pendingState == 'completed')
+        {
+            if (effect === pending)
+                return RScenePlayerTransitionEffectFailure(w, rec,
+                    'SOURCE_EFFECT_COMPLETED_SLOT_STALE',
+                    pending, w.transition_effect_origin);
+            RScenePlayerTransitionEffectLog('RESUME', rec.start, pending,
+                'next_opcode=' + rec.opcode
+                + ' origin_offset=' + w.transition_effect_origin);
+            w.transition_effect_pending = void;
+            w.transition_effect_origin = -1;
+            w.transition_effect_wait_logged = 0;
+            pending = void;
+        }
+        else
+            return RScenePlayerTransitionEffectFailure(w, rec,
+                'SOURCE_EFFECT_COMPLETION_FAILED',
+                pending, w.transition_effect_origin);
+    }
+    if (!RScenePlayerIsMissing(effect))
+    {
+        var activeState = RScenePlayerTransitionEffectState(effect);
+        if (activeState == 'starting' || activeState == 'running')
+        {
+            w.transition_effect_pending = effect;
+            w.transition_effect_origin = -1;
+            w.transition_effect_wait_logged = 0;
+            RScenePlayerTransitionEffectLog('TRACK_EXTERNAL', rec.start, effect,
+                'next_opcode=' + rec.opcode + ' origin_offset=unknown'
+                + ' owner=' + global.RScenePlayerTransitionEffectOwnerSource);
+            if (visualRecord == 1)
+            {
+                RScenePlayerTransitionEffectLog('WAIT', rec.start, effect,
+                    'next_opcode=' + rec.opcode + ' origin_offset=unknown');
+                w.transition_effect_wait_logged = 1;
+                return 1;
+            }
+            return 0;
+        }
+        return RScenePlayerTransitionEffectFailure(w, rec,
+            activeState == 'completed'
+                ? 'SOURCE_EFFECT_COMPLETED_SLOT_STALE'
+                : 'SOURCE_EFFECT_ACTIVE_STATE_INVALID',
+            effect, rec.start);
+    }
+    return 0;
+}
+function RScenePlayerMaybeComplete(w){if(w.blocked==1||w.waiting==1||!RScenePlayerIsMissing(w.pending_wait)||!RScenePlayerIsMissing(w.pending_standalone))return 0;if(w.cursor==w.source_end){w.terminal='complete';w.completed=1;w.completion_kind='natural_eof';return 1;}return 0;}
+function RScenePlayerStatus(state,worldId){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w))return %[ok:0,code:'WORLD_REQUIRED',terminal:'blocked',completed:0,full_scene_complete:0,fixture_only:0,blocked:1,waiting:0,partial:0,steps:0,cursor:-1,source_offset:-1,exec_depth:0,init_missing:[],first_block:void,pending_standalone:void,standalone_pending:0,standalone_token:void,standalone_pc:void,standalone_sp:void,standalone_resumable:0,standalone_control:void];var origin=RScenePlayerIsMissing(w.init_origin)?'unspecified':(''+w.init_origin);var fixture=((origin=='synthetic_fixture')||(origin=='synthetic'))?1:0;var backend=state.backend;var realAv=0;var calls=0;var bkind='';if(!RScenePlayerIsMissing(backend)){if(!RScenePlayerIsMissing(backend.real_audio_visual))realAv=0+backend.real_audio_visual;if(!RScenePlayerIsMissing(backend.call_count))calls=0+backend.call_count;if(!RScenePlayerIsMissing(backend.kind))bkind=''+backend.kind;}var eligible=0;if(w.terminal=='complete'&&fixture==0&&origin!='unspecified'&&w.init_source_match==1&&!RScenePlayerIsMissing(w.init)&&!RScenePlayerIsMissing(w.init.source_sha256)&&(''+w.init.source_sha256)==(''+w.bundle.source.sha256)&&realAv==1&&calls>0&&w.blocked==0&&w.waiting==0&&w.partial==0)eligible=1;var rel=-1;if(w.source_base>=0&&w.cursor>=w.source_base)rel=w.cursor-w.source_base;var pstand=w.pending_standalone;var spToken=void;var spPc=void;var spSp=void;var spResumable=0;var spControl=void;if(!RScenePlayerIsMissing(pstand)){spToken=pstand.token;spPc=pstand.pc;spSp=pstand.sp;if(!RScenePlayerIsMissing(pstand.resumable))spResumable=0+pstand.resumable;spControl=pstand.control;}return %[ok:1,world_id:w.id,terminal:w.terminal,completed:(w.terminal=='complete')?1:0,full_scene_complete:eligible,full_run_eligible:eligible,fixture_only:fixture,init_origin:origin,init_source_match:w.init_source_match,init_missing:w.init_missing,blocked:w.blocked,waiting:w.waiting,partial:w.partial,steps:w.steps,dispatched:w.dispatched,texts:w.texts,cursor:w.cursor,source_offset:rel,source_sha256:w.bundle.source.sha256,bundle_id:w.bundle.id,first_block:w.first_block,block:w.block,pending_wait:w.pending_wait,pending_standalone:pstand,standalone_pending:(RScenePlayerIsMissing(pstand)?0:1),standalone_token:spToken,standalone_pc:spPc,standalone_sp:spSp,standalone_resumable:spResumable,standalone_control:spControl,exec_depth:w.exec_depth,completion_kind:w.completion_kind,real_audio_visual:realAv,backend_calls:calls,backend_kind:bkind,completion_requires_natural_eof:1];}
+function RScenePlayerBytesFromHex(hex){if(RScenePlayerIsMissing(hex)||(hex.length%2)!=0)RScenePlayerRaise('INVALID_HEX');var out=[];for(var i=0;i<hex.length;i+=2){var a=RScenePlayerHexNibble(hex.charAt(i));var b=RScenePlayerHexNibble(hex.charAt(i+1));if(a<0||b<0)RScenePlayerRaise('INVALID_HEX_DIGIT');out.push((a<<4)|b);}return out;}
+function RScenePlayerHexNibble(c){if(c=='0')return 0;if(c=='1')return 1;if(c=='2')return 2;if(c=='3')return 3;if(c=='4')return 4;if(c=='5')return 5;if(c=='6')return 6;if(c=='7')return 7;if(c=='8')return 8;if(c=='9')return 9;if(c=='a'||c=='A')return 10;if(c=='b'||c=='B')return 11;if(c=='c'||c=='C')return 12;if(c=='d'||c=='D')return 13;if(c=='e'||c=='E')return 14;if(c=='f'||c=='F')return 15;return -1;}
+function RSceneRegionReadByte(offset){var o=this;if(RScenePlayerIsMissing(o)||RScenePlayerIsMissing(o.bytes))RScenePlayerRaise('MEMORY_REGION_READER_MISSING');if(!RScenePlayerIsInteger(offset)||offset<0||offset>=o.size)RScenePlayerRaise('MEMORY_REGION_OFFSET_INVALID');var v=o.bytes[offset];if(!RScenePlayerIsInteger(v))RScenePlayerRaise('UNKNOWN_INITIAL_MEMORY');if(v<0||v>255)RScenePlayerRaise('INVALID_MEMORY_BYTE');return v;}
+function RScenePlayerMakeRegionReader(bytes,base,size,kind){var owner=%[bytes:bytes,base:base,size:size,kind:kind,owner_kind:'r-scene-memory-region-reader'];return RSceneRegionReadByte incontextof owner;}
+function RScenePlayerHasCanonicalMemory(){return (!RScenePlayerIsMissing(RScenePlayerGlobal('RMemoryCreate'))&&!RScenePlayerIsMissing(RScenePlayerGlobal('RMemoryRead8'))&&!RScenePlayerIsMissing(RScenePlayerGlobal('RMemoryRead32'))&&!RScenePlayerIsMissing(RScenePlayerGlobal('RMemoryWrite8'))&&!RScenePlayerIsMissing(RScenePlayerGlobal('RMemoryWrite32')));}
+function RScenePlayerMakeMemory(regions){if(RScenePlayerHasCanonicalMemory()){var fn=RScenePlayerGlobal('RMemoryCreate');var m=fn(regions);if(RScenePlayerIsMissing(m))RScenePlayerRaise('R_MEMORY_CREATE_FAILED');m.canonical=1;return m;}return %[regions:regions,dirty:%[],canonical:0];}
+function RScenePlayerRegionsOverlap(a,b){return (a.base<b.base+b.size)&&(b.base<a.base+a.size);}
+function RScenePlayerRegionHasSource(reg,base,sourceBytes){if(reg.base>base||reg.base+reg.size<base+sourceBytes.count)return 0;if(reg.writable!=0&&reg.writable!=1)return 0;if(RScenePlayerIsMissing(reg.bytes))return 0;var off=base-reg.base;for(var i=0;i<sourceBytes.count;i++)if((0+reg.bytes[off+i])!=(0+sourceBytes[i]))return 0;return 1;}
+function RScenePlayerBuildMemory(w,init){if(RScenePlayerIsMissing(init.memory))RScenePlayerRaise('INITIAL_MEMORY_REQUIRED');var regions=[];var i,j;for(i=0;i<init.memory.count;i++){var r=init.memory[i];if(RScenePlayerIsMissing(r)||!RScenePlayerIsInteger(r.base)||!RScenePlayerIsInteger(r.size)||r.size<=0||RScenePlayerIsMissing(r.writable))RScenePlayerRaise('INVALID_INITIAL_MEMORY_REGION');var bytes=RScenePlayerBytesFromHex(r.hex);if(bytes.count!=r.size)RScenePlayerRaise('INITIAL_MEMORY_HEX_SIZE_MISMATCH');var kind=RScenePlayerIsMissing(r.kind)?'initial_memory':(''+r.kind);regions.push(%[base:r.base,size:r.size,writable:r.writable,bytes:bytes,read_byte:RScenePlayerMakeRegionReader(bytes,r.base,r.size,kind),kind:kind]);}for(i=0;i<regions.count;i++)for(j=i+1;j<regions.count;j++)if(RScenePlayerRegionsOverlap(regions[i],regions[j]))RScenePlayerRaise('OVERLAPPING_INITIAL_MEMORY_REGION');var sourceBytes=RScenePlayerBytesFromHex(w.bundle.source.hex);var srcBase=0+init.source_load_base;var found=0;for(i=0;i<regions.count;i++){var rr=regions[i];if(!RScenePlayerRegionsOverlap(rr,%[base:srcBase,size:sourceBytes.count]))continue;if(RScenePlayerRegionHasSource(rr,srcBase,sourceBytes)){found=1;rr.writable=1;rr.kind='source_execution_image';rr.source_execution_image=1;rr.source_original_sha256=w.bundle.source.sha256;}else RScenePlayerRaise('SOURCE_REGION_OVERLAP_NOT_IDENTICAL_READONLY');}if(found==0){if(!RScenePlayerIsMissing(init.include_source_region)&&(0+init.include_source_region)==0)RScenePlayerRaise('SOURCE_REGION_REQUIRED');var sourceKind='source_execution_image';regions.push(%[base:srcBase,size:sourceBytes.count,writable:1,bytes:sourceBytes,read_byte:RScenePlayerMakeRegionReader(sourceBytes,srcBase,sourceBytes.count,sourceKind),kind:sourceKind,source_execution_image:1,source_original_sha256:w.bundle.source.sha256]);for(i=0;i<regions.count-1;i++)if(RScenePlayerRegionsOverlap(regions[i],regions[regions.count-1]))RScenePlayerRaise('SOURCE_REGION_OVERLAP');}w.memory=RScenePlayerMakeMemory(regions);w.source_base=srcBase;w.source_end=srcBase+sourceBytes.count;w.source_exec_writable=1;w.source_image_origin='bundle_source_cow';w.source_original_sha256=w.bundle.source.sha256;w.source_exec_region_base=srcBase;w.source_exec_region_size=sourceBytes.count;return 1;}
+function RScenePlayerInitializeWorld(state,w,init){if(w.initialized==1)return RScenePlayerStatus(state,w.id);if(RScenePlayerIsMissing(init)){w.init=void;w.init_missing=['init'];RScenePlayerNextBlockWorld(w,'INITIAL_STATE_REQUIRED','explicit initial state is required; zeros are not substituted',%[missing:w.init_missing]);return RScenePlayerStatus(state,w.id);}w.init=RScenePlayerCloneInit(init);w.init_origin=RScenePlayerIsMissing(init.origin)?'unspecified':(''+init.origin);w.init_source_match=0;var missing=[];if(RScenePlayerIsMissing(init.entry)&&RScenePlayerIsMissing(init.entry_offset))missing.push('entry|entry_offset');if(!RScenePlayerIsMissing(init.entry)&&!RScenePlayerIsInteger(init.entry))missing.push('entry:Integer');if(!RScenePlayerIsMissing(init.entry_offset)&&!RScenePlayerIsInteger(init.entry_offset))missing.push('entry_offset:Integer');if(RScenePlayerIsMissing(init.source_load_base))missing.push('source_load_base');else if(!RScenePlayerIsInteger(init.source_load_base))missing.push('source_load_base:Integer');if(RScenePlayerIsMissing(init.ctx))missing.push('ctx');else if(!RScenePlayerIsInteger(init.ctx))missing.push('ctx:Integer');if(!RScenePlayerIsMissing(init.vm_ctx)&&!RScenePlayerIsInteger(init.vm_ctx))missing.push('vm_ctx:Integer');if(!RScenePlayerIsMissing(init.vm_stack_base)&&!RScenePlayerIsInteger(init.vm_stack_base))missing.push('vm_stack_base:Integer');if(!RScenePlayerIsMissing(init.vm_stack_size)&&!RScenePlayerIsInteger(init.vm_stack_size))missing.push('vm_stack_size:Integer');if(!RScenePlayerIsMissing(init.vm_origin)&&typeof init.vm_origin!='String')missing.push('vm_origin:String');if(RScenePlayerIsMissing(init.memory))missing.push('memory');if(missing.count>0){w.init_missing=missing;RScenePlayerNextBlockWorld(w,'INITIAL_STATE_REQUIRED','explicit initial state is required; zeros are not substituted',%[missing:missing]);return RScenePlayerStatus(state,w.id);}if(RScenePlayerIsMissing(w.bundle.header)||w.bundle.header.valid!=1){RScenePlayerNextBlockWorld(w,'BUNDLE_HEADER_INVALID','bundle cannot execute',%[]);return RScenePlayerStatus(state,w.id);}if(!RScenePlayerIsMissing(init.shared_memory)){try{RScenePlayerAttachSharedMemory(w,init);}catch(eMem){RScenePlayerNextBlockWorld(w,'INITIAL_STATE_INVALID',RScenePlayerExceptionText(eMem),%[]);return RScenePlayerStatus(state,w.id);}}else{try{RScenePlayerBuildMemory(w,init);}catch(e){RScenePlayerNextBlockWorld(w,'INITIAL_STATE_INVALID',RScenePlayerExceptionText(e),%[]);return RScenePlayerStatus(state,w.id);}}if(RScenePlayerIsMissing(state.memory))state.memory=w.memory;w.ctx=0+init.ctx;var entry=0;if(!RScenePlayerIsMissing(init.entry))entry=0+init.entry;else entry=(0+init.source_load_base)+(0+init.entry_offset);if(entry<w.source_base||entry>w.source_end){RScenePlayerNextBlockWorld(w,'ENTRY_OUT_OF_RANGE','entry outside source image',%[source_offset:entry-w.source_base]);return RScenePlayerStatus(state,w.id);}w.cursor=entry;if(!RScenePlayerIsMissing(init.source_sha256)&&(''+init.source_sha256)==(''+w.bundle.source.sha256))w.init_source_match=1;w.initialized=1;w.terminal='ready';w.blocked=0;w.completed=0;w.waiting=0;w.partial=0;w.exec_depth=0;w.first_block=void;w.block=void;w.pending_wait=void;w.pending_standalone=void;w.standalone_seq=0;w.standalone_bindings=[];w.completion_kind=void;return RScenePlayerStatus(state,w.id);}
+function RSceneMemRead8(mem,q){if(RScenePlayerIsMissing(mem)||!RScenePlayerIsInteger(q)||q<0)RScenePlayerRaise('INVALID_MEMORY_READ8');if(mem.canonical==1){var fn=RScenePlayerGlobal('RMemoryRead8');if(!RScenePlayerIsMissing(fn))return fn(mem,q);}var key=''+q;if(!RScenePlayerIsMissing(mem.dirty)&&!RScenePlayerIsMissing(mem.dirty[key]))return mem.dirty[key];if(RScenePlayerIsMissing(mem.regions))RScenePlayerRaise('UNMAPPED_MEMORY');for(var i=0;i<mem.regions.count;i++){var r=mem.regions[i];if(q>=r.base&&q<r.base+r.size){var reader=r.read_byte;if(!RScenePlayerIsMissing(reader))return reader(q-r.base);if(!RScenePlayerIsMissing(r.bytes))return r.bytes[q-r.base];}}RScenePlayerRaise('UNMAPPED_MEMORY');}
+function RSceneMemWrite8(mem,q,v){if(RScenePlayerIsMissing(mem)||!RScenePlayerIsInteger(q)||!RScenePlayerIsInteger(v))RScenePlayerRaise('INVALID_MEMORY_WRITE8');if(mem.canonical==1){var fn=RScenePlayerGlobal('RMemoryWrite8');if(!RScenePlayerIsMissing(fn)){fn(mem,q,v);return;}}if(RScenePlayerIsMissing(mem.regions))RScenePlayerRaise('UNMAPPED_MEMORY');for(var i=0;i<mem.regions.count;i++){var r=mem.regions[i];if(q>=r.base&&q<r.base+r.size){if(r.writable!=1)RScenePlayerRaise('READONLY_MEMORY');if(RScenePlayerIsMissing(mem.dirty))mem.dirty=%[];mem.dirty[''+q]=v&255;return;}}RScenePlayerRaise('UNMAPPED_MEMORY');}
+function RSceneMemRead16(mem,q){if(mem.canonical==1){var fn=RScenePlayerGlobal('RMemoryRead16');if(!RScenePlayerIsMissing(fn))return fn(mem,q);}var b0=RSceneMemRead8(mem,q);var b1=RSceneMemRead8(mem,q+1);return (b0|(b1<<8))&0xffff;}
+function RSceneMemRead32(mem,q){if(mem.canonical==1){var fn=RScenePlayerGlobal('RMemoryRead32');if(!RScenePlayerIsMissing(fn))return fn(mem,q);}var b0=RSceneMemRead8(mem,q);var b1=RSceneMemRead8(mem,q+1);var b2=RSceneMemRead8(mem,q+2);var b3=RSceneMemRead8(mem,q+3);return (b0|(b1<<8)|(b2<<16)|(b3<<24))&0xffffffff;}
+function RSceneMemWrite32(mem,q,v){if(mem.canonical==1){var fn=RScenePlayerGlobal('RMemoryWrite32');if(!RScenePlayerIsMissing(fn)){fn(mem,q,v);return;}}for(var i=0;i<4;i++)RSceneMemWrite8(mem,q+i,(v>>(8*i))&255);}
+function RSceneCbRd(q){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');return RSceneMemRead32(o.memory,q);}
+function RSceneCbRh(q){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');return RSceneMemRead16(o.memory,q);}
+function RSceneCbRb(q){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');return RSceneMemRead8(o.memory,q);}
+function RSceneCbWr(q,v){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');RSceneMemWrite32(o.memory,q,v);}
+function RSceneCbWb(q,v){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');RSceneMemWrite8(o.memory,q,v);}
+function RScenePlayerFindArrayBank(w,bank){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.init)||RScenePlayerIsMissing(w.init.arrays))return void;for(var i=0;i<w.init.arrays.count;i++){var row=w.init.arrays[i];if(!RScenePlayerIsMissing(row)&&!RScenePlayerIsMissing(row.id)&&(0+row.id)==(0+bank))return row;}return void;}
+function RSceneCbReadArray(p){
+    var o=RSceneActiveOwner;
+    if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');
+    var bank=RSceneMemRead32(o.memory,p);
+    var elem=RSceneMemRead32(o.memory,p+4);
+    var row=RScenePlayerFindArrayBank(o.world,bank);
+    if(!RScenePlayerIsMissing(row)&&!RScenePlayerIsMissing(row.values)){
+        if(elem>=row.values.count)RScenePlayerRaise('MISSING_LIVE_ARRAY');
+        return [0+row.values[elem],(p+8)&0xffffffff];
+    }
+    var base=RSceneCbResolveExpr(0,bank,o.world.source_base);
+    var address=(base+(elem*4))&0xffffffff;
+    var value=RSceneMemRead32(o.memory,address);
+    return [value,(p+8)&0xffffffff];
+}
+function RScenePlayerRequireRelocationComponent(name){if(RScenePlayerIsMissing(RScenePlayerGlobal(name)))RScenePlayerRaise('MISSING_CANONICAL_RELOCATION_COMPONENT:'+name);}
+function RSceneCbResolveBankWord(group,index){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');RScenePlayerRequireRelocationComponent('RLiveBankWord');var fn=RScenePlayerGlobal('RLiveBankWord');return fn(RSceneCbRd,group,index);}
+function RSceneCbResolveExpr(group,index,codeBase){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');var w=o.world;if(RScenePlayerIsMissing(w))RScenePlayerRaise('INVALID_ACTIVE_WORLD');if(!RScenePlayerIsMissing(w.init)&&!RScenePlayerIsMissing(w.init.expression_relocs)){var rows=w.init.expression_relocs;if(!RScenePlayerIsMissing(rows.count)){for(var i=0;i<rows.count;i++){var r=rows[i];if(RScenePlayerIsMissing(r)||RScenePlayerIsMissing(r.group)||RScenePlayerIsMissing(r.index))continue;if((0+r.group)!=(0+group)||(0+r.index)!=(0+index))continue;var kind=''+r.kind;if(kind=='absolute')return 0+r.value;if(kind=='relative')return (codeBase+(0+r.value))&0xffffffff;RScenePlayerRaise('MISSING_LIVE_RELOCATION_KIND');}}}RScenePlayerRequireRelocationComponent('RLiveRelocationValue');if(group==0||group==1||group==2){RScenePlayerRequireRelocationComponent('RLiveBankWord');RScenePlayerRequireRelocationComponent('RLiveBankVector');RScenePlayerRequireRelocationComponent('RLiveBankCapacity');if(group==0||group==2)RScenePlayerRequireRelocationComponent('RVMExtraIDiv');}var fn=RScenePlayerGlobal('RLiveRelocationValue');return fn(RSceneCbRd,group,index,codeBase,RSceneCbResolveBankWord);}
+function RScenePlayerVmContextFor(w){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.init))return void;if(RScenePlayerIsMissing(w.init.vm_ctx))return w.ctx;if(!RScenePlayerIsInteger(w.init.vm_ctx))RScenePlayerRaise('INVALID_VM_CTX');return 0+w.init.vm_ctx;}
+function RScenePlayerRegionAt(mem,q){if(RScenePlayerIsMissing(mem)||RScenePlayerIsMissing(mem.regions))return void;for(var i=0;i<mem.regions.count;i++){var r=mem.regions[i];if(q>=r.base&&q<r.base+r.size)return r;}return void;}
+function RScenePlayerRequireWritableRange(w,q,n,code){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.memory))RScenePlayerRaise('MEMORY_REQUIRED');for(var i=0;i<n;i++){var r=RScenePlayerRegionAt(w.memory,q+i);if(RScenePlayerIsMissing(r)||r.writable!=1)RScenePlayerRaise(code+':'+q);}}
+function RScenePlayerRequireReadableRange(w,q,n,code){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.memory))RScenePlayerRaise('MEMORY_REQUIRED');for(var i=0;i<n;i++){var r=RScenePlayerRegionAt(w.memory,q+i);if(RScenePlayerIsMissing(r))RScenePlayerRaise(code+':'+q);}}
+function RScenePlayerValidateVmWorkspace(w){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.init))RScenePlayerRaise('INVALID_WORLD');if(RScenePlayerIsMissing(w.init.vm_ctx))return %[ok:1,used:0,legacy:1,ctx:w.ctx,sp:void,byte24:void,field20:void];if(!RScenePlayerIsInteger(w.init.vm_ctx))RScenePlayerRaise('INVALID_VM_CTX');var ctx=0+w.init.vm_ctx;RScenePlayerRequireWritableRange(w,(ctx+8)&0xffffffff,4,'VM_CTX_PC_UNWRITABLE');RScenePlayerRequireWritableRange(w,(ctx+12)&0xffffffff,4,'VM_CTX_SP_UNWRITABLE');RScenePlayerRequireReadableRange(w,(ctx+20)&0xffffffff,4,'VM_CTX_FLAG20_UNMAPPED');RScenePlayerRequireReadableRange(w,(ctx+24)&0xffffffff,1,'VM_CTX_FLAG24_UNMAPPED');var sp=RSceneMemRead32(w.memory,(ctx+12)&0xffffffff);if(!RScenePlayerIsInteger(sp))RScenePlayerRaise('VM_CTX_SP_INVALID');RScenePlayerRequireWritableRange(w,sp,4,'VM_STACK_UNWRITABLE');var b24=RSceneMemRead8(w.memory,(ctx+24)&0xffffffff);var f20=RSceneMemRead32(w.memory,(ctx+20)&0xffffffff);if(b24!=0&&f20!=0)RScenePlayerRaise('UNSUPPORTED_VM_CONTEXT');return %[ok:1,used:1,legacy:0,ctx:ctx,sp:sp,byte24:b24,field20:f20];}
+function RScenePlayerEvalExpression(p){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');var w=o.world;var fn=RScenePlayerGlobal('RLiveExpressionEvaluate');var vm=RScenePlayerGlobal('RVMRun');if(RScenePlayerIsMissing(fn)||RScenePlayerIsMissing(vm))RScenePlayerRaise('MISSING_LIVE_EXPRESSION_COMPONENT');if(RScenePlayerIsMissing(w.init.expr_cursor_addr)||!RScenePlayerIsInteger(w.init.vm_max_steps)||w.init.vm_max_steps<=0)RScenePlayerRaise('MISSING_LIVE_EXPRESSION_STATE');var vmCtx=RScenePlayerVmContextFor(w);if(RScenePlayerIsMissing(vmCtx)||!RScenePlayerIsInteger(vmCtx))RScenePlayerRaise('INVALID_VM_CTX');RScenePlayerValidateVmWorkspace(w);var post=fn(RSceneCbRd,RSceneCbWr,RSceneCbRh,RSceneCbRb,RSceneCbWb,p,w.init.expr_cursor_addr,vmCtx,RSceneCbResolveExpr,RSceneCbVmNative,vm,w.init.vm_max_steps);if(RScenePlayerIsMissing(post)||!RScenePlayerIsInteger(post.value)||!RScenePlayerIsInteger(post.next_cursor))RScenePlayerRaise('INVALID_LIVE_EXPRESSION_RESULT');return [post.value&0xffffffff,post.next_cursor&0xffffffff];}
+function RSceneCbVmNative(addr,arg){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');return RSceneCbInvoke(addr,o.world.ctx,[arg]);}
+function RScenePlayerFindNative(w,addr){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.init)||RScenePlayerIsMissing(w.init.native_handlers))return void;for(var i=0;i<w.init.native_handlers.count;i++){var h=w.init.native_handlers[i];if(!RScenePlayerIsMissing(h)&&!RScenePlayerIsMissing(h.address)&&(0+h.address)==(0+addr))return h;}return void;}
+function RScenePlayerParamTexts(rec){var out=[];if(RScenePlayerIsMissing(rec)||RScenePlayerIsMissing(rec.items))return out;for(var i=0;i<rec.items.count;i++){var it=rec.items[i];if(!RScenePlayerIsMissing(it)&&(''+it.kind)=='string'&&!RScenePlayerIsMissing(it.text))out.push(''+it.text);else out.push('');}return out;}
+function RScenePlayerParamNumbers(rec){var out=[];if(RScenePlayerIsMissing(rec)||RScenePlayerIsMissing(rec.items))return out;for(var i=0;i<rec.items.count;i++){var it=rec.items[i];if(!RScenePlayerIsMissing(it)&&((''+it.kind)=='integer'||(!RScenePlayerIsMissing(it.tag)&&(0+it.tag)==2))&&!RScenePlayerIsMissing(it.value))out.push(0+it.value);else out.push(0);}return out;}
+function RScenePlayerNormalizeNative(w,r,action){if(RScenePlayerIsInteger(r))return r&0xffffffff;if(RScenePlayerIsMissing(r))RScenePlayerRaise('INVALID_NATIVE_RESULT');if(!RScenePlayerIsMissing(r.ok)&&(0+r.ok)==0){var rc=RScenePlayerIsMissing(r.code)?'':(''+r.code);var rd=RScenePlayerIsMissing(r.detail)?'':(''+r.detail);RScenePlayerRaise('BACKEND_ACTION_FAILED:'+action+(rc==''?'':(':'+rc))+(rd==''?'':(':'+rd)));}if(!RScenePlayerIsMissing(r.wait_ms)&&(0+r.wait_ms)>0){var tag=RScenePlayerIsMissing(r.wait_tag)?action:(''+r.wait_tag);RScenePlayerRequestWait(RSceneActiveState,w.id,0+r.wait_ms,tag);}if(RScenePlayerIsInteger(r.value))return r.value&0xffffffff;RScenePlayerRaise('INVALID_NATIVE_RESULT_VALUE');}
+function RSceneCbInvoke(addr,ctx,args){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');var w=o.world;var state=o.state;var mapping=RScenePlayerFindNative(w,addr);var action='';if(!RScenePlayerIsMissing(mapping)&&!RScenePlayerIsMissing(mapping.action))action=''+mapping.action;var rec=RSceneActiveRecord;var desc=RSceneActiveRecordDesc;var payload=%[action:action,address:addr,ctx:ctx,args:args,record:rec,record_desc:desc,evaluated_record:RSceneActiveRecord,evaluated_items:(RScenePlayerIsMissing(RSceneActiveRecord)?[]:RSceneActiveRecord.items),items:(RScenePlayerIsMissing(desc)?[]:desc.items),param_texts:RScenePlayerParamTexts(desc),param_numbers:RScenePlayerParamNumbers(desc),source_sha256:w.bundle.source.sha256,bundle_id:w.bundle.id,offset:(RScenePlayerIsMissing(desc)?-1:desc.start),opcode:(RScenePlayerIsMissing(desc)?-1:desc.opcode),mapping:mapping,state:state,world:w,owner:o];var r=void;var sourceControlHandled=0;var managerVirtualHandled=0;var managerVirtualHandles=RScenePlayerGlobal('RSceneSystemManagerVirtualHandles');if(!RScenePlayerIsMissing(managerVirtualHandles)&&managerVirtualHandles(addr)==1){var ensureManager=RScenePlayerGlobal('RSceneSystemSobEnsureManager');var managerReady=(!RScenePlayerIsMissing(ensureManager))?ensureManager(w):0;if(managerReady!=1)RScenePlayerRaise('MANAGER_NOT_INSTALLED');r=RSceneSystemManagerVirtualInvoke(w,addr,ctx,args);managerVirtualHandled=1;}if(managerVirtualHandled){}else if(addr==0x41B3A0){var sourceControlBefore=RScenePlayerGlobal('K09NativeSourceControlBeforeNativeInvoke');if(!RScenePlayerIsMissing(sourceControlBefore)){var sourceControlReady=sourceControlBefore(w,addr);if(sourceControlReady){r=w.init.native_invoke(addr,ctx,args,payload);sourceControlHandled=1;}}}if(sourceControlHandled){}else if(!RScenePlayerIsMissing(mapping)&&action!=''){if(!RScenePlayerIsMissing(state.backend)&&!RScenePlayerIsMissing(state.backend.invokeNative))r=state.backend.invokeNative(action,payload,w);else{var hostInvoke=RScenePlayerGlobal('RSceneEngineHostInvokeNative');if(!RScenePlayerIsMissing(hostInvoke))r=hostInvoke(action,payload,w);else RScenePlayerRaise('MISSING_NATIVE_BACKEND');}}else if(!RScenePlayerIsMissing(w.init.native_invoke)){r=w.init.native_invoke(addr,ctx,args,payload);}else RScenePlayerRaise('UNSUPPORTED_NATIVE_HANDLER');return RScenePlayerNormalizeNative(w,r,(action==''?'native':action));}
+function RSceneCbApiCopyString(handle,dest,src){if(src==0)RScenePlayerRaise('INVALID_STRING_SOURCE');var n=0;while(true){var b=RSceneCbRb(src+n);RSceneCbWb(dest+n,b);if(b==0)break;n++;if(n>0x10000)RScenePlayerRaise('STRING_COPY_TOO_LONG');}return n;}
+function RSceneCbApiFormatInt32(handler,dest,formatAddr,value){var o=RSceneActiveOwner;if(RScenePlayerIsMissing(o))RScenePlayerRaise('NO_ACTIVE_OWNER');var mapping=RScenePlayerFindNative(o.world,handler);if(RScenePlayerIsMissing(mapping)&&RScenePlayerIsMissing(o.world.init.native_invoke))RScenePlayerRaise('UNSUPPORTED_NATIVE_FORMAT_HANDLER');return RSceneCbInvoke(handler,o.world.ctx,[dest,formatAddr,value]);}
+function RScenePlayerRecordAt(bundle,rel){for(var i=0;i<bundle.records.count;i++)if((0+bundle.records[i].start)==(0+rel))return bundle.records[i];return void;}
+function RScenePlayerRecordContaining(bundle,rel){for(var i=0;i<bundle.records.count;i++)if((0+rel)>(0+bundle.records[i].start)&&(0+rel)<(0+bundle.records[i].end))return bundle.records[i];return void;}
+function RScenePlayerCoverageAt(bundle,rel){if(RScenePlayerIsMissing(bundle.coverage))return void;for(var i=0;i<bundle.coverage.count;i++){var s=bundle.coverage[i];if((0+rel)>=(0+s.start)&&(0+rel)<(0+s.end))return s;}return void;}
+function RScenePlayerLiteralAt(bundle,rel){if(RScenePlayerIsMissing(bundle.literals))return void;for(var i=0;i<bundle.literals.count;i++)if((0+bundle.literals[i].start)==(0+rel))return bundle.literals[i];return void;}
+function RScenePlayerPreflight(w,rec){var op=0+rec.opcode;var generic=!RScenePlayerIsMissing(w.init.native_invoke);if(op>11){if((RScenePlayerIsMissing(w.init.native_handlers)||w.init.native_handlers.count==0)&&generic==0){RScenePlayerBlockRecord(w,rec,'UNSUPPORTED_OPCODE','no native mapping supplied for high opcode',%[]);return 0;}var table=0;var handler=0;try{table=RScenePlayerResolveHandlerTable(w);}catch(e){RScenePlayerBlockRecord(w,rec,'NATIVE_HANDLER_TABLE_UNREADABLE',RScenePlayerExceptionText(e),%[]);return 0;}if(table==0){RScenePlayerBlockRecord(w,rec,'NATIVE_HANDLER_TABLE_MISSING','handler table is zero',%[]);return 0;}if(!RScenePlayerIsMissing(w.init.handler_table_count)){if(!RScenePlayerIsInteger(w.init.handler_table_count)||(0+w.init.handler_table_count)<0){RScenePlayerBlockRecord(w,rec,'HANDLER_TABLE_COUNT_INVALID','handler_table_count must be a non-negative Integer',%[]);return 0;}if(op>=(0+w.init.handler_table_count)){RScenePlayerBlockRecord(w,rec,'NATIVE_HANDLER_OPCODE_OUT_OF_TABLE','opcode outside declared handler table',%[opcode:op,count:0+w.init.handler_table_count]);return 0;}}try{handler=RSceneMemRead32(w.memory,(table+(op*4))&0xffffffff);}catch(e2){RScenePlayerBlockRecord(w,rec,'NATIVE_HANDLER_UNREADABLE',RScenePlayerExceptionText(e2),%[]);return 0;}if(handler==0){RScenePlayerBlockRecord(w,rec,'NATIVE_HANDLER_MISSING','handler pointer is zero',%[address:handler]);return 0;}if(generic==0&&RScenePlayerIsMissing(RScenePlayerFindNative(w,handler))){RScenePlayerBlockRecord(w,rec,'UNSUPPORTED_NATIVE_HANDLER','handler address is not mapped',%[address:handler]);return 0;}return 1;}if(op==5){var fhAddr=0x518394;if(!RScenePlayerIsMissing(w.init.format_handler_addr)){if(!RScenePlayerIsInteger(w.init.format_handler_addr)){RScenePlayerBlockRecord(w,rec,'FORMAT_HANDLER_ADDR_INVALID','format_handler_addr must be Integer',%[]);return 0;}fhAddr=0+w.init.format_handler_addr;}var ah=0;try{ah=RSceneMemRead32(w.memory,fhAddr);}catch(e3){RScenePlayerBlockRecord(w,rec,'FIXED_HANDLER_ADDRESS_UNMAPPED',RScenePlayerExceptionText(e3),%[]);return 0;}if(generic==0&&RScenePlayerIsMissing(RScenePlayerFindNative(w,ah))){RScenePlayerBlockRecord(w,rec,'UNSUPPORTED_NATIVE_HANDLER','formatInt32 handler is not mapped',%[address:ah]);return 0;}return 1;}if(op==7||op==8||op==9||op==10||op==11){var tb=0;var off=0;if(op==7)off=0x14;else if(op==8)off=0x18;else if(op==9)off=0x1c;else if(op==10)off=0x0c;else off=0x10;try{tb=RSceneMemRead32(w.memory,w.ctx);}catch(e4){RScenePlayerBlockRecord(w,rec,'LOW_HANDLER_TABLE_UNREADABLE',RScenePlayerExceptionText(e4),%[]);return 0;}if(tb==0){RScenePlayerBlockRecord(w,rec,'LOW_HANDLER_TABLE_MISSING','ctx table is zero',%[]);return 0;}var lh=RSceneMemRead32(w.memory,(tb+off)&0xffffffff);if(generic==0&&RScenePlayerIsMissing(RScenePlayerFindNative(w,lh))){RScenePlayerBlockRecord(w,rec,'UNSUPPORTED_NATIVE_HANDLER','low handler is not mapped',%[address:lh]);return 0;}}return 1;}
+function RScenePlayerScratchFor(w,op){if(op!=7&&op!=8&&op!=9&&op!=11)return [];if(RScenePlayerIsMissing(w.init.scratch)||w.init.scratch.count<2)RScenePlayerRaise('MISSING_SCRATCH');return [0+w.init.scratch[0],0+w.init.scratch[1]];}
+function RScenePlayerExecSave(){return %[world:RSceneActiveWorld,state:RSceneActiveState,memory:RSceneActiveMemory,record:RSceneActiveRecord,desc:RSceneActiveRecordDesc,owner:RSceneActiveOwner,depth:RSceneActiveDepth];}
+function RScenePlayerExecEnter(state,w,record,desc){var saved=RScenePlayerExecSave();RSceneOwnerSeq++;var owner=%[kind:'r-scene-callback-owner',id:RSceneOwnerSeq,world:w,state:state,memory:w.memory,record:record,desc:desc,depth:saved.depth+1];RSceneActiveOwner=owner;RSceneActiveWorld=w;RSceneActiveState=state;RSceneActiveMemory=w.memory;RSceneActiveRecord=record;RSceneActiveRecordDesc=desc;RSceneActiveDepth=saved.depth+1;w.exec_depth=(0+w.exec_depth)+1;return saved;}
+function RScenePlayerExecLeave(saved){if(RScenePlayerIsMissing(saved))return;var w=RSceneActiveWorld;if(!RScenePlayerIsMissing(w)&&!RScenePlayerIsMissing(w.exec_depth)&&(0+w.exec_depth)>0)w.exec_depth=(0+w.exec_depth)-1;RSceneActiveWorld=saved.world;RSceneActiveState=saved.state;RSceneActiveMemory=saved.memory;RSceneActiveRecord=saved.record;RSceneActiveRecordDesc=saved.desc;RSceneActiveOwner=saved.owner;RSceneActiveDepth=saved.depth;}
+function RScenePlayerAttachSharedMemory(w,init){if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.bundle)||RScenePlayerIsMissing(w.bundle.source))RScenePlayerRaise('SHARED_SOURCE_BUNDLE_INVALID');if(RScenePlayerIsMissing(init.shared_memory)||RScenePlayerIsMissing(init.shared_memory.regions))RScenePlayerRaise('SHARED_MEMORY_INVALID');var base=init.shared_source_base;if(RScenePlayerIsMissing(base))base=init.source_load_base;if(!RScenePlayerIsInteger(base))RScenePlayerRaise('SHARED_SOURCE_BASE_INVALID');base=base&0xffffffff;var size=0+w.bundle.source.size;var end=(base+size)&0xffffffff;if(end<base)RScenePlayerRaise('SHARED_SOURCE_RANGE_OVERFLOW');var reg=void;var i=0;while(i<init.shared_memory.regions.count){var r=init.shared_memory.regions[i];if(!RScenePlayerIsMissing(r)&&RScenePlayerIsInteger(r.base)&&(0+r.base)==base){reg=r;break;}i++;}if(RScenePlayerIsMissing(reg))RScenePlayerRaise('SHARED_SOURCE_REGION_MISSING:'+base);if((0+reg.size)<size)RScenePlayerRaise('SHARED_SOURCE_REGION_TOO_SMALL:'+base);if(!RScenePlayerIsMissing(reg.source_original_sha256)&&(''+reg.source_original_sha256)!=(''+w.bundle.source.sha256))RScenePlayerRaise('SHARED_SOURCE_SHA_MISMATCH:'+base);w.memory=init.shared_memory;w.source_base=base;w.source_end=end;w.source_exec_writable=1;w.source_image_origin='bundle_source_cow';w.source_original_sha256=w.bundle.source.sha256;w.source_exec_region_base=base;w.source_exec_region_size=size;return 1;}
+function RScenePlayerStepRecord(state,w,rec){if((''+rec.parse_status)!='complete'){RScenePlayerBlockRecord(w,rec,'RECORD_PARSE_INCOMPLETE','record parameters are not fully decoded',%[]);return RScenePlayerStatus(state,w.id);}if(!RScenePlayerIsInteger(rec.opcode)||rec.opcode<0){RScenePlayerBlockRecord(w,rec,'INVALID_RECORD_OPCODE','opcode is not Integer',%[]);return RScenePlayerStatus(state,w.id);}w.current_record=rec;w.current_desc=rec;if(RScenePlayerPreflight(w,rec)!=1)return RScenePlayerStatus(state,w.id);if(RScenePlayerTransitionEffectBarrier(state,w,rec)==1)return RScenePlayerStatus(state,w.id);if(RScenePlayerIsMissing(RScenePlayerGlobal('RLiveRecord'))||RScenePlayerIsMissing(RScenePlayerGlobal('RLiveRecordDispatch'))){RScenePlayerBlockRecord(w,rec,'CANONICAL_COMPONENT_MISSING','RLiveRecord/RLiveRecordDispatch not loaded',%[]);return RScenePlayerStatus(state,w.id);}if((0+rec.opcode)>11&&RScenePlayerIsMissing(RScenePlayerGlobal('RLiveRecordDispatchHigh'))){RScenePlayerBlockRecord(w,rec,'CANONICAL_COMPONENT_MISSING','RLiveRecordDispatchHigh not loaded',%[]);return RScenePlayerStatus(state,w.id);}var scratch=[];try{scratch=RScenePlayerScratchFor(w,0+rec.opcode);}catch(e0){RScenePlayerBlockRecord(w,rec,'MISSING_SCRATCH',RScenePlayerExceptionText(e0),%[]);return RScenePlayerStatus(state,w.id);}var saved=RScenePlayerExecEnter(state,w,void,rec);var live=void;try{var liveFn=RScenePlayerGlobal('RLiveRecord');live=liveFn(RSceneCbRd,RSceneCbWr,RSceneCbRh,RSceneCbRb,w.ctx,w.cursor,RSceneCbReadArray,RScenePlayerEvalExpression,RScenePlayerEvalExpression);}catch(e1){RScenePlayerExecLeave(saved);RScenePlayerBlockRecord(w,rec,'LIVE_RECORD_EXCEPTION',RScenePlayerExceptionText(e1),%[]);return RScenePlayerStatus(state,w.id);}RSceneActiveRecord=live;if(!RScenePlayerIsMissing(RSceneActiveOwner))RSceneActiveOwner.record=live;if(RScenePlayerIsMissing(live)||RScenePlayerIsMissing(live.accepted)){RScenePlayerExecLeave(saved);RScenePlayerBlockRecord(w,rec,'INVALID_LIVE_RECORD_RESULT','live record returned no accepted field',%[]);return RScenePlayerStatus(state,w.id);}if(RScenePlayerAsBool(live.accepted)!=1){var skip=live.next_cursor;RScenePlayerExecLeave(saved);if(RScenePlayerIsMissing(skip)||!RScenePlayerIsInteger(skip)||skip<w.source_base||skip>w.source_end){RScenePlayerBlockRecord(w,rec,'REJECTED_RECORD_TARGET_OUTSIDE_SOURCE','condition skip left source',%[]);return RScenePlayerStatus(state,w.id);}w.cursor=skip;w.dispatched++;RScenePlayerMaybeComplete(w);return RScenePlayerStatus(state,w.id);}var api=%[copyString:RSceneCbApiCopyString,formatInt32:RSceneCbApiFormatInt32];var target=0;try{var dispatchFn=RScenePlayerGlobal('RLiveRecordDispatch');target=dispatchFn(RSceneCbRd,RSceneCbWr,RSceneCbRb,w.ctx,live,RSceneCbInvoke,api,scratch);}catch(e2){RScenePlayerExecLeave(saved);RScenePlayerBlockRecord(w,rec,'RECORD_DISPATCH_EXCEPTION',RScenePlayerExceptionText(e2),%[]);return RScenePlayerStatus(state,w.id);}RScenePlayerExecLeave(saved);if(!RScenePlayerIsInteger(target)){RScenePlayerBlockRecord(w,rec,'INVALID_DISPATCH_RESULT','canonical dispatch returned non-Integer',%[]);return RScenePlayerStatus(state,w.id);}target=target&0xffffffff;if(target==0){RScenePlayerBlockRecord(w,rec,'AMBIGUOUS_ZERO_DISPATCH_RESULT','zero is not treated as success',%[]);return RScenePlayerStatus(state,w.id);}if(!RScenePlayerIsMissing(state.cross_source)){var acceptFn=RScenePlayerGlobal('RSceneBundleTransitionAcceptTarget');if(!RScenePlayerIsMissing(acceptFn)){var cross=void;try{cross=acceptFn(state,w,target,live);}catch(eCross){RScenePlayerBlockRecord(w,rec,'CROSS_SOURCE_ACCEPT_EXCEPTION',RScenePlayerExceptionText(eCross),%[]);return RScenePlayerStatus(state,w.id);}if(!RScenePlayerIsMissing(cross)&&!RScenePlayerIsMissing(cross.handled)&&(0+cross.handled)==1){var aw=RScenePlayerGetWorld(state,void);return RScenePlayerStatus(state,RScenePlayerIsMissing(aw)?w.id:aw.id);}}}if(target>=w.source_base&&target<=w.source_end){var observeFn=RScenePlayerGlobal('RSceneBundleTransitionObserveLocalTarget');if(!RScenePlayerIsMissing(observeFn)&&!RScenePlayerIsMissing(state.cross_source)){try{observeFn(state,w,target,live);}catch(eObs){}}}if(target<w.source_base||target>w.source_end){RScenePlayerBlockRecord(w,rec,'CONTROL_TARGET_OUTSIDE_SOURCE','dispatch target outside source image',%[address:target]);return RScenePlayerStatus(state,w.id);}if(RScenePlayerTransitionEffectTrack(state,w,rec)==1)return RScenePlayerStatus(state,w.id);if(!RScenePlayerIsMissing(w.pending_wait)){w.pending_wait.resume_cursor=target;w.waiting=1;w.terminal='waiting';return RScenePlayerStatus(state,w.id);}w.cursor=target;w.dispatched++;RScenePlayerMaybeComplete(w);return RScenePlayerStatus(state,w.id);}
+function RScenePlayerApplyStandaloneResult(state,w,r){if(RScenePlayerIsMissing(w))return RScenePlayerStatus(state,void);if(RScenePlayerIsMissing(r)){RScenePlayerNextBlockWorld(w,'STANDALONE_RESULT_MISSING','standalone helper returned void',%[]);var s0=RScenePlayerStatus(state,w.id);s0.standalone_result=r;return s0;}if(!RScenePlayerIsMissing(r.vm_yield)&&(0+r.vm_yield)==1){if(RScenePlayerIsMissing(w.pending_standalone)){RScenePlayerNextBlockWorld(w,'STANDALONE_PENDING_STATE_MISSING','yield result has no world pending state',%[details:r]);var sy0=RScenePlayerStatus(state,w.id);sy0.standalone_result=r;return sy0;}w.waiting=1;w.blocked=0;w.partial=0;w.terminal='waiting';w.last_error=(RScenePlayerIsMissing(r.code)?'':(''+r.code));var sy=RScenePlayerStatus(state,w.id);sy.standalone_result=r;return sy;}if(!RScenePlayerIsMissing(r.ok)&&(0+r.ok)==1){var next=void;if(!RScenePlayerIsMissing(r.next_rel)&&RScenePlayerIsInteger(r.next_rel))next=0+r.next_rel;else if(!RScenePlayerIsMissing(r.end)&&RScenePlayerIsInteger(r.end))next=0+r.end;if(RScenePlayerIsMissing(next)||next<0||next>(0+w.bundle.source.size)){RScenePlayerNextBlockWorld(w,'STANDALONE_NEXT_OUTSIDE_SOURCE','standalone end outside source',%[details:r]);var sn=RScenePlayerStatus(state,w.id);sn.standalone_result=r;return sn;}w.pending_standalone=void;w.waiting=0;w.blocked=0;w.partial=0;w.terminal='ready';w.last_error=void;w.cursor=w.source_base+next;w.dispatched++;RScenePlayerMaybeComplete(w);var sc=RScenePlayerStatus(state,w.id);sc.standalone_result=r;return sc;}var code='STANDALONE_EXPRESSION_BLOCKED';var msg='standalone expression blocked';if(!RScenePlayerIsMissing(r.code))code=''+r.code;if(!RScenePlayerIsMissing(r.message))msg=''+r.message;var ex=%[details:r];if(!RScenePlayerIsMissing(r.start))ex.source_offset=0+r.start;RScenePlayerNextBlockWorld(w,code,msg,ex);var sb=RScenePlayerStatus(state,w.id);sb.standalone_result=r;return sb;}
+function RScenePlayerStepStandalone(state,w,seg){var start=0+seg.start;var metaFn=RScenePlayerGlobal('RSceneStandaloneExpressionMetadataAt');if(RScenePlayerIsMissing(metaFn)){RScenePlayerNextBlockWorld(w,'MISSING_STANDALONE_COMPONENT','RSceneStandaloneExpressionMetadataAt not loaded',%[source_offset:start]);return RScenePlayerStatus(state,w.id);}var meta=void;try{meta=metaFn(w.bundle,start);}catch(eMeta){RScenePlayerNextBlockWorld(w,'STANDALONE_METADATA_INVALID',RScenePlayerExceptionText(eMeta),%[source_offset:start]);return RScenePlayerStatus(state,w.id);}if(RScenePlayerIsMissing(meta)){RScenePlayerNextBlockWorld(w,'STANDALONE_METADATA_MISSING','bundle.standalone_expressions has no row for this start',%[source_offset:start]);return RScenePlayerStatus(state,w.id);}var execFn=RScenePlayerGlobal('RSceneStandaloneExpressionExecute');if(RScenePlayerIsMissing(execFn)){RScenePlayerNextBlockWorld(w,'MISSING_STANDALONE_COMPONENT','RSceneStandaloneExpressionExecute not loaded',%[source_offset:start]);return RScenePlayerStatus(state,w.id);}var saved=RScenePlayerExecEnter(state,w,void,void);var r=void;try{r=execFn(state,w,start,meta);}catch(e){r=%[ok:0,blocked:1,code:'STANDALONE_EXECUTE_EXCEPTION',message:RScenePlayerExceptionText(e),start:start,end:start,stage:'player']; }RScenePlayerExecLeave(saved);var result=RScenePlayerApplyStandaloneResult(state,w,r);if(!RScenePlayerIsMissing(r)&&!RScenePlayerIsMissing(r.vm_yield)&&(0+r.vm_yield)==1){var after=RScenePlayerGlobal('K09NativeSourceControlAfterStandaloneYield');if(!RScenePlayerIsMissing(after))result=after(state,w,result,r);}return result;}
+function RScenePlayerResumeStandalone(state,worldId,token,controlOk){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w))return RScenePlayerStatus(state,worldId);var p=w.pending_standalone;if(RScenePlayerIsMissing(p)){var s0=RScenePlayerStatus(state,w.id);s0.standalone_resume=%[ok:0,blocked:1,code:'STANDALONE_PENDING_MISSING',message:'no pending standalone expression',start:-1,end:-1,stage:'resume'];return s0;}if(!RScenePlayerIsMissing(token)&&(''+token)!=(''+p.token)){var s1=RScenePlayerStatus(state,w.id);s1.standalone_resume=%[ok:0,blocked:1,code:'STANDALONE_TOKEN_MISMATCH',message:'pending token does not match',token:token,expected:p.token,start:p.start,end:p.end,stage:'resume'];return s1;}var resFn=RScenePlayerGlobal('RSceneStandaloneExpressionResume');var saved=RScenePlayerExecEnter(state,w,void,void);var r=void;if(RScenePlayerIsMissing(resFn)){r=%[ok:0,blocked:1,code:'MISSING_STANDALONE_COMPONENT',message:'RSceneStandaloneExpressionResume not loaded',start:p.start,end:p.end,stage:'resume'];}else{try{r=resFn(state,w,p,controlOk);}catch(e){r=%[ok:0,blocked:1,code:'STANDALONE_RESUME_EXCEPTION',message:RScenePlayerExceptionText(e),start:p.start,end:p.end,stage:'resume']; }}RScenePlayerExecLeave(saved);var st=RScenePlayerApplyStandaloneResult(state,w,r);st.standalone_resume=r;st.standalone_ok=(RScenePlayerIsMissing(r.ok)?0:(0+r.ok));st.standalone_code=(RScenePlayerIsMissing(r.code)?'':(''+r.code));st.standalone_vm_yield=(RScenePlayerIsMissing(r.vm_yield)?0:(0+r.vm_yield));return st;}
+function RScenePlayerStepLiteral(state,w,seg){var litFn=RScenePlayerGlobal('RLiteralRun');if(RScenePlayerIsMissing(litFn)){RScenePlayerNextBlockWorld(w,'CANONICAL_COMPONENT_MISSING','RLiteralRun not loaded',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}var lit=RScenePlayerLiteralAt(w.bundle,seg.start);if(RScenePlayerIsMissing(lit)){RScenePlayerNextBlockWorld(w,'LITERAL_DESCRIPTOR_MISSING','literal bytes have no descriptor',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}if((''+lit.decode_status)!='ok'){RScenePlayerNextBlockWorld(w,'LITERAL_DECODE_UNAVAILABLE',lit.decode_status,%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}var absStart=w.source_base+(0+seg.start);var absEnd=w.source_base+(0+seg.end);var saved=RScenePlayerExecEnter(state,w,void,void);var run=void;try{run=litFn(RSceneCbRb,absStart,absEnd);}catch(e){RScenePlayerExecLeave(saved);RScenePlayerNextBlockWorld(w,'LITERAL_RUN_EXCEPTION',RScenePlayerExceptionText(e),%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}RScenePlayerExecLeave(saved);var runEnd=void;if(RScenePlayerIsInteger(run))runEnd=0+run;else if(!RScenePlayerIsMissing(run)&&!RScenePlayerIsMissing(run.end)&&RScenePlayerIsInteger(run.end))runEnd=0+run.end;if(RScenePlayerIsMissing(runEnd)||runEnd<absStart||runEnd>absEnd){RScenePlayerNextBlockWorld(w,'INVALID_LITERAL_RESULT','RLiteralRun returned invalid end',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}if(RScenePlayerIsMissing(lit.text)||(''+lit.text)==''){RScenePlayerNextBlockWorld(w,'LITERAL_TEXT_EMPTY','no display text decoded from literal bytes',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}var backend=state.backend;if(RScenePlayerIsMissing(backend)||RScenePlayerIsMissing(backend.showText)){RScenePlayerNextBlockWorld(w,'MISSING_BACKEND_TEXT','backend has no showText',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}var meta=%[bundle_id:w.bundle.id,source_sha256:w.bundle.source.sha256,source_offset:seg.start,source_end:seg.end,stop:lit.stop,payload_sha256:lit.payload_sha256,world_id:w.id];var r=void;try{r=backend.showText(''+lit.text,meta);}catch(e2){RScenePlayerNextBlockWorld(w,'BACKEND_TEXT_EXCEPTION',RScenePlayerExceptionText(e2),%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}if(RScenePlayerIsMissing(r)){RScenePlayerNextBlockWorld(w,'INVALID_BACKEND_TEXT_RESULT','showText returned no receipt',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}if(!RScenePlayerIsMissing(r.ok)&&(0+r.ok)==0){RScenePlayerNextBlockWorld(w,'BACKEND_TEXT_FAILED','showText returned ok=0',%[source_offset:seg.start]);return RScenePlayerStatus(state,w.id);}var next=runEnd-w.source_base;if((''+lit.stop)=='nul'&&next<(0+seg.end))next++;if(next<=(0+seg.start))next=(0+seg.start)+1;if(next>(0+w.bundle.source.size)){RScenePlayerNextBlockWorld(w,'LITERAL_NEXT_OUTSIDE_SOURCE','literal cursor left source',%[source_offset:next]);return RScenePlayerStatus(state,w.id);}var waitFlag=1;if(!RScenePlayerIsMissing(r.wait))waitFlag=((0+r.wait)!=0)?1:0;w.texts++;if(waitFlag!=0){RScenePlayerRequestWait(state,w.id,0,'text');if(RScenePlayerIsMissing(w.pending_wait)){RScenePlayerNextBlockWorld(w,'WAIT_STATE_MISSING','text wait token could not be created',%[source_offset:next]);return RScenePlayerStatus(state,w.id);}w.pending_wait.resume_cursor=w.source_base+next;w.terminal='waiting';return RScenePlayerStatus(state,w.id);}w.cursor=w.source_base+next;RScenePlayerMaybeComplete(w);return RScenePlayerStatus(state,w.id);}
+function RScenePlayerStep(state,worldId){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w))return RScenePlayerStatus(state,worldId);if(!RScenePlayerIsMissing(w.pending_standalone))return RScenePlayerStatus(state,w.id);if(w.terminal=='complete'||w.terminal=='blocked')return RScenePlayerStatus(state,w.id);if(w.waiting==1||!RScenePlayerIsMissing(w.pending_wait))return RScenePlayerStatus(state,w.id);if(w.initialized!=1){if(RScenePlayerIsMissing(w.first_block))RScenePlayerNextBlockWorld(w,'INITIAL_STATE_REQUIRED','explicit initial state is required; zeros are not substituted',%[missing:w.init_missing]);return RScenePlayerStatus(state,w.id);}if(w.terminal=='partial'){w.terminal='ready';w.partial=0;}w.steps++;if(w.cursor==w.source_end){RScenePlayerMaybeComplete(w);return RScenePlayerStatus(state,w.id);}var rel=w.cursor-w.source_base;if(rel<0||rel>(0+w.bundle.source.size)){RScenePlayerNextBlockWorld(w,'CURSOR_OUT_OF_RANGE','cursor outside source image',%[source_offset:rel]);return RScenePlayerStatus(state,w.id);}var rec=RScenePlayerRecordAt(w.bundle,rel);if(!RScenePlayerIsMissing(rec))return RScenePlayerStepRecord(state,w,rec);var inside=RScenePlayerRecordContaining(w.bundle,rel);if(!RScenePlayerIsMissing(inside)){RScenePlayerBlockRecord(w,inside,'CURSOR_INSIDE_RECORD','entry points into record payload',%[source_offset:rel]);return RScenePlayerStatus(state,w.id);}var seg=RScenePlayerCoverageAt(w.bundle,rel);if(RScenePlayerIsMissing(seg)){RScenePlayerNextBlockWorld(w,'UNKNOWN_SOURCE_CURSOR','cursor is not covered by the bundle',%[source_offset:rel]);return RScenePlayerStatus(state,w.id);}if((0+seg.start)!=rel){RScenePlayerNextBlockWorld(w,'CURSOR_INSIDE_SEGMENT',seg.kind,%[source_offset:rel]);return RScenePlayerStatus(state,w.id);}if((''+seg.kind)=='standalone_expression')return RScenePlayerStepStandalone(state,w,seg);if((''+seg.kind)=='literal'||(''+seg.kind)=='literal_island'||(''+seg.kind)=='tail'||(''+seg.kind)=='island')return RScenePlayerStepLiteral(state,w,seg);if((''+seg.kind)=='header'){RScenePlayerNextBlockWorld(w,'ENTRY_IN_HEADER','entry points into TOB header',%[source_offset:rel]);return RScenePlayerStatus(state,w.id);}RScenePlayerNextBlockWorld(w,'UNKNOWN_SOURCE_SEGMENT',seg.kind,%[source_offset:rel]);return RScenePlayerStatus(state,w.id);}
+function RScenePlayerRequestWait(state,worldId,ms,tag){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w)||w.blocked==1||w.terminal=='complete')return void;if(!RScenePlayerIsMissing(w.pending_wait))return ''+w.pending_wait.token;
+    var high = w.wait_token_high_water;
+    if (!RScenePlayerIsMissing(high) && high > w.wait_seq) w.wait_seq = high;
+    w.wait_seq++;
+    w.wait_token_high_water = w.wait_seq;
+    var token=w.id+':wait:'+w.wait_seq;var p=%[token:token,ms:(RScenePlayerIsMissing(ms)?0:(0+ms)),tag:(RScenePlayerIsMissing(tag)?'':(''+tag)),resume_cursor:w.cursor,created_tick:0,source_offset:(w.cursor-w.source_base),bundle_id:w.bundle.id,world_id:w.id,schedule_requested:0,schedule_ok:0];try{p.created_tick=0+System.getTickCount();}catch(e){p.created_tick=0;}w.pending_wait=p;w.waiting=1;w.terminal='waiting';if(p.ms>0&&!RScenePlayerIsMissing(state.backend)&&!RScenePlayerIsMissing(state.backend.scheduleWait)){p.schedule_requested=1;try{var sr=state.backend.scheduleWait(state,w.id,token,p.ms);p.schedule_ok=(RScenePlayerIsMissing(sr)?0:((0+sr)!=0?1:0));}catch(e2){p.schedule_ok=0;}}return token;}
+function RScenePlayerResumeWait(state,worldId,token,ok){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w)||RScenePlayerIsMissing(w.pending_wait))return 0;if((''+w.pending_wait.token)!=(''+token))return 0;if(RScenePlayerIsMissing(ok)||(0+ok)==0){RScenePlayerNextBlockWorld(w,'WAIT_REJECTED','wait was rejected',%[source_offset:w.pending_wait.resume_cursor-w.source_base]);return 0;}var next=w.pending_wait.resume_cursor;if(RScenePlayerIsMissing(next)||!RScenePlayerIsInteger(next)||next<w.source_base||next>w.source_end){RScenePlayerNextBlockWorld(w,'WAIT_RESUME_CURSOR_INVALID','wait token has no valid resume cursor',%[source_offset:-1]);return 0;}w.pending_wait=void;w.waiting=0;w.terminal='ready';w.cursor=next;RScenePlayerMaybeComplete(w);return 1;}
+function RScenePlayerRun(state,maxSteps){if(!RScenePlayerIsInteger(maxSteps)||maxSteps<=0)RScenePlayerRaise('INVALID_PLAYER_STEP_BUDGET');var i=0;var aw=RScenePlayerGetWorld(state,void);if(RScenePlayerIsMissing(aw))return RScenePlayerStatus(state,void);while(i<maxSteps){aw=RScenePlayerGetWorld(state,void);if(RScenePlayerIsMissing(aw))break;var st=RScenePlayerStatus(state,aw.id);if(st.terminal=='complete'||st.terminal=='blocked'||st.terminal=='waiting'||st.standalone_pending==1)break;var beforeId=aw.id;var beforeCursor=aw.cursor;var beforeBundle=(RScenePlayerIsMissing(aw.bundle)||RScenePlayerIsMissing(aw.bundle.id))?'':(''+aw.bundle.id);RScenePlayerStep(state,aw.id);i++;var next=RScenePlayerGetWorld(state,void);if(RScenePlayerIsMissing(next))break;var nextBundle=(RScenePlayerIsMissing(next.bundle)||RScenePlayerIsMissing(next.bundle.id))?'':(''+next.bundle.id);if((''+next.id)!=(''+beforeId))continue;if(next.cursor==beforeCursor&&next.terminal=='ready'&&nextBundle==beforeBundle)break;}var outWorld=RScenePlayerGetWorld(state,void);if(RScenePlayerIsMissing(outWorld))return RScenePlayerStatus(state,void);var out=RScenePlayerStatus(state,outWorld.id);if(out.terminal=='ready'&&i>=maxSteps){outWorld.terminal='partial';outWorld.partial=1;outWorld.partial_reason='STEP_BUDGET';out=RScenePlayerStatus(state,outWorld.id);}return out;}
+function RScenePlayerWorldSnapshot(state,worldId){var w=RScenePlayerGetWorld(state,worldId);if(RScenePlayerIsMissing(w))return void;return %[world_id:w.id,cursor:w.cursor,steps:w.steps,terminal:w.terminal,blocked:w.blocked,waiting:w.waiting,partial:w.partial,exec_depth:w.exec_depth,pending_wait:w.pending_wait,pending_standalone:w.pending_standalone,first_block:w.first_block,init_origin:w.init_origin,init_missing:w.init_missing];}
+function RScenePlayerSummary(state,worldId){var st=RScenePlayerStatus(state,worldId);if(st.ok!=1)return 'player: '+st.code;var s='terminal='+st.terminal+' steps='+st.steps+' offset='+st.source_offset;if(st.blocked==1&&!RScenePlayerIsMissing(st.first_block))s=s+' block='+st.first_block.code;return s;}

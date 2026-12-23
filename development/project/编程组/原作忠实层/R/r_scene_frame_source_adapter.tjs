@@ -1,0 +1,486 @@
+// r_scene_frame_source_adapter.tjs
+// H21 runtime bridge: original source name/bank -> H20 table selection ->
+// real target 0x88 image object / Layer pixels -> release.
+//
+// The selector seed is read from the target clock (System.getTickCount), the
+// same millisecond-clock class as the original constructor seed.  No faked
+// seed, frame 0 default, FPS or completion flag is used.
+var RSceneFrameSourceAdapterVersion = 'r-scene-frame-source-adapter/3-framebank-direct';
+var RSceneFrameRuntimeCurrent = void;
+
+function RSceneFrameRuntimeMissing(value)
+{
+    var kind = typeof value;
+    return (kind == 'void' || kind == 'undefined' || kind == 'Undefined' || value === null);
+}
+function RSceneFrameRuntimeU32(value)
+{
+    var x = 0 + value;
+    x = x % 4294967296;
+    if (x < 0) x = x + 4294967296;
+    return x;
+}
+function RSceneFrameRuntimeIsFunction(value)
+{
+    if (RSceneFrameRuntimeMissing(value)) return 0;
+    try { if (value instanceof 'Function') return 1; } catch (e) { }
+    try { return (typeof value == 'Function') ? 1 : 0; } catch (e) { }
+    return 0;
+}
+function RSceneFrameRuntimeError(code, detail)
+{
+    return %[ok:0, code:code, detail:(RSceneFrameRuntimeMissing(detail) ? '' : ('' + detail))];
+}
+function RSceneFrameRuntimeRegionReadByte(off)
+{
+    var o = this;
+    if (typeof off != 'Integer' || off < 0 || off >= o.size)
+        throw new global.Exception('FRAME_RUNTIME_REGION_RANGE');
+    return o.bytes[off];
+}
+function RSceneFrameRuntimeMakeMemory()
+{
+    var bytes = [];
+    var i = 0;
+    while (i < 0x8000) { bytes.push(0); i = i + 1; }
+    var region = %[base:0x10000000, size:0x8000, writable:1, bytes:bytes];
+    region.read_byte = RSceneFrameRuntimeRegionReadByte incontextof region;
+    return global.RMemoryCreate([region]);
+}
+function RSceneFrameRuntimeMakeWindow()
+{
+    // In the real normal entry the story host already owns UIStoryWin.  Reuse
+    // that real Window/Layer tree; never create a second visible game Window.
+    var existing = void;
+    try { existing = global.UIStoryWin; } catch (eExisting) { existing = void; }
+    if (!RSceneFrameRuntimeMissing(existing))
+    {
+        var parent = void;
+        try { parent = existing.primaryLayer; } catch (ePrimary) { parent = void; }
+        if (RSceneFrameRuntimeMissing(parent))
+        {
+            try { parent = existing.stageLayer; } catch (eStage) { parent = void; }
+        }
+        return %[ok:1, win:existing, root:parent, reused:1,
+            source:'existing-UIStoryWin'];
+    }
+    var win = null;
+    try { win = new Window(); } catch (eWin) { return RSceneFrameRuntimeError('RUNTIME_WINDOW_FAILED', eWin); }
+    if (RSceneFrameRuntimeMissing(win)) return RSceneFrameRuntimeError('RUNTIME_WINDOW_EMPTY');
+    var root = null;
+    try { root = new Layer(win, null); } catch (eRoot) { return RSceneFrameRuntimeError('RUNTIME_ROOT_LAYER_FAILED', eRoot); }
+    try { win.add(root); } catch (eAdd) { return RSceneFrameRuntimeError('RUNTIME_ROOT_ADD_FAILED', eAdd); }
+    // Headless fallback only: the production host supplies UIStoryWin above.
+    global.UIStoryWin = win;
+    return %[ok:1, win:win, root:root, reused:0, source:'created-fallback-window'];
+}
+function RSceneFrameRuntimeResolve(req)
+{
+    var current = this.current;
+    if (RSceneFrameRuntimeMissing(current))
+        return %[ok:0, code:'FRAME_RUNTIME_CURRENT_MISSING'];
+    var name = '';
+    try { if (!RSceneFrameRuntimeMissing(req.name)) name = '' + req.name; } catch (eName) { }
+    return %[ok:1, resource_id:name, path:current.runtime_path,
+        w:current.w, h:current.h, offset_x:current.offset_x,
+        offset_y:current.offset_y, archive:current.archive,
+        entry:current.entry, content_hash:current.content_hash];
+}
+function RSceneFrameRuntimeChoosePath(selected)
+{
+    var candidates = selected.path_candidates;
+    var i = 0;
+    while (i < candidates.count)
+    {
+        var path = '' + candidates[i];
+        var exists = 0;
+        try { exists = (Storages.isExistentStorage(path) == true) ? 1 : 0; } catch (e) { exists = 0; }
+        if (exists == 1) return %[ok:1, path:path];
+        i = i + 1;
+    }
+    // A configured production root may expose the relative path itself.
+    var path = '' + selected.path;
+    try { if (Storages.isExistentStorage(path) == true) return %[ok:1, path:path]; } catch (e2) { }
+    return %[ok:0, code:'FRAME_RUNTIME_ASSET_MISSING', detail:path];
+}
+function RSceneFrameRuntimeDirectNormalize(name)
+{
+    var text = RSceneFrameRuntimeMissing(name) ? '' : ('' + name);
+    var out = '';
+    var i = 0;
+    while (i < text.length)
+    {
+        var ch = text.substr(i, 1);
+        if (ch == '\\') ch = '/';
+        if (ch != '/' || out.length == 0 || out.substr(out.length - 1, 1) != '/')
+            out = out + ch;
+        i = i + 1;
+    }
+    while (out.length > 0 && out.substr(0, 1) == '/') out = out.substr(1);
+    while (out.length > 0 && out.substr(out.length - 1, 1) == '/')
+        out = out.substr(0, out.length - 1);
+    return out.toLowerCase();
+}
+function RSceneFrameRuntimeDirectResolver()
+{
+    var current = void;
+    try { current = global.RSceneELGResolverCurrent; } catch (e0) { current = void; }
+    if (!RSceneFrameRuntimeMissing(current)
+        && RSceneFrameRuntimeIsFunction(current.resolve) == 1)
+        return current;
+    var create = void;
+    try { create = global.RSceneELGResolverCreate; } catch (e1) { create = void; }
+    if (RSceneFrameRuntimeIsFunction(create) != 1) return void;
+    var catalog = void;
+    try { catalog = global.RSceneELGAssetCatalog; } catch (e2) { catalog = void; }
+    if (RSceneFrameRuntimeMissing(catalog)) return void;
+    var fallback = void;
+    try { fallback = global.RSceneELGResolverFallback; } catch (e3) { fallback = void; }
+    var built = void;
+    try { built = create(catalog, fallback); } catch (e4) { built = void; }
+    if (!RSceneFrameRuntimeMissing(built)
+        && RSceneFrameRuntimeIsFunction(built.resolve) == 1)
+        return built;
+    return void;
+}
+function RSceneFrameRuntimeDirectSelected(name, flag)
+{
+    var key = RSceneFrameRuntimeDirectNormalize(name);
+    if (key == '') return RSceneFrameRuntimeError('RUNTIME_DIRECT_NAME_REQUIRED', name);
+    var resolver = RSceneFrameRuntimeDirectResolver();
+    if (RSceneFrameRuntimeMissing(resolver))
+        return RSceneFrameRuntimeError('RUNTIME_DIRECT_RESOLVER_MISSING', key);
+    var row = void;
+    try { row = resolver.resolve(%[name:key]); }
+    catch (eResolve)
+    {
+        return RSceneFrameRuntimeError('RUNTIME_DIRECT_RESOLVE_EXCEPTION', eResolve);
+    }
+    if (RSceneFrameRuntimeMissing(row) || row.ok != 1)
+        return %[ok:0,
+            code:(RSceneFrameRuntimeMissing(row) ? 'RUNTIME_DIRECT_RESOLVE_EMPTY'
+                : ('' + row.code)),
+            detail:(RSceneFrameRuntimeMissing(row) ? '' : ('' + row.detail)),
+            name:key];
+    if (typeof row.path != 'String' || row.path == '')
+        return RSceneFrameRuntimeError('RUNTIME_DIRECT_PATH_MISSING', key);
+    var bank = (RSceneFrameRuntimeU32(flag) & 0xff) != 0 ? 1 : 0;
+    return %[ok:1, code:'SELECTION_DIRECT_APPLIED', cache_hit:0,
+        bank:bank, name:key, selected_key:key, frame_index:-1, selector_index:-1,
+        path:row.path, path_candidates:[row.path],
+        content_hash:(RSceneFrameRuntimeMissing(row.content_hash) ? '' : ('' + row.content_hash)),
+        source_hash:'', w:(0 + row.w), h:(0 + row.h),
+        offset_x:(0 + row.offset_x), offset_y:(0 + row.offset_y),
+        direct_image:1, selection:'original-0x4371c0-exact-name'];
+}
+function RSceneFrameRuntimeApplySelected(selected, opcode)
+{
+    if (RSceneFrameRuntimeMissing(this) || RSceneFrameRuntimeMissing(this.controller))
+        return RSceneFrameRuntimeError('RUNTIME_NOT_CREATED');
+    if (RSceneFrameRuntimeMissing(selected) || selected.ok != 1)
+        return selected;
+    if (selected.cache_hit == 1)
+    {
+        if (this.active_handle == 0 || this.active_key != selected.selected_key)
+            return RSceneFrameRuntimeError('RUNTIME_CACHE_WITHOUT_RESOURCE',
+                selected.selected_key);
+        var cachedPixel = global.RSceneSystemResourcePixelRead(this.world, this.active_handle,
+            ((0 + this.active_width) >> 1), ((0 + this.active_height) >> 1));
+        if (RSceneFrameRuntimeMissing(cachedPixel) || cachedPixel.ok != 1)
+            return RSceneFrameRuntimeError('RUNTIME_CACHE_PIXEL_FAILED',
+                (RSceneFrameRuntimeMissing(cachedPixel) ? 'no result' : cachedPixel.code));
+        this.cache_hits = this.cache_hits + 1;
+        this.pixel_reads = this.pixel_reads + 1;
+        this.last_pixel = cachedPixel;
+        return %[ok:1, code:'RUNTIME_CACHE_HIT', cache_hit:1,
+            bank:selected.bank, name:selected.name, selected_key:selected.selected_key,
+            frame_index:selected.frame_index, selector_index:selected.selector_index,
+            seed:this.seed, seed_source:this.seed_source,
+            path:selected.path, content_hash:selected.content_hash,
+            active_handle:this.active_handle, handle:this.active_handle,
+            facts:this.active_facts, pixel:cachedPixel, source_opcode:opcode,
+            resource_reused:1, direct_image:selected.direct_image,
+            time_order_proven:0, loop_proven:0, duration_proven:0];
+    }
+    var pathResult = RSceneFrameRuntimeChoosePath(selected);
+    if (pathResult.ok != 1) return pathResult;
+    selected.runtime_path = pathResult.path;
+    this.adapter.current = selected;
+    var resolvedProbe = global.RSceneSystemResourceResolve(this.world, this.state,
+        selected.selected_key);
+    var handle = 0;
+    try { handle = global.RSceneSystemResourceCreate(this.world, this.state,
+        selected.selected_key, 0); } catch (eCreate) {
+        this.last_error = 'RUNTIME_RESOURCE_CREATE_EXCEPTION:' + eCreate;
+        return RSceneFrameRuntimeError('RUNTIME_RESOURCE_CREATE_EXCEPTION', eCreate);
+    }
+    if (typeof handle != 'Integer' || handle == 0)
+        return RSceneFrameRuntimeError('RUNTIME_RESOURCE_CREATE_FAILED',
+            this.state.last_error + ' handle=' + handle);
+    var facts = global.RSceneSystemResourceHandleFacts(this.world, handle);
+    if (RSceneFrameRuntimeMissing(facts) || facts.ok != 1)
+    {
+        global.RSceneSystemResourceRelease(this.world, this.state, handle);
+        return RSceneFrameRuntimeError('RUNTIME_RESOURCE_FACTS_FAILED',
+            (RSceneFrameRuntimeMissing(facts) ? 'no result' : facts.code));
+    }
+    var sizeOk = (facts.width > 0 && facts.height > 0);
+    if (selected.direct_image != 1)
+        sizeOk = (facts.width == 800 && facts.height == 600);
+    if (sizeOk != 1 || facts.layer != 1 || facts.image_size_verified != 1)
+    {
+        global.RSceneSystemResourceRelease(this.world, this.state, handle);
+        return RSceneFrameRuntimeError('RUNTIME_RESOURCE_FACTS_MISMATCH',
+            'w=' + facts.width + ' h=' + facts.height + ' layer=' + facts.layer
+            + ' verified=' + facts.image_size_verified
+            + ' direct=' + (0 + selected.direct_image));
+    }
+    var pixel = global.RSceneSystemResourcePixelRead(this.world, handle,
+        ((0 + facts.width) >> 1), ((0 + facts.height) >> 1));
+    if (RSceneFrameRuntimeMissing(pixel) || pixel.ok != 1)
+    {
+        global.RSceneSystemResourceRelease(this.world, this.state, handle);
+        return RSceneFrameRuntimeError('RUNTIME_PIXEL_READ_FAILED',
+            (RSceneFrameRuntimeMissing(pixel) ? 'no result' : pixel.code));
+    }
+    var previous = this.active_handle;
+    // Post-load effect family: keep the previous resource alive until the
+    // effect explicitly completes or cancels.  No immediate release and no
+    // hidden completion bit.
+    if (previous != 0)
+    {
+        this.previous_handle = previous;
+        this.previous_bank = this.active_bank;
+        this.previous_key = this.active_key;
+        this.previous_selected = this.active_selected;
+        this.previous_facts = this.active_facts;
+    }
+    this.effect_pending = 1;
+    this.active_handle = handle;
+    this.active_bank = selected.bank;
+    this.active_key = selected.selected_key;
+    this.active_width = 0 + facts.width;
+    this.active_height = 0 + facts.height;
+    this.active_facts = facts;
+    this.active_selected = selected;
+    this.created = this.created + 1;
+    this.pixel_reads = this.pixel_reads + 1;
+    this.last_pixel = pixel;
+    return %[ok:1, code:'RUNTIME_APPLIED_DEFERRED', cache_hit:0, released_previous:0,
+        bank:selected.bank, name:selected.name, selected_key:selected.selected_key,
+        frame_index:selected.frame_index, selector_index:selected.selector_index,
+        seed:this.seed, seed_source:this.seed_source,
+        path:pathResult.path, content_hash:selected.content_hash,
+        handle:handle, facts:facts, pixel:pixel, source_opcode:opcode,
+        active_handle:handle, previous_handle:this.previous_handle,
+        previous_key:this.previous_key, previous_facts:this.previous_facts,
+        width:facts.width, height:facts.height,
+        direct_image:(0 + selected.direct_image),
+        deferred_release:1, effect_pending:1, resource_reused:0,
+        time_order_proven:0, loop_proven:0, duration_proven:0];
+}
+function RSceneFrameRuntimeCreate(options)
+{
+    var opt = RSceneFrameRuntimeMissing(options) ? %[] : options;
+    var controller = RSceneFrameSelectionCreateControllerClock();
+    if (RSceneFrameRuntimeMissing(controller) || controller.ok != 1)
+        return RSceneFrameRuntimeError('RUNTIME_CLOCK_SELECTOR_FAILED',
+            (RSceneFrameRuntimeMissing(controller) ? 'no result' : controller.code));
+    var memory = null;
+    try { memory = RSceneFrameRuntimeMakeMemory(); } catch (eMem) {
+        return RSceneFrameRuntimeError('RUNTIME_MEMORY_FAILED', eMem); }
+    if (RSceneFrameRuntimeMissing(memory))
+        return RSceneFrameRuntimeError('RUNTIME_MEMORY_EMPTY');
+    var winState = RSceneFrameRuntimeMakeWindow();
+    if (RSceneFrameRuntimeMissing(winState) || winState.ok != 1) return winState;
+    var world = %[id:'r-frame-selection-runtime', memory:memory, init:%[], session:%[],
+        source_base:0, source_end:0, ctx:0];
+    var service = %[kind:'r-scene-product-low-control-service', world:world,
+        memory:memory, script_runtime:0, script_arena:void, script_arena_base:-1,
+        script_arena_size:0, script_next:0, script_end:0];
+    world.low_control_service = service;
+    world.init.low_control_service = service;
+    var adapter = %[kind:'frame-selection-adapter', current:void,
+        resolve:RSceneFrameRuntimeResolve];
+    adapter.resolve = RSceneFrameRuntimeResolve incontextof adapter;
+    world.elg_resolver = adapter;
+    var state = global.RSceneSystemResourceState(world, 1);
+    if (RSceneFrameRuntimeMissing(state))
+        return RSceneFrameRuntimeError('RUNTIME_RESOURCE_STATE_MISSING');
+    state.resolver = adapter;
+    var runtime = %[ok:1, version:RSceneFrameSourceAdapterVersion,
+        controller:controller, selector:controller.selector,
+        seed:controller.seed, seed_source:controller.seed_source,
+        memory:memory, win:winState.win, root:winState.root, world:world,
+        service:service, adapter:adapter, state:state,
+        active_handle:0, active_bank:-1, active_key:'', active_selected:void,
+        active_facts:void, active_width:0, active_height:0,
+        previous_handle:0, previous_bank:-1, previous_key:'',
+        previous_selected:void, previous_facts:void,
+        deferred_release:1, effect_pending:0,
+        created:0, released:0, cache_hits:0, pixel_reads:0,
+        last_error:'', last_release:void, last_pixel:void,
+        time_order_proven:0, loop_proven:0, duration_proven:0];
+    RSceneFrameRuntimeCurrent = runtime;
+    return RSceneFrameRuntimeAttach(runtime);
+}
+function RSceneFrameRuntimeApply(name, flag, opcode)
+{
+    if (RSceneFrameRuntimeMissing(this) || RSceneFrameRuntimeMissing(this.controller))
+        return RSceneFrameRuntimeError('RUNTIME_NOT_CREATED');
+    if (this.previous_handle != 0 || this.effect_pending == 1)
+        return RSceneFrameRuntimeError('RUNTIME_EFFECT_PENDING',
+            '' + this.previous_handle + ':' + this.previous_key);
+    var key = RSceneFrameRuntimeDirectNormalize(name);
+    var familyStem = '';
+    try
+    {
+        if (RSceneFrameRuntimeIsFunction(global.RSceneFrameSelectionFamilyStem) == 1)
+            familyStem = '' + global.RSceneFrameSelectionFamilyStem(key);
+    }
+    catch (eStem) { familyStem = ''; }
+    var selected = void;
+    var selectionSource = 'family';
+    if (familyStem != '')
+    {
+        selected = this.controller.apply(name, flag);
+    }
+    else
+    {
+        // Original 0x4371C0 exact-name branch: the name is not one of the six
+        // numbered whole-frame families, so it is loaded as the exact ELG key.
+        // No selector table value/seed is consumed for this branch.
+        selectionSource = 'exact-name';
+        selected = RSceneFrameRuntimeDirectSelected(name, flag);
+        if (RSceneFrameRuntimeMissing(selected) || selected.ok != 1)
+        {
+            selectionSource = 'controller-fallback';
+            var viaController = this.controller.apply(name, flag);
+            if (!RSceneFrameRuntimeMissing(viaController) && viaController.ok == 1)
+                selected = viaController;
+            else
+                return selected;
+        }
+    }
+    if (RSceneFrameRuntimeMissing(selected) || selected.ok != 1)
+        return selected;
+    try
+    {
+        global.Debug.message('[R][FRAMEBANK][SELECT] source=' + selectionSource
+            + ' name=' + selected.name + ' selector_index=' + selected.selector_index
+            + ' direct=' + (0 + selected.direct_image));
+    }
+    catch (eLogSelect) { }
+    return this.applySelected(selected, opcode);
+}
+function RSceneFrameRuntimeReleasePrevious()
+{
+    if (RSceneFrameRuntimeMissing(this) || RSceneFrameRuntimeMissing(this.world))
+        return RSceneFrameRuntimeError('RUNTIME_NOT_CREATED');
+    if (this.previous_handle == 0)
+    {
+        // A first-frame/boundary effect has no previous 0x88 resource to
+        // release, but the pending effect slot must still be closed so the
+        // next real source frame can apply.
+        this.effect_pending = 0;
+        try
+        {
+            global.Debug.message('[R][FRAMEBANK][RELEASE] previous=none released=0 pending=0');
+        }
+        catch (eLogNoPrevious) { }
+        return %[ok:1, code:'RUNTIME_NO_PREVIOUS', released:0];
+    }
+    var handle = this.previous_handle;
+    var code = global.RSceneSystemResourceRelease(this.world, this.state, handle);
+    if (code != 0)
+        return RSceneFrameRuntimeError('RUNTIME_PREVIOUS_RELEASE_FAILED', code);
+    this.previous_handle = 0;
+    this.previous_bank = -1;
+    this.previous_key = '';
+    this.previous_selected = void;
+    this.previous_facts = void;
+    this.effect_pending = 0;
+    this.released = this.released + 1;
+    try
+    {
+        global.Debug.message('[R][FRAMEBANK][RELEASE] previous=' + handle
+            + ' released=1 total=' + this.released + ' pending=0');
+    }
+    catch (eLogRelease) { }
+    return %[ok:1, code:'RUNTIME_PREVIOUS_RELEASED', released:1, handle:handle,
+        released_total:this.released];
+}
+function RSceneFrameRuntimeRelease()
+{
+    if (RSceneFrameRuntimeMissing(this) || RSceneFrameRuntimeMissing(this.controller))
+        return RSceneFrameRuntimeError('RUNTIME_NOT_CREATED');
+    var released = %[active:0, code:0, controller:0];
+    if (this.active_handle == 0)
+    {
+        var cs0 = this.controller.status();
+        if (cs0.bank1_active == 0)
+            return %[ok:0, code:'RUNTIME_NO_ACTIVE'];
+        return RSceneFrameRuntimeError('RUNTIME_ACTIVE_RESOURCE_MISSING');
+    }
+    if (this.active_handle != 0)
+    {
+        released.code = global.RSceneSystemResourceRelease(this.world, this.state,
+            this.active_handle);
+        if (released.code != 0)
+            return RSceneFrameRuntimeError('RUNTIME_ACTIVE_RELEASE_FAILED', released.code);
+        released.active = 1;
+        this.released = this.released + 1;
+        this.active_handle = 0;
+    }
+    if (this.previous_handle != 0)
+    {
+        var pc = global.RSceneSystemResourceRelease(this.world, this.state,
+            this.previous_handle);
+        if (pc != 0)
+            return RSceneFrameRuntimeError('RUNTIME_PREVIOUS_RELEASE_FAILED', pc);
+        this.previous_handle = 0;
+        this.previous_bank = -1;
+        this.previous_key = '';
+        this.previous_selected = void;
+        this.previous_facts = void;
+        this.released = this.released + 1;
+        released.previous = 1;
+    }
+    this.effect_pending = 0;
+    var cr = this.controller.release(1);
+    if (!RSceneFrameRuntimeMissing(cr) && cr.ok == 1) released.controller = 1;
+    var status = this.status();
+    return %[ok:1, code:'RUNTIME_RELEASED', active_released:released.active,
+        previous_released:released.previous, controller_released:released.controller,
+        live_count:status.live_count, ref_count:status.ref_count,
+        created:this.created, released:this.released];
+}
+function RSceneFrameRuntimeStatus()
+{
+    if (RSceneFrameRuntimeMissing(this) || RSceneFrameRuntimeMissing(this.controller))
+        return %[ok:0, code:'RUNTIME_NOT_CREATED'];
+    var sr = global.RSceneSystemResourceNativeStatus(this.world);
+    var cs = this.controller.status();
+    return %[ok:1, seed:this.seed, seed_source:this.seed_source,
+        selector_index:cs.selector_index, selector_calls:cs.selector_calls,
+        applied:cs.applied, cache_hits:cs.cache_hits,
+        active_handle:this.active_handle, active_bank:this.active_bank,
+        active_width:this.active_width, active_height:this.active_height,
+        previous_handle:this.previous_handle, previous_bank:this.previous_bank,
+        previous_key:this.previous_key, effect_pending:this.effect_pending,
+        deferred_release:1,
+        created:this.created, released:this.released, pixel_reads:this.pixel_reads,
+        ref_count:cs.ref_count, live_count:(RSceneFrameRuntimeMissing(sr) ? -1 : sr.live_count),
+        cache_layers:(RSceneFrameRuntimeMissing(sr) ? -1 : sr.cache_layers),
+        last_error:this.last_error, last_pixel:this.last_pixel,
+        time_order_proven:0, loop_proven:0, duration_proven:0];
+}
+function RSceneFrameRuntimeAttach(runtime)
+{
+    runtime.apply = RSceneFrameRuntimeApply incontextof runtime;
+    runtime.applySelected = RSceneFrameRuntimeApplySelected incontextof runtime;
+    runtime.releasePrevious = RSceneFrameRuntimeReleasePrevious incontextof runtime;
+    runtime.release = RSceneFrameRuntimeRelease incontextof runtime;
+    runtime.status = RSceneFrameRuntimeStatus incontextof runtime;
+    return runtime;
+}

@@ -1,0 +1,179 @@
+function PFRDisableLiveReference(memory, reason)
+{
+    if(!RSSRMissing(memory))
+    {
+        memory.rssr_reference_write_rows_live = 0;
+        memory.rssr_reference_write_rows_invalid_reason = '' + reason;
+    }
+    return 0;
+}
+
+function PFRBeginReferenceRestore(memory, rows)
+{
+    if(RSSRMissing(memory) || RSSRMissing(rows) || RSSRMissing(rows.count)
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_key_index)
+       || RSSRMissing(memory.regions) || RSSRMissing(memory.regions.count)
+       || memory.dirty_key_tracking_complete != 1
+       || memory.dirty_keys.count != 0)
+        return PFRDisableLiveReference(memory, 'restore_begin_invalid');
+    memory.rssr_reference_write_state = rows;
+    memory.rssr_reference_write_regions = memory.regions;
+    memory.rssr_reference_write_row_index = %[];
+    memory.rssr_reference_write_row_index_count = 0;
+    memory.rssr_reference_write_row_count = 0;
+    memory.rssr_reference_write_rows_live = 0;
+    memory.rssr_reference_restore_active = 1;
+    memory.rssr_reference_restore_row_count = 0;
+    memory.rssr_reference_write_lookup_misses = 0;
+    return 1;
+}
+
+// Call after the existing dirty-key tracker adds the key during checkpoint restore.
+// This validates canonical row order without constructing a second full address map.
+function PFRObserveRestoreTrackerMark(memory, restoreIndex, address)
+{
+    if(RSSRMissing(memory) || memory.rssr_reference_restore_active != 1
+       || memory.dirty_key_tracking_complete != 1
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_key_index)
+       || RSSRMissing(memory.rssr_reference_write_state))
+        return PFRDisableLiveReference(memory, 'restore_tracker_unavailable');
+    var rows = memory.rssr_reference_write_state;
+    if(!RSSRInteger(restoreIndex) || restoreIndex != memory.rssr_reference_restore_row_count
+       || restoreIndex < 0 || restoreIndex >= rows.count
+       || memory.dirty_keys.count != restoreIndex + 1)
+        return PFRDisableLiveReference(memory, 'restore_order_mismatch');
+    var key = '' + address;
+    var row = rows[restoreIndex];
+    if(RSSRMissing(row) || row.guest_address != address
+       || row.byte_value != memory.dirty[key]
+       || memory.dirty_keys[restoreIndex] != address
+       || memory.dirty_key_index[key] != 1
+       || typeof memory.rssr_reference_write_row_index[key] != 'undefined')
+        return PFRDisableLiveReference(memory, 'restore_reference_mismatch');
+    memory.rssr_reference_restore_row_count = restoreIndex + 1;
+    return 1;
+}
+
+function PFRCompleteReferenceRestore(memory)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.rssr_reference_write_state)
+       || RSSRMissing(memory.dirty_keys) || memory.dirty_key_tracking_complete != 1)
+        return PFRDisableLiveReference(memory, 'restore_completion_unavailable');
+    var rows = memory.rssr_reference_write_state;
+    if(memory.rssr_reference_restore_active != 1
+       || memory.rssr_reference_restore_row_count != rows.count
+       || memory.dirty_keys.count != rows.count
+       || memory.regions !== memory.rssr_reference_write_regions)
+        return PFRDisableLiveReference(memory, 'restore_completion_count_mismatch');
+    memory.rssr_reference_restore_active = 0;
+    memory.rssr_reference_write_row_count = rows.count;
+    memory.rssr_reference_write_rows_live = 1;
+    return 1;
+}
+
+// Call after the original memory write and RSSRMemoryDirtyTrackerMark.
+// Existing addresses are located only when first changed, then cached; new rows append.
+function PFRTrackedMemoryWriteAfterTracker(memory, address, value)
+{
+    if(RSSRMissing(memory) || !RSSRInteger(address) || address < 0
+       || address > 0xffffffff || !RSSRInteger(value) || value < 0 || value > 255
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_key_index))
+        return -1;
+    var key = '' + address;
+    if(memory.dirty[key] != value || memory.dirty_key_index[key] != 1)
+        return PFRDisableLiveReference(memory, 'tracked_write_state_mismatch');
+    if(RSSRMissing(memory.dirty_key_tracking_complete)
+       || memory.dirty_key_tracking_complete != 1)
+        return 0;
+    if(memory.rssr_reference_write_rows_live != 1
+       || memory.rssr_reference_restore_active != 0)
+        return 1;
+    var rows = memory.rssr_reference_write_state;
+    var positions = memory.rssr_reference_write_row_index;
+    if(RSSRMissing(rows) || RSSRMissing(rows.count) || RSSRMissing(positions)
+       || RSSRMissing(memory.rssr_reference_write_row_count))
+        return PFRDisableLiveReference(memory, 'tracked_write_reference_unavailable');
+
+    var position = positions[key];
+    if(RSSRMissing(position))
+    {
+        if(memory.dirty_keys.count == memory.rssr_reference_write_row_count + 1
+           && memory.dirty_keys[memory.dirty_keys.count - 1] == address
+           && rows.count == memory.rssr_reference_write_row_count)
+        {
+            rows.push(%[guest_address:0 + address, byte_value:0 + value]);
+            positions[key] = rows.count;
+            memory.rssr_reference_write_row_index_count++;
+            memory.rssr_reference_write_row_count = rows.count;
+            return 1;
+        }
+        if(memory.dirty_keys.count != memory.rssr_reference_write_row_count
+           || rows.count != memory.rssr_reference_write_row_count)
+            return PFRDisableLiveReference(memory, 'tracked_write_count_mismatch');
+        if(memory.rssr_reference_write_lookup_misses >= 8)
+            return PFRDisableLiveReference(memory, 'sparse_index_lookup_budget_exceeded');
+        memory.rssr_reference_write_lookup_misses++;
+        var found = 0;
+        for(var i = 0; i < rows.count; i++)
+        {
+            var row = rows[i];
+            if(!RSSRMissing(row) && row.guest_address == address)
+            {
+                position = i + 1;
+                found = 1;
+                break;
+            }
+        }
+        if(found != 1) return PFRDisableLiveReference(memory, 'tracked_write_row_missing');
+        positions[key] = position;
+        memory.rssr_reference_write_row_index_count++;
+    }
+
+    if(!RSSRInteger(position) || position <= 0 || position > rows.count
+       || position > memory.dirty_keys.count
+       || memory.dirty_keys[position - 1] != address)
+        return PFRDisableLiveReference(memory, 'tracked_write_position_mismatch');
+    var existing = rows[position - 1];
+    if(RSSRMissing(existing) || existing.guest_address != address)
+        return PFRDisableLiveReference(memory, 'tracked_write_row_mismatch');
+    existing.byte_value = 0 + value;
+    return 1;
+}
+
+function PFRFastSnapshotReferenceRows(memory, expectedRows)
+{
+    if(RSSRMissing(memory) || memory.rssr_reference_write_rows_live != 1
+       || memory.rssr_reference_restore_active != 0
+       || memory.dirty_key_tracking_complete != 1
+       || RSSRMissing(memory.dirty_keys) || RSSRMissing(memory.dirty_keys.count)
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_key_index)
+       || RSSRMissing(memory.rssr_reference_write_state)
+       || RSSRMissing(memory.rssr_reference_write_row_index)
+       || RSSRMissing(memory.rssr_reference_write_regions)
+       || memory.regions !== memory.rssr_reference_write_regions
+       || memory.rssr_reference_write_state !== expectedRows)
+        return void;
+    var rows = memory.rssr_reference_write_state;
+    if(rows.count != memory.dirty_keys.count
+       || rows.count != memory.rssr_reference_write_row_count)
+        return void;
+    return rows;
+}
+
+function PFRResetReferenceRows(memory)
+{
+    if(RSSRMissing(memory)) return 0;
+    memory.rssr_reference_write_state = void;
+    memory.rssr_reference_write_regions = void;
+    memory.rssr_reference_write_row_index = void;
+    memory.rssr_reference_write_row_index_count = 0;
+    memory.rssr_reference_write_row_count = 0;
+    memory.rssr_reference_write_rows_live = 0;
+    memory.rssr_reference_restore_active = 0;
+    memory.rssr_reference_restore_row_count = 0;
+    memory.rssr_reference_write_lookup_misses = 0;
+    return 1;
+}

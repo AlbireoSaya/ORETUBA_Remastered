@@ -1,0 +1,237 @@
+// Source image resource owner. H228/229 acquire; H239 releases a pointer slot.
+// Decoder inputs are explicit prepared, source-pinned bitmap bytes. This
+// service never displays the first resource or constructs a fake renderer.
+var OTSourceImageHost=void;
+var OTSourceImageConfig=void;
+var OTSourceImageObjects=%[];
+var OTSourceImageSlots=[];
+var OTSourceImageBlobs=%[];
+var OTSourceImageSequence=0;
+var OTSourceImageInstalled=0;
+var OTSourceImageManager=0x63F00000;
+var OTSourceImageSentinel=0x63F01000;
+var OTSourceImageContext=0x63F00800;
+var OTSourceImagePixelBase=0x65000000;
+// End of the existing image pixel address range; other VM owners begin here.
+var OTSourceImagePixelEnd=0x69000000;
+var OTSourceImageOriginalWrite8=void;
+function OTSourceImageGap(reason)
+{
+    throw new Exception("OT_SOURCE_IMAGE_GAP:"+reason);
+}
+function OTSourceImageSegment(row,base,size)
+{
+    if(!OTK10Missing(OTK10SegmentAt(base,size)))OTSourceImageGap("guest_owner_overlap:"+base);
+    var segment=OTK10AddSegment(base,size);
+    if(row!==void)row.segments.push(segment);
+    return segment;
+}
+function OTSourceImagePermanent(base,values)
+{
+    OTSourceImageSegment(void,base,values.count*4);
+    for(var i=0;i<values.count;i++)OTK10Write32(base+i*4,values[i]);
+}
+function OTSourceImageLookup(pointer)
+{
+    var row=OTSourceImageObjects[""+pointer];
+    if(row===void || row===null || row.alive!=1)OTSourceImageGap("surface_not_owned_or_released:"+pointer);
+    return row;
+}
+function OTSourceImageNativeWrite8(address,value)
+{
+    OTSourceImageOriginalWrite8(address,value);
+    if(address>=OTSourceImagePixelBase && address<OTSourceImagePixelEnd)
+    {
+        var segment=OTK10SegmentAt(address,1),row=segment.image_owner;
+        if(row!==void && row.alive==1 && address>=row.pixel_base && address<row.pixel_base+row.byte_count)
+        { row.pixel_revision++;row.texture_current=0; }
+    }
+}
+function OTSourceImageReadPixel(pointer,x,y)
+{
+    var row=OTSourceImageLookup(pointer);
+    if(x<0 || y<0 || x>=row.width || y>=row.height)OTSourceImageGap("pixel_coordinate_range");
+    var offset=y*row.pitch+x*(row.bpp>>3);
+    return row.bpp==8?row.pixels[offset]:OTK10Read32(row.pixel_base+offset);
+}
+function OTSourceImageWritePixel(pointer,x,y,value)
+{
+    var row=OTSourceImageLookup(pointer);
+    if(x<0 || y<0 || x>=row.width || y>=row.height)OTSourceImageGap("pixel_coordinate_range");
+    var address=row.pixel_base+y*row.pitch+x*(row.bpp>>3);
+    if(row.bpp==8)OTK10Write8(address,value);else OTK10Write32(address,value);
+}
+function OTSourceImageMetadata(hash)
+{
+    for(var i=0;i<OTSystemResourceIndex.rows.count;i++)
+        if(OTSystemResourceIndex.rows[i].hash==hash)return OTSystemResourceIndex.rows[i];
+    OTSourceImageGap("source_identity_not_registered:"+hash);
+}
+function OTSourceImageLoadBlob(meta,variant)
+{
+    var key=""+meta.hash+":"+variant,blob=OTSourceImageBlobs[key];
+    if(blob!==void && blob!==null)return blob;
+    var entry=OTSourceImageConfig.dataIndex[key];
+    if(entry===void || entry===null)OTSourceImageGap("decoded_provider_not_prepared:"+key);
+    var storage=OTSourceImageHost.services.resolve("ot.image-data",entry.file);
+    OTUExec(storage);blob=OTSourceImageBlob;
+    if(blob.key!=key || blob.variant!=variant || blob.png_sha256!=meta.png_sha256 ||
+       blob.width!=meta.width || blob.height!=meta.height || blob.source_bpp!=meta.source_bpp ||
+       blob.data_sha256!=entry.data_sha256 || blob.data_bytes!=entry.data_bytes)
+        OTSourceImageGap("decoded_provider_identity:"+key);
+    OTSourceImageBlobs[key]=blob;return blob;
+}
+function OTSourceImagePixelRange(bytes)
+{
+    var base=OTSourceImagePixelBase;
+    // Reuse the first sufficiently long hole; skip full or partial overlaps
+    // including segments owned by other services. Never cross the arena end.
+    while(base+bytes<=OTSourceImagePixelEnd)
+    {
+        var next=base;
+        for(var i=0;i<OTK10Segments.count;i++)
+        {
+            var segment=OTK10Segments[i],end=segment.base+segment.size;
+            if(base<end && segment.base<base+bytes && end>next)next=end;
+        }
+        if(next==base)return base;
+        base=(next+7)&~7;
+    }
+    OTSourceImageGap("pixel_arena_exhausted");
+}
+function OTSourceImageFieldBlock(row,address,values)
+{
+    OTSourceImageSegment(row,address,values.count*4);
+    for(var i=0;i<values.count;i++)OTK10Write32(address+i*4,values[i]);
+}
+function OTSourceImageAcquire(frame,variant)
+{
+    var flags=OTK10Read8(frame+4);
+    if(flags&2)OTSourceImageGap("region_flag2_semantics_not_installed");
+    var name=OTK10Read32(frame),length=OTK10CopyCString(OTK10ScratchBase,name,OTK10ScratchSize);
+    var hash=OTK10NameHash(OTK10ScratchBase,length),meta=OTSourceImageMetadata(hash);
+    return OTSourceImageSurface(frame,variant,meta,OTSourceImageLoadBlob(meta,variant),hash);
+}
+function OTSourceImageSurface(frame,variant,meta,blob,hash)
+{
+    var flags=OTK10Read8(frame+4),slot=-1;
+    for(var i=0;i<32;i++)if(OTSourceImageSlots[i]===void || OTSourceImageSlots[i]===null || OTSourceImageSlots[i].alive==0){slot=i;break;}
+    if(slot<0)OTSourceImageGap("active_surface_capacity32");
+    if(OTSourceImageSequence>=0x10000)OTSourceImageGap("surface_identity_capacity65536");
+    if((blob.bpp!=8 && blob.bpp!=32) || blob.width<=0 || blob.height<=0 ||
+       blob.pitch!=((blob.width*(blob.bpp>>3)+3)&~3) || blob.pitch<=0 ||
+       blob.data_bytes!=blob.pitch*blob.height || (blob.load_path=="resident_bitmap"?blob.bytes.count:blob.bytes.length)!=blob.data_bytes)
+        OTSourceImageGap("invalid_surface_shape");
+    var allocationBytes=blob.data_bytes+((flags&1)?0:7);
+    var pixelBase=OTSourceImagePixelRange(allocationBytes);
+    var pointer=0x64000000+OTSourceImageSequence*0x100;
+    var row=%[pointer:pointer,alive:1,source_name:meta.source_name,hash:hash,
+        width:blob.width,height:blob.height,bpp:blob.bpp,pitch:blob.pitch,
+        offset_x:blob.offset_x,offset_y:blob.offset_y,has_alpha:blob.has_alpha,
+        byte_count:blob.data_bytes,pixel_base:pixelBase,
+        pixel_revision:0,texture_current:1,initial_texture_path:blob.texture_disabled==1?"":OTSourceImageHost.services.resolve(blob.load_path=="named_cold_direct_elg"?"ot.named-assets":"ot.sys-assets",meta.relative),
+        texture_usable:(blob.texture_disabled!=1 && (variant==228 || blob.source_bpp==8))?1:0,
+        palette_pointer:0,palette:[],pixels:[],segments:[],slot:slot,node:0x63F02000+slot*16,
+        native_variant:variant,flags:flags,dib:flags&1,layer:void,decoder_scope:blob.load_path===void?"prepared_warm":blob.load_path];
+    // Current bytes are authoritative; initial_texture_path is a cached view
+    // only while pixel_revision==0. Direct VM/native writes invalidate it.
+    var sentinel=OTK10Read32(OTSourceImageManager+0x1AC);
+    if(sentinel!=OTSourceImageSentinel)OTSourceImageGap("manager_root_not_bound");
+    var previous=OTK10Read32(sentinel+4);
+    for(var p=0;p<row.byte_count;p++)row.pixels[p]=blob.bytes[p];
+    if(row.texture_usable)
+    {
+        row.layer=new Layer(OTSourceImageHost.window,OTSourceImageHost.stage);
+        try
+        {
+            row.layer.loadImages(row.initial_texture_path);row.layer.setSizeToImageSize();
+            row.layer.type=row.has_alpha?ltAlpha:ltOpaque;row.layer.visible=false;
+            if(row.layer.imageWidth!=row.width || row.layer.imageHeight!=row.height)OTSourceImageGap("host_decoded_dimensions");
+            OTSourceImageHost.services.own(row.layer,"layer");
+        }
+        catch(e){if(isvalid row.layer)invalidate row.layer;throw e;}
+    }
+    else row.texture_current=0;
+    var pixelSegment=OTSourceImageSegment(row,row.pixel_base,allocationBytes);
+    pixelSegment.image_owner=row;pixelSegment.bytes=row.pixels;
+    if(blob.palette_bytes>0)
+    {
+        row.palette_pointer=0x63F20000+slot*0x400;
+        var paletteSegment=OTSourceImageSegment(row,row.palette_pointer,blob.palette_bytes);
+        for(var c=0;c<blob.palette_bytes;c++)paletteSegment.bytes[c]=blob.palette[c];
+        row.palette=paletteSegment.bytes;
+    }
+    OTSourceImageFieldBlock(row,pointer,[0x4EE290,row.width,row.height,row.pitch,0xFFFFFFFF,0,0,row.width,row.height,row.offset_x,row.offset_y,OTSourceImageContext]);
+    // GDI handles are translated opaque host-owned identities, not Win32
+    // handles for another window. Their methods remain explicit owner APIs.
+    var hdc=row.dib?0x63F30000+slot*32:0,hbitmap=row.dib?hdc+8:0;
+    OTSourceImageFieldBlock(row,pointer+0x30,[hdc,hbitmap,row.dib?0:row.pixel_base,row.pixel_base]);
+    OTSourceImageSegment(row,pointer+0x40,1);OTK10Write8(pointer+0x40,row.bpp);
+    OTSourceImageFieldBlock(row,pointer+0x44,[row.palette_pointer,row.dib?0:row.byte_count+7,0]);
+    OTSourceImageSegment(row,pointer+0x50,2);OTK10Write8(pointer+0x50,row.has_alpha?1:0);OTK10Write8(pointer+0x51,1);
+    OTSourceImageFieldBlock(row,pointer+0x54,[0,0,0]);
+    OTSourceImageFieldBlock(row,row.node,[sentinel,previous,pointer]);
+    OTK10Write32(sentinel+4,row.node);OTK10Write32(previous,row.node);
+    OTK10Write32(OTSourceImageManager+0x1B0,(OTK10Read32(OTSourceImageManager+0x1B0)+1)&0xFFFFFFFF);
+    OTSourceImageObjects[""+pointer]=row;OTSourceImageSlots[slot]=row;
+    OTSourceImageSequence++;
+    OTSourceImageHost.services.log("OT_IMAGE_ACQUIRE","native="+variant+" source="+row.source_name+" pointer="+pointer+" bpp="+row.bpp+" count="+OTK10Read32(OTSourceImageManager+0x1B0)+" automatic_display=0");
+    return pointer;
+}
+function OTSourceImageH228(frame){return OTSourceImageAcquire(frame,228);}
+function OTSourceImageH229(frame){return OTSourceImageAcquire(frame,229);}
+function OTSourceImageH239(frame)
+{
+    var slot=OTK10Read32(frame),pointer=OTK10Read32(slot);
+    if(pointer==0)return 1;
+    var sentinel=OTK10Read32(OTSourceImageManager+0x1AC);
+    if(sentinel!=OTSourceImageSentinel)OTSourceImageGap("manager_root_not_bound");
+    var node=OTK10Read32(sentinel),found=0;
+    for(var n=0;n<33;n++)
+    {
+        if(node==sentinel)break;
+        if(OTK10Read32(node+8)==pointer){found=1;break;}
+        node=OTK10Read32(node);
+    }
+    if(found!=1)
+    {
+        if(node!=sentinel)OTSourceImageGap("manager_list_owner_cycle_or_capacity");
+        return 2;
+    }
+    var row=OTSourceImageLookup(pointer),next=OTK10Read32(node),previous=OTK10Read32(node+4);
+    OTK10Write32(previous,next);OTK10Write32(next+4,previous);
+    OTK10Write32(OTSourceImageManager+0x1B0,(OTK10Read32(OTSourceImageManager+0x1B0)-1)&0xFFFFFFFF);
+    if(isvalid row.layer)invalidate row.layer;
+    var keep=[];
+    for(var s=0;s<OTK10Segments.count;s++)
+    {
+        var owned=0;
+        for(var r=0;r<row.segments.count;r++)if(OTK10Segments[s]===row.segments[r]){owned=1;break;}
+        if(!owned)keep.push(OTK10Segments[s]);
+    }
+    OTK10Segments=keep;row.segments=[];row.pixels=[];row.palette=[];row.alive=0;
+    OTK10Write32(slot,0);
+    OTSourceImageHost.services.log("OT_IMAGE_RELEASE","pointer="+pointer+" count="+OTK10Read32(OTSourceImageManager+0x1B0)+" slot_cleared=1");
+    return 0;
+}
+function OTSourceImageInstall(host,request)
+{
+    if(OTSourceImageInstalled==1)return;
+    OTSourceImageHost=host;OTSourceImageConfig=request.imageSemantics;
+    if(OTSourceImageConfig===void || OTSourceImageConfig.enabled!=true)OTSourceImageGap("explicit_preparation_required");
+    OTUExec("ot_system_resource_data_r02.tjs");
+    if(OTSystemResourceIndex.count!=69)OTSourceImageGap("source_index_identity");
+    OTSourceImagePermanent(0x50324C,[OTSourceImageManager]);
+    OTSourceImagePermanent(OTSourceImageManager+0x1A4,[OTSourceImageContext]);
+    OTSourceImagePermanent(OTSourceImageManager+0x1AC,[OTSourceImageSentinel,0]);
+    OTSourceImagePermanent(OTSourceImageSentinel,[OTSourceImageSentinel,OTSourceImageSentinel]);
+    OTSourceImageOriginalWrite8=OTK10Write8;OTK10Write8=OTSourceImageNativeWrite8;
+    OTK10NativeHandlers["4352288"]=OTSourceImageH228;
+    OTK10NativeHandlers["4352336"]=OTSourceImageH229;
+    OTK10NativeHandlers["4352752"]=OTSourceImageH239;
+    host.source.image=%[lookup:OTSourceImageLookup,readPixel:OTSourceImageReadPixel,writePixel:OTSourceImageWritePixel,
+        manager_pointer:OTSourceImageManager,context_pointer:OTSourceImageContext,
+        surface_fields:"image owner: manager+1A4/1AC/1B0; renderer owner may add1CC/1D4/1D8",
+        region_flag2:"typed gap; no alpha/dirty-pool substitution",decoder_scope:"explicit prepared decoded-cache input"];
+    OTSourceImageInstalled=1;
+}

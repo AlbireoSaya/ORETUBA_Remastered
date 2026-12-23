@@ -1,0 +1,977 @@
+// r_scene_text_flow.tjs
+// Real-scene text flow adapter: RScenePlayer literal -> K04 text business ->
+// B/54 source-record actions -> B/56 real host.
+//
+// out5 connects per-record speaker and voice metadata from the canonical
+// source25 slots.  The canonical op25 action copies two bounded strings into
+// the context slots exposed by RSceneTextBusinessReadSlotBytes as
+// source25_first/source25_second.  This adapter does not assign hardcoded
+// names or voice ids: it forwards those slots through the existing speaker
+// resolver contract, writes the resolved speaker into the K04 showText meta,
+// and plays the resolved voice asset once from the TOB16 commit path through
+// the existing media_state voice channel.
+//
+// The op25 action is tracked by wrapping the existing register callback, so a
+// literal with no op25 in the current record does not inherit stale slot
+// values from the previous record.  No player, audio buffer, character table,
+// face lookup, VM, renderer or second host is created here.
+//
+// out4 behavior retained: a literal only stages text and always returns
+// wait:0; the player advances its own source cursor.  The canonical TOB12
+// query never calls the host.  The canonical TOB16 advance calls the real
+// host showText exactly once per record; that host result (wait:1) is what
+// asks RSceneTextFlowCommitText to create the player's pending wait.
+//
+// A caller that needs a non-EOF boundary supplies a bounded source with a
+// remaining next-record start; the integration fixture does exactly that.
+//
+// Owner rules in this revision:
+//   * the host callback handed to K04 is a plain function; K04 binds it with
+//     (fn incontextof host) as its own contract requires;
+//   * the literal callback installed on the player backend is explicitly
+//     bound to the flow owner with incontextof;
+//   * the original backend showText is kept as owner + function and rebound
+//     explicitly for the single real host call;
+//   * read8/write8/read32/write32 installed on the real player memory are
+//     themselves contextual functions bound to that memory.  Each wrapper
+//     fetches RSceneMem* from global explicitly; it never relies on a bare
+//     module name under a bound context.  B/54 direct member calls and K04's
+//     (fn incontextof mem) therefore both reach the same execution image.
+//   * the source-action register callback is wrapped only to count actual
+//     rtext25_source_buffers invocations; the original action function and
+//     original register are retained and called unchanged.
+//
+// out6 bounds every source slot before it reaches a resolver.  The documented
+// ctx windows (op18: 41 bytes at 0x64A8, op25 first: 17 bytes at 0x64D1, op25
+// second: 16 bytes at 0x64E2) are authoritative; a provider that returns a
+// text/hex value or a larger window can no longer turn the 16-byte voice
+// field into an arbitrary-length string.
+
+var RSceneTextFlowVersion = 'r-scene-text-flow/6';
+var RSceneTextFlowSequence = 0;
+var RSceneTextFlowAsciiTable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+var RSceneTextFlowSlotLimits = %[
+    source18: 41,
+    source25_first: 17,
+    source25_second: 16
+];
+
+function RSceneTextFlowMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneTextFlowField(obj, name)
+{
+    if(RSceneTextFlowMissing(obj) || RSceneTextFlowMissing(name)) return void;
+    try { return obj[name]; } catch(e) { return void; }
+}
+
+function RSceneTextFlowHas(obj, name)
+{
+    if(RSceneTextFlowMissing(obj)) return 0;
+    var t = typeof obj;
+    if(t != 'Object' && t != 'Dictionary' && t != 'Class' && t != 'Instance') return 0;
+    return !RSceneTextFlowMissing(RSceneTextFlowField(obj, name));
+}
+
+function RSceneTextFlowGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RSceneTextFlowAsciiByte(ch)
+{
+    if(typeof ch != 'String' || ch == '') return -1;
+    var at = RSceneTextFlowAsciiTable.indexOf(ch);
+    if(at < 0) return -1;
+    return (0 + at) + 0x20;
+}
+
+// Known slot names use the documented window even if the provider advertises
+// a larger one.  Provider metadata is only consulted for unknown names.
+function RSceneTextFlowSlotLimit(name, raw)
+{
+    var known = RSceneTextFlowField(RSceneTextFlowSlotLimits, name);
+    if(typeof known == 'Integer' && (0 + known) > 0) return 0 + known;
+    var provided = RSceneTextFlowField(raw, 'limit');
+    if(typeof provided == 'Integer' && (0 + provided) > 0) return 0 + provided;
+    return 1;
+}
+
+// Canonical slot value handed to the resolver:
+//   %[ok, slot, limit, bytes(Integer array), byte_count]
+// The window is cut here, before any consumer sees the payload.  A string
+// payload is read one character per byte; a non-Integer element is reported
+// as -1 instead of being skipped.
+function RSceneTextFlowBoundedSlot(raw, slotName)
+{
+    var name = '' + slotName;
+    var limit = RSceneTextFlowSlotLimit(name, raw);
+    var ok = 1;
+    if(!RSceneTextFlowMissing(raw))
+    {
+        var rawOk = RSceneTextFlowField(raw, 'ok');
+        if(typeof rawOk == 'Integer' && (0 + rawOk) != 1) ok = 0;
+        var rawSlot = RSceneTextFlowField(raw, 'slot');
+        if(typeof rawSlot == 'String' && ('' + rawSlot) != name) ok = 0;
+    }
+
+    var bytes = [];
+    var byteCount = 0;
+    if(ok == 1 && !RSceneTextFlowMissing(raw))
+    {
+        var source = RSceneTextFlowField(raw, 'bytes');
+        if(!RSceneTextFlowMissing(source))
+        {
+            var kind = typeof source;
+            if(kind == 'String')
+            {
+                var n = source.length;
+                if(n > limit) n = limit;
+                var si = 0;
+                while(si < n)
+                {
+                    var sb = RSceneTextFlowAsciiByte(source.substring(si, 1));
+                    if(sb < 0) { bytes.push(-1); byteCount = byteCount + 1; break; }
+                    if(sb == 0) break;
+                    bytes.push(sb);
+                    byteCount = byteCount + 1;
+                    si = si + 1;
+                }
+            }
+            else
+            {
+                var count = RSceneTextFlowField(source, 'count');
+                if(typeof count != 'Integer')
+                {
+                    count = RSceneTextFlowField(source, 'length');
+                    if(typeof count != 'Integer') count = 0;
+                }
+                count = 0 + count;
+                if(count > limit) count = limit;
+                var index = 0;
+                while(index < count)
+                {
+                    var v = source[index];
+                    if(typeof v != 'Integer') { bytes.push(-1); byteCount = byteCount + 1; break; }
+                    var bv = (0 + v) & 0xff;
+                    if(bv == 0) break;
+                    bytes.push(bv);
+                    byteCount = byteCount + 1;
+                    index = index + 1;
+                }
+            }
+        }
+    }
+    return %[ok: ok, slot: name, limit: limit, bytes: bytes, byte_count: byteCount];
+}
+
+// These four are installed on the actual player memory with
+// (fn incontextof memory).  'this' is therefore the real execution image, not
+// the module/global object.  The called module function is explicitly global.
+function RSceneTextFlowMemoryRead8(q)
+{
+    var fn = global.RSceneMemRead8;
+    if(typeof fn == 'void' || typeof fn == 'undefined' || typeof fn == 'Undefined' || fn === null)
+        throw new global.Exception('TEXT_FLOW_MEMORY_READ8_MISSING');
+    return fn(this, q) & 0xff;
+}
+
+function RSceneTextFlowMemoryWrite8(q, v)
+{
+    var fn = global.RSceneMemWrite8;
+    if(typeof fn == 'void' || typeof fn == 'undefined' || typeof fn == 'Undefined' || fn === null)
+        throw new global.Exception('TEXT_FLOW_MEMORY_WRITE8_MISSING');
+    fn(this, q, v & 0xff);
+}
+
+function RSceneTextFlowMemoryRead32(q)
+{
+    var fn = global.RSceneMemRead32;
+    if(typeof fn == 'void' || typeof fn == 'undefined' || typeof fn == 'Undefined' || fn === null)
+        throw new global.Exception('TEXT_FLOW_MEMORY_READ32_MISSING');
+    return fn(this, q) & 0xffffffff;
+}
+
+function RSceneTextFlowMemoryWrite32(q, v)
+{
+    var fn = global.RSceneMemWrite32;
+    if(typeof fn == 'void' || typeof fn == 'undefined' || typeof fn == 'Undefined' || fn === null)
+        throw new global.Exception('TEXT_FLOW_MEMORY_WRITE32_MISSING');
+    fn(this, q, v & 0xffffffff);
+}
+
+function RSceneTextFlowEnsureMemory(memory)
+{
+    if(RSceneTextFlowMissing(memory)) return 0;
+    var r8 = RSceneTextFlowMemoryRead8 incontextof memory;
+    var w8 = RSceneTextFlowMemoryWrite8 incontextof memory;
+    var r32 = RSceneTextFlowMemoryRead32 incontextof memory;
+    var w32 = RSceneTextFlowMemoryWrite32 incontextof memory;
+    if(RSceneTextFlowMissing(RSceneTextFlowField(memory, 'read8'))) memory.read8 = r8;
+    if(RSceneTextFlowMissing(RSceneTextFlowField(memory, 'write8'))) memory.write8 = w8;
+    if(RSceneTextFlowMissing(RSceneTextFlowField(memory, 'read32'))) memory.read32 = r32;
+    if(RSceneTextFlowMissing(RSceneTextFlowField(memory, 'write32'))) memory.write32 = w32;
+    return 1;
+}
+
+function RSceneTextFlowIdPart(value)
+{
+    var source = '' + value;
+    var allowed = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.';
+    var out = '';
+    for(var i = 0; i < source.length; i++)
+    {
+        var ch = source.charAt(i);
+        if(allowed.indexOf(ch) >= 0) out += ch;
+        else out += '-';
+    }
+    if(out == '') out = 'r-text-flow';
+    return out;
+}
+
+function RSceneTextFlowCurrentTime(flow)
+{
+    var media = flow.media_state;
+    if(!RSceneTextFlowMissing(media))
+    {
+        var mediaTime = void;
+        try { mediaTime = media.logical_time; } catch(e1) { mediaTime = void; }
+        if(typeof mediaTime == 'Integer' && (0 + mediaTime) >= 0)
+            return 0 + mediaTime;
+    }
+    var session = flow.session;
+    if(!RSceneTextFlowMissing(session))
+    {
+        var sessionTime = void;
+        try { sessionTime = session.last_now; } catch(e2) { sessionTime = void; }
+        if(typeof sessionTime == 'Integer' && (0 + sessionTime) >= 0)
+            return 0 + sessionTime;
+    }
+    return 0 + flow.sequence;
+}
+
+function RSceneTextFlowSourceRefSame(a, b)
+{
+    if(RSceneTextFlowMissing(a) || RSceneTextFlowMissing(b)) return 0;
+    var ap = RSceneTextFlowField(a, 'profile');
+    var bp = RSceneTextFlowField(b, 'profile');
+    if(typeof ap != 'String' || typeof bp != 'String' || ap != bp) return 0;
+    var asha = RSceneTextFlowField(a, 'source_sha');
+    var bsha = RSceneTextFlowField(b, 'source_sha');
+    if(typeof asha != 'String' || typeof bsha != 'String' || asha != bsha) return 0;
+    var ao = RSceneTextFlowField(a, 'source_offset');
+    var bo = RSceneTextFlowField(b, 'source_offset');
+    if(typeof ao != 'Integer' || typeof bo != 'Integer' || (0 + ao) != (0 + bo)) return 0;
+    var al = RSceneTextFlowField(a, 'length');
+    var bl = RSceneTextFlowField(b, 'length');
+    if(typeof al != 'Integer' || typeof bl != 'Integer' || (0 + al) != (0 + bl)) return 0;
+    return 1;
+}
+
+function RSceneTextFlowResolveSpeaker(flow, ctx, sourceRef, sourceMeta)
+{
+    var G = global;
+    var resolver = flow.speaker_resolver;
+    if(G.RSceneTextFlowMissing(resolver))
+        return %[ok: 0, status: 'unmapped', code: 'SPEAKER_MAPPING_NOT_ATTACHED'];
+    if(!G.RSceneTextFlowHas(resolver, 'resolve'))
+        return %[ok: 0, status: 'unmapped', code: 'SPEAKER_MAPPING_UNSUPPORTED'];
+
+    var readSlot = G.RSceneTextBusinessReadSlotBytes;
+    if(typeof readSlot == 'void' || typeof readSlot == 'undefined' || typeof readSlot == 'Undefined' || readSlot === null)
+        return %[ok: 0, status: 'unmapped', code: 'TEXT_BUSINESS_SLOT_API_MISSING'];
+
+    var slots = %[];
+    try
+    {
+        slots.source18 = G.RSceneTextFlowBoundedSlot(
+            readSlot(flow.service, ctx, 'source18'), 'source18');
+        slots.source25_first = G.RSceneTextFlowBoundedSlot(
+            readSlot(flow.service, ctx, 'source25_first'), 'source25_first');
+        slots.source25_second = G.RSceneTextFlowBoundedSlot(
+            readSlot(flow.service, ctx, 'source25_second'), 'source25_second');
+    }
+    catch(eSlot)
+    {
+        return %[ok: 0, status: 'unmapped', code: 'TEXT_BUSINESS_SLOT_READ_EXCEPTION',
+            detail: '' + eSlot];
+    }
+
+    var fn = resolver.resolve;
+    var result = void;
+    try
+    {
+        var bound = fn incontextof resolver;
+        result = bound(ctx, sourceRef, slots, sourceMeta);
+    }
+    catch(eResolve)
+    {
+        flow.last_speaker_lookup = %[ok: 0, code: 'SPEAKER_RESOLVER_EXCEPTION'];
+        return %[ok: 0, status: 'unmapped', code: 'SPEAKER_RESOLVER_EXCEPTION',
+            detail: '' + eResolve];
+    }
+    flow.last_speaker_lookup = result;
+    if(G.RSceneTextFlowMissing(result))
+        return %[ok: 0, status: 'unmapped', code: 'SPEAKER_RESOLVER_EMPTY'];
+
+    var voice = G.RSceneTextFlowField(result, 'voice');
+    if(typeof voice != 'String' || voice == '') voice = void;
+    var voiceStatus = G.RSceneTextFlowField(result, 'voice_status');
+
+    if(G.RSceneTextFlowMissing(result.ok) || (0 + result.ok) != 1)
+    {
+        var code = 'SPEAKER_NOT_RESOLVED';
+        if(!G.RSceneTextFlowMissing(result.code)) code = '' + result.code;
+        return %[ok: 0, status: 'unmapped', code: code, voice: voice,
+            voice_status: voiceStatus, result: result];
+    }
+
+    var speaker = G.RSceneTextFlowField(result, 'speaker');
+    if(typeof speaker != 'String' || speaker == '')
+    {
+        if(!G.RSceneTextFlowMissing(voice))
+            return %[ok: 0, status: 'voice_only', code: 'SPEAKER_NOT_RESOLVED',
+                voice: voice, voice_status: voiceStatus, result: result];
+        return %[ok: 0, status: 'unmapped', code: 'SPEAKER_NOT_RESOLVED',
+            voice_status: voiceStatus, result: result];
+    }
+    return %[ok: 1, status: 'resolved', speaker: '' + speaker, voice: voice,
+        voice_status: voiceStatus, result: result];
+}
+
+function RSceneTextFlowBuildSourceRef(flow, world, meta, text)
+{
+    var offset = meta.source_offset;
+    var end = meta.source_end;
+    if(RSceneTextFlowMissing(offset) || typeof offset != 'Integer'
+     || RSceneTextFlowMissing(end) || typeof end != 'Integer' || (0 + end) < (0 + offset))
+        return %[ok: 0, code: 'LITERAL_SOURCE_RANGE_MISSING'];
+    var bundle = world.bundle;
+    var source = bundle.source;
+    var profile = flow.profile;
+    if(RSceneTextFlowMissing(profile) || ('' + profile) == '')
+        return %[ok: 0, code: 'SOURCE_PROFILE_MISSING'];
+    var sha = source.sha256;
+    if(RSceneTextFlowMissing(sha) || ('' + sha) == '')
+        return %[ok: 0, code: 'SOURCE_SHA_MISSING'];
+    var ref = %[
+        profile: '' + profile,
+        source_sha: '' + sha,
+        source_offset: 0 + offset,
+        length: (0 + end) - (0 + offset),
+        kind: 'literal'
+    ];
+    return %[ok: 1, source_ref: ref];
+}
+
+function RSceneTextFlowStageLiteral(text, meta)
+{
+    var flow = this;
+    var G = global;
+    var state = flow.player_state;
+    var worldFn = G.RScenePlayerGetWorld;
+    if(typeof worldFn == 'void' || typeof worldFn == 'undefined' || typeof worldFn == 'Undefined' || worldFn === null)
+        return %[ok: 0, wait: 0, code: 'PLAYER_WORLD_API_MISSING'];
+    var world = worldFn(state, flow.world_id);
+    if(G.RSceneTextFlowMissing(world))
+        return %[ok: 0, wait: 0, code: 'TEXT_FLOW_WORLD_MISSING'];
+    var sr = G.RSceneTextFlowBuildSourceRef(flow, world, meta, text);
+    if(sr.ok != 1) return %[ok: 0, wait: 0, code: sr.code];
+
+    flow.sequence = (0 + flow.sequence) + 1;
+    var offset = 0 + sr.source_ref.source_offset;
+    var suffix = '' + flow.sequence + '-' + offset;
+    var eventId = 'rtf-' + suffix + '-text';
+    var commitGroup = 'rtf-' + suffix;
+    var envelope = %[
+        event_id: eventId,
+        source_ref: sr.source_ref,
+        task_id: flow.task_id,
+        logical_time: G.RSceneTextFlowCurrentTime(flow),
+        object_or_channel: 'text',
+        commit_group: commitGroup,
+        generation: flow.generation
+    ];
+
+    var op25Count = 0 + flow.op25_invocations;
+    var op25Present = 0;
+    var sameLiteral = (flow.last_literal_valid == 1 && flow.last_literal_source_offset == offset);
+    if(sameLiteral)
+        op25Present = 0 + flow.last_literal_op25_present;
+    else if(op25Count > (0 + flow.op25_count_at_last_literal))
+        op25Present = 1;
+    flow.op25_count_at_last_literal = op25Count;
+    flow.last_literal_source_offset = offset;
+    flow.last_literal_op25_present = op25Present;
+    flow.last_literal_valid = 1;
+
+    var stageOptions = %[bundle_id: '' + world.bundle.id, source_offset: offset];
+    var speaker = G.RSceneTextFlowField(meta, 'speaker');
+    var voice = G.RSceneTextFlowField(meta, 'voice');
+    var haveSpeaker = (typeof speaker == 'String' && speaker != '');
+    var haveVoice = (typeof voice == 'String' && voice != '');
+    if(haveSpeaker) flow.last_speaker_status = 'source_metadata';
+    if(haveVoice) flow.last_voice_status = 'source_metadata';
+
+    var identity = void;
+    if((!haveSpeaker || !haveVoice) && op25Present == 1)
+    {
+        identity = G.RSceneTextFlowResolveSpeaker(flow, world.ctx, sr.source_ref, meta);
+        flow.last_speaker_status = '' + identity.status;
+        if(!haveSpeaker && identity.ok == 1
+         && typeof identity.speaker == 'String' && identity.speaker != '')
+        {
+            speaker = identity.speaker;
+            haveSpeaker = 1;
+        }
+        if(!haveVoice && !G.RSceneTextFlowMissing(identity.voice)
+         && typeof identity.voice == 'String' && identity.voice != '')
+        {
+            voice = identity.voice;
+            haveVoice = 1;
+            flow.last_voice_status = 'resolved';
+        }
+        else if(!haveVoice)
+        {
+            if(!G.RSceneTextFlowMissing(identity.voice_status))
+                flow.last_voice_status = '' + identity.voice_status;
+            else
+                flow.last_voice_status = 'absent';
+        }
+    }
+    else
+    {
+        if(!haveSpeaker) flow.last_speaker_status = 'absent';
+        if(!haveVoice) flow.last_voice_status = 'absent';
+    }
+
+    if(haveSpeaker) stageOptions.speaker = '' + speaker;
+
+    if(haveVoice)
+    {
+        flow.pending_voice_present = 1;
+        flow.pending_voice_asset = '' + voice;
+        flow.pending_voice_text_event_id = eventId;
+        flow.pending_voice_event_id = 'rtf-' + suffix + '-voice';
+        flow.pending_voice_commit_group = commitGroup;
+        flow.pending_voice_source_ref = sr.source_ref;
+        flow.pending_voice_sequence = 0 + flow.sequence;
+    }
+    else
+    {
+        flow.pending_voice_present = 0;
+        flow.pending_voice_asset = void;
+        flow.pending_voice_text_event_id = '';
+        flow.pending_voice_event_id = '';
+        flow.pending_voice_commit_group = '';
+        flow.pending_voice_source_ref = void;
+        flow.pending_voice_sequence = 0;
+    }
+
+    try
+    {
+        Debug.message('[RTF][VOICE][STAGE] event=' + eventId
+            + ' present=' + (0 + flow.pending_voice_present)
+            + ' asset=' + ((haveVoice) ? ('' + voice) : '-'));
+    }
+    catch(eVoiceStage)
+    {
+    }
+
+    var stageFn = G.RSceneTextBusinessStageText;
+    if(typeof stageFn == 'void' || typeof stageFn == 'undefined' || typeof stageFn == 'Undefined' || stageFn === null)
+        return %[ok: 0, wait: 0, code: 'TEXT_BUSINESS_STAGE_API_MISSING'];
+    var stage = stageFn(flow.service, world.ctx, '' + text, envelope, stageOptions);
+    flow.last_stage = stage;
+    if(G.RSceneTextFlowMissing(stage) || G.RSceneTextFlowMissing(stage.ok) || (0 + stage.ok) != 1)
+    {
+        var stageCode = 'TEXT_STAGE_FAILED';
+        if(G.RSceneTextFlowHas(stage, 'code')) stageCode = '' + stage.code;
+        return %[ok: 0, wait: 0, code: stageCode, stage: stage];
+    }
+    flow.staged_count = (0 + flow.staged_count) + 1;
+    flow.last_event_id = eventId;
+    flow.last_source_ref = sr.source_ref;
+
+    var literalResult = %[ok: 1, wait: 0, status: 'staged',
+        event_id: eventId, stage: stage];
+    flow.last_literal_result = literalResult;
+    return literalResult;
+}
+
+function RSceneTextFlowPlayVoice(flow, voiceAsset, meta)
+{
+    var G = global;
+    if(G.RSceneTextFlowMissing(voiceAsset) || typeof voiceAsset != 'String' || voiceAsset == '')
+        return %[ok: 1, status: 'absent', played: 0];
+    var media = flow.media_state;
+    if(G.RSceneTextFlowMissing(media))
+        return %[ok: 0, status: 'unattached', code: 'MEDIA_STATE_NOT_ATTACHED'];
+    var handle = G.RSceneMediaEventsHandleEvent;
+    if(typeof handle == 'void' || typeof handle == 'undefined' || typeof handle == 'Undefined' || handle === null)
+        return %[ok: 0, status: 'unattached', code: 'K07_MEDIA_API_MISSING'];
+
+    var sourceRef = flow.last_source_ref;
+    var metaSourceRef = G.RSceneTextFlowField(meta, 'source_ref');
+    if(!G.RSceneTextFlowMissing(metaSourceRef)) sourceRef = metaSourceRef;
+    else if(!G.RSceneTextFlowMissing(flow.pending_voice_source_ref)) sourceRef = flow.pending_voice_source_ref;
+
+    // Text metadata carries the source sentence identity. Resolve the voice ID
+    // through the already installed audio catalog, then add the presentation
+    // business/path fields required by the existing media event resolver.
+    var mediaBusiness = media.resolver_data.business;
+    var voiceResource = mediaBusiness.resolver.resolve(%[name: '' + voiceAsset, kind: 'voice']);
+    if(G.RSceneTextFlowMissing(voiceResource) || G.RSceneTextFlowMissing(voiceResource.ok)
+        || (0 + voiceResource.ok) != 1)
+    {
+        var resolveCode = 'VOICE_RESOURCE_UNRESOLVED';
+        if(!G.RSceneTextFlowMissing(voiceResource) && !G.RSceneTextFlowMissing(voiceResource.code))
+            resolveCode = '' + voiceResource.code;
+        return %[ok: 0, status: 'blocked', code: resolveCode];
+    }
+    sourceRef = %[
+        profile: sourceRef.profile,
+        source_sha: sourceRef.source_sha,
+        source_offset: sourceRef.source_offset,
+        length: sourceRef.length,
+        kind: sourceRef.kind,
+        resource_path: '' + voiceResource.path,
+        resource_hash: '' + voiceResource.hash,
+        media_business: mediaBusiness
+    ];
+
+    var sequence = 0 + flow.pending_voice_sequence;
+    if(sequence <= 0) sequence = 0 + flow.sequence;
+    var eventId = flow.pending_voice_event_id;
+    if(eventId == '') eventId = 'rtf-' + sequence + '-voice';
+    var commitGroup = flow.pending_voice_commit_group;
+    if(commitGroup == '') commitGroup = 'rtf-' + sequence;
+    var task = G.RSceneTextFlowIdPart(flow.task_id);
+    var event = %[
+        event_id: eventId,
+        source_ref: sourceRef,
+        task_id: task,
+        logical_time: G.RSceneTextFlowCurrentTime(flow),
+        object_or_channel: %[kind: 'voice', channel: 'voice'],
+        action: 'voice',
+        typed_args: %[asset: '' + voiceAsset],
+        commit_group: commitGroup
+    ];
+    flow.last_voice_asset = '' + voiceAsset;
+    flow.voice_attempt_count = (0 + flow.voice_attempt_count) + 1;
+    var result = handle(media, event);
+    flow.last_voice_result = result;
+    if(!G.RSceneTextFlowMissing(result) && !G.RSceneTextFlowMissing(result.ok) && (0 + result.ok) == 1)
+    {
+        flow.voice_started_count = (0 + flow.voice_started_count) + 1;
+        flow.last_voice_status = 'started';
+    }
+    else
+    {
+        flow.last_voice_status = 'failed';
+    }
+    return result;
+}
+
+function RSceneTextFlowCommitText(text, meta)
+{
+    var flow = this;
+    var G = global;
+    if(G.RSceneTextFlowMissing(flow) || G.RSceneTextFlowMissing(flow.original_show_fn)
+     || G.RSceneTextFlowMissing(flow.original_show_owner))
+        return %[ok: 0, code: 'ORIGINAL_HOST_TEXT_MISSING'];
+    var hostFn = (flow.original_show_fn incontextof flow.original_show_owner);
+    if(G.RSceneTextFlowMissing(hostFn))
+        return %[ok: 0, code: 'ORIGINAL_HOST_TEXT_BIND_FAILED'];
+    var result = void;
+    try { result = hostFn('' + text, meta); }
+    catch(e)
+    {
+        try { Debug.message('[RTF][HOST_TEXT_EXCEPTION] ' + e.message); } catch(e2) { }
+        return %[ok: 0, code: 'HOST_TEXT_EXCEPTION', detail: '' + e];
+    }
+    flow.host_submit_count = (0 + flow.host_submit_count) + 1;
+    flow.last_host_result = result;
+    if(G.RSceneTextFlowMissing(result))
+    {
+        try { Debug.message('[RTF][HOST_TEXT] HOST_TEXT_NO_RESULT'); } catch(e3) { }
+        return %[ok: 0, code: 'HOST_TEXT_NO_RESULT'];
+    }
+    if(G.RSceneTextFlowMissing(result.ok) || (0 + result.ok) != 1)
+    {
+        var hostCode = 'HOST_TEXT_FAILED';
+        if(!G.RSceneTextFlowMissing(result.code)) hostCode = '' + result.code;
+        try { Debug.message('[RTF][HOST_TEXT] ' + hostCode); } catch(e4) { }
+        return result;
+    }
+
+    if(!G.RSceneTextFlowMissing(result.wait) && (0 + result.wait) != 0)
+    {
+        var request = G.RScenePlayerRequestWait;
+        if(typeof request == 'void' || typeof request == 'undefined' || typeof request == 'Undefined' || request === null)
+            return %[ok: 0, code: 'PLAYER_WAIT_API_MISSING', host_result: result];
+        var token = request(flow.player_state, flow.world_id, 0, 'text');
+        if(G.RSceneTextFlowMissing(token) || ('' + token) == '')
+            return %[ok: 0, code: 'PLAYER_TEXT_WAIT_NOT_CREATED', host_result: result];
+        flow.wait_count = (0 + flow.wait_count) + 1;
+        flow.last_wait_token = '' + token;
+    }
+
+    var textEventId = '';
+    var metaEventId = G.RSceneTextFlowField(meta, 'event_id');
+    if(!G.RSceneTextFlowMissing(metaEventId)) textEventId = '' + metaEventId;
+    var metaSourceRef = G.RSceneTextFlowField(meta, 'source_ref');
+    var voiceReady = (flow.pending_voice_present == 1
+        && !G.RSceneTextFlowMissing(flow.pending_voice_asset)
+        && typeof flow.pending_voice_asset == 'String'
+        && flow.pending_voice_asset != '');
+    var voiceMatches = 0;
+    if(voiceReady)
+    {
+        if(textEventId != '' && textEventId == flow.pending_voice_text_event_id)
+            voiceMatches = 1;
+        else if(textEventId == '' && !G.RSceneTextFlowMissing(metaSourceRef)
+            && G.RSceneTextFlowSourceRefSame(metaSourceRef, flow.pending_voice_source_ref))
+            voiceMatches = 1;
+        else if(textEventId == '' && G.RSceneTextFlowMissing(metaSourceRef))
+            voiceMatches = 1;
+    }
+    try
+    {
+        Debug.message('[RTF][VOICE][GATE] event=' + textEventId
+            + ' pending_event=' + flow.pending_voice_text_event_id
+            + ' present=' + (0 + flow.pending_voice_present)
+            + ' ready=' + voiceReady + ' matches=' + voiceMatches
+            + ' asset=' + ((voiceReady) ? ('' + flow.pending_voice_asset) : '-'));
+    }
+    catch(eVoiceGate)
+    {
+    }
+    if(voiceReady && voiceMatches == 1)
+    {
+        var voiceKey = textEventId;
+        if(voiceKey == '') voiceKey = flow.pending_voice_event_id;
+        if(flow.last_voice_commit_event_id != voiceKey)
+        {
+            try { G.RSceneTextFlowPlayVoice(flow, flow.pending_voice_asset, meta); }
+            catch(eVoice)
+            {
+                flow.last_voice_result = %[ok: 0, code: 'VOICE_EXCEPTION', detail: '' + eVoice];
+                flow.last_voice_status = 'exception';
+            }
+            try
+            {
+                Debug.message('[RTF][VOICE][RESULT] status=' + flow.last_voice_status
+                    + ' ok=' + ((G.RSceneTextFlowMissing(flow.last_voice_result)
+                        || G.RSceneTextFlowMissing(flow.last_voice_result.ok)) ? 'void' : ('' + flow.last_voice_result.ok))
+                    + ' media=' + ((G.RSceneTextFlowMissing(flow.last_voice_result)
+                        || G.RSceneTextFlowMissing(flow.last_voice_result.status)) ? '-' : ('' + flow.last_voice_result.status))
+                    + ' code=' + ((G.RSceneTextFlowMissing(flow.last_voice_result)
+                        || G.RSceneTextFlowMissing(flow.last_voice_result.code)) ? '-' : ('' + flow.last_voice_result.code)));
+            }
+            catch(eVoiceResult)
+            {
+            }
+            flow.last_voice_commit_event_id = voiceKey;
+        }
+        else
+        {
+            flow.voice_duplicate_count = (0 + flow.voice_duplicate_count) + 1;
+        }
+    }
+    else if(voiceReady)
+    {
+        flow.voice_skip_count = (0 + flow.voice_skip_count) + 1;
+    }
+    else
+    {
+        flow.voice_absent_count = (0 + flow.voice_absent_count) + 1;
+    }
+
+    flow.pending_voice_present = 0;
+    flow.pending_voice_asset = void;
+    flow.pending_voice_text_event_id = '';
+    flow.pending_voice_event_id = '';
+    flow.pending_voice_commit_group = '';
+    flow.pending_voice_source_ref = void;
+    flow.pending_voice_sequence = 0;
+
+    return result;
+}
+
+function RSceneTextFlowTrackedAction25(a0, a1, a2, a3, a4)
+{
+    var tracker = this;
+    var flow = tracker.flow;
+    flow.op25_invocations = (0 + flow.op25_invocations) + 1;
+    var fn = tracker.original25;
+    if(RSceneTextFlowMissing(fn))
+        throw new global.Exception('TEXT_FLOW_OP25_ORIGINAL_MISSING');
+    return fn(a0, a1, a2, a3, a4);
+}
+
+function RSceneTextFlowRegisterAction(name, fn)
+{
+    var tracker = this;
+    var flow = tracker.flow;
+    var actionName = '' + name;
+    var wrapped = fn;
+    if(actionName == 'rtext25_source_buffers')
+    {
+        tracker.original25 = fn;
+        wrapped = tracker.tracked25;
+        flow.op25_action_registered = 1;
+    }
+    var regFn = tracker.original_register_fn;
+    if(RSceneTextFlowMissing(regFn))
+    {
+        var fallback = global.RSceneEngineHostRegisterAction;
+        if(RSceneTextFlowMissing(fallback))
+            throw new global.Exception('TEXT_FLOW_REGISTER_MISSING');
+        regFn = fallback;
+    }
+    var result = void;
+    if(!RSceneTextFlowMissing(tracker.original_register_owner))
+    {
+        var boundReg = regFn incontextof tracker.original_register_owner;
+        result = boundReg(actionName, wrapped);
+    }
+    else
+    {
+        result = regFn(actionName, wrapped);
+    }
+    tracker.registered_count = (0 + tracker.registered_count) + 1;
+    tracker.registered_actions.push(actionName);
+    return result;
+}
+
+function RSceneTextFlowInstall(playerState, worldId, options)
+{
+    var G = global;
+    var opt = options;
+    if(G.RSceneTextFlowMissing(opt)) opt = %[];
+    if(G.RSceneTextFlowMissing(playerState) || G.RSceneTextFlowMissing(playerState.backend))
+        return %[ok: 0, code: 'PLAYER_BACKEND_REQUIRED'];
+    var worldFn = G.RScenePlayerGetWorld;
+    if(typeof worldFn == 'void' || typeof worldFn == 'undefined' || typeof worldFn == 'Undefined' || worldFn === null)
+        return %[ok: 0, code: 'PLAYER_WORLD_API_MISSING'];
+    var world = worldFn(playerState, worldId);
+    if(G.RSceneTextFlowMissing(world) || G.RSceneTextFlowMissing(world.memory) || G.RSceneTextFlowMissing(world.ctx))
+        return %[ok: 0, code: 'INITIALIZED_PLAYER_WORLD_REQUIRED'];
+    var backend = playerState.backend;
+    if(G.RSceneTextFlowMissing(backend.showText)) return %[ok: 0, code: 'PLAYER_SHOW_TEXT_REQUIRED'];
+
+    var session = opt.session;
+    var profile = opt.profile;
+    if(G.RSceneTextFlowMissing(profile) && !G.RSceneTextFlowMissing(session)) profile = session.source_profile;
+    var bundle = G.RSceneTextFlowField(world, 'bundle');
+    if(G.RSceneTextFlowMissing(profile) && !G.RSceneTextFlowMissing(bundle))
+    {
+        var bundleSource = G.RSceneTextFlowField(bundle, 'source');
+        if(!G.RSceneTextFlowMissing(bundleSource))
+        {
+            var sourceProfile = G.RSceneTextFlowField(bundleSource, 'profile');
+            if(!G.RSceneTextFlowMissing(sourceProfile)) profile = sourceProfile;
+        }
+    }
+    if(G.RSceneTextFlowMissing(profile) || ('' + profile) == '') return %[ok: 0, code: 'SOURCE_PROFILE_REQUIRED'];
+    var taskId = opt.task_id;
+    if(G.RSceneTextFlowMissing(taskId) && !G.RSceneTextFlowMissing(session)) taskId = session.task_id;
+    if(G.RSceneTextFlowMissing(taskId) || ('' + taskId) == '')
+    {
+        if(!G.RSceneTextFlowMissing(bundle) && !G.RSceneTextFlowMissing(bundle.id)) taskId = '' + bundle.id;
+        else taskId = 'r-text-flow';
+    }
+    var generation = opt.generation;
+    if(G.RSceneTextFlowMissing(generation) && !G.RSceneTextFlowMissing(session)) generation = session.generation;
+    if(G.RSceneTextFlowMissing(generation)) generation = 0;
+
+    var mediaState = opt.media_state;
+    if(G.RSceneTextFlowMissing(mediaState) && !G.RSceneTextFlowMissing(session)) mediaState = session.media_state;
+
+    RSceneTextFlowSequence = (0 + RSceneTextFlowSequence) + 1;
+    var flow = %[
+        kind: 'r_scene_text_flow',
+        version: RSceneTextFlowVersion,
+        id: 'r-text-flow-' + RSceneTextFlowSequence,
+        player_state: playerState,
+        world_id: '' + world.id,
+        player_backend: backend,
+        session: session,
+        media_state: mediaState,
+        speaker_resolver: opt.speaker_resolver,
+        decoder: opt.decoder,
+        profile: '' + profile,
+        task_id: '' + taskId,
+        generation: 0 + generation,
+        sequence: 0,
+        staged_count: 0,
+        host_submit_count: 0,
+        wait_count: 0,
+        voice_attempt_count: 0,
+        voice_started_count: 0,
+        voice_absent_count: 0,
+        voice_skip_count: 0,
+        voice_duplicate_count: 0,
+        op25_action_registered: 0,
+        op25_invocations: 0,
+        op25_count_at_last_literal: 0,
+        last_literal_valid: 0,
+        last_literal_source_offset: -1,
+        last_literal_op25_present: 0,
+        pending_voice_present: 0,
+        pending_voice_asset: void,
+        pending_voice_text_event_id: '',
+        pending_voice_event_id: '',
+        pending_voice_commit_group: '',
+        pending_voice_source_ref: void,
+        pending_voice_sequence: 0,
+        action_tracker: void,
+        last_wait_token: '',
+        last_stage: void,
+        last_literal_result: void,
+        last_host_result: void,
+        last_voice_result: void,
+        last_speaker_lookup: void,
+        last_speaker_status: 'unmapped',
+        last_voice_status: 'unattached',
+        last_voice_commit_event_id: '',
+        last_voice_asset: '',
+        last_source_ref: void,
+        last_event_id: ''
+    ];
+
+    // Save the real host method and its owner before the player backend is
+    // switched to staging.  K04 receives a plain flow.showText and binds it
+    // itself with incontextof, so no pre-bound closure crosses that boundary.
+    flow.original_show_owner = backend;
+    flow.original_show_fn = backend.showText;
+    flow.showText = G.RSceneTextFlowCommitText;
+    flow.stage_literal = (G.RSceneTextFlowStageLiteral incontextof flow);
+
+    var register = G.RSceneTextFlowField(opt, 'register');
+    var tracker = %[
+        kind: 'r-scene-text-flow-action-tracker',
+        flow: flow,
+        original_register_fn: register,
+        original_register_owner: void,
+        original25: void,
+        tracked25: void,
+        register: void,
+        registered_count: 0,
+        registered_actions: []
+    ];
+    if(!G.RSceneTextFlowMissing(register))
+    {
+        var rt = typeof register;
+        if(rt == 'Object' || rt == 'Dictionary' || rt == 'Instance' || rt == 'Class')
+        {
+            var fnField = G.RSceneTextFlowField(register, 'fn');
+            if(!G.RSceneTextFlowMissing(fnField))
+            {
+                tracker.original_register_fn = fnField;
+                tracker.original_register_owner = register;
+            }
+            else
+            {
+                var methodField = G.RSceneTextFlowField(register, 'register');
+                if(!G.RSceneTextFlowMissing(methodField))
+                {
+                    tracker.original_register_fn = methodField;
+                    tracker.original_register_owner = register;
+                }
+            }
+        }
+    }
+    tracker.tracked25 = (G.RSceneTextFlowTrackedAction25 incontextof tracker);
+    tracker.register = (G.RSceneTextFlowRegisterAction incontextof tracker);
+    flow.action_tracker = tracker;
+
+    var ensureFn = G.RSceneTextFlowEnsureMemory;
+    if(typeof ensureFn == 'void' || typeof ensureFn == 'undefined' || typeof ensureFn == 'Undefined' || ensureFn === null)
+        return %[ok: 0, code: 'TEXT_FLOW_MEMORY_API_MISSING'];
+    ensureFn(world.memory);
+
+    var sink = %[kind: 'host', host: flow];
+    var serviceOptions = %[
+        sink: sink,
+        profile: '' + profile,
+        task_id: '' + taskId,
+        generation: 0 + generation,
+        service_id: '' + flow.id,
+        world: world,
+        memory: world.memory
+    ];
+    var decoder = G.RSceneTextFlowField(opt, 'decoder');
+    if(!G.RSceneTextFlowMissing(decoder)) serviceOptions.decoder = decoder;
+    var textResolver = G.RSceneTextFlowField(opt, 'text_resolver');
+    if(!G.RSceneTextFlowMissing(textResolver)) serviceOptions.resolver = textResolver;
+
+    var createFn = G.RSceneTextBusinessCreate;
+    if(typeof createFn == 'void' || typeof createFn == 'undefined' || typeof createFn == 'Undefined' || createFn === null)
+        return %[ok: 0, code: 'TEXT_BUSINESS_CREATE_API_MISSING'];
+    var createResult = createFn(serviceOptions);
+    if(G.RSceneTextFlowMissing(createResult) || G.RSceneTextFlowMissing(createResult.ok)
+     || (0 + createResult.ok) != 1 || G.RSceneTextFlowMissing(createResult.service))
+    {
+        var createCode = 'TEXT_BUSINESS_CREATE_FAILED';
+        if(!G.RSceneTextFlowMissing(createResult) && !G.RSceneTextFlowMissing(createResult.code))
+            createCode = createCode + ':' + ('' + createResult.code);
+        return %[ok: 0, code: createCode, detail: createResult];
+    }
+    var service = createResult.service;
+    if(G.RSceneTextFlowMissing(service.kind)
+     || ('' + service.kind) != 'r_scene_text_business')
+        return %[ok: 0, code: 'TEXT_BUSINESS_KIND_MISMATCH', detail: createResult];
+    flow.service = service;
+
+    var attachFn = G.RSceneTextBusinessAttachSourceBackend;
+    if(typeof attachFn == 'void' || typeof attachFn == 'undefined' || typeof attachFn == 'Undefined' || attachFn === null)
+        return %[ok: 0, code: 'SOURCE_TEXT_BACKEND_API_MISSING'];
+    var constants = G.RSceneTextFlowField(opt, 'constants');
+    var attach = attachFn(service, world, constants);
+    if(G.RSceneTextFlowMissing(attach) || G.RSceneTextFlowMissing(attach.ok) || (0 + attach.ok) != 1)
+        return %[ok: 0, code: 'SOURCE_TEXT_BACKEND_ATTACH_FAILED', detail: attach];
+    var installFn = G.RSceneTextBusinessInstallSourceActions;
+    if(typeof installFn == 'void' || typeof installFn == 'undefined' || typeof installFn == 'Undefined' || installFn === null)
+        return %[ok: 0, code: 'SOURCE_TEXT_ACTION_API_MISSING'];
+    var install = installFn(service, tracker.register);
+    if(G.RSceneTextFlowMissing(install) || G.RSceneTextFlowMissing(install.ok) || (0 + install.ok) != 1)
+        return %[ok: 0, code: 'SOURCE_TEXT_ACTION_INSTALL_FAILED', detail: install];
+    flow.source_actions = install.actions;
+    backend.showText = flow.stage_literal;
+    return %[ok: 1, status: 'installed', flow: flow, service: service,
+        source_owner: attach.owner, source_actions: install.actions,
+        original_show_text: flow.original_show_fn];
+}
+
+function RSceneTextFlowSnapshot(flow)
+{
+    if(RSceneTextFlowMissing(flow)) return %[ok: 0, code: 'FLOW_REQUIRED'];
+    var worldFn = RSceneTextFlowGlobal('RScenePlayerGetWorld');
+    var status = RSceneTextFlowMissing(worldFn) ? void : worldFn(flow.player_state, flow.world_id);
+    var hostCalls = 0;
+    if(!RSceneTextFlowMissing(flow.player_backend)
+     && !RSceneTextFlowMissing(flow.player_backend.call_count))
+        hostCalls = 0 + flow.player_backend.call_count;
+    return %[ok: 1, id: flow.id, staged_count: flow.staged_count,
+        host_submit_count: flow.host_submit_count, host_call_count: hostCalls,
+        wait_count: flow.wait_count,
+        voice_attempt_count: flow.voice_attempt_count,
+        voice_started_count: flow.voice_started_count,
+        voice_absent_count: flow.voice_absent_count,
+        voice_skip_count: flow.voice_skip_count,
+        voice_duplicate_count: flow.voice_duplicate_count,
+        speaker_resolver_present: (RSceneTextFlowMissing(flow.speaker_resolver) ? 0 : 1),
+        op25_action_registered: flow.op25_action_registered,
+        op25_invocations: flow.op25_invocations,
+        last_literal_op25_present: flow.last_literal_op25_present,
+        last_speaker_status: flow.last_speaker_status,
+        last_voice_status: flow.last_voice_status,
+        last_voice_asset: flow.last_voice_asset,
+        last_wait_token: flow.last_wait_token, player_status: status,
+        voice_result: flow.last_voice_result];
+}

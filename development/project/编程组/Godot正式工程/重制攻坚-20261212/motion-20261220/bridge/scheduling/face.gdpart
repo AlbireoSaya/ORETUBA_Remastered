@@ -1,0 +1,420 @@
+# This post-story QA is isolated. It does not replace the real slot or touch the current game.
+# The generator prepends pinned requests, the four existing profiles and the signed uniform list.
+const Slot := preload("res://motion/actors/slot.gd")
+const Art := preload("res://motion/asset_io.gd")
+const Identity := preload("res://motion/identity.gd")
+const Store := preload("res://formal/unified_picture_store.gd")
+const Paths := preload("res://formal/data_paths.gd")
+const Box := Rect2(0,0,473,541)
+
+class ProbeSlot:
+	extends Slot
+	const ProbeFace := preload("res://motion/faces/portrait.gdshader")
+
+	var enabled := false
+	var uniforms: Array = []
+	var sent := 0
+	var hits := 0
+	var seen := 0
+	var confirmed := 0
+	var pending_frame := false
+	var unconfirmed := 0
+	var render_counts := {}
+	var _proof: Array = []
+	var _next_proof: Array = []
+	var _ack_view := 0
+	var _ack_image := 0
+	var _ack_mode := -1
+	var _watch := {}
+	var _observed := false
+	var _blocked := false
+
+	func invalidate() -> void:
+		_proof = []
+		_next_proof = []
+		_ack_view = 0
+		_ack_image = 0
+
+	func cover(value: bool) -> void:
+		invalidate()
+		_blocked = value
+
+	func reset_counts() -> void:
+		seen = 0
+		sent = 0
+		hits = 0
+		confirmed = 0
+		unconfirmed = 0
+		render_counts = {}
+
+	func _observe(item: Resource) -> void:
+		if is_instance_valid(item) and not _watch.has(item.get_instance_id()):
+			_watch[item.get_instance_id()] = true
+			item.changed.connect(invalidate)
+
+	func _signature() -> Array:
+		# Refuse cross-fades, pending expressions, nonstandard material, an atlas
+		# or secondary render pass, an independent patch and invisible drawings.
+		if not _shown or not _shown.facial or _prior or _next or _blocked or not is_visible_in_tree():
+			return []
+		var picture := _shown
+		var sprite: Sprite2D = picture._sprite
+		if not sprite or not sprite.is_visible_in_tree() or picture.composed or not picture.base is ImageTexture \
+				or picture.base != picture.source or sprite.texture != picture.base \
+				or not picture.is_inside_tree() or picture.is_queued_for_deletion() \
+				or picture.get_child_count() != 1 or sprite.get_child_count() != 0 \
+				or not picture.face._paint or is_instance_valid(picture.face._original) \
+				or sprite.material != picture.face._paint or picture.face._paint.shader != ProbeFace:
+			return []
+		var board := get_viewport()
+		var window := get_window()
+		var material: ShaderMaterial = picture.face._paint
+		if not board or not window or not window.visible:
+			return []
+		if not _observed:
+			_observed = true
+			visibility_changed.connect(invalidate)
+			board.size_changed.connect(invalidate)
+			window.size_changed.connect(invalidate)
+			window.focus_exited.connect(invalidate)
+			window.focus_entered.connect(invalidate)
+		_observe(material.shader)
+		_observe(picture.base)
+		var result: Array = [
+			picture.get_instance_id(), picture.size, picture.source.get_rid(), picture.base.get_size(),
+			picture.mapping, picture.roi, picture.domain, picture.window, picture.region, picture.get_texture().get_rid(),
+			sprite.get_instance_id(), sprite.transform, sprite.visible, sprite.modulate, sprite.self_modulate,
+			sprite.centered, sprite.region_enabled, sprite.region_rect, sprite.flip_h, sprite.flip_v,
+			sprite.offset, sprite.frame, sprite.texture_filter, sprite.texture_repeat,
+			picture.canvas_transform, picture.global_canvas_transform, picture.transparent_bg,
+			picture.canvas_item_default_texture_filter, picture.canvas_item_default_texture_repeat,
+			window.size, window.has_focus(), board.get_visible_rect(), (get_parent() as CanvasItem).get_global_transform_with_canvas(),
+			material.get_instance_id(), material.shader.get_instance_id()
+		]
+		for key: String in uniforms:
+			var value: Variant = material.get_shader_parameter(key)
+			if value is Texture2D:
+				if not value is ImageTexture or not value.get_rid().is_valid():
+					return []
+				_observe(value)
+				result.append([value.get_instance_id(), value.get_rid(), value.get_size()])
+			else:
+				result.append(value)
+		return result
+
+	func _present() -> void:
+		if not _shown:
+			return
+		seen += 1
+		if not enabled or not _shown.facial or _prior or _next:
+			invalidate()
+			sent += 1
+			pending_frame = true
+			super._present()
+			return
+		# Always apply every original face input. Only the local UPDATE_ONCE can be elided.
+		_shown.face.apply_frame(_last)
+		var sig := _signature()
+		if not pending_frame and not sig.is_empty() and not _proof.is_empty() and _proof == sig \
+				and _ack_view == _shown.get_instance_id() and _ack_image == _shown.base.get_instance_id() \
+				and _ack_mode == SubViewport.UPDATE_DISABLED and _shown.render_target_update_mode == SubViewport.UPDATE_DISABLED:
+			hits += 1
+		else:
+			_shown.render_target_update_mode = SubViewport.UPDATE_ONCE
+			sent += 1
+			pending_frame = true
+			_next_proof = sig
+		if _rig:
+			_rig.sample(_last, _raised)
+		if not _crowns.is_empty():
+			_align_crowns()
+		queue_redraw()
+
+	func ack() -> Dictionary:
+		# Called after frame_post_draw only. A scheduled update is not a completion.
+		if not _shown or not _shown.facial:
+			invalidate()
+			pending_frame = false
+			return {"age":-1}
+		var viewport: SubViewport = _shown
+		var calls := int(viewport.get_render_info(Viewport.RENDER_INFO_TYPE_CANVAS,Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME))
+		var mode := int(viewport.render_target_update_mode)
+		var key := "%s.%d.%d" % ["sent" if pending_frame else "kept",mode,calls]
+		render_counts[key] = int(render_counts.get(key,0)) + 1
+		if pending_frame:
+			pending_frame = false
+			if mode == SubViewport.UPDATE_DISABLED and calls > 0 and viewport.get_texture() != null \
+					and viewport.get_texture().get_size() == Vector2(viewport.size):
+				confirmed += 1
+				if enabled and not _next_proof.is_empty():
+					_proof = _next_proof
+					_ack_view = _shown.get_instance_id()
+					_ack_image = _shown.base.get_instance_id()
+					_ack_mode = mode
+			else:
+				unconfirmed += 1
+				invalidate()
+			_next_proof = []
+		return {"calls":calls,"mode":mode}
+
+	func counters() -> Dictionary:
+		return {"seen":seen,"sent":sent,"hits":hits,"confirmed":confirmed,"unconfirmed":unconfirmed,"canvas":render_counts.duplicate()}
+
+
+var _errors: Array[String] = []
+var _assets := {}
+var _proofs := []
+var _trials := []
+var _admitted := {}
+var _game: Variant
+var _host: Node
+
+
+func _check(condition: bool, name: String) -> bool:
+	if not condition and _errors.size() < 16:
+		_errors.append(name)
+	return condition
+
+
+func _prepare() -> bool:
+	var store := Store.new()
+	store.configure(Paths.root())
+	if not _check(store.status()=="active" and store.index_sha256()==LIB_SHA,"library"):
+		return false
+	for label: String in ISSUED:
+		var issue: Dictionary = ISSUED[label]
+		var req: Dictionary = issue.request
+		var size := Vector2i(int(issue.size[0]),int(issue.size[1]))
+		var scope := {"source":"OT","scene":req.scene,"step":issue.step}
+		if not _check(_game.all_ages_enabled() and _game._age_rating.ready and _game._age_rating.protected_interval(scope).is_empty(),label+"/age"):
+			return false
+		var record := Identity.resolve(req,size,scope)
+		var origin := Identity.by_id("portrait:"+label)
+		var admitted := bool(record.get("eligible",false)) and record.get("id","")=="portrait:"+label \
+				and not record.get("face_only",true) and origin.get("eligible",false) and req.source=="OT" \
+				and req.scene==scope.scene and req.asset_key=="OT:CHR.LPK/"+label+".elg"
+		if not _check(admitted,label+"/identity"):
+			return false
+		var selected := store.selection(req,{"original_site_admitted":admitted})
+		if not _check(selected.get("status")=="admitted_rendition" and selected.get("request",{})==req \
+				and selected.get("gate_policy",{}).get("kind")=="exact_original_dispatch",label+"/selection"):
+			return false
+		var texture: Texture2D = store.texture_for(selected)
+		if not _check(texture != null and texture.get_size()==Vector2(size),label+"/raster"):
+			return false
+		_assets[label] = {"texture":texture,"row":origin,"record":record}
+		_admitted[label] = {"size":size,"site":req.site,"use":req.use_id,"parts":selected.rendition.parts.size()}
+	return true
+
+
+func _mount(test: bool) -> Dictionary:
+	var board := SubViewport.new()
+	board.size = Vector2i(512,576)
+	board.disable_3d = true
+	board.gui_disable_input = true
+	board.transparent_bg = true
+	board.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_host.add_child(board)
+	var actor := TextureRect.new()
+	actor.position = Vector2(19,31)
+	actor.size = Box.size
+	actor.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	actor.stretch_mode = TextureRect.STRETCH_SCALE
+	actor.self_modulate.a = 0.0
+	board.add_child(actor)
+	var slot := ProbeSlot.new()
+	slot.enabled = test
+	slot.uniforms = UNIFORMS
+	slot.name = "MotionPortrait"
+	slot.set_meta(&"_story_tint",Color.WHITE)
+	actor.add_child(slot,false,Node.INTERNAL_MODE_BACK)
+	slot.place(actor,Box,null)
+	return {"board":board,"actor":actor,"slot":slot}
+
+
+func _select(pair: Dictionary, label: String, start: float) -> void:
+	var entry: Dictionary = _assets[label]
+	var slot: ProbeSlot = pair.slot
+	pair.actor.texture = entry.texture
+	slot.phase = start
+	slot.invalidate()
+	slot.request(entry.row,entry.record,true,{"source":entry.texture})
+	slot.place(pair.actor,Box,null)
+	_check(slot.is_ready_to_draw() and slot._shown != null and slot._shown.facial,label+"/ready")
+
+
+func _digest(view: SubViewport) -> String:
+	var pixels: Image = view.get_texture().get_image()
+	if not pixels or pixels.is_empty() or not pixels.get_used_rect().has_area():
+		return ""
+	var sums := HashingContext.new()
+	sums.start(HashingContext.HASH_SHA256)
+	sums.update(pixels.get_data())
+	return sums.finish().hex_encode()
+
+
+func _stable() -> void:
+	await _host.get_tree().process_frame
+	await RenderingServer.frame_post_draw
+
+
+func _match(first: Dictionary, other: Dictionary, name: String, forced: bool) -> void:
+	var a: ProbeSlot = first.slot
+	var b: ProbeSlot = other.slot
+	var prior: bool = b.pending_frame
+	await _stable()
+	var ack_a := a.ack()
+	var ack_b := b.ack()
+	var body_a := _digest(first.board)
+	var body_b := _digest(other.board)
+	var face_a := _digest(a._shown)
+	var face_b := _digest(b._shown)
+	_check(not body_a.is_empty() and body_a == body_b,name+"/body")
+	_check(not face_a.is_empty() and face_a == face_b,name+"/head")
+	_check(a.snapshot()==b.snapshot(),name+"/sample")
+	_check(not forced or prior,name+"/forced")
+	_proofs.append({"tag":name,"resubmitted":prior,"a":ack_a,"b":ack_b,"body":[body_a,body_b],"face":[face_a,face_b]})
+
+
+func _advance(pair: Dictionary, delta: float, mouth: float, speech: float) -> void:
+	var slot: ProbeSlot = pair.slot
+	slot.place(pair.actor,Box,null)
+	slot.advance(delta,mouth,speech)
+
+
+func _proof_pair() -> Dictionary:
+	var baseline := _mount(false)
+	var trial := _mount(true)
+	var both := [baseline,trial]
+	var old_id := ""
+	var old_time := 0.0
+	for sample: Array in REPLAY:
+		var label := str(sample[1])
+		var start := float(sample[2])
+		var replacement := label!=old_id
+		for item: Dictionary in both:
+			if replacement:
+				_select(item,label,start)
+			if not _errors.is_empty():
+				break
+			_advance(item,0.0 if replacement else start-old_time,float(sample[3]),float(sample[4]))
+		if not _errors.is_empty():
+			break
+		await _match(baseline,trial,"duet/%s" % int(sample[0]),replacement)
+		old_id = label
+		old_time = start
+	if _errors.is_empty():
+		for label: String in ["kaz01a","kaz01b","asu08d","asu02"]:
+			for item: Dictionary in both:
+				_select(item,label,0.0)
+			if not _errors.is_empty():
+				break
+			await _match(baseline,trial,label+"/install",true)
+			for i in range(7):
+				for item: Dictionary in both:
+					var mouth := 0.0 if i < 2 else 0.5 if i < 5 else 0.0
+					_advance(item,1.0/30.0,mouth,mouth)
+				await _match(baseline,trial,label+"/advance/"+str(i),label=="asu08d" or label=="asu02")
+			if not _errors.is_empty():
+				break
+	if _errors.is_empty():
+		for item: Dictionary in both:
+			_select(item,"kaz01a",0.78)
+		await _match(baseline,trial,"new-drawing",true)
+		for i in range(14):
+			for item: Dictionary in both:
+				_advance(item,1.0/30.0,0,0)
+			await _match(baseline,trial,"native-blink/"+str(i),false)
+		for item: Dictionary in both:
+			item.slot.cover(true)
+			item.actor.hide()
+		await _stable()
+		for item: Dictionary in both:
+			item.actor.show()
+			item.slot.cover(false)
+			_advance(item,0,0,0)
+		await _match(baseline,trial,"reshown",true)
+		for item: Dictionary in both:
+			item.board.size = Vector2i(520,580)
+			_advance(item,0,0,0)
+		await _match(baseline,trial,"local-resize",true)
+		for item: Dictionary in both:
+			_advance(item,0,0.2,0.5)
+			_advance(item,0,0.2,0.5)
+		await _match(baseline,trial,"two-pending",true)
+		for item: Dictionary in both:
+			_select(item,"kaz01a",1.7)
+		await _match(baseline,trial,"same-id-reinstall",true)
+	var report := {"a":baseline.slot.counters(),"b":trial.slot.counters()}
+	for item: Dictionary in both:
+		item.board.queue_free()
+	await _stable()
+	return report
+
+
+func _block(label: String, variant_b: bool, n: int, index: int) -> void:
+	var pair := _mount(variant_b)
+	var slot: ProbeSlot = pair.slot
+	_select(pair,label,1.8)
+	await _stable()
+	slot.ack()
+	if not _check(slot._shown != null and slot._shown.facial and not _digest(slot._shown).is_empty(),label+"/uploaded"):
+		pair.board.queue_free()
+		await _stable()
+		return
+	# Each side gets the same warm-up and the same fixed time series. No image readback in the measured loop.
+	for i in range(6):
+		_advance(pair,1.0/30.0,0,0)
+		await _stable()
+		slot.ack()
+	slot.reset_counts()
+	var rows: Array = []
+	var start := Time.get_ticks_usec()
+	for i in range(n):
+		var voice := 0.0 if label=="asu08d" else float(WAVE[i % WAVE.size()][0])
+		var weight := 0.0 if label=="asu08d" else float(WAVE[i % WAVE.size()][1])
+		var before := Time.get_ticks_usec()
+		_advance(pair,1.0/30.0,voice,weight)
+		var caller_us := Time.get_ticks_usec()-before
+		var submitted := slot.pending_frame
+		await _stable()
+		var now := Time.get_ticks_usec()
+		var dt := now-start
+		start = now
+		var status := slot.ack()
+		var global_calls := RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)
+		rows.append([dt,caller_us,int(submitted),status.get("calls",-1),global_calls,Engine.get_frames_drawn()])
+	var metrics := slot.counters()
+	_check(slot.seen==n and slot.sent+slot.hits==n,label+"/samples")
+	_trials.append({"actor":label,"b":variant_b,"i":index,"raw":rows,"counts":metrics})
+	pair.board.queue_free()
+	await _stable()
+
+
+func execute(host: Node, player: Variant) -> Dictionary:
+	_host = host
+	_game = player
+	if not is_instance_valid(_host) or not is_instance_valid(_game) or _game._playing or _game._overlay != null \
+			or not _game.all_ages_enabled() or not _game._ui.artwork.is_visible_in_tree():
+		return {"ok":false,"errors":["story-live"]}
+	var begin := Time.get_ticks_msec()
+	var mode := str(Art.stats().mode)
+	if mode == "static":
+		Art.configure("standard")
+	var matched := {}
+	if _check(Art.available(),"sidecar") and _prepare():
+		matched = await _proof_pair()
+		if _errors.is_empty() and int(matched.b.hits)>0:
+			# ABBA order for both the high-reuse and continuously moving controls.
+			for i in range(4):
+				var enabled: bool = i in [1,2]
+				await _block("kaz01a",enabled,84,i)
+				await _block("asu08d",enabled,42,i)
+				if not _errors.is_empty():
+					break
+	_assets.clear()
+	if mode=="static":
+		Art.configure(mode)
+	_check(not _game._playing and _game.all_ages_enabled(),"story-reentered")
+	return {"ok":_errors.is_empty(),"errors":_errors,"proofs":_proofs,"matched":matched,
+		"blocks":_trials,"admissions":_admitted,"uniform_count":UNIFORMS.size(),"elapsed_ms":Time.get_ticks_msec()-begin}

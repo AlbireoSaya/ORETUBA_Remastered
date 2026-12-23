@@ -1,0 +1,621 @@
+// r_scene_system_story_display_native.tjs
+// H25 story-display bridge for the source 93..96 family.
+//
+// The source handlers are the same family as op100/101/102:
+//   93 0x440CE0 -> 0x435520("cross")
+//   94 0x440D00 -> 0x4355A0("rule")   first argument is the rule id
+//   95 0x440D20 -> 0x435660("trans")
+//   96 0x440D40 -> 0x435730 -> 0x5297D8[index 0..7]
+//
+// cross/rule still reuse the engine-driven lifecycle
+// (RSceneFrameEffectLifecycle beginLayers): real Layer.beginTransition owns
+// the update and onTransitionCompleted owns completion.  trans type 0x56 and
+// index 0..7 go through the H25 real target pixel driver, which owns a real
+// Bitmap snapshot, real scratch Layers and a real Timer.  The host must supply
+// the already-prepared old/new Layer pair (or the real frame runtime); a
+// missing pair fails closed instead of doing a bare redraw.
+//
+// Corrected static fact: 0x4355A0 uses its FIRST argument as the rule id for
+// 0x435480 (SYS\RULE%03d.ELG).  The observed slot94 call (99,100,32) therefore
+// names SYS\RULE099.ELG, not RULE032.  The second/third arguments are duration
+// and extent.  This module keeps that corrected mapping.
+
+var RSceneStoryDisplayNativeVersion = 'r-scene-story-display-native/3';
+var RSceneStoryDisplayTargetAdapterCurrent = void;
+var RSceneStoryDisplayIndexSourceHandlers = [
+    0x42D100, 0x49B190, 0x49B680, 0x49BAB0,
+    0x42D650, 0x42DAE0, 0x42DDC0, 0x49A9D0
+];
+
+function RSceneStoryDisplayMissing(value)
+{
+    var kind = typeof value;
+    return (kind == 'void' || kind == 'undefined' || kind == 'Undefined' || value === null);
+}
+function RSceneStoryDisplayIsFunction(value)
+{
+    if (RSceneStoryDisplayMissing(value)) return 0;
+    try { if (value instanceof 'Function') return 1; } catch (e1) { }
+    try { return (typeof value == 'Function') ? 1 : 0; } catch (e2) { }
+    return 0;
+}
+function RSceneStoryDisplayText(value)
+{
+    if (RSceneStoryDisplayMissing(value)) return 'void';
+    try { return '' + value; } catch (e) { return 'text'; }
+}
+function RSceneStoryDisplayError(code, detail)
+{
+    return %[ok:0, code:code,
+        detail:(RSceneStoryDisplayMissing(detail) ? '' : RSceneStoryDisplayText(detail))];
+}
+function RSceneStoryDisplayProp(object, name)
+{
+    if (RSceneStoryDisplayMissing(object)) return void;
+    try { return object[name]; } catch (e) { return void; }
+}
+function RSceneStoryDisplayLog(code, detail)
+{
+    try
+    {
+        Debug.message('[R][STORY-DISPLAY] ' + ('' + code) + ' '
+            + (RSceneStoryDisplayMissing(detail) ? '' : RSceneStoryDisplayText(detail)));
+    }
+    catch (eLog) { }
+}
+function RSceneStoryDisplayPair(params)
+{
+    var oldLayer = RSceneStoryDisplayProp(params, 'old_layer');
+    var newLayer = RSceneStoryDisplayProp(params, 'new_layer');
+    if (RSceneStoryDisplayMissing(oldLayer))
+        oldLayer = RSceneStoryDisplayProp(RSceneStoryDisplayProp(params, 'layer_pair'), 'old_layer');
+    if (RSceneStoryDisplayMissing(newLayer))
+        newLayer = RSceneStoryDisplayProp(RSceneStoryDisplayProp(params, 'layer_pair'), 'new_layer');
+    if (RSceneStoryDisplayMissing(oldLayer) || RSceneStoryDisplayMissing(newLayer))
+        return RSceneStoryDisplayError('STORY_DISPLAY_LAYER_PAIR_MISSING',
+            'host must provide real old_layer/new_layer');
+    return %[ok:1, old_layer:oldLayer, new_layer:newLayer, source:'host-layer-pair'];
+}
+function RSceneStoryDisplayFrameRuntime(params)
+{
+    if(RSceneStoryDisplayProp(params,'object_bank_host_pair')==1)
+        return %[ok:0,code:'STORY_DISPLAY_FULL_OBJECT_OWNER_PAIR'];
+    // Prefer the real source frame runtime: it owns the previous/active 0x88
+    // resource Layers and their deferred-release lifecycle.  No caller-added
+    // "ready" flag is required; the pair is read from the real runtime state.
+    var rt = RSceneStoryDisplayProp(params, 'frame_runtime');
+    if (RSceneStoryDisplayMissing(rt))
+        rt = global.RSceneFrameRuntimeCurrent;
+    if (RSceneStoryDisplayMissing(rt))
+        return %[ok:0, code:'STORY_DISPLAY_FRAME_RUNTIME_ABSENT'];
+    var active = RSceneStoryDisplayProp(rt, 'active_handle');
+    if (typeof active != 'Integer' || active == 0)
+        return %[ok:0, code:'STORY_DISPLAY_FRAME_ACTIVE_MISSING'];
+    var previous = RSceneStoryDisplayProp(rt, 'previous_handle');
+    if (typeof previous != 'Integer') previous = 0;
+    var release = RSceneStoryDisplayProp(rt, 'releasePrevious');
+    if (RSceneStoryDisplayIsFunction(release) != 1)
+        return %[ok:0, code:'STORY_DISPLAY_FRAME_RELEASE_MISSING'];
+    var world = RSceneStoryDisplayProp(rt, 'world');
+    if (RSceneStoryDisplayMissing(world))
+        return %[ok:0, code:'STORY_DISPLAY_FRAME_WORLD_MISSING'];
+    return %[ok:1, runtime:rt, world:world,
+        previous_handle:previous, active_handle:(0 + active),
+        release_previous:release];
+}
+function RSceneStoryDisplayFamily(kind, params)
+{
+    var k = '' + kind;
+    if (k == 'cross') return %[ok:1, family:'cross', handler:'crossfade',
+        handler_source:'original-0x435520-cross'];
+    if (k == 'rule')
+    {
+        var ruleId = RSceneStoryDisplayProp(params, 'rule_id');
+        if (RSceneStoryDisplayMissing(ruleId) || (0 + ruleId) < 0 || (0 + ruleId) > 999)
+            return RSceneStoryDisplayError('STORY_DISPLAY_RULE_INDEX_INVALID',
+                RSceneStoryDisplayText(ruleId));
+        return %[ok:1, family:'rule', handler:'universal', rule_id:(0 + ruleId),
+            handler_source:'original-0x4355A0-rule-first-argument'];
+    }
+    if (k == 'trans')
+    {
+        var type = RSceneStoryDisplayProp(params, 'trans_type');
+        if (!RSceneStoryDisplayMissing(type) && (0 + type) == 86)
+        {
+            // H24: source type 0x56 is a decoded, name-free handler.  It is
+            // NOT mapped to wave/mosaic/cross; it uses the real target
+            // Bitmap/Timer split-band driver.
+            return %[ok:1, family:'trans', handler:'trans86',
+                trans_type:86, target_equivalent:1,
+                handler_source:'original-0x49C040-0x4BF980-type0x56-0x4CF4A0'];
+        }
+        var named = RSceneStoryDisplayProp(params, 'transition_name');
+        if (!RSceneStoryDisplayMissing(named) && ('' + named) != '')
+            return %[ok:1, family:'trans', handler:('' + named),
+                handler_source:'caller-proven-transition-name'];
+        var index = RSceneStoryDisplayProp(params, 'transition_index');
+        if (!RSceneStoryDisplayMissing(index))
+        {
+            var ix = 0 + index;
+            if (ix < 0 || ix > 7)
+                return RSceneStoryDisplayError('STORY_DISPLAY_TRANSITION_INDEX_INVALID', ix);
+            var original = RSceneFrameEffectLifecycleOriginalTransNames[ix];
+            var mapped = RSceneFrameEffectProp(RSceneFrameEffectLifecycleTargetTransMap, original);
+            if (RSceneStoryDisplayMissing(mapped))
+                return RSceneStoryDisplayError('STORY_DISPLAY_TRANSITION_INDEX_UNMAPPED',
+                    'index=' + ix + ' original=' + original);
+            return %[ok:1, family:'trans', handler:('' + mapped),
+                handler_source:'original-0x5297D8-exact-name-map',
+                original_name:original, transition_index:ix];
+        }
+        if (!RSceneStoryDisplayMissing(type))
+            return RSceneStoryDisplayError('STORY_DISPLAY_TRANS_TYPE_UNMAPPED',
+                'type=' + (0 + type) + '; no proven target handler name');
+        return RSceneStoryDisplayError('STORY_DISPLAY_TRANSITION_SELECTOR_REQUIRED');
+    }
+    if (k == 'index')
+    {
+        var idx = RSceneStoryDisplayProp(params, 'transition_index');
+        if (RSceneStoryDisplayMissing(idx) || (0 + idx) < 0 || (0 + idx) > 7)
+            return RSceneStoryDisplayError('STORY_DISPLAY_TRANSITION_INDEX_INVALID',
+                RSceneStoryDisplayText(idx));
+        var ix = 0 + idx;
+        var name = RSceneFrameEffectLifecycleOriginalTransNames[ix];
+        // H25: every index 0..7 has its own decoded ORETUBAR.EXE handler.
+        // No same-name target plugin is substituted.  The target driver owns
+        // the real pixel update through the H25 transition native module.
+        return %[ok:1, family:'index', handler:name,
+            original_name:name, transition_index:ix,
+            source_handler:RSceneStoryDisplayIndexSourceHandlers[ix],
+            target_equivalent:1,
+            handler_source:('original-0x5297D8-index' + ix + '-H25-decoded-handler')];
+    }
+    return RSceneStoryDisplayError('STORY_DISPLAY_KIND_UNSUPPORTED', k);
+}
+function RSceneStoryDisplayNoopRelease()
+{
+    return %[ok:1, code:'STORY_DISPLAY_NO_RESOURCE_TO_RELEASE'];
+}
+function RSceneStoryDisplayTargetAdapter()
+{
+    if (!RSceneStoryDisplayMissing(RSceneStoryDisplayTargetAdapterCurrent))
+        return RSceneStoryDisplayTargetAdapterCurrent;
+    var create = global.RSceneTransitionEffectsAdapterCreate;
+    if (RSceneStoryDisplayIsFunction(create) != 1) return void;
+    var adapter = void;
+    try { adapter = create(%[ok:1, world:void], %[]); }
+    catch (eCreate) { adapter = void; }
+    if (RSceneStoryDisplayMissing(adapter) || adapter.ok != 1) return void;
+    RSceneStoryDisplayTargetAdapterCurrent = adapter;
+    global.RSceneTransitionEffectsAdapterCurrent = adapter;
+    return adapter;
+}
+function RSceneStoryDisplayBeginTarget(native, kind, params, family)
+{
+    var adapter = RSceneStoryDisplayTargetAdapter();
+    if (RSceneStoryDisplayMissing(adapter))
+        return RSceneStoryDisplayError('STORY_DISPLAY_TARGET_ADAPTER_MISSING');
+    var p = RSceneStoryDisplayMissing(params) ? %[] : params;
+    var frame = RSceneStoryDisplayFrameRuntime(p);
+    var frameReady = (!RSceneStoryDisplayMissing(frame) && frame.ok == 1) ? 1 : 0;
+    var framePrevious = frameReady == 1 ? frame.previous_handle : void;
+    if (RSceneStoryDisplayMissing(framePrevious)) framePrevious = 0;
+    if (frameReady == 1 && framePrevious == 0)
+    {
+        // A real first frame has no previous 0x88 resource.  Display the real
+        // new Layer directly; this is not a transition and is not counted as
+        // an effect completion.
+        var savedRuntime = adapter.runtime;
+        adapter.runtime = %[world:frame.world];
+        var binding = adapter.bindHandle(frame.active_handle);
+        adapter.runtime = savedRuntime;
+        if (RSceneStoryDisplayMissing(binding) || binding.ok != 1)
+            return binding;
+        try { binding.layer.visible = true; binding.layer.opacity = 255; } catch (eShow) { }
+        native.active = void;
+        native.last_effect = void;
+        return %[ok:1, code:'STORY_DISPLAY_DISPLAYED_NO_PREVIOUS',
+            display:'real-new-layer-direct', new_handle:frame.active_handle,
+            completion_source:'no-previous-layer'];
+    }
+    if (frameReady == 1)
+    {
+        p.frame_runtime = frame.runtime;
+    }
+    else
+    {
+        var pair = RSceneStoryDisplayPair(p);
+        if (pair.ok != 1) return pair;
+        p.old_layer = pair.old_layer;
+        p.new_layer = pair.new_layer;
+        if (RSceneStoryDisplayMissing(RSceneStoryDisplayProp(p, 'release_previous')))
+            p.release_previous = RSceneStoryDisplayNoopRelease;
+    }
+    var result = adapter.beginStory(kind, p);
+    if (RSceneStoryDisplayMissing(result) || result.ok != 1)
+    {
+        native.failed = native.failed + 1;
+        native.last_error = (RSceneStoryDisplayMissing(result)
+            ? 'void' : ('' + result.code));
+        return result;
+    }
+    result.effect.native = native;
+    native.active = result.effect;
+    native.begun = native.begun + 1;
+    native.last_effect = result.effect;
+    RSceneStoryDisplayLog('STARTED-TARGET', 'kind=' + kind + ' family='
+        + result.family + ' handler=' + result.handler);
+    return %[ok:1, code:'STORY_DISPLAY_STARTED_TARGET_EQUIVALENT',
+        effect:result.effect, family:result.family, handler:result.handler,
+        duration:result.duration, transition_index:result.transition_index,
+        trans_type:result.trans_type, trans_flag:result.trans_flag,
+        zoomflip_type:result.zoomflip_type,
+        index_type:result.index_type, index_arg3:result.index_arg3,
+        index_arg4:result.index_arg4, index_arg5:result.index_arg5,
+        index_arg6:result.index_arg6,
+        index_arg3_present:result.index_arg3_present,
+        index_arg4_present:result.index_arg4_present,
+        geometry:result.geometry, target_strategy:result.target_strategy,
+        update_source:result.update_source,
+        completion_source:result.completion_source,
+        effective_pair:(result.effective_pair === void ? 'frame-runtime-or-host-pair' : result.effective_pair)];
+}
+function RSceneStoryDisplayBeginBase(kind, params)
+{
+    if (RSceneStoryDisplayMissing(this) || RSceneStoryDisplayMissing(this.effects))
+        return RSceneStoryDisplayError('STORY_DISPLAY_NOT_CREATED');
+    if (!RSceneStoryDisplayMissing(this.active))
+        return RSceneStoryDisplayError('STORY_DISPLAY_ACTIVE', '' + this.active.id);
+    var family = RSceneStoryDisplayFamily(kind, params);
+    if (family.ok != 1) return family;
+    if ((family.family == 'trans' && family.handler == 'trans86')
+        || family.family == 'index')
+        return RSceneStoryDisplayBeginTarget(this, kind, params, family);
+    var duration = RSceneStoryDisplayProp(params, 'duration');
+    if (RSceneStoryDisplayMissing(duration) || (0 + duration) <= 0) duration = 1000;
+    var spec = %[family:family.family, handler:family.handler,
+        handler_source:family.handler_source, duration:(0 + duration),
+        rule_id:(RSceneStoryDisplayMissing(family.rule_id) ? 0 : family.rule_id),
+        extent:(RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'extent'))
+            ? 0 : (0 + RSceneStoryDisplayProp(params, 'extent'))),
+        trans_type:(RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'trans_type'))
+            ? 0 : (0 + RSceneStoryDisplayProp(params, 'trans_type'))),
+        trans_flag:(RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'trans_flag'))
+            ? 0 : (0 + RSceneStoryDisplayProp(params, 'trans_flag'))),
+        flags:RSceneStoryDisplayProp(params, 'flags'),
+        original_name:(RSceneStoryDisplayMissing(family.original_name) ? ''
+            : family.original_name),
+        source:('story-display:' + ('' + kind)),
+        ordinal:(RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'ordinal'))
+            ? 0 : (0 + RSceneStoryDisplayProp(params, 'ordinal'))),
+        start:(RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'start'))
+            ? 0 : (0 + RSceneStoryDisplayProp(params, 'start'))),
+        opcode:(RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'opcode'))
+            ? 0 : (0 + RSceneStoryDisplayProp(params, 'opcode'))),
+        call_previous_handler:1,release_previous:RSceneStoryDisplayProp(params,'release_previous')];
+    var frame = RSceneStoryDisplayFrameRuntime(params);
+    if (!RSceneStoryDisplayMissing(frame) && frame.ok == 1)
+    {
+        // Real frame runtime path: old/new are the previous/active 0x88
+        // resource Layers; completion releases the previous resource through
+        // the runtime's own releasePrevious(), not through a caller sentinel.
+        this.effects.world = frame.world;
+        this.effects.release_previous = frame.release_previous;
+        this.effects.adapter = this;
+        var frameSite = %[family:family.family, handler:family.handler,
+            duration:(0 + duration),
+            rule_id:(RSceneStoryDisplayMissing(family.rule_id) ? 0 : family.rule_id),
+            extent:spec.extent, trans_type:spec.trans_type,
+            trans_flag:spec.trans_flag, flags:spec.flags,
+            original_name:spec.original_name, source:spec.source,
+            ordinal:spec.ordinal, start:spec.start, opcode:spec.opcode];
+        if (family.family == 'trans')
+        {
+            if (!RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'transition_name')))
+                frameSite.transition_name = RSceneStoryDisplayProp(params, 'transition_name');
+            if (!RSceneStoryDisplayMissing(RSceneStoryDisplayProp(params, 'transition_index')))
+                frameSite.transition_index = RSceneStoryDisplayProp(params, 'transition_index');
+        }
+        var frameEffect = this.effects.begin(frameSite, frame.previous_handle,
+            frame.active_handle);
+        if (RSceneStoryDisplayMissing(frameEffect) || frameEffect.ok != 1)
+        {
+            this.failed = this.failed + 1;
+            this.last_error = (RSceneStoryDisplayMissing(frameEffect)
+                ? 'void' : ('' + frameEffect.code));
+            return frameEffect;
+        }
+        if (frameEffect.state == 'completed')
+        {
+            this.begun = this.begun + 1;
+            this.last_effect = frameEffect;
+            return %[ok:1, code:'STORY_DISPLAY_COMPLETED_DURING_START',
+                effect:frameEffect, family:frameEffect.family,
+                handler:frameEffect.handler, duration:frameEffect.duration,
+                completion:frameEffect.completion,
+                previous_handle:frame.previous_handle,
+                active_handle:frame.active_handle,
+                update_source:'krkrz-Layer.beginTransition',
+                completion_source:'krkrz-Layer.onTransitionCompleted'];
+        }
+        if (frameEffect.state == 'completed-release-failed')
+        {
+            this.failed = this.failed + 1;
+            this.last_error = 'STORY_DISPLAY_COMPLETION_RELEASE_FAILED';
+            return %[ok:0, code:'STORY_DISPLAY_COMPLETION_RELEASE_FAILED',
+                effect:frameEffect];
+        }
+        if (frameEffect.state == 'cancelled')
+        {
+            this.cancelled = this.cancelled + 1;
+            return %[ok:0, code:'STORY_DISPLAY_CANCELLED_DURING_START',
+                effect:frameEffect];
+        }
+        if (frameEffect.state == 'displayed-no-previous')
+        {
+            this.begun = this.begun + 1;
+            this.last_effect = frameEffect;
+            return %[ok:1, code:'STORY_DISPLAY_DISPLAYED_NO_PREVIOUS',
+                effect:frameEffect, family:frameEffect.family,
+                handler:frameEffect.handler, completion:'no-previous-layer',
+                previous_handle:0, active_handle:frame.active_handle,
+                update_source:'direct-real-layer-display',
+                completion_source:'no-previous-layer'];
+        }
+        this.active = frameEffect;
+        this.begun = this.begun + 1;
+        this.last_effect = frameEffect;
+        RSceneStoryDisplayLog('STARTED-FRAME', 'kind=' + kind + ' family='
+            + frameEffect.family + ' handler=' + frameEffect.handler
+            + ' previous=' + frame.previous_handle + ' active=' + frame.active_handle);
+        return %[ok:1, code:'STORY_DISPLAY_STARTED_FRAME_RUNTIME',
+            effect:frameEffect, family:frameEffect.family,
+            handler:frameEffect.handler, duration:frameEffect.duration,
+            previous_handle:frame.previous_handle, active_handle:frame.active_handle,
+            effective_pair:'frame-runtime-previous-active',
+            update_source:'krkrz-Layer.beginTransition',
+            completion_source:'krkrz-Layer.onTransitionCompleted',
+            mask:(RSceneStoryDisplayMissing(frameEffect.mask)
+                ? void : frameEffect.mask.path)];
+    }
+    var pair = RSceneStoryDisplayPair(params);
+    if (pair.ok != 1)
+    {
+        // A real frame runtime is absent and the host did not supply a pair.
+        // Report the real lifecycle state; no ready sentinel is required.
+        if (frame.code == 'STORY_DISPLAY_FRAME_RUNTIME_ABSENT')
+            return RSceneStoryDisplayError('STORY_DISPLAY_FRAME_OR_HOST_PAIR_MISSING',
+                'no active frame runtime and no host old/new Layer pair');
+        return pair;
+    }
+    this.effects.adapter = this;
+    var effect = this.effects.beginLayers(pair.old_layer, pair.new_layer, spec);
+    if (RSceneStoryDisplayMissing(effect) || effect.ok != 1)
+    {
+        this.failed = this.failed + 1;
+        this.last_error = (RSceneStoryDisplayMissing(effect) ? 'void' : ('' + effect.code));
+        return effect;
+    }
+    if (effect.state == 'completed')
+    {
+        this.begun = this.begun + 1;
+        this.last_effect = effect;
+        return %[ok:1, code:'STORY_DISPLAY_COMPLETED_DURING_START',
+            effect:effect, family:effect.family, handler:effect.handler,
+            completion:effect.completion,
+            effective_pair:'host-stage-snap',
+            update_source:'krkrz-Layer.beginTransition',
+            completion_source:'krkrz-Layer.onTransitionCompleted'];
+    }
+    if (effect.state == 'completed-release-failed')
+    {
+        this.failed = this.failed + 1;
+        this.last_error = 'STORY_DISPLAY_COMPLETION_RELEASE_FAILED';
+        return %[ok:0, code:'STORY_DISPLAY_COMPLETION_RELEASE_FAILED', effect:effect];
+    }
+    if (effect.state == 'cancelled')
+    {
+        this.cancelled = this.cancelled + 1;
+        return %[ok:0, code:'STORY_DISPLAY_CANCELLED_DURING_START', effect:effect];
+    }
+    this.active = effect;
+    this.begun = this.begun + 1;
+    this.last_effect = effect;
+    RSceneStoryDisplayLog('STARTED-HOST', 'kind=' + kind + ' family=' + effect.family
+        + ' handler=' + effect.handler + ' duration=' + effect.duration);
+    return %[ok:1, code:'STORY_DISPLAY_STARTED_HOST_PAIR', effect:effect,
+        family:effect.family, handler:effect.handler, duration:effect.duration,
+        effective_pair:'host-stage-snap',
+        update_source:'krkrz-Layer.beginTransition',
+        completion_source:'krkrz-Layer.onTransitionCompleted',
+        mask:(RSceneStoryDisplayMissing(effect.mask) ? void : effect.mask.path)];
+}
+function RSceneStoryDisplayCancel()
+{
+    if (RSceneStoryDisplayMissing(this) || RSceneStoryDisplayMissing(this.effects))
+        return RSceneStoryDisplayError('STORY_DISPLAY_NOT_CREATED');
+    var effect = this.active;
+    if (RSceneStoryDisplayMissing(effect))
+        return RSceneStoryDisplayError('STORY_DISPLAY_NOT_ACTIVE');
+    var result = void;
+    var adapter = RSceneStoryDisplayTargetAdapterCurrent;
+    if (!RSceneStoryDisplayMissing(adapter) && adapter.active === effect)
+        result = adapter.cancel();
+    else
+        result = this.effects.cancel();
+    this.active = void;
+    if (RSceneStoryDisplayMissing(result) || result.ok != 1)
+    {
+        this.failed = this.failed + 1;
+        this.last_error = (RSceneStoryDisplayMissing(result) ? 'void' : ('' + result.code));
+        return result;
+    }
+    this.cancelled = this.cancelled + 1;
+    return result;
+}
+function RSceneStoryDisplayRelease()
+{
+    if (RSceneStoryDisplayMissing(this) || RSceneStoryDisplayMissing(this.effects))
+        return RSceneStoryDisplayError('STORY_DISPLAY_NOT_CREATED');
+    var active = this.active;
+    if (!RSceneStoryDisplayMissing(active))
+    {
+        var cr = this.cancel();
+        if (RSceneStoryDisplayMissing(cr) || cr.ok != 1) return cr;
+    }
+    var adapterRelease = void;
+    var adapter = RSceneStoryDisplayTargetAdapterCurrent;
+    if (!RSceneStoryDisplayMissing(adapter))
+        adapterRelease = adapter.release();
+    var r = this.effects.release();
+    this.released = this.released + 1;
+    return %[ok:(RSceneStoryDisplayMissing(r) ? 0 : r.ok),
+        code:'STORY_DISPLAY_RELEASED', effects:r, target_adapter:adapterRelease,
+        update_source:'target-effect-final-frame (trans86/index0..7); krkrz-Layer.beginTransition (cross/rule)',
+        completion_source:'target-effect-final-frame (trans86/index0..7); krkrz-Layer.onTransitionCompleted (cross/rule)'];
+}
+function RSceneStoryDisplayStatus()
+{
+    if (RSceneStoryDisplayMissing(this))
+        return %[ok:0, code:'STORY_DISPLAY_NOT_CREATED'];
+    var active = void;
+    if (!RSceneStoryDisplayMissing(this.active))
+        active = %[id:this.active.id, family:this.active.family,
+            handler:this.active.handler, state:this.active.state,
+            completion:this.active.completion,
+            completion_source:this.active.completion_source,
+            update_source:this.active.update_source,
+            exchange_observed:this.active.exchange_observed,
+            duration:this.active.duration,
+            transition_index:this.active.transition_index,
+            trans_type:this.active.trans_type,
+            trans_flag:this.active.trans_flag,
+            zoomflip_type:this.active.zoomflip_type,
+            index_type:this.active.index_type,
+            index_arg3:this.active.index_arg3,
+            index_arg4:this.active.index_arg4,
+            index_arg5:this.active.index_arg5,
+            index_arg6:this.active.index_arg6,
+            index_arg3_present:this.active.index_arg3_present,
+            index_arg4_present:this.active.index_arg4_present,
+            geometry:this.active.geometry,
+            target_strategy:this.active.target_strategy,
+            rule_id:this.active.rule_id,
+            mask:(RSceneStoryDisplayMissing(this.active.mask)
+                ? void : this.active.mask.path)];
+    return %[ok:1, version:RSceneStoryDisplayNativeVersion,
+        begun:this.begun, completed:this.completed, cancelled:this.cancelled,
+        released:this.released, failed:this.failed, active:active,
+        last_error:this.last_error,
+        target_adapter:(RSceneStoryDisplayMissing(RSceneStoryDisplayTargetAdapterCurrent)
+            ? void : RSceneStoryDisplayTargetAdapterCurrent.status()),
+        update_source:'target-effect-final-frame (trans86/index0..7); krkrz-Layer.beginTransition (cross/rule)',
+        completion_source:'target-effect-final-frame (trans86/index0..7); krkrz-Layer.onTransitionCompleted (cross/rule)',
+        manual_step_supported:0, caller_completion_supported:0,
+        renderer_evidence_supported:0,
+        layer_created:1, window_created:0, timer_created:1, renderer_created:0,scratch_layer:1,
+        index_families:RSceneFrameEffectLifecycleOriginalTransNames,
+        index_source_handlers:RSceneStoryDisplayIndexSourceHandlers,
+        correction:'0x4355A0 first arg is the rule id; slot94 (99,100,32) -> SYS\\RULE099.ELG'];
+}
+function RSceneStoryDisplayNativeCreate(options)
+{
+    var opt = RSceneStoryDisplayMissing(options) ? %[] : options;
+    var effects = RSceneStoryDisplayProp(opt, 'effects');
+    if (RSceneStoryDisplayMissing(effects))
+        effects = global.RSceneFrameEffectLifecycleCreate(%[world:RSceneStoryDisplayProp(opt, 'world')]);
+    if (RSceneStoryDisplayMissing(effects) || effects.ok != 1)
+        return RSceneStoryDisplayError('STORY_DISPLAY_EFFECT_BACKEND_MISSING');
+    var native = %[ok:1, version:RSceneStoryDisplayNativeVersion,
+        effects:effects, active:void, begun:0, completed:0, cancelled:0,
+        released:0, failed:0, last_error:'', last_effect:void,
+        update_source:'target-effect-final-frame (trans86/index0..7); krkrz-Layer.beginTransition (cross/rule)',
+        completion_source:'target-effect-final-frame (trans86/index0..7); krkrz-Layer.onTransitionCompleted (cross/rule)'];
+    native.begin = RSceneStoryDisplayBegin incontextof native;
+    native.cancel = RSceneStoryDisplayCancel incontextof native;
+    native.release = RSceneStoryDisplayRelease incontextof native;
+    native.status = RSceneStoryDisplayStatus incontextof native;
+    global.H25StoryDisplayNative = native;
+    global.H24StoryDisplayNative = native;
+    global.H23StoryDisplayNative = native;
+    return native;
+}
+function RSceneStoryDisplayNativeInstall(options)
+{
+    var native = RSceneStoryDisplayNativeCreate(options);
+    if (RSceneStoryDisplayMissing(native) || native.ok != 1)
+        return native;
+    global.H25StoryDisplayNative = native;
+    global.H24StoryDisplayNative = native;
+    return %[ok:1, installed:1, native:native, version:RSceneStoryDisplayNativeVersion];
+}
+
+
+// S2903 mode1: logical state changes at successful START435300; physical
+// owner bindings settle at the existing real effect release/cancel boundary.
+// Both complete owner bitmaps include actual alpha-composited character Layers.
+function RSceneStoryDisplayBegin(kind,params)
+{
+    var b=global.RScenePresentationBusinessCurrent;
+    var base=global.RSceneStoryDisplayBeginBase incontextof this;
+    if(RSceneStoryDisplayMissing(b)||RSceneStoryDisplayMissing(b.object_banks))return base(kind,params);
+    var c=b.object_banks;
+    if(c.banks[0].queue.count+c.banks[1].queue.count==0 && c.banks[0].background_mode=='unbound' && c.banks[1].background_mode=='unbound')return base(kind,params);
+    var cleanup=RSceneObjectBankMode1Cleanup(b);if(cleanup.ok!=1)return cleanup;
+    var ticket=RSceneObjectBankMode1Plan(b);if(ticket.ok!=1)return ticket;
+    ticket.native=this;
+    var p=%[];if(!RSceneStoryDisplayMissing(params)){var copier=global.Dictionary.assign incontextof p;copier(params);}
+    var oldBg=RSceneStoryDisplayProp(p,'object_bank_background_old');
+    var newBg=RSceneStoryDisplayProp(p,'object_bank_background_new');
+    var release=RSceneStoryDisplayProp(p,'release_previous');
+    var explicitBackground=!RSceneStoryDisplayMissing(newBg),oldHandle=-1,newHandle=-2;
+    if(RSceneStoryDisplayMissing(newBg))
+    {
+        var frame=RSceneStoryDisplayFrameRuntime(params);
+        if(frame.ok!=1)return frame;
+        var bind=RSceneSystemResourceLayerForHandle(frame.world,frame.active_handle);
+        if(bind.ok!=1)return bind;newBg=bind.layer;
+        if(frame.previous_handle!=0){var old=RSceneSystemResourceLayerForHandle(frame.world,frame.previous_handle);if(old.ok!=1)return old;oldBg=old.layer;}
+        oldHandle=frame.previous_handle;newHandle=frame.active_handle;
+        // A selected color reset does not allocate another FrameRuntime image.
+        // The old unbound owner still snapshots the live current image.
+        if(oldHandle==0){oldHandle=newHandle;oldBg=newBg;}
+        release=frame.release_previous;
+    }
+    var bg0=c.selectBackground(0,oldBg,oldHandle,explicitBackground);if(bg0.ok!=1)return bg0;
+    var bg1=c.selectBackground(1,newBg,newHandle,explicitBackground);if(bg1.ok!=1)return bg1;
+    ticket.new_background=newBg;ticket.old_background=oldBg;
+    if(ticket.immediate) {
+        var started=RSceneObjectBankMode1Start(ticket);if(started.ok!=1)return started;
+        var finish=RSceneObjectBankMode1WrapRelease(ticket,release);var done=finish();if(done.ok!=1)return done;
+        RMemoryWrite8(ticket.world.memory,ticket.world.ctx+0x4671,0);
+        RMemoryWrite32(ticket.world.memory,ticket.world.ctx+0x490,0);
+        RSceneStoryDisplayLog('OBJECT-BANK-MODE1-IMMEDIATE','source guard/ctx4f4/ctx4f5; no effect task');
+        return %[ok:1,code:'OBJECT_BANK_MODE1_IMMEDIATE_SOURCE_GUARD',effect:void,
+            object_bank_mode1:%[logical_at_start:1,physical_immediate:1,task_started:0]];
+    }
+    try {
+        p.old_layer=c.compose(0,oldBg);p.new_layer=c.compose(1,newBg);
+        p.object_bank_host_pair=1;
+        p.release_previous=RSceneObjectBankMode1WrapRelease(ticket,release);
+        if(!RSceneStoryDisplayMissing(oldBg))oldBg.visible=false;
+        newBg.visible=false;
+    }catch(eCompose){return RSceneStoryDisplayError('OBJECT_BANK_COMPOSITE_FAILED',''+eCompose);}
+    var r=base(kind,p);
+    if(RSceneStoryDisplayMissing(r)||r.ok!=1)
+    {
+        // Unsupported target rendering remains a real block; no source PC or
+        // successful original factory status is fabricated to bypass it.
+        for(var bank=0;bank<2;bank++){
+            var q=c.banks[bank].queue;for(var i=0;i<q.count;i++)q[i].layer.visible=true;
+            c.banks[bank].owner.fillRect(0,0,800,600,0);c.banks[bank].owner.visible=(bank==0);
+            c.banks[bank].background.visible=c.banks[bank].background_mode!='unbound';c.banks[bank].background.bringToBack();
+        }
+        if(!RSceneStoryDisplayMissing(oldBg))try{oldBg.visible=true;}catch(eOld){}
+        return r;
+    }
+    var start=RSceneObjectBankMode1Start(ticket);if(start.ok!=1)return start;
+    RSceneStoryDisplayLog('OBJECT-BANK-MODE1','logical=start physical=real-release pairs='+ticket.pairs.count);
+    r.object_bank_mode1=%[logical_at_start:1,physical_at_release:1,pairs:ticket.pairs.count];
+    return r;
+}

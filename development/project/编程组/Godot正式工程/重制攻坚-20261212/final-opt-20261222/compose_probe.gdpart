@@ -1,0 +1,139 @@
+class _TestSurface extends Texture2D:
+	var dims:Vector2i
+	func _get_width()->int:return dims.x
+	func _get_height()->int:return dims.y
+
+
+func _composition_test()->void:
+	var reuse=load("res://formal/portrait_reuse.gd")
+	var mask=load("res://fast/mask.gd")
+	var scale=load("res://fast/scale.gd")
+	if not _check(ClassDB.class_has_method(&"WinglessRaster",&"compose_portrait"),"composition entry"):return
+	var canvases:={}
+	var maximum:=Vector2i(1440,1080)
+	for ticket:String in reuse.SITES:
+		var demand:Array=reuse.SITES[ticket]
+		var key:=ticket.split("|")[2]
+		var canvas:=Vector2i(int(demand[1]),int(demand[2]))
+		maximum=maximum.max(canvas)
+		canvases.get_or_add(key,{})[canvas]=true
+	for spec:Dictionary in reuse.SPECS.values():
+		for part:Dictionary in spec.parts:maximum=maximum.max(Vector2i(part.size[0],part.size[1]))
+	var src:=PackedByteArray()
+	src.resize(257*257*4)
+	for i:int in src.size():
+		src[i]=(i*17+(i>>17)*41+(i>>10)%127+(i>>2)%223)%256
+		if i%4==3:
+			if i%7<3:src[i]=255
+			elif i%5==1:src[i]=0
+			elif i%9==2:src[i]=238+i%18
+	var tile:=Image.create_from_data(257,257,false,Image.FORMAT_RGBA8,src)
+	var top:=Image.create_empty(maximum.x+48,maximum.y+48,false,Image.FORMAT_RGBA8)
+	var under:=Image.create_empty(top.get_width(),top.get_height(),false,Image.FORMAT_RGBA8)
+	for area:Image in [top,under]:
+		for y in range(0,area.get_height(),257):
+			for x in range(0,area.get_width(),257):
+				area.blit_rect(tile,Rect2i(0,0,257,257),Vector2i(x,y))
+		tile.flip_y()
+		tile.flip_x()
+	var before:=[top.get_data(),under.get_data()]
+	var compared:=0
+	var combined:=0
+	var area_px:=0
+	var clipped:=0
+	var rejected:=0
+	var large:=[]
+	var details:=FileAccess.open(output.path_join("composition.ndjson"),FileAccess.WRITE)
+	var direct:=0
+	var separated:=0
+	var groups:={}
+	for key:String in reuse.SPECS:
+		var row:Dictionary=reuse.SPECS[key]
+		for canvas:Vector2i in canvases[key]:
+			var ratio:=Vector2(canvas)/Vector2(row.native_size[0],row.native_size[1])
+			var surface:=_TestSurface.new()
+			surface.dims=canvas
+			var rect:=Rect2(Vector2.ZERO,Vector2(canvas))
+			var piece:={"logical":rect,"sample":rect,"sampler":surface}
+			var pixels:={surface:under}
+			for part:Dictionary in row.parts:
+				var keep:bool=part.get("keep_alpha",false)
+				if not (part.feather>0 or keep or part.has("protect") or part.has("bands")):continue
+				var dst:Rect2=reuse._rect(part.dst)
+				var logical:=Rect2(dst.position*ratio,dst.size*ratio)
+				var sample:Rect2=reuse._rect(part.src)
+				var box:=Rect2(sample.position.floor(),sample.end.ceil()-sample.position.floor())
+				var span:=logical.size/sample.size
+				logical=Rect2(logical.position+(box.position-sample.position)*span,box.size*span)
+				var wh:=Vector2i(box.size)
+				var factor:=maxf(wh.x/2048.0,wh.y/2048.0)
+				if factor>1.0:wh=Vector2i((Vector2(wh)/factor).round().max(Vector2.ONE))
+				dst=Rect2(logical.position/ratio,logical.size/ratio)
+				var region:=logical.intersection(piece.logical)
+				var at:=Vector2i(((region.position-logical.position)*Vector2(wh)/logical.size).round())
+				var end:=Vector2i(((region.end-logical.position)*Vector2(wh)/logical.size).round())
+				var side:Rect2=reuse._portion(region,piece)
+				var left:=Vector2i(side.position.round().max(Vector2.ZERO)).min(canvas-Vector2i.ONE)
+				var right:=Vector2i(side.end.round().min(Vector2(canvas))).max(left+Vector2i.ONE)
+				var t0:=Time.get_ticks_usec()
+				var overlay:Image=scale.crop_to(top,Rect2i(box),wh)
+				var expected:=Image.create_empty(wh.x,wh.y,false,Image.FORMAT_RGBA8)
+				var local:Image=scale.crop_to(under,Rect2i(left,right-left),end-at)
+				expected.blit_rect(local,Rect2i(Vector2i.ZERO,end-at),at)
+				if not _check(mask.apply(overlay,expected,wh,part,dst,Vector2(wh)/dst.size,keep),"mask "+key):return
+				var old_us:=Time.get_ticks_usec()-t0
+				t0=Time.get_ticks_usec()
+				var actual:Image=reuse._one_piece(piece,pixels,top,box,logical,part,ratio,wh)
+				var us:=Time.get_ticks_usec()-t0
+				if at!=Vector2i.ZERO or end!=wh:
+					clipped+=1
+					if not _check(actual==null,"missing coverage "+key):return
+				else:
+					if not _check(actual!=null and actual.get_data()==expected.get_data(),"same surface "+key):return
+					combined+=1
+					direct+=us
+					separated+=old_us
+					var group:=[key.get_slice(":",0)]
+					var bucket:Array=groups.get_or_add(group[0],[0,0,0])
+					bucket[0]+=1
+					bucket[1]+=old_us
+					bucket[2]+=us
+					if wh.x*wh.y>512000:large.append([old_us,us])
+				var list:Array[Dictionary]=[piece]
+				var output_tex:Texture2D=reuse._join(list,pixels,top,box,logical,part,ratio)
+				if not _check(output_tex!=null and pixels.get(output_tex)!=null and pixels[output_tex].get_data()==expected.get_data(),"integrated "+key):return
+				pixels.erase(output_tex)
+				compared+=1
+				area_px+=wh.x*wh.y
+				details.store_line(JSON.stringify([key,wh,at,end,old_us,us,actual!=null]))
+	details.close()
+	if not _check(top.get_data()==before[0] and under.get_data()==before[1],"input ownership"):return
+	var rnd:=RandomNumberGenerator.new()
+	rnd.seed=381716
+	var fuzz:=0
+	for i in 220:
+		var a:=Vector2i(1 if i%7==0 else rnd.randi_range(1,500),1 if i%11==0 else rnd.randi_range(1,500))
+		var b:=Vector2i(1 if i%13==0 else rnd.randi_range(1,500),1 if i%3==0 else rnd.randi_range(1,200))
+		var target:=Vector2i(1 if i%17==0 else rnd.randi_range(2,580),1 if i%19==0 else rnd.randi_range(2,487))
+		var part:={"feather":1+i%19,"keep_alpha":bool(i&1),"solid_only":bool(i&2),"protect":[[26,14,51,33],[10,42,11,60]]}
+		var first:=Rect2i(Vector2i(7,17),a)
+		var second:=Rect2i(Vector2i(13,0),b)
+		var top1:=top.get_region(first)
+		var base1:=under.get_region(second)
+		top1.resize(target.x,target.y,Image.INTERPOLATE_BILINEAR)
+		base1.resize(target.x,target.y,Image.INTERPOLATE_BILINEAR)
+		var out_rect:=Rect2(6.5,2.25,235,114)
+		if not _check(mask.apply(top1,base1,target,part,out_rect,Vector2(target)/out_rect.size,part.keep_alpha),"fuzz recipe"):return
+		var mix:Image=mask.compose(top,first,under,second,target,part,out_rect)
+		if not _check(mix!=null and mix.get_data()==base1.get_data(),"fuzz "+str(i)):return
+		fuzz+=target.x*target.y
+	var base_params:=[3,2,2,0,0,0,0,0,2,2,1,1,0,0,1,1,1,1,0,0,1,1]
+	var one:=PackedByteArray([1,2,3,4])
+	for change:Array in [[1,0],[1,2049],[2,NAN],[0,1],[0,2.5],[3,INF],[8,0],[10,2],[10,8193],[11,0],[12,1],[14,-1],[15,0],[16,2],[17,1.5],[18,3],[19,NAN],[20,0],[21,20]]:
+		var bad:=base_params.duplicate()
+		bad[change[0]]=change[1]
+		var out:Variant=ClassDB.class_call_static(&"WinglessRaster",&"compose_portrait",one,one,PackedFloat64Array(bad),PackedByteArray())
+		_check(out==null,"bad crop "+str(change))
+		rejected+=1
+	result.composite={"compared":compared,"accelerated":combined,"clipped":clipped,"area":area_px,"large":large.size(),"cost":[separated,direct],"by_group":groups,"rejected":rejected,"other":fuzz}
+	_check(compared>=222 and combined>120,"composition count")

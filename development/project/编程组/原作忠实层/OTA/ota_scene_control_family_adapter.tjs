@@ -1,0 +1,208 @@
+// OTA After Story scene/control family adapter (thread 144).
+//
+// Load after ota_scene_control_family_native.tjs and after the existing OTA
+// action chain / UI modules have defined uiDialogChoiceCommit().  The adapter
+// owns no player and no VM:
+//   * wraps the current global.OTAActionForOpcode with the six owned opcodes;
+//   * registers the six callbacks with RSceneEngineHostRegisterAction when the
+//     host exposes it (the provider resolves actions through OTAActionForOpcode,
+//     so registration is an auxiliary descriptor, not a second dispatch);
+//   * wraps the existing uiDialogChoiceCommit(index) so a real UI click
+//     records the choice result and resumes the same R wait token;
+//   * keeps an optional terminal choice_probe attach path (not installed by
+//     default; the default choice consumer is RScenePlayerRequestWait).
+//
+// Load order for 131:
+//   1. r_scene_source_player.tjs + ota_param_marshal.tjs + ota_action_native.tjs
+//      + ota_native_provider.tjs
+//   2. r_scene_product_session.tjs + ota_object_manager_native.tjs
+//      + ota_object_action_adapter.tjs
+//   3. ota_first_scene_actions_native.tjs (or ota_scene_continuation_native.tjs)
+//   4. UI modules that define uiStoryApplyChoices/uiDialogOpenChoices/
+//      uiDialogChoiceCommit
+//   5. ota_scene_control_family_native.tjs
+//   6. ota_scene_control_family_adapter.tjs
+// Loading the adapter earlier is safe: the UI hook is installed lazily on the
+// first op13 call.  The optional bridge/probe path is only installed by an
+// explicit caller.
+
+var OTASceneControlAdapterVersion = 'ota-scene-control-family-adapter/1';
+var OTASceneControlAdapterInstalled = 0;
+var OTASceneControlAdapterOriginalFor = void;
+var OTASceneControlAdapterOriginalCommit = void;
+var OTASceneControlAdapterOriginalPrepareWorld = void;
+var OTASceneControlAdapterRegisterCount = 0;
+var OTASceneControlAdapterHookInstalled = 0;
+var OTASceneControlAdapterBridgeInstalled = 0;
+var OTASceneControlAdapterLast = '';
+var OTASceneControlAdapterLastError = '';
+
+function OTASceneControlAdapterCallable(v) {
+    return OTASceneControlIsFunction(v);
+}
+
+function OTASceneControlAdapterLog(line) {
+    try { Debug.message('[OTA][SCENE-CONTROL][ADAPTER] ' + line); } catch (e) {}
+}
+
+function OTASceneControlActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 13) return global.OTASceneControlAction13;
+    if (code == 14) return global.OTASceneControlAction14;
+    if (code == 17) return global.OTASceneControlAction17;
+    if (code == 71) return global.OTASceneControlAction71;
+    if (code == 92) return global.OTASceneControlAction92;
+    if (code == 109) return global.OTASceneControlAction109;
+    if (OTASceneControlMissing(OTASceneControlAdapterOriginalFor))
+        throw new global.Exception('OTA_SCENE_CONTROL_ACTION_FALLBACK_MISSING:' + code);
+    return OTASceneControlAdapterOriginalFor(0 + op);
+}
+
+// Real UI input path: ui_screens.tjs dispatches action "select_choice" into
+// uiDialogChoiceCommit(index).  The wrapper keeps the original UI state update
+// and lets the source wait resume only after the result slot is written.
+function OTASceneControlChoiceCommitWrapper(index) {
+    var result = void;
+    if (OTASceneControlChoicePending == 1) {
+        try {
+            result = global.OTASceneControlChoiceSelect(index);
+            OTASceneControlAdapterLast = 'ui_commit selected=' +
+                result.selected + ' resumed=' + result.resumed;
+            OTASceneControlAdapterLog(OTASceneControlAdapterLast);
+        } catch (eSelect) {
+            OTASceneControlAdapterLastError = 'UI_COMMIT:' +
+                OTASceneControlErrorText(eSelect);
+            OTASceneControlAdapterLog('ui_commit_failed ' +
+                OTASceneControlAdapterLastError);
+        }
+    }
+    var original = OTASceneControlAdapterOriginalCommit;
+    if (OTASceneControlAdapterCallable(original) == 1)
+        return original(index);
+    return OTASceneControlMissing(result) ? 0 : result;
+}
+
+function OTASceneControlEnsureUiHook() {
+    if (OTASceneControlAdapterHookInstalled == 1) return 1;
+    var commit = void;
+    try { commit = global.uiDialogChoiceCommit; } catch (e0) { commit = void; }
+    if (OTASceneControlAdapterCallable(commit) != 1) return 0;
+    OTASceneControlAdapterOriginalCommit = commit;
+    global.uiDialogChoiceCommit = OTASceneControlChoiceCommitWrapper;
+    OTASceneControlAdapterHookInstalled = 1;
+    OTASceneControlAdapterLog('uiDialogChoiceCommit hooked');
+    return 1;
+}
+
+// Existing product-session contract:
+//   services.choice_probe = %[owner, fn]
+// RSceneProductSessionChoiceProbe calls fn(args) incontextof owner and reads
+// r.ok / r.pending / r.count.  No new session field is introduced.
+function OTASceneControlEnsureChoiceService() {
+    var services = void;
+    try { services = global.K09Services; } catch (e0) { services = void; }
+    if (OTASceneControlMissing(services)) return 0;
+    if (OTASceneControlChoiceServiceAttached == 1) return 1;
+    return global.OTASceneControlChoiceAttachServices(services);
+}
+
+function OTASceneControlPrepareWorldWrapper(session, world) {
+    var r = void;
+    if (OTASceneControlAdapterCallable(OTASceneControlAdapterOriginalPrepareWorld) == 1)
+        r = OTASceneControlAdapterOriginalPrepareWorld(session, world);
+    OTASceneControlEnsureUiHook();
+    OTASceneControlEnsureChoiceService();
+    return r;
+}
+
+function OTASceneControlAdapterEnsureHooks() {
+    // The default consumer is the existing R wait scheduler (tag 'choice').
+    // RSceneProductSessionChoiceProbe is deliberately not attached here: the
+    // session treats choice_pending as terminal/no-auto-select and offers no
+    // in-place resume API.  A caller that wants the terminal probe can call
+    // OTASceneControlChoiceAttachServices(K09Services) explicitly.
+    OTASceneControlEnsureUiHook();
+    return 1;
+}
+
+function OTASceneControlEnsureBridgeHook() {
+    if (OTASceneControlAdapterBridgeInstalled == 1) return 1;
+    var bridge = void;
+    try { bridge = global.OTABridgePrepareWorld; } catch (e0) { bridge = void; }
+    if (OTASceneControlAdapterCallable(bridge) != 1) return 0;
+    OTASceneControlAdapterOriginalPrepareWorld = bridge;
+    global.OTABridgePrepareWorld = OTASceneControlPrepareWorldWrapper;
+    OTASceneControlAdapterBridgeInstalled = 1;
+    OTASceneControlAdapterLog('OTABridgePrepareWorld hooked');
+    return 1;
+}
+
+function OTASceneControlAdapterRegister(register) {
+    var reg = register;
+    if (OTASceneControlMissing(reg)) {
+        try { reg = global.RSceneEngineHostRegisterAction; } catch (e0) { reg = void; }
+    }
+    if (OTASceneControlAdapterCallable(reg) != 1) return 0;
+    var rows = [
+        %[name: 'ota13_choice', fn: global.OTASceneControlAction13],
+        %[name: 'ota14_choice_begin', fn: global.OTASceneControlAction14],
+        %[name: 'ota17_choice_end', fn: global.OTASceneControlAction17],
+        %[name: 'ota71_control_flag', fn: global.OTASceneControlAction71],
+        %[name: 'ota92_window_flush', fn: global.OTASceneControlAction92],
+        %[name: 'ota109_object_resource', fn: global.OTASceneControlAction109]
+    ];
+    var n = 0;
+    for (var i = 0; i < rows.count; i = i + 1) {
+        var rc = 0;
+        try { rc = 0 + reg(rows[i].name, rows[i].fn); }
+        catch (eReg) {
+            OTASceneControlAdapterLastError = 'REGISTER:' + rows[i].name + ':' +
+                OTASceneControlErrorText(eReg);
+            continue;
+        }
+        if (rc != 0) n = n + 1;
+    }
+    OTASceneControlAdapterRegisterCount = n;
+    return n;
+}
+
+function OTASceneControlAdapterInstall() {
+    if (OTASceneControlAdapterInstalled == 1) return 1;
+    global.OTASceneControlInstall();
+    if (OTASceneControlMissing(global.OTAActionForOpcode))
+        throw new global.Exception('OTA_SCENE_CONTROL_ACTION_MAP_MISSING');
+    if (OTASceneControlMissing(OTASceneControlAdapterOriginalFor)) {
+        OTASceneControlAdapterOriginalFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTASceneControlActionForOpcode;
+    }
+    OTASceneControlEnsureUiHook();
+    OTASceneControlAdapterRegister(void);
+    OTASceneControlAdapterInstalled = 1;
+    OTASceneControlAdapterLast = 'install opcodes=13,14,17,71,92,109' +
+        ' hook=' + OTASceneControlAdapterHookInstalled +
+        ' bridge=' + OTASceneControlAdapterBridgeInstalled +
+        ' choice_service=' + OTASceneControlChoiceServiceAttached +
+        ' registered=' + OTASceneControlAdapterRegisterCount;
+    OTASceneControlAdapterLog(OTASceneControlAdapterLast);
+    return 1;
+}
+
+function OTASceneControlAdapterDescribe() {
+    return %[schema: 'ota-scene-control-family-adapter/1',
+             version: OTASceneControlAdapterVersion,
+             installed: OTASceneControlAdapterInstalled,
+             ui_hook: OTASceneControlAdapterHookInstalled,
+             prepare_world_bridge: OTASceneControlAdapterBridgeInstalled,
+             registered: OTASceneControlAdapterRegisterCount,
+             register_rows: [
+                 'ota13_choice', 'ota14_choice_begin', 'ota17_choice_end',
+                 'ota71_control_flag', 'ota92_window_flush',
+                 'ota109_object_resource'
+             ],
+             choice_service_attached: OTASceneControlChoiceServiceAttached,
+             last: OTASceneControlAdapterLast,
+             last_error: OTASceneControlAdapterLastError,
+             native: global.OTASceneControlDescribe()];
+}
+
+OTASceneControlAdapterInstall();

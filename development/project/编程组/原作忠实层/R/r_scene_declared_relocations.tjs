@@ -1,0 +1,1575 @@
+// r_scene_declared_relocations.tjs
+// R78-04 target-side declared relocation environment.
+// B120 typed-declaration-widths, 2026-10-29.
+//
+// This module is deliberately standalone: it never implements a VM, never
+// intercepts constant/global reads, never creates the original Windows
+// global-manager layout, and never fills unknown values with zero.
+//
+// It consumes only the r-cold-declaration-bank-package/1 schema emitted by
+// the 75 cold-declaration adapter.  The rejected schema/2 array-slot
+// partition is not accepted.  array_slots are intentionally not repartitioned
+// and are never used to invent array-vector contents.
+//
+// The g0 rule is data-driven, not index-specific:
+//   record.type == 0
+//   record.extra > 0
+//   record.variable_address == descriptor.variable_addresses[index]
+//   descriptor.variable_addresses[index] == layout.base + record.offset
+//   [variable_address, variable_address + record.extra) is fully inside one
+//   known_region
+// Every flags value remains eligible.  In particular flags=2 is not excluded
+// without evidence.  The produced row is an ordinary init.expression_relocs
+// row with kind='absolute', so the existing player resolver and the canonical
+// VM/cold-adapter path remain unchanged.
+//
+// record.extra for type 0 is the declared byte width of the target object.
+// It is not the width of the relocation word.  A relocation row stores the
+// target address; the expression does not dereference or copy the whole
+// object.  Therefore every positive type-0 width is eligible.  extra==4 is
+// only the historical common case and keeps its historical source label and
+// its own type0_extra4_count statistic.  Wider declarations map only when
+// their complete declared byte span is present in the supplied known initial
+// data.  type0_extra4_count is never used as the admission condition.
+//
+// The legacy unmapped_extra_mismatch_count field is retained.  It now records
+// only non-positive type-0 declared widths, not a non-4 width.
+//
+// Type 1, type 2, unknown types, type0 records with a non-positive declared
+// width, record-address mismatches, and declared byte spans outside a known
+// region are reported as unmapped.  They are not assigned zero and are not
+// guessed from array slots, globals, or the original Windows global manager.
+//
+// g1 is only populated from an explicit caller-supplied provenance-bearing
+// native slot table.  Without such a table g1 is explicitly missing and no
+// OT registry value, global-manager word, or arbitrary R address is treated as
+// slot 9 (or any other native slot).
+//
+// Public entry points:
+//   RSceneDeclaredRelocationsBuildPlan(descriptor, existing_relocs, options)
+//   RSceneDeclaredRelocationsApply(spec, descriptor, options)
+//   RSceneDeclaredRelocationsVerifyApplied(spec, plan)
+//   RSceneDeclaredRelocationsFind(plan, group, index)
+//   RSceneDeclaredRelocationsRangeInsideKnown(regions, address, size)
+//
+// Optional caller-supplied g1 table forms:
+//   options.native_slot_table = %[
+//     source: 'caller receipt id',
+//     source_sha256: '<64 hex>',
+//     rows: [%[index: 9, address: 0x...]]
+//   ]
+// or a direct array of %[index:..., address:..., source:'...'] rows, with
+// options.native_slot_source / native_slot_source_sha256 as provenance.
+// A parallel native_slot_indices / native_slot_addresses form is also accepted.
+
+var RSceneDeclaredRelocationsVersion = 'r-scene-declared-relocations/1';
+var RSceneDeclaredRelocationsSchema = 'r-cold-declaration-bank-package/1';
+var RSceneDeclaredRelocationsStatus = 'declaration_initialized';
+var RSceneDeclaredRelocationsU32Limit = 4294967296;
+
+function RSceneDeclaredRelocationsIsMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneDeclaredRelocationsIsInt(v)
+{
+    return typeof v == 'Integer';
+}
+
+function RSceneDeclaredRelocationsIsArray(v)
+{
+    return (v instanceof 'Array');
+}
+
+function RSceneDeclaredRelocationsText(v, f)
+{
+    if (typeof v == 'String') return v;
+    return f;
+}
+
+function RSceneDeclaredRelocationsInt(v, f)
+{
+    if (typeof v == 'Integer') return 0 + v;
+    return f;
+}
+
+function RSceneDeclaredRelocationsField(o, n)
+{
+    if (RSceneDeclaredRelocationsIsMissing(o)) return void;
+    try { return o[n]; } catch (e) { return void; }
+}
+
+function RSceneDeclaredRelocationsTextField(o, n, f)
+{
+    return RSceneDeclaredRelocationsText(RSceneDeclaredRelocationsField(o, n), f);
+}
+
+function RSceneDeclaredRelocationsIntField(o, n, f)
+{
+    return RSceneDeclaredRelocationsInt(RSceneDeclaredRelocationsField(o, n), f);
+}
+
+function RSceneDeclaredRelocationsMsg(e)
+{
+    if (RSceneDeclaredRelocationsIsMissing(e)) return 'void';
+    try
+    {
+        var m = e.message;
+        if (typeof m == 'String') return '' + m;
+    }
+    catch (e2) {}
+    return '' + e;
+}
+
+function RSceneDeclaredRelocationsRaise(code, detail)
+{
+    var m = '' + code;
+    if (!RSceneDeclaredRelocationsIsMissing(detail)) m = m + ':' + detail;
+    throw new global.Exception(m);
+}
+
+function RSceneDeclaredRelocationsRequireInt(value, code, name, minimum, maximum)
+{
+    if (!RSceneDeclaredRelocationsIsInt(value) || value < minimum || value > maximum)
+        RSceneDeclaredRelocationsRaise(code, name);
+    return 0 + value;
+}
+
+function RSceneDeclaredRelocationsRequireU32(value, code, name)
+{
+    return RSceneDeclaredRelocationsRequireInt(value, code, name, 0, 4294967295);
+}
+
+function RSceneDeclaredRelocationsRequireString(value, code, name)
+{
+    if (RSceneDeclaredRelocationsIsMissing(value) || typeof value != 'String' || value == '')
+        RSceneDeclaredRelocationsRaise(code, name);
+    return value;
+}
+
+function RSceneDeclaredRelocationsRequireDict(value, code, name)
+{
+    if (RSceneDeclaredRelocationsIsMissing(value) || typeof value != 'Object')
+        RSceneDeclaredRelocationsRaise(code, name);
+    return value;
+}
+
+function RSceneDeclaredRelocationsRequireArray(value, code, name)
+{
+    if (!RSceneDeclaredRelocationsIsArray(value))
+        RSceneDeclaredRelocationsRaise(code, name);
+    return value;
+}
+
+function RSceneDeclaredRelocationsHexNibble(c)
+{
+    if (c == '0') return 0;
+    if (c == '1') return 1;
+    if (c == '2') return 2;
+    if (c == '3') return 3;
+    if (c == '4') return 4;
+    if (c == '5') return 5;
+    if (c == '6') return 6;
+    if (c == '7') return 7;
+    if (c == '8') return 8;
+    if (c == '9') return 9;
+    if (c == 'a' || c == 'A') return 10;
+    if (c == 'b' || c == 'B') return 11;
+    if (c == 'c' || c == 'C') return 12;
+    if (c == 'd' || c == 'D') return 13;
+    if (c == 'e' || c == 'E') return 14;
+    if (c == 'f' || c == 'F') return 15;
+    return -1;
+}
+
+function RSceneDeclaredRelocationsIsHexText(text)
+{
+    if (RSceneDeclaredRelocationsIsMissing(text) || typeof text != 'String' || text.length == 0)
+        return 0;
+    var i = 0;
+    while (i < text.length)
+    {
+        if (RSceneDeclaredRelocationsHexNibble(text.charAt(i)) < 0) return 0;
+        i = i + 1;
+    }
+    return 1;
+}
+
+function RSceneDeclaredRelocationsIsHex64(text)
+{
+    return (RSceneDeclaredRelocationsIsHexText(text) && text.length == 64) ? 1 : 0;
+}
+
+function RSceneDeclaredRelocationsValidateInitialHex(hex, size, code)
+{
+    if (RSceneDeclaredRelocationsIsMissing(hex) || typeof hex != 'String')
+        RSceneDeclaredRelocationsRaise(code, 'not-a-string');
+    if (hex.length != size * 2)
+        RSceneDeclaredRelocationsRaise(code, 'size');
+    if (RSceneDeclaredRelocationsIsHexText(hex) != 1)
+        RSceneDeclaredRelocationsRaise(code, 'digit');
+    return 1;
+}
+
+function RSceneDeclaredRelocationsValidateCoverage(items, base, size, code, name)
+{
+    if (size == 0) return 1;
+    var end = base + size;
+    var cursor = base;
+    var guard = 0;
+    while (cursor < end)
+    {
+        var best = cursor;
+        var found = 0;
+        var i = 0;
+        while (i < items.count)
+        {
+            var b = RSceneDeclaredRelocationsIntField(items[i], 'base', -1);
+            var s = RSceneDeclaredRelocationsIntField(items[i], 'size', -1);
+            if (b <= cursor && b + s > cursor)
+            {
+                if (found == 0 || b + s > best) best = b + s;
+                found = 1;
+            }
+            i = i + 1;
+        }
+        if (found != 1) RSceneDeclaredRelocationsRaise(code, name + ':gap@' + cursor);
+        cursor = best;
+        guard = guard + 1;
+        if (guard > items.count + 1) RSceneDeclaredRelocationsRaise(code, name + ':cycle');
+    }
+    return 1;
+}
+
+function RSceneDeclaredRelocationsValidateKnownRegions(desc)
+{
+    var initial = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'initial_data'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'known-initial');
+    var regions = RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(desc, 'known_regions'),
+        'R78_DECLARED_KNOWN_REGION', 'array');
+    var ib = RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(initial, 'base'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'known-base');
+    var is = RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(initial, 'size'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'known-size');
+    if (is > 0 && regions.count == 0)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'empty');
+    var i = 0;
+    while (i < regions.count)
+    {
+        var region = RSceneDeclaredRelocationsRequireDict(regions[i], 'R78_DECLARED_KNOWN_REGION', 'row' + i);
+        if (RSceneDeclaredRelocationsTextField(region, 'id', '') == '')
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'id' + i);
+        if (RSceneDeclaredRelocationsTextField(region, 'kind', '') == '')
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'kind' + i);
+        var rb = RSceneDeclaredRelocationsRequireU32(
+            RSceneDeclaredRelocationsField(region, 'base'),
+            'R78_DECLARED_KNOWN_REGION', 'base' + i);
+        var rs = RSceneDeclaredRelocationsRequireU32(
+            RSceneDeclaredRelocationsField(region, 'size'),
+            'R78_DECLARED_KNOWN_REGION', 'size' + i);
+        if (rs <= 0) RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'size' + i);
+        if (rb < ib || rb + rs > ib + is)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'outside' + i);
+        if (RSceneDeclaredRelocationsIntField(region, 'writable', -1) != 1)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'not-writable' + i);
+        var j = 0;
+        while (j < i)
+        {
+            var other = regions[j];
+            var ob = RSceneDeclaredRelocationsIntField(other, 'base', -1);
+            var os = RSceneDeclaredRelocationsIntField(other, 'size', -1);
+            if (rb < ob + os && ob < rb + rs)
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_KNOWN_REGION', 'overlap' + i);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    RSceneDeclaredRelocationsValidateCoverage(
+        regions, ib, is, 'R78_DECLARED_KNOWN_COVERAGE', 'known-regions');
+    return 1;
+}
+
+function RSceneDeclaredRelocationsValidateProvenance(desc)
+{
+    var source = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'source'),
+        'R78_DECLARED_BAD_SOURCE', 'provenance-source');
+    var initial = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'initial_data'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'provenance-initial');
+    var prov = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'provenance'),
+        'R78_DECLARED_PROVENANCE', 'root');
+    var sourceSha = RSceneDeclaredRelocationsTextField(source, 'sha256', '');
+    var initialSha = RSceneDeclaredRelocationsTextField(initial, 'sha256', '');
+    var provSourceSha = RSceneDeclaredRelocationsTextField(prov, 'source_sha256', '');
+    var provInitialSha = RSceneDeclaredRelocationsTextField(prov, 'initial_data_bound_sha256', '');
+    if (RSceneDeclaredRelocationsIsHex64(provSourceSha) != 1 || provSourceSha != sourceSha)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'source-sha');
+    if (RSceneDeclaredRelocationsIsHex64(provInitialSha) != 1 || provInitialSha != initialSha)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'bound-sha');
+    if (RSceneDeclaredRelocationsTextField(prov, 'unknown_fill_policy', '') != 'NO_DEFAULT_FILL')
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'unknown-fill');
+    if (RSceneDeclaredRelocationsIntField(prov, 'unknown_bytes_allocated', -1) != 0)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'unknown-allocated');
+    var segments = RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(prov, 'segments'),
+        'R78_DECLARED_PROVENANCE', 'segments');
+    var ib = RSceneDeclaredRelocationsIntField(initial, 'base', -1);
+    var is = RSceneDeclaredRelocationsIntField(initial, 'size', -1);
+    if (is > 0 && segments.count == 0)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'empty-segments');
+    var i = 0;
+    while (i < segments.count)
+    {
+        var segment = RSceneDeclaredRelocationsRequireDict(segments[i], 'R78_DECLARED_PROVENANCE', 'segment' + i);
+        if (RSceneDeclaredRelocationsTextField(segment, 'origin', '') == '')
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'origin' + i);
+        var sb = RSceneDeclaredRelocationsRequireU32(
+            RSceneDeclaredRelocationsField(segment, 'base'),
+            'R78_DECLARED_PROVENANCE', 'base' + i);
+        var ss = RSceneDeclaredRelocationsRequireU32(
+            RSceneDeclaredRelocationsField(segment, 'size'),
+            'R78_DECLARED_PROVENANCE', 'size' + i);
+        if (ss <= 0) RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'size' + i);
+        if (sb < ib || sb + ss > ib + is)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'outside' + i);
+        var j = 0;
+        while (j < i)
+        {
+            var other = segments[j];
+            var ob = RSceneDeclaredRelocationsIntField(other, 'base', -1);
+            var os = RSceneDeclaredRelocationsIntField(other, 'size', -1);
+            if (sb < ob + os && ob < sb + ss)
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_PROVENANCE', 'overlap' + i);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    RSceneDeclaredRelocationsValidateCoverage(
+        segments, ib, is, 'R78_DECLARED_PROVENANCE_COVERAGE', 'segments');
+    return 1;
+}
+
+function RSceneDeclaredRelocationsValidateDescriptor(desc, options)
+{
+    RSceneDeclaredRelocationsRequireDict(desc, 'R78_DECLARED_BAD_DESCRIPTOR', 'root');
+    if (RSceneDeclaredRelocationsTextField(desc, 'schema', '') != RSceneDeclaredRelocationsSchema)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_SCHEMA', RSceneDeclaredRelocationsTextField(desc, 'schema', ''));
+    if (RSceneDeclaredRelocationsTextField(desc, 'status', '') != RSceneDeclaredRelocationsStatus)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_STATUS', RSceneDeclaredRelocationsTextField(desc, 'status', ''));
+    if (RSceneDeclaredRelocationsIntField(desc, 'fresh_scene_ready', -1) != 0
+        || RSceneDeclaredRelocationsIntField(desc, 'cold_boot_complete', -1) != 0
+        || RSceneDeclaredRelocationsIntField(desc, 'whole_cold_boot_complete', -1) != 0)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_FLAGS', 'status');
+    var source = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'source'),
+        'R78_DECLARED_BAD_SOURCE', 'source');
+    var sourceSha = RSceneDeclaredRelocationsTextField(source, 'sha256', '');
+    if (RSceneDeclaredRelocationsIsHex64(sourceSha) != 1)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_BAD_SOURCE_HASH', 'source');
+    var expectedSha = RSceneDeclaredRelocationsTextField(options, 'expected_source_sha256', '');
+    if (expectedSha != '')
+    {
+        if (RSceneDeclaredRelocationsIsHex64(expectedSha) != 1)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_EXPECTED_SOURCE', 'hex');
+        if (expectedSha != sourceSha)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_EXPECTED_SOURCE', 'mismatch');
+    }
+    var layout = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'layout'),
+        'R78_DECLARED_BAD_LAYOUT', 'layout');
+    var base = RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(layout, 'base'),
+        'R78_DECLARED_BAD_LAYOUT', 'base');
+    RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(layout, 'arraybase'),
+        'R78_DECLARED_BAD_LAYOUT', 'arraybase');
+    RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(layout, 'array_slot_count'),
+        'R78_DECLARED_BAD_LAYOUT', 'array-slot-count');
+    RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(layout, 'array_slot_bytes'),
+        'R78_DECLARED_BAD_LAYOUT', 'array-slot-bytes');
+    var initial = RSceneDeclaredRelocationsRequireDict(
+        RSceneDeclaredRelocationsField(desc, 'initial_data'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'initial');
+    var ib = RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(initial, 'base'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'base');
+    var is = RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(initial, 'size'),
+        'R78_DECLARED_BAD_INITIAL_DATA', 'size');
+    var initialSha = RSceneDeclaredRelocationsTextField(initial, 'sha256', '');
+    if (RSceneDeclaredRelocationsIsHex64(initialSha) != 1)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_BAD_INITIAL_DATA', 'sha');
+    if (ib != base)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_BAD_LAYOUT', 'initial-base');
+    if (is <= 0)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_BAD_INITIAL_DATA', 'zero-size');
+    if (base + is > RSceneDeclaredRelocationsU32Limit)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_LAYOUT_OVERFLOW', 'initial');
+    RSceneDeclaredRelocationsValidateInitialHex(
+        RSceneDeclaredRelocationsTextField(initial, 'hex', ''), is,
+        'R78_DECLARED_BAD_INITIAL_DATA');
+    var expectedInitialSha = RSceneDeclaredRelocationsTextField(options, 'expected_initial_sha256', '');
+    if (expectedInitialSha != '')
+    {
+        if (RSceneDeclaredRelocationsIsHex64(expectedInitialSha) != 1)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_EXPECTED_INITIAL', 'hex');
+        if (expectedInitialSha != initialSha)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_EXPECTED_INITIAL', 'mismatch');
+    }
+    var expectedBase = RSceneDeclaredRelocationsField(options, 'expected_base');
+    if (!RSceneDeclaredRelocationsIsMissing(expectedBase))
+    {
+        if (!RSceneDeclaredRelocationsIsInt(expectedBase) || expectedBase != base)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_EXPECTED_BASE', 'mismatch');
+    }
+    var records = RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(desc, 'records'),
+        'R78_DECLARED_BAD_DESCRIPTOR', 'records');
+    var addrs = RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(desc, 'variable_addresses'),
+        'R78_DECLARED_BAD_DESCRIPTOR', 'variable-addresses');
+    var relocs = RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(desc, 'relocations'),
+        'R78_DECLARED_BAD_DESCRIPTOR', 'relocations');
+    RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(desc, 'array_slots'),
+        'R78_DECLARED_BAD_DESCRIPTOR', 'array-slots');
+    RSceneDeclaredRelocationsRequireArray(
+        RSceneDeclaredRelocationsField(desc, 'unknowns'),
+        'R78_DECLARED_BAD_DESCRIPTOR', 'unknowns');
+    if (records.count != addrs.count)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_VARIABLE_ADDRESS', 'count');
+    if (RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(source, 'declaration_count'),
+        'R78_DECLARED_BAD_SOURCE', 'declaration-count') != records.count)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_RECORD_COUNT', 'source');
+    if (RSceneDeclaredRelocationsRequireU32(
+        RSceneDeclaredRelocationsField(source, 'relocation_count'),
+        'R78_DECLARED_BAD_SOURCE', 'relocation-count') != relocs.count)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_RELOCATION_COUNT', 'source');
+    var i = 0;
+    while (i < records.count)
+    {
+        var rec = RSceneDeclaredRelocationsRequireDict(records[i], 'R78_DECLARED_RECORD_FIELD', 'record' + i);
+        if (RSceneDeclaredRelocationsRequireInt(
+            RSceneDeclaredRelocationsField(rec, 'index'),
+            'R78_DECLARED_RECORD_FIELD', 'index' + i, 0, 4294967295) != i)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_RECORD_FIELD', 'index-order' + i);
+        RSceneDeclaredRelocationsRequireInt(
+            RSceneDeclaredRelocationsField(rec, 'type'),
+            'R78_DECLARED_RECORD_FIELD', 'type' + i, 0, 255);
+        RSceneDeclaredRelocationsRequireInt(
+            RSceneDeclaredRelocationsField(rec, 'flags'),
+            'R78_DECLARED_RECORD_FIELD', 'flags' + i, 0, 255);
+        RSceneDeclaredRelocationsRequireU32(
+            RSceneDeclaredRelocationsField(rec, 'extra'),
+            'R78_DECLARED_RECORD_FIELD', 'extra' + i);
+        RSceneDeclaredRelocationsRequireU32(
+            RSceneDeclaredRelocationsField(rec, 'offset'),
+            'R78_DECLARED_RECORD_FIELD', 'offset' + i);
+        RSceneDeclaredRelocationsRequireU32(addrs[i], 'R78_DECLARED_VARIABLE_ADDRESS', 'row' + i);
+        var recordAddress = RSceneDeclaredRelocationsField(rec, 'variable_address');
+        if (!RSceneDeclaredRelocationsIsMissing(recordAddress))
+            RSceneDeclaredRelocationsRequireU32(recordAddress, 'R78_DECLARED_VARIABLE_ADDRESS', 'record' + i);
+        i = i + 1;
+    }
+    RSceneDeclaredRelocationsValidateKnownRegions(desc);
+    RSceneDeclaredRelocationsValidateProvenance(desc);
+    return 1;
+}
+
+function RSceneDeclaredRelocationsFindKnownRegionIndex(regions, address, size)
+{
+    if (!RSceneDeclaredRelocationsIsArray(regions) || !RSceneDeclaredRelocationsIsInt(address)
+        || !RSceneDeclaredRelocationsIsInt(size) || address < 0 || size <= 0)
+        return -1;
+    if (address > RSceneDeclaredRelocationsU32Limit - size) return -1;
+    var i = 0;
+    while (i < regions.count)
+    {
+        var b = RSceneDeclaredRelocationsIntField(regions[i], 'base', -1);
+        var s = RSceneDeclaredRelocationsIntField(regions[i], 'size', -1);
+        if (b >= 0 && s > 0 && b <= RSceneDeclaredRelocationsU32Limit - s
+            && address >= b && address + size <= b + s) return i;
+        i = i + 1;
+    }
+    return -1;
+}
+
+function RSceneDeclaredRelocationsRangeInsideKnown(regions, address, size)
+{
+    return (RSceneDeclaredRelocationsFindKnownRegionIndex(regions, address, size) >= 0) ? 1 : 0;
+}
+
+function RSceneDeclaredRelocationsAddUnmapped(o, rec, index, address, reason)
+{
+    o.unmapped_total_count = o.unmapped_total_count + 1;
+    o.unmapped.push(%[
+        'group' => -1,
+        'index' => index,
+        'type' => RSceneDeclaredRelocationsIntField(rec, 'type', -1),
+        'flags' => RSceneDeclaredRelocationsIntField(rec, 'flags', -1),
+        'extra' => RSceneDeclaredRelocationsIntField(rec, 'extra', -1),
+        'offset' => RSceneDeclaredRelocationsIntField(rec, 'offset', -1),
+        'variable_address' => address,
+        'reason' => reason
+    ]);
+    return 1;
+}
+
+function RSceneDeclaredRelocationsAddConflict(o, group, index, value, reason)
+{
+    o.conflict_count = o.conflict_count + 1;
+    o.conflicts.push(%[
+        'group' => group,
+        'index' => index,
+        'value' => value,
+        'reason' => reason
+    ]);
+    return 1;
+}
+
+function RSceneDeclaredRelocationsExistingHits(existing, group, index, value)
+{
+    var o = %['hits' => 0, 'good' => 0];
+    var i = 0;
+    while (i < existing.count)
+    {
+        var r = existing[i];
+        if (RSceneDeclaredRelocationsIntField(r, 'group', -999) == group
+            && RSceneDeclaredRelocationsIntField(r, 'index', -999) == index)
+        {
+            o.hits = o.hits + 1;
+            if (RSceneDeclaredRelocationsTextField(r, 'kind', '') == 'absolute'
+                && RSceneDeclaredRelocationsIntField(r, 'value', -999) == value)
+                o.good = o.good + 1;
+        }
+        i = i + 1;
+    }
+    return o;
+}
+
+function RSceneDeclaredRelocationsRegisterMappedRow(o, existing, row)
+{
+    var hit = RSceneDeclaredRelocationsExistingHits(
+        existing, row.group, row.index, row.value);
+    if (hit.hits == 0)
+    {
+        row.disposition = 'append';
+        o.add_rows.push(row);
+        o.mapped_rows.push(row);
+        o.added_count = o.added_count + 1;
+        if (row.group == 0) o.g0_added_count = o.g0_added_count + 1;
+        else o.g1_added_count = o.g1_added_count + 1;
+        return 1;
+    }
+    if (hit.good == hit.hits)
+    {
+        row.disposition = 'duplicate_existing';
+        o.mapped_rows.push(row);
+        o.duplicate_count = o.duplicate_count + 1;
+        if (row.group == 0) o.g0_duplicate_count = o.g0_duplicate_count + 1;
+        else o.g1_duplicate_count = o.g1_duplicate_count + 1;
+        return 2;
+    }
+    row.disposition = 'conflict';
+    RSceneDeclaredRelocationsAddConflict(
+        o, row.group, row.index, row.value,
+        (row.group == 0 ? 'DECLARED_G0_CONFLICT' : 'DECLARED_G1_CONFLICT'));
+    if (row.group == 0) o.g0_conflict_count = o.g0_conflict_count + 1;
+    else o.g1_conflict_count = o.g1_conflict_count + 1;
+    return 0;
+}
+
+function RSceneDeclaredRelocationsReadNativeTable(options, o)
+{
+    var out = %[
+        'provided' => 0,
+        'rows' => [],
+        'source' => '',
+        'source_sha256' => ''
+    ];
+    var table = RSceneDeclaredRelocationsField(options, 'native_slot_table');
+    var indices = RSceneDeclaredRelocationsField(options, 'native_slot_indices');
+    var source = RSceneDeclaredRelocationsTextField(options, 'native_slot_source', '');
+    var sourceSha = RSceneDeclaredRelocationsTextField(options, 'native_slot_source_sha256', '');
+    if (RSceneDeclaredRelocationsIsMissing(table) && !RSceneDeclaredRelocationsIsMissing(indices))
+    {
+        var addresses = RSceneDeclaredRelocationsField(options, 'native_slot_addresses');
+        if (!RSceneDeclaredRelocationsIsArray(indices)
+            || !RSceneDeclaredRelocationsIsArray(addresses)
+            || indices.count != addresses.count)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'parallel-arrays');
+        var built = [];
+        var bi = 0;
+        while (bi < indices.count)
+        {
+            built.push(%[
+                'index' => indices[bi],
+                'address' => addresses[bi],
+                'source' => source,
+                'source_sha256' => sourceSha
+            ]);
+            bi = bi + 1;
+        }
+        table = built;
+    }
+    if (RSceneDeclaredRelocationsIsMissing(table)) return out;
+    out.provided = 1;
+    var rows = void;
+    if (RSceneDeclaredRelocationsIsArray(table))
+    {
+        rows = table;
+    }
+    else
+    {
+        if (typeof table != 'Object')
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'root');
+        rows = RSceneDeclaredRelocationsField(table, 'rows');
+        var tableSource = RSceneDeclaredRelocationsTextField(table, 'source', '');
+        if (tableSource != '') source = tableSource;
+        var prov = RSceneDeclaredRelocationsField(table, 'provenance');
+        if (!RSceneDeclaredRelocationsIsMissing(prov))
+        {
+            var provSource = RSceneDeclaredRelocationsTextField(prov, 'source', '');
+            if (provSource != '') source = provSource;
+            var provSha = RSceneDeclaredRelocationsTextField(prov, 'source_sha256', '');
+            if (provSha == '') provSha = RSceneDeclaredRelocationsTextField(prov, 'sha256', '');
+            if (provSha != '') sourceSha = provSha;
+        }
+        var tableSha = RSceneDeclaredRelocationsTextField(table, 'source_sha256', '');
+        if (tableSha != '') sourceSha = tableSha;
+    }
+    if (!RSceneDeclaredRelocationsIsArray(rows) || rows.count <= 0)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'empty');
+    if (sourceSha != '' && RSceneDeclaredRelocationsIsHex64(sourceSha) != 1)
+        RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'source-sha');
+    var seen = %[];
+    var i = 0;
+    while (i < rows.count)
+    {
+        var row = RSceneDeclaredRelocationsRequireDict(rows[i], 'R78_DECLARED_NATIVE_TABLE', 'row' + i);
+        var index = RSceneDeclaredRelocationsIntField(
+            row, 'index', RSceneDeclaredRelocationsIntField(row, 'slot_index', -1));
+        var address = RSceneDeclaredRelocationsIntField(
+            row, 'address', RSceneDeclaredRelocationsIntField(row, 'slot_address', -1));
+        index = RSceneDeclaredRelocationsRequireU32(index, 'R78_DECLARED_NATIVE_TABLE', 'index' + i);
+        address = RSceneDeclaredRelocationsRequireU32(address, 'R78_DECLARED_NATIVE_TABLE', 'address' + i);
+        if (address > 4294967291)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'address-range' + i);
+        var rowSource = RSceneDeclaredRelocationsTextField(row, 'source', source);
+        var rowSha = RSceneDeclaredRelocationsTextField(row, 'source_sha256', sourceSha);
+        if (rowSha == '') rowSha = RSceneDeclaredRelocationsTextField(row, 'sha256', '');
+        if (rowSource == '')
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'provenance' + i);
+        if (rowSha != '' && RSceneDeclaredRelocationsIsHex64(rowSha) != 1)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'source-sha' + i);
+        var key = '' + index;
+        if (!RSceneDeclaredRelocationsIsMissing(seen[key]))
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_TABLE', 'duplicate-index' + i);
+        seen[key] = 1;
+        out.rows.push(%[
+            'index' => index,
+            'address' => address,
+            'source' => rowSource,
+            'source_sha256' => rowSha,
+            'source_kind' => 'caller_native_slot_table'
+        ]);
+        i = i + 1;
+    }
+    if (source == '') source = out.rows[0].source;
+    if (sourceSha == '') sourceSha = RSceneDeclaredRelocationsTextField(out.rows[0], 'source_sha256', '');
+    out.source = source;
+    out.source_sha256 = sourceSha;
+    return out;
+}
+
+function RSceneDeclaredRelocationsBuildPlan(descriptor, existingRelocs, options)
+{
+    var o = %[
+        'ok' => 0,
+        'error' => '',
+        'version' => RSceneDeclaredRelocationsVersion,
+        'schema' => '',
+        'status' => '',
+        'label' => '',
+        'source_sha256' => '',
+        'initial_sha256' => '',
+        'initial_data_base' => -1,
+        'initial_data_size' => -1,
+        'known_region_count' => -1,
+        'record_count' => -1,
+        'type0_count' => 0,
+        'type1_count' => 0,
+        'type2_count' => 0,
+        'other_type_count' => 0,
+        'type0_extra4_count' => 0,
+        'candidate_count' => 0,
+        'mapped_g0_count' => 0,
+        'mapped_g1_count' => 0,
+        'mapped_count' => 0,
+        'unmapped_g0_count' => 0,
+        'unmapped_type1_count' => 0,
+        'unmapped_type2_count' => 0,
+        'unmapped_other_type_count' => 0,
+        'unmapped_extra_mismatch_count' => 0,
+        'unmapped_address_mismatch_count' => 0,
+        'unmapped_record_address_count' => 0,
+        'unmapped_out_of_range_count' => 0,
+        'unmapped_total_count' => 0,
+        'existing_count' => 0,
+        'existing_exact_duplicate_count' => 0,
+        'added_count' => 0,
+        'g0_added_count' => 0,
+        'g1_added_count' => 0,
+        'duplicate_count' => 0,
+        'g0_duplicate_count' => 0,
+        'g1_duplicate_count' => 0,
+        'conflict_count' => 0,
+        'g0_conflict_count' => 0,
+        'g1_conflict_count' => 0,
+        'unknown_fill_bytes' => 0,
+        'array_vector_bytes_created' => 0,
+        'array_vector_contents_mapped' => 0,
+        'global_manager_created' => 0,
+        'parallel_vm_created' => 0,
+        'provenance_ok' => 0,
+        'flags_policy' => 'ALL_FLAGS_ELIGIBLE',
+        'array_slot_count' => -1,
+        'g0_rows' => [],
+        'g1_rows' => [],
+        'mapped_rows' => [],
+        'add_rows' => [],
+        'unmapped' => [],
+        'conflicts' => [],
+        'g1_provided' => 0,
+        'g1_missing' => 1,
+        'g1_required_missing_count' => 0,
+        'required_native_slot_indices' => [],
+        'g1' => %[
+            'provided' => 0,
+            'source' => '',
+            'source_sha256' => '',
+            'rows' => [],
+            'mapped_count' => 0,
+            'added_count' => 0,
+            'duplicate_count' => 0,
+            'missing' => 1,
+            'missing_reason' => 'NO_AUTHORITATIVE_NATIVE_SLOT_TABLE',
+            'required_indices' => [],
+            'required_missing' => [],
+            'required_missing_count' => 0
+        ]
+    ];
+    try
+    {
+        var opt = RSceneDeclaredRelocationsIsMissing(options) ? %[] : options;
+        if (typeof opt != 'Object')
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_OPTIONS', 'root');
+        o.label = RSceneDeclaredRelocationsTextField(opt, 'label', '');
+        RSceneDeclaredRelocationsValidateDescriptor(descriptor, opt);
+        var source = RSceneDeclaredRelocationsRequireDict(
+            RSceneDeclaredRelocationsField(descriptor, 'source'),
+            'R78_DECLARED_BAD_SOURCE', 'plan-source');
+        var initial = RSceneDeclaredRelocationsRequireDict(
+            RSceneDeclaredRelocationsField(descriptor, 'initial_data'),
+            'R78_DECLARED_BAD_INITIAL_DATA', 'plan-initial');
+        var layout = RSceneDeclaredRelocationsRequireDict(
+            RSceneDeclaredRelocationsField(descriptor, 'layout'),
+            'R78_DECLARED_BAD_LAYOUT', 'plan-layout');
+        var known = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'known_regions'),
+            'R78_DECLARED_KNOWN_REGION', 'plan');
+        var records = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'records'),
+            'R78_DECLARED_BAD_DESCRIPTOR', 'plan-records');
+        var addrs = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'variable_addresses'),
+            'R78_DECLARED_BAD_DESCRIPTOR', 'plan-addresses');
+        var arraySlots = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'array_slots'),
+            'R78_DECLARED_BAD_DESCRIPTOR', 'plan-array-slots');
+        o.schema = RSceneDeclaredRelocationsTextField(descriptor, 'schema', '');
+        o.status = RSceneDeclaredRelocationsTextField(descriptor, 'status', '');
+        o.source_sha256 = RSceneDeclaredRelocationsTextField(source, 'sha256', '');
+        o.initial_sha256 = RSceneDeclaredRelocationsTextField(initial, 'sha256', '');
+        o.initial_data_base = RSceneDeclaredRelocationsIntField(initial, 'base', -1);
+        o.initial_data_size = RSceneDeclaredRelocationsIntField(initial, 'size', -1);
+        o.known_region_count = known.count;
+        o.record_count = records.count;
+        o.array_slot_count = arraySlots.count;
+        o.provenance_ok = 1;
+        var existing = RSceneDeclaredRelocationsIsMissing(existingRelocs) ? [] : existingRelocs;
+        if (!RSceneDeclaredRelocationsIsArray(existing))
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_EXISTING_RELOCS', 'array');
+        o.existing_count = existing.count;
+        var i = 0;
+        while (i < existing.count)
+        {
+            var er = RSceneDeclaredRelocationsRequireDict(existing[i], 'R78_DECLARED_EXISTING_RELOCS', 'row' + i);
+            var eg = RSceneDeclaredRelocationsField(er, 'group');
+            var ei = RSceneDeclaredRelocationsField(er, 'index');
+            var ev = RSceneDeclaredRelocationsField(er, 'value');
+            if (!RSceneDeclaredRelocationsIsInt(eg) || eg < 0)
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_EXISTING_RELOCS', 'group' + i);
+            if (!RSceneDeclaredRelocationsIsInt(ei) || ei < 0)
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_EXISTING_RELOCS', 'index' + i);
+            if (!RSceneDeclaredRelocationsIsInt(ev))
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_EXISTING_RELOCS', 'value' + i);
+            if (RSceneDeclaredRelocationsTextField(er, 'kind', '') == '')
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_EXISTING_RELOCS', 'kind' + i);
+            i = i + 1;
+        }
+        i = 0;
+        while (i < existing.count)
+        {
+            var a = existing[i];
+            var ag = RSceneDeclaredRelocationsIntField(a, 'group', -999);
+            var ai = RSceneDeclaredRelocationsIntField(a, 'index', -999);
+            var j = 0;
+            while (j < i)
+            {
+                var b = existing[j];
+                if (RSceneDeclaredRelocationsIntField(b, 'group', -998) == ag
+                    && RSceneDeclaredRelocationsIntField(b, 'index', -998) == ai)
+                {
+                    if (RSceneDeclaredRelocationsTextField(b, 'kind', '') == RSceneDeclaredRelocationsTextField(a, 'kind', '')
+                        && RSceneDeclaredRelocationsIntField(b, 'value', -997) == RSceneDeclaredRelocationsIntField(a, 'value', -996))
+                        o.existing_exact_duplicate_count = o.existing_exact_duplicate_count + 1;
+                    else
+                        RSceneDeclaredRelocationsAddConflict(o, ag, ai, RSceneDeclaredRelocationsIntField(a, 'value', -1), 'EXISTING_DUPLICATE_KEY');
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        var base = RSceneDeclaredRelocationsIntField(layout, 'base', -1);
+        var initialBase = RSceneDeclaredRelocationsIntField(initial, 'base', -1);
+        var initialSize = RSceneDeclaredRelocationsIntField(initial, 'size', -1);
+        var initialEnd = initialBase + initialSize;
+        i = 0;
+        while (i < records.count)
+        {
+            var rec = records[i];
+            var type = RSceneDeclaredRelocationsIntField(rec, 'type', -1);
+            var flags = RSceneDeclaredRelocationsIntField(rec, 'flags', -1);
+            var extra = RSceneDeclaredRelocationsIntField(rec, 'extra', -1);
+            var offset = RSceneDeclaredRelocationsIntField(rec, 'offset', -1);
+            var address = RSceneDeclaredRelocationsIntField(addrs, '' + i, -1);
+            if (address < 0) address = RSceneDeclaredRelocationsInt(addrs[i], -1);
+            if (type == 0) o.type0_count = o.type0_count + 1;
+            else if (type == 1) o.type1_count = o.type1_count + 1;
+            else if (type == 2) o.type2_count = o.type2_count + 1;
+            else o.other_type_count = o.other_type_count + 1;
+            if (type == 1)
+            {
+                o.unmapped_type1_count = o.unmapped_type1_count + 1;
+                RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'TYPE_1_NOT_MAPPED');
+            }
+            else if (type == 2)
+            {
+                o.unmapped_type2_count = o.unmapped_type2_count + 1;
+                RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'TYPE_2_NOT_MAPPED');
+            }
+            else if (type == 0)
+            {
+                if (extra == 4)
+                    o.type0_extra4_count = o.type0_extra4_count + 1;
+                if (extra <= 0)
+                {
+                    o.unmapped_extra_mismatch_count = o.unmapped_extra_mismatch_count + 1;
+                    RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'TYPE0_EXTRA_NOT_POSITIVE');
+                }
+                else if (address < 0 || offset < 0 || address != base + offset)
+                {
+                    o.unmapped_address_mismatch_count = o.unmapped_address_mismatch_count + 1;
+                    RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'VARIABLE_ADDRESS_NOT_BASE_PLUS_OFFSET');
+                }
+                else
+                {
+                    var recordAddress = RSceneDeclaredRelocationsIntField(rec, 'variable_address', address);
+                    if (recordAddress != address)
+                    {
+                        o.unmapped_record_address_count = o.unmapped_record_address_count + 1;
+                        RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'RECORD_VARIABLE_ADDRESS_MISMATCH');
+                    }
+                    else
+                    {
+                        var spanInsideInitial = 0;
+                        if (address >= initialBase && address <= initialEnd
+                            && extra <= initialEnd - address)
+                            spanInsideInitial = 1;
+                        var knownIndex = -1;
+                        if (spanInsideInitial == 1)
+                            knownIndex = RSceneDeclaredRelocationsFindKnownRegionIndex(known, address, extra);
+                        if (spanInsideInitial != 1 || knownIndex < 0)
+                        {
+                            o.unmapped_out_of_range_count = o.unmapped_out_of_range_count + 1;
+                            RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'DECLARED_BYTE_SPAN_OUTSIDE_KNOWN_REGION');
+                        }
+                        else
+                        {
+                            o.candidate_count = o.candidate_count + 1;
+                            var row = %[
+                                'group' => 0,
+                                'index' => i,
+                                'kind' => 'absolute',
+                                'value' => address,
+                                'source' => (extra == 4
+                                    ? 'declared_type0_extra4_variable_address'
+                                    : 'declared_type0_variable_address'),
+                                'record_type' => 0,
+                                'record_flags' => flags,
+                                'record_extra' => extra,
+                                'record_offset' => offset,
+                                'variable_address' => address,
+                                'variable_size' => extra,
+                                'known_byte_start' => address,
+                                'known_byte_end' => address + extra,
+                                'known_region_index' => knownIndex,
+                                'known_region_id' => RSceneDeclaredRelocationsTextField(known[knownIndex], 'id', ''),
+                                'descriptor_source_sha256' => o.source_sha256,
+                                'label' => o.label
+                            ];
+                            var status = RSceneDeclaredRelocationsRegisterMappedRow(o, existing, row);
+                            if (status != 0)
+                            {
+                                o.mapped_g0_count = o.mapped_g0_count + 1;
+                                o.g0_rows.push(row);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                o.unmapped_other_type_count = o.unmapped_other_type_count + 1;
+                RSceneDeclaredRelocationsAddUnmapped(o, rec, i, address, 'UNSUPPORTED_TYPE');
+            }
+            i = i + 1;
+        }
+        var native = RSceneDeclaredRelocationsReadNativeTable(opt, o);
+        o.g1_provided = native.provided;
+        o.g1.provided = native.provided;
+        o.g1.source = native.source;
+        o.g1.source_sha256 = native.source_sha256;
+        if (native.provided == 1)
+        {
+            i = 0;
+            while (i < native.rows.count)
+            {
+                var nr = native.rows[i];
+                var nativeRow = %[
+                    'group' => 1,
+                    'index' => nr.index,
+                    'kind' => 'absolute',
+                    'value' => nr.address,
+                    'source' => 'caller_native_slot_table',
+                    'native_source' => nr.source,
+                    'native_source_sha256' => nr.source_sha256,
+                    'native_source_kind' => nr.source_kind,
+                    'label' => o.label
+                ];
+                var nativeStatus = RSceneDeclaredRelocationsRegisterMappedRow(o, existing, nativeRow);
+                if (nativeStatus != 0)
+                {
+                    o.mapped_g1_count = o.mapped_g1_count + 1;
+                    o.g1_rows.push(nativeRow);
+                }
+                i = i + 1;
+            }
+        }
+        var requiredRaw = RSceneDeclaredRelocationsField(opt, 'required_native_slot_indices');
+        var required = [];
+        if (!RSceneDeclaredRelocationsIsMissing(requiredRaw))
+        {
+            if (!RSceneDeclaredRelocationsIsArray(requiredRaw))
+                RSceneDeclaredRelocationsRaise('R78_DECLARED_NATIVE_REQUIRED', 'array');
+            i = 0;
+            while (i < requiredRaw.count)
+            {
+                required.push(RSceneDeclaredRelocationsRequireU32(
+                    requiredRaw[i], 'R78_DECLARED_NATIVE_REQUIRED', 'index' + i));
+                i = i + 1;
+            }
+        }
+        o.required_native_slot_indices = required;
+        o.g1.required_indices = required;
+        var missingRequired = [];
+        i = 0;
+        while (i < required.count)
+        {
+            var want = required[i];
+            var found = 0;
+            if (native.provided == 1)
+            {
+                var ni = 0;
+                while (ni < native.rows.count)
+                {
+                    if (native.rows[ni].index == want) found = 1;
+                    ni = ni + 1;
+                }
+            }
+            if (found != 1) missingRequired.push(want);
+            i = i + 1;
+        }
+        o.g1.required_missing = missingRequired;
+        o.g1.required_missing_count = missingRequired.count;
+        o.g1_required_missing_count = missingRequired.count;
+        if (native.provided == 1)
+        {
+            if (missingRequired.count > 0)
+            {
+                o.g1.missing = 1;
+                o.g1.missing_reason = 'REQUIRED_NATIVE_SLOT_NOT_IN_CALLER_TABLE';
+            }
+            else
+            {
+                o.g1.missing = 0;
+                o.g1.missing_reason = '';
+            }
+        }
+        else
+        {
+            o.g1.missing = 1;
+            o.g1.missing_reason = 'NO_AUTHORITATIVE_NATIVE_SLOT_TABLE';
+        }
+        o.g1_missing = o.g1.missing;
+        o.g1.rows = o.g1_rows;
+        o.g1.mapped_count = o.mapped_g1_count;
+        o.g1.added_count = o.g1_added_count;
+        o.g1.duplicate_count = o.g1_duplicate_count;
+        o.g1.conflict_count = o.g1_conflict_count;
+        o.mapped_count = o.mapped_g0_count + o.mapped_g1_count;
+        o.unmapped_g0_count = o.type0_count - o.mapped_g0_count;
+        if (o.unmapped_g0_count < 0) o.unmapped_g0_count = 0;
+        if (o.conflict_count > 0)
+        {
+            o.ok = 0;
+            o.error = 'R78_DECLARED_RELOCATION_CONFLICT:' + o.conflict_count;
+        }
+        else o.ok = 1;
+    }
+    catch (e)
+    {
+        o.ok = 0;
+        o.error = RSceneDeclaredRelocationsMsg(e);
+    }
+    return o;
+}
+
+function RSceneDeclaredRelocationsCopyRelocationRow(row)
+{
+    var c = %[
+        'group' => 0 + row.group,
+        'index' => 0 + row.index,
+        'kind' => '' + row.kind,
+        'value' => 0 + row.value,
+        'source' => '' + row.source,
+        'declared_relocation' => 1
+    ];
+    if (!RSceneDeclaredRelocationsIsMissing(row.record_type)) c.record_type = 0 + row.record_type;
+    if (!RSceneDeclaredRelocationsIsMissing(row.record_flags)) c.record_flags = 0 + row.record_flags;
+    if (!RSceneDeclaredRelocationsIsMissing(row.record_extra)) c.record_extra = 0 + row.record_extra;
+    if (!RSceneDeclaredRelocationsIsMissing(row.record_offset)) c.record_offset = 0 + row.record_offset;
+    if (!RSceneDeclaredRelocationsIsMissing(row.variable_address)) c.variable_address = 0 + row.variable_address;
+    if (!RSceneDeclaredRelocationsIsMissing(row.variable_size)) c.variable_size = 0 + row.variable_size;
+    if (!RSceneDeclaredRelocationsIsMissing(row.known_byte_start)) c.known_byte_start = 0 + row.known_byte_start;
+    if (!RSceneDeclaredRelocationsIsMissing(row.known_byte_end)) c.known_byte_end = 0 + row.known_byte_end;
+    if (!RSceneDeclaredRelocationsIsMissing(row.known_region_index)) c.known_region_index = 0 + row.known_region_index;
+    if (!RSceneDeclaredRelocationsIsMissing(row.known_region_id)) c.known_region_id = '' + row.known_region_id;
+    if (!RSceneDeclaredRelocationsIsMissing(row.descriptor_source_sha256)) c.descriptor_source_sha256 = '' + row.descriptor_source_sha256;
+    if (!RSceneDeclaredRelocationsIsMissing(row.native_source)) c.native_source = '' + row.native_source;
+    if (!RSceneDeclaredRelocationsIsMissing(row.native_source_sha256)) c.native_source_sha256 = '' + row.native_source_sha256;
+    if (!RSceneDeclaredRelocationsIsMissing(row.native_source_kind)) c.native_source_kind = '' + row.native_source_kind;
+    return c;
+}
+
+function RSceneDeclaredRelocationsCountExact(rows, row)
+{
+    if (!RSceneDeclaredRelocationsIsArray(rows)) return 0;
+    var n = 0;
+    var i = 0;
+    while (i < rows.count)
+    {
+        var r = rows[i];
+        if (RSceneDeclaredRelocationsIntField(r, 'group', -999) == row.group
+            && RSceneDeclaredRelocationsIntField(r, 'index', -999) == row.index
+            && RSceneDeclaredRelocationsTextField(r, 'kind', '') == row.kind
+            && RSceneDeclaredRelocationsIntField(r, 'value', -999) == row.value)
+            n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+function RSceneDeclaredRelocationsVerifyApplied(spec, plan)
+{
+    var o = %['ok' => 0, 'error' => '', 'checked' => 0, 'missing' => 0, 'count' => -1, 'expected_count' => -1];
+    try
+    {
+        if (RSceneDeclaredRelocationsIsMissing(spec)
+            || RSceneDeclaredRelocationsIsMissing(plan)
+            || RSceneDeclaredRelocationsIsMissing(RSceneDeclaredRelocationsField(spec, 'expression_relocs'))
+            || !RSceneDeclaredRelocationsIsArray(RSceneDeclaredRelocationsField(spec, 'expression_relocs')))
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_VERIFY', 'input');
+        var rows = RSceneDeclaredRelocationsField(spec, 'expression_relocs');
+        o.count = rows.count;
+        o.expected_count = RSceneDeclaredRelocationsIntField(plan, 'existing_count', -1)
+            + RSceneDeclaredRelocationsIntField(plan, 'added_count', -1);
+        if (o.count != o.expected_count)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_VERIFY_COUNT', '' + o.count + '/' + o.expected_count);
+        var addRows = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(plan, 'add_rows'),
+            'R78_DECLARED_VERIFY', 'add-rows');
+        var i = 0;
+        while (i < addRows.count)
+        {
+            if (RSceneDeclaredRelocationsCountExact(rows, addRows[i]) != 1)
+                o.missing = o.missing + 1;
+            o.checked = o.checked + 1;
+            i = i + 1;
+        }
+        var mappedRows = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(plan, 'mapped_rows'),
+            'R78_DECLARED_VERIFY', 'mapped-rows');
+        i = 0;
+        while (i < mappedRows.count)
+        {
+            if (RSceneDeclaredRelocationsCountExact(rows, mappedRows[i]) < 1)
+                o.missing = o.missing + 1;
+            o.checked = o.checked + 1;
+            i = i + 1;
+        }
+        if (o.missing != 0)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_VERIFY_MISSING', '' + o.missing);
+        o.ok = 1;
+    }
+    catch (e)
+    {
+        o.ok = 0;
+        o.error = RSceneDeclaredRelocationsMsg(e);
+    }
+    return o;
+}
+
+function RSceneDeclaredRelocationsApply(spec, descriptor, options)
+{
+    var plan = void;
+    try
+    {
+        if (RSceneDeclaredRelocationsIsMissing(spec)
+            || RSceneDeclaredRelocationsIsMissing(RSceneDeclaredRelocationsField(spec, 'expression_relocs'))
+            || !RSceneDeclaredRelocationsIsArray(RSceneDeclaredRelocationsField(spec, 'expression_relocs')))
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_APPLY', 'spec-expression-relocs');
+        plan = RSceneDeclaredRelocationsBuildPlan(
+            descriptor, RSceneDeclaredRelocationsField(spec, 'expression_relocs'), options);
+        plan.applied = 0;
+        plan.applied_count = 0;
+        if (RSceneDeclaredRelocationsIntField(plan, 'ok', 0) != 1) return plan;
+        var rows = RSceneDeclaredRelocationsField(spec, 'expression_relocs');
+        var addRows = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(plan, 'add_rows'),
+            'R78_DECLARED_APPLY', 'add-rows');
+        var i = 0;
+        while (i < addRows.count)
+        {
+            rows.push(RSceneDeclaredRelocationsCopyRelocationRow(addRows[i]));
+            plan.applied_count = plan.applied_count + 1;
+            i = i + 1;
+        }
+        if (plan.applied_count != RSceneDeclaredRelocationsIntField(plan, 'added_count', -1))
+        {
+            plan.ok = 0;
+            plan.error = 'R78_DECLARED_APPLY_COUNT';
+            plan.applied = 0;
+            return plan;
+        }
+        plan.applied = 1;
+        var verify = RSceneDeclaredRelocationsVerifyApplied(spec, plan);
+        plan.verify = verify;
+        if (RSceneDeclaredRelocationsIntField(verify, 'ok', 0) != 1)
+        {
+            plan.ok = 0;
+            plan.error = 'R78_DECLARED_APPLY_VERIFY:' + RSceneDeclaredRelocationsTextField(verify, 'error', 'invalid');
+            plan.applied = 0;
+        }
+        return plan;
+    }
+    catch (e)
+    {
+        if (RSceneDeclaredRelocationsIsMissing(plan))
+        {
+            plan = %[
+                'ok' => 0, 'error' => '', 'applied' => 0, 'applied_count' => 0,
+                'added_count' => 0, 'existing_count' => 0, 'add_rows' => [],
+                'mapped_rows' => [], 'g0_rows' => [], 'g1_rows' => [],
+                'unmapped' => [], 'conflicts' => [], 'conflict_count' => 0,
+                'g1' => %['provided' => 0, 'rows' => [], 'mapped_count' => 0,
+                    'missing' => 1, 'required_missing' => [], 'required_missing_count' => 0]
+            ];
+        }
+        plan.ok = 0;
+        plan.applied = 0;
+        plan.error = RSceneDeclaredRelocationsMsg(e);
+        return plan;
+    }
+}
+
+function RSceneDeclaredRelocationsFind(plan, group, index)
+{
+    if (RSceneDeclaredRelocationsIsMissing(plan)
+        || !RSceneDeclaredRelocationsIsInt(group)
+        || !RSceneDeclaredRelocationsIsInt(index))
+        return void;
+    var rows = RSceneDeclaredRelocationsField(plan, 'mapped_rows');
+    if (!RSceneDeclaredRelocationsIsArray(rows)) return void;
+    var i = 0;
+    while (i < rows.count)
+    {
+        var r = rows[i];
+        if (RSceneDeclaredRelocationsIntField(r, 'group', -999) == group
+            && RSceneDeclaredRelocationsIntField(r, 'index', -999) == index)
+            return r;
+        i = i + 1;
+    }
+    return void;
+}
+
+// End of r_scene_declared_relocations.tjs.
+
+// ---------------------------------------------------------------------------
+// R78 all-declaration-type g0 completion.  Append-only compatibility wrapper.
+//
+// The base plan already validates descriptor provenance and maps every type-0
+// row through the existing absolute relocation interface.  This wrapper adds
+// type-2 inline rows and type-1 pointer-cell rows, removes only the old
+// TYPE_1_NOT_MAPPED/TYPE_2_NOT_MAPPED placeholders, and exposes the
+// descriptor-backed array-vector region in the plan.
+//
+// Type-1 row.value is descriptor.variable_addresses[raw_index] (the pointer
+// cell address).  It is never the pointee buffer address.  The pointer cell
+// contents are descriptor.array_slots[type1_ordinal].  No type-0 compaction is
+// used and no unmapped row is zero-filled.
+// ---------------------------------------------------------------------------
+
+var RSceneDeclaredRelocationsBuildPlanBeforeAllTypes = RSceneDeclaredRelocationsBuildPlan;
+
+function RSceneDeclaredRelocationsBuildPlanAllTypes(descriptor, existingRelocs, options)
+{
+    var plan = RSceneDeclaredRelocationsBuildPlanBeforeAllTypes(descriptor, existingRelocs, options);
+    if (RSceneDeclaredRelocationsIntField(plan, 'ok', 0) != 1) return plan;
+    try
+    {
+        var layout = RSceneDeclaredRelocationsRequireDict(
+            RSceneDeclaredRelocationsField(descriptor, 'layout'),
+            'R78_DECLARED_BAD_LAYOUT', 'all-types-layout');
+        var initial = RSceneDeclaredRelocationsRequireDict(
+            RSceneDeclaredRelocationsField(descriptor, 'initial_data'),
+            'R78_DECLARED_BAD_INITIAL_DATA', 'all-types-initial');
+        var records = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'records'),
+            'R78_DECLARED_BAD_DESCRIPTOR', 'all-types-records');
+        var addrs = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'variable_addresses'),
+            'R78_DECLARED_BAD_DESCRIPTOR', 'all-types-addresses');
+        var slots = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'array_slots'),
+            'R78_DECLARED_BAD_DESCRIPTOR', 'all-types-array-slots');
+        var known = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(descriptor, 'known_regions'),
+            'R78_DECLARED_KNOWN_REGION', 'all-types-known');
+        var base = RSceneDeclaredRelocationsIntField(layout, 'base', -1);
+        var arraybase = RSceneDeclaredRelocationsIntField(layout, 'arraybase', -1);
+        if (arraybase < 0) arraybase = RSceneDeclaredRelocationsIntField(layout, 'array_vector_base', -1);
+        var arraybytes = RSceneDeclaredRelocationsIntField(layout, 'array_slot_bytes', -1);
+        var arraycount = RSceneDeclaredRelocationsIntField(layout, 'array_slot_count', -1);
+        var initialBase = RSceneDeclaredRelocationsIntField(initial, 'base', -1);
+        var initialSize = RSceneDeclaredRelocationsIntField(initial, 'size', -1);
+        var initialEnd = initialBase + initialSize;
+        if (base < 0 || arraybase < 0 || arraybytes < 0 || arraycount != slots.count
+            || arraybytes != slots.count * 4 || arraybase + arraybytes > RSceneDeclaredRelocationsU32Limit)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_ARRAY_VECTOR', 'shape');
+        var type1Count = 0;
+        var type1Scan = 0;
+        while (type1Scan < records.count)
+        {
+            if (RSceneDeclaredRelocationsIntField(records[type1Scan], 'type', -1) == 1)
+                type1Count = type1Count + 1;
+            type1Scan = type1Scan + 1;
+        }
+        if (type1Count != slots.count)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_ARRAY_VECTOR', 'type1-count');
+
+        var kept = [];
+        var oldUnmapped = RSceneDeclaredRelocationsRequireArray(
+            RSceneDeclaredRelocationsField(plan, 'unmapped'),
+            'R78_DECLARED_ALL_TYPES', 'unmapped');
+        var ui = 0;
+        while (ui < oldUnmapped.count)
+        {
+            var u = oldUnmapped[ui];
+            var reason = RSceneDeclaredRelocationsTextField(u, 'reason', '');
+            if (reason != 'TYPE_1_NOT_MAPPED' && reason != 'TYPE_2_NOT_MAPPED') kept.push(u);
+            ui = ui + 1;
+        }
+        plan.unmapped = kept;
+        plan.unmapped_total_count = kept.count;
+        plan.unmapped_type1_count = 0;
+        plan.unmapped_type2_count = 0;
+        plan.array_vector_base = arraybase;
+        plan.array_vector_size = arraybytes;
+        plan.array_vector_slot_count = slots.count;
+        plan.array_vector_bytes_created = arraybytes;
+        plan.array_vector_contents_mapped = 0;
+        plan.array_vector_words = [];
+        var ai = 0;
+        while (ai < slots.count)
+        {
+            plan.array_vector_words.push(
+                RSceneDeclaredRelocationsRequireU32(slots[ai], 'R78_DECLARED_ARRAY_VECTOR', 'word' + ai));
+            ai = ai + 1;
+        }
+        plan.array_vector_region = %[
+            'id' => 'cold_declaration_array_vector',
+            'kind' => 'cold_declaration_array_vector',
+            'base' => arraybase,
+            'size' => arraybytes,
+            'writable' => 1,
+            'origin' => 'descriptor.array_slots',
+            'source' => 'descriptor.array_slots',
+            'descriptor_backed' => 1,
+            'slot_count' => slots.count,
+            'unknown_fill_used' => 0,
+            'initial_data_mutated' => 0
+        ];
+        plan.type1_pointer_cell_count = 0;
+        plan.type2_inline_count = 0;
+
+        var slotOrdinal = 0;
+        var i = 0;
+        while (i < records.count)
+        {
+            var rec = records[i];
+            var type = RSceneDeclaredRelocationsIntField(rec, 'type', -1);
+            var flags = RSceneDeclaredRelocationsIntField(rec, 'flags', -1);
+            var extra = RSceneDeclaredRelocationsIntField(rec, 'extra', -1);
+            var offset = RSceneDeclaredRelocationsIntField(rec, 'offset', -1);
+            var address = RSceneDeclaredRelocationsIntField(addrs, '' + i, -1);
+            if (address < 0) address = RSceneDeclaredRelocationsInt(addrs[i], -1);
+            if (type == 1)
+            {
+                var t1ok = 1;
+                var t1error = '';
+                var knownIndex = -1;
+                var expectedAddress = arraybase + slotOrdinal * 4;
+                var recordAddress = RSceneDeclaredRelocationsIntField(rec, 'variable_address', address);
+                var slotValue = -1;
+                if (slotOrdinal < slots.count)
+                    slotValue = RSceneDeclaredRelocationsInt(slots[slotOrdinal], -1);
+                if (address < 0 || address != expectedAddress)
+                {
+                    t1ok = 0;
+                    t1error = 'TYPE1_POINTER_CELL_ADDRESS_MISMATCH';
+                }
+                else if (recordAddress != address)
+                {
+                    t1ok = 0;
+                    t1error = 'TYPE1_RECORD_VARIABLE_ADDRESS_MISMATCH';
+                }
+                else if (extra <= 0)
+                {
+                    t1ok = 0;
+                    t1error = 'TYPE1_EXTRA_NOT_POSITIVE';
+                }
+                else if (slotValue < 0 || slotValue != base + offset)
+                {
+                    t1ok = 0;
+                    t1error = 'TYPE1_ARRAY_SLOT_NOT_BASE_PLUS_OFFSET';
+                }
+                else if (address > RSceneDeclaredRelocationsU32Limit - 4
+                    || address + 4 > arraybase + arraybytes)
+                {
+                    t1ok = 0;
+                    t1error = 'TYPE1_POINTER_CELL_OUTSIDE_ARRAY_VECTOR';
+                }
+                else
+                {
+                    var spanInside = 0;
+                    if (slotValue >= initialBase && slotValue <= initialEnd
+                        && extra <= initialEnd - slotValue) spanInside = 1;
+                    if (spanInside == 1)
+                        knownIndex = RSceneDeclaredRelocationsFindKnownRegionIndex(known, slotValue, extra);
+                    if (spanInside != 1 || knownIndex < 0)
+                    {
+                        t1ok = 0;
+                        t1error = 'TYPE1_POINTEE_OUTSIDE_KNOWN_REGION';
+                    }
+                }
+                if (t1ok != 1)
+                {
+                    plan.unmapped_type1_count = plan.unmapped_type1_count + 1;
+                    RSceneDeclaredRelocationsAddUnmapped(plan, rec, i, address, t1error);
+                }
+                else
+                {
+                    var t1row = %[
+                        'group' => 0,
+                        'index' => i,
+                        'kind' => 'absolute',
+                        'value' => address,
+                        'source' => 'declared_type1_pointer_cell_address',
+                        'record_type' => 1,
+                        'record_flags' => flags,
+                        'record_extra' => extra,
+                        'record_offset' => offset,
+                        'address_kind' => 'pointer_cell',
+                        'variable_address' => address,
+                        'variable_size' => 4,
+                        'pointer_cell_address' => address,
+                        'pointer_value' => slotValue,
+                        'pointee_start' => slotValue,
+                        'pointee_end' => slotValue + extra,
+                        'pointee_size' => extra,
+                        'array_slot_index' => slotOrdinal,
+                        'array_vector_base' => arraybase,
+                        'known_byte_start' => address,
+                        'known_byte_end' => address + 4,
+                        'known_region_index' => known.count,
+                        'known_region_id' => 'cold_declaration_array_vector',
+                        'known_region_kind' => 'cold_declaration_array_vector',
+                        'descriptor_source_sha256' => plan.source_sha256,
+                        'label' => plan.label
+                    ];
+                    var t1status = RSceneDeclaredRelocationsRegisterMappedRow(plan, existingRelocs, t1row);
+                    if (t1status != 0)
+                    {
+                        plan.mapped_g0_count = plan.mapped_g0_count + 1;
+                        plan.candidate_count = plan.candidate_count + 1;
+                        plan.g0_rows.push(t1row);
+                        plan.type1_pointer_cell_count = plan.type1_pointer_cell_count + 1;
+                        plan.array_vector_contents_mapped = plan.array_vector_contents_mapped + 1;
+                    }
+                }
+                slotOrdinal = slotOrdinal + 1;
+            }
+            else if (type == 2)
+            {
+                var t2ok = 1;
+                var t2error = '';
+                var t2known = -1;
+                var t2recordAddress = RSceneDeclaredRelocationsIntField(rec, 'variable_address', address);
+                if (extra <= 0)
+                {
+                    t2ok = 0;
+                    t2error = 'TYPE2_EXTRA_NOT_POSITIVE';
+                }
+                else if (address < 0 || address != base + offset)
+                {
+                    t2ok = 0;
+                    t2error = 'TYPE2_VARIABLE_ADDRESS_NOT_BASE_PLUS_OFFSET';
+                }
+                else if (t2recordAddress != address)
+                {
+                    t2ok = 0;
+                    t2error = 'TYPE2_RECORD_VARIABLE_ADDRESS_MISMATCH';
+                }
+                else
+                {
+                    var t2span = 0;
+                    if (address >= initialBase && address <= initialEnd
+                        && extra <= initialEnd - address) t2span = 1;
+                    if (t2span == 1)
+                        t2known = RSceneDeclaredRelocationsFindKnownRegionIndex(known, address, extra);
+                    if (t2span != 1 || t2known < 0)
+                    {
+                        t2ok = 0;
+                        t2error = 'TYPE2_DECLARED_BYTE_SPAN_OUTSIDE_KNOWN_REGION';
+                    }
+                }
+                if (t2ok != 1)
+                {
+                    plan.unmapped_type2_count = plan.unmapped_type2_count + 1;
+                    RSceneDeclaredRelocationsAddUnmapped(plan, rec, i, address, t2error);
+                }
+                else
+                {
+                    var t2row = %[
+                        'group' => 0,
+                        'index' => i,
+                        'kind' => 'absolute',
+                        'value' => address,
+                        'source' => 'declared_type2_inline_variable_address',
+                        'record_type' => 2,
+                        'record_flags' => flags,
+                        'record_extra' => extra,
+                        'record_offset' => offset,
+                        'address_kind' => 'inline_declared',
+                        'variable_address' => address,
+                        'variable_size' => extra,
+                        'pointer_cell_address' => 0,
+                        'pointer_value' => address,
+                        'pointee_start' => address,
+                        'pointee_end' => address + extra,
+                        'pointee_size' => extra,
+                        'known_byte_start' => address,
+                        'known_byte_end' => address + extra,
+                        'known_region_index' => t2known,
+                        'known_region_id' => RSceneDeclaredRelocationsTextField(known[t2known], 'id', ''),
+                        'known_region_kind' => RSceneDeclaredRelocationsTextField(known[t2known], 'kind', ''),
+                        'descriptor_source_sha256' => plan.source_sha256,
+                        'label' => plan.label
+                    ];
+                    var t2status = RSceneDeclaredRelocationsRegisterMappedRow(plan, existingRelocs, t2row);
+                    if (t2status != 0)
+                    {
+                        plan.mapped_g0_count = plan.mapped_g0_count + 1;
+                        plan.candidate_count = plan.candidate_count + 1;
+                        plan.g0_rows.push(t2row);
+                        plan.type2_inline_count = plan.type2_inline_count + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if (slotOrdinal != slots.count)
+            RSceneDeclaredRelocationsRaise('R78_DECLARED_ARRAY_VECTOR', 'slot-order');
+        plan.unmapped_g0_count = plan.record_count - plan.mapped_g0_count;
+        if (plan.unmapped_g0_count < 0) plan.unmapped_g0_count = 0;
+        plan.mapped_count = plan.mapped_g0_count + plan.mapped_g1_count;
+        if (plan.conflict_count > 0)
+        {
+            plan.ok = 0;
+            plan.error = 'R78_DECLARED_RELOCATION_CONFLICT:' + plan.conflict_count;
+        }
+        else if (plan.unmapped_type1_count > 0 || plan.unmapped_type2_count > 0)
+        {
+            plan.ok = 0;
+            plan.error = 'R78_DECLARED_ALL_TYPES_INCOMPLETE';
+        }
+        else
+        {
+            plan.ok = 1;
+        }
+    }
+    catch (e)
+    {
+        plan.ok = 0;
+        plan.error = RSceneDeclaredRelocationsMsg(e);
+    }
+    return plan;
+}
+
+RSceneDeclaredRelocationsBuildPlan = RSceneDeclaredRelocationsBuildPlanAllTypes;
+
+// End of all-declaration-type g0 completion wrapper.

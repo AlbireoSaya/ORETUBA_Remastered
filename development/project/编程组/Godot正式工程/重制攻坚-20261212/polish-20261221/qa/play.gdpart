@@ -1,0 +1,218 @@
+# Ordinary only. Capture identity, geometry and draw state, metadata only.
+const INTRO:="Prelude:03_03c1.sob"
+const VITA:="OTV:M01_04"
+const EXTRA:="NP:np-v101-bgi1539:data01100.arc:a02_b0"
+const ASU:="OT:s01_10b.sob"
+var source:=""
+var current:={}
+var previous_assets:=""
+var tick:=0
+var trace_on:=false
+
+func texture_state(tex:Texture2D)->Dictionary:
+	if tex==null:return {}
+	var script:Script=tex.get_script()
+	var value:={"logical":str(tex.get_size()),"id":str(tex.get_instance_id()),"kind":tex.get_class(),"script":script.resource_path if script!=null else ""}
+	if tex.has_meta("_reuse_key"):value.reuse=tex.get_meta("_reuse_key")
+	if value.script.ends_with("np_original_expression_region.gd"):
+		value.face_sheet=texture_state(tex.get("sheet"))
+		value.face_region=str(tex.get("source_rect"))
+	if tex is AtlasTexture and tex.atlas!=null:
+		value.atlas=texture_state(tex.atlas)
+		value.region=str(tex.region)
+		value.margin=str(tex.margin)
+	if value.script.ends_with("pc_native_portrait_texture.gd"):
+		value.tiles=[]
+		for tile:Dictionary in tex.get("_pieces"):
+			value.tiles.append({"pixels":str(tile.sampler.get_size()),"source":str(tile.sample),"target":str(tile.logical)})
+		value.extent=str(tex.get("shared_extent"))
+	return value
+
+func node_status(node)->Dictionary:
+	var v:={"visible":node.is_visible_in_tree(),"self_alpha":node.self_modulate.a,"parent_alpha":node.modulate.a,"position":str(node.get_global_transform().origin),"draw":str(node.get_rect().size if node is Sprite2D else node.size),"scale":str(node.get_global_transform().get_scale()),"material":is_instance_valid(node.material)}
+	for c in node.get_children(true):
+		if str(c.name)!="MotionPortrait":continue
+		var status:Dictionary=c.snapshot()
+		v.motion={"ready":c.is_ready_to_draw(),"target":status.get("target"),"blink":status.get("blink"),"vertices":status.get("vertices"),"mix":status.get("expression_mix"),"error":status.get("error"),"t":status.get("t"),"id":status.get("id"),"mode":status.get("mode"),"visible":c.is_visible_in_tree(),"pending":status.get("pose_pending"),"word":c._word}
+		if is_instance_valid(c._shown):
+			v.motion.source=texture_state(c._shown.source)
+			v.motion.base=texture_state(c._shown.base)
+			v.motion.composed=c._shown.composed
+	return v
+
+func is_safe()->bool:
+	return game.all_ages_enabled() and _scene()==source and not game.age_reference_locked(_ref()) and not game._age_rating.scene_locked(_ref())
+
+func append_layer(rows:Array,k,actor,asset:Dictionary)->void:
+	if not is_instance_valid(actor) or actor.texture==null:return
+	var request:Dictionary=asset.get("image_selection_request",{})
+	rows.append({"key":asset.get("asset_key",""),"slot":str(k),"site":request.get("site"),"use":request.get("use_id"),"word":asset.get("ot_portrait_effect_word"),"native":texture_state(actor.texture),"node":node_status(actor)})
+
+func layers()->Array:
+	var rows:=[]
+	if not is_safe():return rows
+	var host=game._presentation
+	if source==INTRO:
+		if not game._prelude_active():return []
+		var intro=game._prelude_opening._stage
+		if not is_instance_valid(intro) or intro.front<0 or intro.front>=intro.pages.size():return []
+		var front:int=intro.front
+		var slots:Dictionary=intro.pages[front].actors
+		for k in slots:
+			var a:Dictionary=slots[k]
+			var t:Texture2D=a.get("texture")
+			if t==null:continue
+			var req:Dictionary=a.get("source_bookmark_picture",{}).get("request",{})
+			var ui:Dictionary={"visible":intro.displays[front].is_visible_in_tree(),"self_alpha":1.0,"parent_alpha":float(a.get("alpha",255))/255.0}
+			if "page_nodes" in intro:
+				for child in intro.page_nodes[front].get_children():
+					if child is TextureRect and child.texture==t:
+						ui=node_status(child)
+						break
+			rows.append({"key":req.get("asset_key",""),"site":req.get("site",{}).get("pc"),"slot":str(k),"native":texture_state(t),"node":ui,"front":front})
+	elif source==VITA:
+		var view=host._otv_candidate_view
+		if view==null or not is_instance_valid(view.stage_pilot):return []
+		var group=view.stage_pilot.actors
+		if not is_instance_valid(group):return []
+		for k in group._actors:
+			var d:Dictionary=group._actors[k]
+			append_layer(rows,k,d.node,d)
+	elif source==EXTRA:
+		var runtime=host._np_r10
+		if not is_instance_valid(runtime):return []
+		if is_instance_valid(runtime._front_face) and runtime._front_face.texture!=null:
+			var face:Dictionary=texture_state(runtime._front_face.texture)
+			var reuse:String=str(face.get("reuse",face.get("face_sheet",{}).get("reuse","")))
+			if not reuse.is_empty() and not data.faces.has(reuse):data.faces[reuse]={"tex":face,"visible":runtime._front_face.is_visible_in_tree(),"where":_location()}
+		for k in runtime._actor_nodes:
+			if runtime._actors.has(k):append_layer(rows,k,runtime._actor_nodes[k],runtime._actors[k].row)
+	else:
+		var stage=host._stage
+		for k in stage._sprite_nodes:
+			var d:Dictionary=stage._sprite_data.get(k,{})
+			append_layer(rows,k,stage._sprite_nodes[k],d.get("asset",{}))
+	return rows
+
+func stamp()->Dictionary:
+	return {"where":_location(),"us":Time.get_ticks_usec(),"frame":Engine.get_frames_drawn(),"layers":layers()}
+
+func trace()->void:
+	if not trace_on:return
+	var now:=Time.get_ticks_usec()
+	var elapsed:=now-tick
+	tick=now
+	var live:bool=game._playing and is_safe()
+	var tags:PackedStringArray=[]
+	if live:
+		for item:Dictionary in layers():
+			var m:Dictionary=item.node.get("motion",{})
+			tags.append(str(item.key)+"@"+str(item.site)+"/"+str(item.native.get("reuse",""))+"/"+str(m.get("id",""))+"/"+str(m.get("pending","")))
+	var token:=";".join(tags)
+	var changed:=token!=previous_assets
+	if changed:
+		current.changes.append(stamp())
+		previous_assets=token
+	current.draws.append([Engine.get_frames_drawn(),now,elapsed,_step() if live else "",current.changes.size(),changed])
+
+func visit(label:String,chapter:String)->void:
+	source=chapter
+	var t0:=Time.get_ticks_usec()
+	current={"chapter":source,"entry":t0,"draws":[],"changes":[],"hit":false}
+	data.visits[label]=current
+	if not game.all_ages_enabled() or game.age_chapter_locked(chapter) or not game._age_rating.ready:return
+	previous_assets=""
+	trace_on=true
+	tick=Time.get_ticks_usec()
+	if not await _to_chapter(chapter):
+		trace_on=false
+		return
+	game._ui.values.text_speed=1.
+	current.opened=stamp()
+	var prior:=""
+	var count:=0
+	while Time.get_ticks_usec()-t0<130000000:
+		if not game.all_ages_enabled() or game._overlay!=null or game._state.get("kind") in ["age_intermission","blocked","choice"]:break
+		if game._h12_chapter.visible:game._h12_chapter.release()
+		elif _line():
+			if not is_safe():break
+			if prior!=_step():
+				prior=_step()
+				count+=1
+				if count>105:break
+				if source==ASU and _step() in ["line-195","line-228","line-246","line-248"]:await wait_s(.34)
+			if source==ASU and _step()=="line-250" or source in [EXTRA,INTRO]:
+				await wait_s(.69)
+				if not is_safe():break
+				current.settled=stamp()
+				for a:Dictionary in current.settled.layers:
+					var k:=str(a.native.get("reuse","")).to_lower()
+					if (source==ASU and k.ends_with("/asu04.elg")) or (source==INTRO and k.ends_with("/nar01.elg")) or (source==EXTRA and k.ends_with(":287")):current.hit=true
+				if source==ASU and _line():
+					var book:Dictionary=game._bookmark()
+					current.restore_start=Time.get_ticks_usec()
+					current.loaded=game._valid_bookmark(book) and game._restore_bookmark(book,false,Callable(),{},{},false,true)
+					current.restore_return=Time.get_ticks_usec()
+					await wait_s(.81)
+					if is_safe():current.restored=stamp()
+				break
+			game._advance()
+		await get_tree().process_frame
+	trace_on=false
+	current.end=Time.get_ticks_usec()
+	current.count=count
+	report()
+
+func event_case()->void:
+	source="OT:s03c_01d.sob"
+	data.motion=[]
+	if not check(not game.age_chapter_locked(source) and await _to_chapter(source),"story-start"):return
+	game._ui.values.text_speed=1.
+	var stage=game._presentation._stage
+	var service=bridge.get_node_or_null("events")
+	for witness:Array in [["line-code-6744-index-0",44651,"a59cf82ed66cebbfd5e564c8fdc084d269fee9c99b455959cbda38dfc53ab8e4","02ec4bc37bed5d9d442d85ea34f415deee151658098d0f62d63becdac0310926"],["line-code-9452-index-0",44661,"848a873ceb86cf071bceaf03a6873d28dcd40f2507c6d5a2ccd207f39acc95be","096f61197b6ca31b8bd3112ad72b79a76267e65a2d6b38bf1a4204ab35f97bea"]]:
+		var receipt:={"before":_location()}
+		data.motion.append(receipt)
+		var reached:=await _advance_to(source,witness[0],.91)
+		receipt.where=_location()
+		if not check(reached and is_safe() and _allowed(stage.snapshot()),"at-"+witness[0]):return
+		var node=stage._background
+		var tex:Texture2D=node.texture
+		var entry:Dictionary=stage._background_data.get("asset",{})
+		var request:Dictionary=entry.get("image_selection_request",{})
+		receipt.use_id=request.get("use_id")
+		receipt.key=entry.get("asset_key")
+		receipt.active=service.active_count()
+		receipt.size=str(tex.get_size()) if tex!=null else ""
+		if not check(receipt.use_id==witness[1] and tex!=null and tex.get_size()==Vector2(1600,1200) and receipt.active==1,"display-"+witness[0]):return
+		var obj:Dictionary=service._live.get(node.get_instance_id(),{})
+		if not check(obj.get("entry",{}).get("id","")=="ordinary:"+witness[2] and obj.entry.sha==witness[3] and obj.entry.mode=="motion" and not obj.marker.is_empty() and obj.image==tex.get_instance_id() and obj.entry.request.use_id==witness[1],"binding-"+witness[0]):return
+		var layer=obj.layer.get_ref()
+		receipt.shader=layer._mat.shader.resource_path
+		receipt.sha=obj.entry.sha
+		receipt.channels=[]
+		var start:=Time.get_ticks_msec()
+		var blink:=false
+		while Time.get_ticks_msec()-start<8200 and is_safe() and _step()==witness[0]:
+			await RenderingServer.frame_post_draw
+			if not is_instance_valid(layer) or layer._mesh.texture!=tex or not layer._mesh.is_visible_in_tree():break
+			var channels:Array=layer.details().channels
+			if channels.is_empty():break
+			var phase:float=channels[0].closure
+			if phase>0.0 or receipt.channels.is_empty() or blink:receipt.channels.append([Time.get_ticks_msec()-start,phase])
+			if phase>.85:blink=true
+			if blink and phase==0.0:break
+		if not check(blink and not receipt.channels.is_empty() and receipt.channels.back()[1]==0.0,"blink-"+witness[0]):return
+		report()
+	check(await title_back() and service.active_count()==0,"story-return")
+
+func run_case()->void:
+	data.visits={}
+	data.faces={}
+	if scenario=="ot":
+		RenderingServer.frame_post_draw.connect(trace)
+		await visit("ot",ASU)
+		RenderingServer.frame_post_draw.disconnect(trace)
+		if not check(current.hit and current.get("loaded",false) and current.has("restored") and await title_back(),"portrait"):return
+	await event_case()
+	check(not game._playing and game.all_ages_enabled(),"finished")

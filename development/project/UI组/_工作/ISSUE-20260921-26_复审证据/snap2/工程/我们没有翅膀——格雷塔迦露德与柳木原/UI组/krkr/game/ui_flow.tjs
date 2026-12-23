@@ -1,0 +1,1002 @@
+// ============================================================
+// ui_flow.tjs —— 剧情流程图 / 主线章节选择（M4 建立 / M14 改造 / **M18 收口**）
+//
+// M18 变更（2026-09-20）
+// ------------------------------------------------------------------
+//   ① 流程图改**单屏 2 列 × 7 行总览**（13 节点全部一屏可见，无需滚动）：
+//      layout 侧由 `_工作\M14_gen_screens.py` 生成，方框用 `nine:{l:0,t:0,r:0,b:0}`
+//      等比缩到 0.4785×（552×104–112）。**本文件一行绘制逻辑都没改** ——
+//      几何全部来自 layout，故换版式只需换 layout。
+//   ② 标记框/选中框的 pad 与线宽按同倍率收小（见下方常量处的余量核算）。
+//   ③ 单屏下滚动为**惰性**：内容底 942 ≤ 视口下沿 950 → 最大偏移 0；
+//      `uiFlowPage` 在最大偏移为 0 时回报 handled=false（不吞 PageUp/PageDown）。
+//   ④ `flow.scrollinfo` / `flow.hit_prev` / `flow.hit_next` 三个元素已从 layout 移除
+//      （单屏无需滚动指示与翻页键）；本文件对它们的读写早已是「取不到就跳过」，
+//      故无需改动，仅在此登记。
+//
+// M14 变更（2026-09-20）
+// ------------------------------------------------------------------
+//   ① 节点背景由「纯色 rect」改为「AI 生图方框图」（ui/x_gen_flownode_1..4_*.png，
+//      1152×217–234，1:1）。旧的 `_fill` **保留**为「三态色环」（画在方框图之下、
+//      外扩 8 px），故 `uiFlowSyncFlowchart` 里的三态着色逻辑**一行未改**。
+//   ② 节点文字颜色由 @palette.text_menu（近白）改为 @palette.node_locked（深灰）——
+//      新方框图是**浅色**贴图，近白文字在上面不可见。
+//   ③ 流程图改为**纵向滚动版式**（几何依据见 32_flowchart.json 的屏 note）：
+//      13 个 1152 宽方框纵向累加 3543 px > 1080，故需视口滚动。本文件新增：
+//        · uiFlowBuildScroll  —— 从 layout 建「滚动集」与基准 y（**不含任何硬编码坐标**）
+//        · uiFlowApplyScroll  —— 每帧把滚动集元素的 y 平移 -UIFlowScroll
+//        · uiFlowScrollToCursor / uiFlowPage —— 选中跟随与翻页
+//        · 视口上下沿由 layout 的 flow.hdr_band / flow.ftr_band 推出
+//        · 在 flowchart 屏拦截 page_prev / page_next（动作表已有），
+//          使「上翻 / 下翻」两个 hit 与 PageUp/PageDown 生效
+//
+// 与 M2 界面栈的接入方式（**不改 M2 任何文件**）：
+//   本文件末尾调用 uiFlowInstall()，把 M2 的三个入口**包一层**：
+//     uiScreenDraw     —— 绘制前把三态颜色/详情文本同步进 UILayoutData，
+//                         然后交回 M2 的通用渲染器（uiWidgetDrawScreen）绘制；
+//     uiActionDispatch —— 接住 flow_node_* / chapter_enter / fragment_enter / 流程图翻页；
+//     uiScreenKey      —— 流程图/番外屏的方向键与 Enter。
+//   ⇒ 只需在 M2 的 startup.tjs 里，于 uiExec("ui_screens.tjs") 之后追加：
+//        if(!uiExec("ui_flow_data.tjs")) uiBootOK = false;
+//        if(!uiExec("ui_flow.tjs"))      uiBootOK = false;
+//        if(!uiExec("ui_fragment.tjs"))  uiBootOK = false;
+//     若包装失败（TJS2 全局函数不可写等），本文件只在日志里记一行，
+//     屏仍由 M2 通用渲染器按布局默认色绘制（降级但不崩）。
+//
+// 硬性约束（M1 verify_ui.py 检查 4 会扫本文件）：
+//   * **绘制行里不出现十进制数字字面量**——所有数值一律：
+//     ① 从 UILayoutData / uiTheme* 取；② 或在文件顶部命名常量里定义。
+//     因此本文件应让「硬编码可疑清单」保持为空。
+//   * 坐标/尺寸/字号/颜色全部来自 UILayoutData（节点盒与连线的 x/y/w/h 就声明在
+//     layout/screens/32_flowchart.json 里）。
+//
+// 数据来源（只读）：krkr/game/ui_flow_data.tjs（由 工具/gen_flow_data.py 从
+//   资源组\剧本\spine.json + 资源组\01_剧情流程图.md §五 + 主线编排方案.md §二 生成）。
+// ============================================================
+
+// ------------------------------------------------------------
+// 常量（本文件**唯一**允许出现数值字面量的地方；绘制行只引用标识符）
+// ------------------------------------------------------------
+var UIFlowStateName   = "ui_flow_state.txt";
+var UIFlowStateVer    = "2";    // M14：碎片格 id 由 "gN_i" 改为 "cN"（40 格版），版本号 +1
+// ★ M18：流程图改为**单屏 2 列 × 7 行总览**（方框等比缩到 0.4785×），
+//   故标记框/选中框的外扩与线宽按同倍率收小 —— 原值 2/3/5/1 是按 1:1 方框定的，
+//   在缩放后的 552×104–112 方框上会糊成一团并压到相邻行的色环。
+//   几何余量核算（行距 120、行槽 112、色环外扩 3）：
+//     标记框最外沿 = 方框底 + 色环 3 + MarkerPad 1 = +4  <  下一行色环顶 +5  ✓
+//     选中框最外沿 = 方框底 + 色环 3 + CursorPad 1 = +4  <  +5  ✓
+var UIFlowMarkerPad   = 1;    // 当前节点外框相对节点色环的外扩像素（M14 为 2）
+var UIFlowMarkerThick = 2;    // 当前节点外框线宽（M14 为 3）
+var UIFlowCursorPad   = 1;    // 键盘选中框相对节点色环的外扩像素（M14 为 5）
+var UIFlowCursorThick = 1;    // 键盘选中框线宽
+var UIFlowEdgeThick   = 1;    // 连线强调时的加粗量（仅用于选中态提示）
+var UIFlowScrollSlack = 24;   // 滚动到选中节点时上下各留的边距；也用于翻页步长
+// ★ M18：单屏总览下滚动机制成为**惰性**（内容底 942 ≤ 视口下沿 950 → 最大偏移 0）。
+//   保留滚动代码（几何一律由 layout 推出，若将来节点增多会自动重新生效），
+//   但当最大偏移为 0 时 uiFlowPage 明确回报 handled=false，不再吞掉 PageUp/PageDown。
+var UIFlowKeyPageUp   = 33;   // PageUp
+var UIFlowKeyPageDown = 34;   // PageDown
+var UIFlowKeyLeft     = 37;   // ←
+var UIFlowKeyUp       = 38;   // ↑
+var UIFlowKeyRight    = 39;   // →
+var UIFlowKeyDown     = 40;   // ↓
+var UIFlowKeyEnter    = 13;   // Enter
+
+// ------------------------------------------------------------
+// 运行期状态
+// ------------------------------------------------------------
+var UIFlowNodeTable   = [];    // Array<Dictionary>：UIFlowData.nodes（幕 + 分歧点）
+var UIFlowNodeIndex   = %[];   // id -> node
+var UIFlowEdgeIndex   = %[];   // id -> edge
+var UIFlowInEdges     = %[];   // node id -> Array<edge>
+var UIFlowBusTable    = [];    // Array<Dictionary>：汇流总线
+var UIFlowActTable    = [];    // Array<Dictionary>：UIFlowData.acts（按 act 升序）
+
+var UIFlowVisited     = %[];   // node id -> true（已读）
+var UIFlowCurrent     = "";    // 当前节点
+var UIFlowCursor      = "";    // 键盘/鼠标选中的节点（高亮框）
+var UIFlowMsg         = "(尚未操作)";
+
+var UIFragCollected      = %[];  // 碎片格 id（M14："c0".."c39"）-> true（已收集）
+var UIFragCollectedList  = [];
+
+// M14：流程图的纵向滚动状态（视口上下沿与滚动集全部由 layout 推出）
+var UIFlowScroll      = 0;     // 当前滚动偏移（px，>= 0；越大内容越往上）
+var UIFlowScrollMax   = 0;     // 最大偏移（内容底 - 视口下沿）
+var UIFlowViewTop     = 0;     // 视口上沿（= flow.hdr_band 底边）
+var UIFlowViewBottom  = 0;     // 视口下沿（= flow.ftr_band 顶边）
+var UIFlowPageStep    = 0;     // 翻页步长（= 视口高 - UIFlowScrollSlack）
+var UIFlowScrollIds   = [];    // 参与滚动的元素 id（节点 4 件 + 连线 + 总线）
+var UIFlowScrollBaseY = %[];   // 元素 id -> layout 里的原始 y（滚动基准）
+var UIFlowScrollReady = false;
+
+var UIFlowChapterFocus = 0;    // 章节选择当前高亮项（与 UIScrFocus 同步）
+var UIFlowChapterMsg   = "";
+
+var UIFlowReady        = false;
+var UIFlowFirstRun     = true;   // 无状态文件（首次运行）——番外演示占位据此决定是否播种
+var UIFlowInstalled    = false;
+var UIFlowInstallNote  = "(未安装)";
+var UIFlowErrCount     = 0;      // 包装器内部异常计数（M8：正常应为 0）
+var UIFlowStatePaths   = [];
+var UIFlowStatePath    = "";
+var UIFlowStateReport  = "";
+
+// 由 ui_fragment.tjs 在装载后填入（避免跨文件直接引用未定义函数）
+var UIFragDrawHook     = null;
+var UIFragKeyHook      = null;
+var UIFragDispatchHook = null;
+var UIFragInitHook     = null;
+
+// M2 原始入口的引用（安装时保存）
+var UIFlowOrigDraw     = null;
+var UIFlowOrigDispatch = null;
+var UIFlowOrigKey      = null;
+
+// ------------------------------------------------------------
+// 小工具
+// ------------------------------------------------------------
+function uiFlowLog(msg)
+{
+	Debug.message("[UI][FLOW] " + msg);
+}
+
+// ★ M8 修复（D3）：包装器内部异常的**统一出口**——只记一行，不抛。
+//   格式固定为 "[UI][FLOW][ERR] ..."，便于巡演日志按此关键字判定"包装器是否干净"。
+function uiFlowErr(where, e)
+{
+	var msg = "(未知)";
+	try { msg = "" + e.message; } catch(e1) { }
+	var tr = "";
+	try { tr = ("" + e.trace).substring(0, 160); } catch(e2) { }
+	UIFlowErrCount++;
+	uiFlowLog("[ERR] " + where + " : " + msg + " | trace = " + tr);
+}
+
+// ★ M8 修复（D1）：TJS2 的 String **没有 lastIndexOf**（静态查不出，实机抛
+//   「未找到 Member "lastIndexOf"」）。用等价的手工反向扫描实现。
+//   返回 sub 最后一次出现的下标；找不到返回 -1。
+function uiFlowLastIndexOf(s, sub)
+{
+	var hay = "" + s;
+	var needle = "" + sub;
+	if(needle == "") return hay.length;
+	if(needle.length > hay.length) return -1;
+	for(var i = hay.length - needle.length; i >= 0; i--)
+	{
+		if(hay.substring(i, i + needle.length) == needle) return i;
+	}
+	return -1;
+}
+
+// ★ M8 修复：TJS2 **没有全局 parseInt**（ui_state.tjs / ui_fragment.tjs 同坑）；
+//   且 String **没有 charCodeAt**。数字反查用 "0123456789".indexOf(c)。
+function uiFlowDigit(c)
+{
+	return "0123456789".indexOf(c);
+}
+
+function uiFlowAtoi(s)
+{
+	var t = "" + s;
+	var i = 0, neg = false, n = 0, seen = false;
+	if(i < t.length && (t.charAt(i) == "-" || t.charAt(i) == "+"))
+	{
+		neg = (t.charAt(i) == "-");
+		i++;
+	}
+	while(i < t.length)
+	{
+		var d = uiFlowDigit(t.charAt(i));
+		if(d < 0) break;
+		n = n * 10 + d;
+		seen = true;
+		i++;
+	}
+	if(!seen) return 0;
+	return neg ? -n : n;
+}
+
+// 在屏里按元素 id 找元素（找不到返回 void，不抛）
+function uiFlowEl(screen, elId)
+{
+	if(screen === void || screen.elements === void) return void;
+	var els = screen.elements;
+	var want = "" + elId;
+	for(var i = 0; i < els.count; i++)
+	{
+		if(("" + els[i].id) == want) return els[i];
+	}
+	return void;
+}
+
+function uiFlowHas(d, key)
+{
+	return (d[key] !== void && d[key] !== null);
+}
+
+// ------------------------------------------------------------
+// 初始化：建索引 + 读状态
+// ------------------------------------------------------------
+function uiFlowBuildIndex()
+{
+	UIFlowNodeTable = UIFlowData.nodes;
+	UIFlowActTable  = UIFlowData.acts;
+	UIFlowBusTable  = UIFlowData.buses;
+
+	UIFlowNodeIndex = %[];
+	for(var i = 0; i < UIFlowNodeTable.count; i++)
+		UIFlowNodeIndex["" + UIFlowNodeTable[i].id] = UIFlowNodeTable[i];
+
+	UIFlowEdgeIndex = %[];
+	UIFlowInEdges   = %[];
+	for(var j = 0; j < UIFlowData.edges.count; j++)
+	{
+		var e = UIFlowData.edges[j];
+		UIFlowEdgeIndex["" + e.id] = e;
+		var to = "" + e.to;
+		if(UIFlowInEdges[to] === void) UIFlowInEdges[to] = [];
+		UIFlowInEdges[to].push(e);
+	}
+	uiFlowLog("节点 " + UIFlowNodeTable.count + " ｜ 边 " + UIFlowData.edges.count
+		+ " ｜ 总线 " + UIFlowBusTable.count + " ｜ 幕 " + UIFlowActTable.count);
+
+	uiFlowBuildScroll();     // M14：建流程图的滚动集与视口（几何全部取自 layout）
+}
+
+// ------------------------------------------------------------
+// M14：流程图纵向滚动 —— 建滚动集 / 视口 / 基准 y
+//   ★ 视口上下沿**不硬编码**：上沿取 flow.hdr_band 的底边、下沿取 flow.ftr_band 的顶边；
+//     滚动集 = 13 个节点的 _fill/_box/_label/_hit + 各连线的 els + 总线 el。
+// ------------------------------------------------------------
+function uiFlowScrollAdd(sc, elId)
+{
+	var id = "" + elId;
+	if(id == "") return;
+	if(UIFlowScrollBaseY[id] !== void) return;
+	var e = uiFlowEl(sc, id);
+	if(e === void) return;
+	UIFlowScrollBaseY[id] = e.y;
+	UIFlowScrollIds.push(id);
+}
+
+function uiFlowBuildScroll()
+{
+	if(UIFlowScrollReady) return;
+	if(!uiScreenExists("flowchart")) return;
+	var sc = UILayoutData.screens["flowchart"];
+	if(sc === void) return;
+
+	var hdr = uiFlowEl(sc, "flow.hdr_band");
+	var ftr = uiFlowEl(sc, "flow.ftr_band");
+	if(hdr !== void) UIFlowViewTop = hdr.y + hdr.h;
+	if(ftr !== void) UIFlowViewBottom = ftr.y;
+
+	for(var i = 0; i < UIFlowNodeTable.count; i++)
+	{
+		var el = "" + UIFlowNodeTable[i].el;
+		uiFlowScrollAdd(sc, el + "_fill");
+		uiFlowScrollAdd(sc, el + "_box");
+		uiFlowScrollAdd(sc, el + "_label");
+		uiFlowScrollAdd(sc, el + "_hit");
+	}
+	for(var j = 0; j < UIFlowData.edges.count; j++)
+	{
+		var els = UIFlowData.edges[j].els;
+		for(var k = 0; k < els.count; k++) uiFlowScrollAdd(sc, els[k]);
+	}
+	for(var b = 0; b < UIFlowBusTable.count; b++)
+	{
+		var bel = "" + UIFlowBusTable[b].el;
+		if(bel != "") uiFlowScrollAdd(sc, bel);
+	}
+
+	var bottom = 0;
+	for(var m = 0; m < UIFlowScrollIds.count; m++)
+	{
+		var e = uiFlowEl(sc, UIFlowScrollIds[m]);
+		if(e === void) continue;
+		var yb = e.y + e.h;
+		if(yb > bottom) bottom = yb;
+	}
+	UIFlowScrollMax = bottom - UIFlowViewBottom;
+	if(UIFlowScrollMax < 0) UIFlowScrollMax = 0;
+	UIFlowPageStep = UIFlowViewBottom - UIFlowViewTop - UIFlowScrollSlack;
+	if(UIFlowPageStep < UIFlowScrollSlack) UIFlowPageStep = UIFlowScrollSlack;
+
+	UIFlowScrollReady = true;
+	uiFlowLog("滚动就绪：视口 " + UIFlowViewTop + "–" + UIFlowViewBottom
+		+ " ｜ 滚动元素 " + UIFlowScrollIds.count + " 件"
+		+ " ｜ 内容底 " + bottom + " ｜ 最大偏移 " + UIFlowScrollMax
+		+ " ｜ 翻页步长 " + UIFlowPageStep
+		+ ((UIFlowScrollMax <= 0)
+			? " ｜ ★ M18 单屏总览：内容全在视口内，滚动为惰性（PageUp/PageDown 不吞键）"
+			: ""));
+}
+
+function uiFlowScrollClamp()
+{
+	if(UIFlowScroll < 0) UIFlowScroll = 0;
+	if(UIFlowScroll > UIFlowScrollMax) UIFlowScroll = UIFlowScrollMax;
+}
+
+// 把滚动集元素的 y 平移 -UIFlowScroll（每帧在通用渲染器绘制前调用）
+function uiFlowApplyScroll(sc)
+{
+	if(!UIFlowScrollReady || sc === void) return;
+	var off = UIFlowScroll;
+	for(var i = 0; i < UIFlowScrollIds.count; i++)
+	{
+		var id = UIFlowScrollIds[i];
+		var e = uiFlowEl(sc, id);
+		if(e === void) continue;
+		e.y = UIFlowScrollBaseY[id] - off;
+	}
+}
+
+// 让选中节点滚进视口（上下各留 UIFlowScrollSlack）
+function uiFlowScrollToCursor()
+{
+	if(!UIFlowScrollReady) return;
+	var sc = UILayoutData.screens["flowchart"];
+	if(sc === void) return;
+	var n = UIFlowNodeIndex[UIFlowCursor];
+	if(n === void) return;
+	var boxId = "" + n.el + "_box";
+	if(UIFlowScrollBaseY[boxId] === void) return;
+	var be = uiFlowEl(sc, boxId);
+	if(be === void) return;
+	var y0 = UIFlowScrollBaseY[boxId] - UIFlowScroll;
+	var y1 = y0 + be.h;
+	if(y0 < UIFlowViewTop + UIFlowScrollSlack)
+		UIFlowScroll = UIFlowScrollBaseY[boxId] - UIFlowViewTop - UIFlowScrollSlack;
+	else if(y1 > UIFlowViewBottom - UIFlowScrollSlack)
+		UIFlowScroll = UIFlowScrollBaseY[boxId] + be.h - UIFlowViewBottom + UIFlowScrollSlack;
+	uiFlowScrollClamp();
+}
+
+// 翻页（+1 = 下翻 / -1 = 上翻）
+//   ★ M18：单屏总览（最大偏移 0）时**不吞键**——明确回报 handled=false，
+//     让 PageUp/PageDown 交回 M2 的通用路径（当前屏无可翻页列表时会再回报未处理）。
+function uiFlowPage(delta)
+{
+	if(!UIFlowScrollReady)
+		return %[ handled: false, effect: "", msg: "流程图滚动尚未就绪" ];
+	if(UIFlowScrollMax <= 0)
+		return %[ handled: false, effect: "",
+			msg: "流程图已是单屏总览（13 节点全部可见），无需滚动" ];
+	UIFlowScroll += delta * UIFlowPageStep;
+	uiFlowScrollClamp();
+	uiFlowLog("流程图滚动 -> " + UIFlowScroll + " / " + UIFlowScrollMax
+		+ "（步长 " + UIFlowPageStep + "）");
+	return %[ handled: true, effect: "",
+		msg: "流程图滚动 " + UIFlowScroll + " / " + UIFlowScrollMax ];
+}
+
+// 状态文件候选名：复用 M2 ui_state.tjs 的机制（绝对存储名 file://./<盘符>/…）
+function uiFlowBuildPaths()
+{
+	UIFlowStatePaths = [];
+	if(UIStatePaths !== void && UIStatePaths.count > 0)
+	{
+		// ui_state.tjs 的候选名是 "<dir>ui_state.txt"；把文件名换成本模块的
+		for(var i = 0; i < UIStatePaths.count; i++)
+		{
+			var p = "" + UIStatePaths[i];
+			var cut = uiFlowLastIndexOf(p, UIStateName);
+			if(cut >= 0) UIFlowStatePaths.push(p.substring(0, cut) + UIFlowStateName);
+			else UIFlowStatePaths.push(p + "." + UIFlowStateName);
+		}
+	}
+	UIFlowStatePaths.push(UIFlowStateName);   // 兜底（归档模式下会失败，属预期）
+	// ★ M8：去重——否则日志里会出现两条相同的兜底候选名，白跑一次 load
+	var uniq = [];
+	for(var u = 0; u < UIFlowStatePaths.count; u++)
+	{
+		var dup = false;
+		for(var v = 0; v < uniq.count; v++)
+			if(uniq[v] == UIFlowStatePaths[u]) { dup = true; break; }
+		if(!dup) uniq.push(UIFlowStatePaths[u]);
+	}
+	UIFlowStatePaths = uniq;
+	uiFlowLog("状态候选名 = " + UIFlowStatePaths.join(" | "));
+}
+
+function uiFlowStateLines()
+{
+	var vis = [];
+	for(var i = 0; i < UIFlowNodeTable.count; i++)
+	{
+		var id = "" + UIFlowNodeTable[i].id;
+		if(UIFlowVisited[id] === true) vis.push(id);
+	}
+	var col = [];
+	for(var j = 0; j < UIFragCollectedList.count; j++) col.push(UIFragCollectedList[j]);
+	return [
+		"# ui_flow_state v" + UIFlowStateVer + " : M4 流程图已读节点 / 当前节点 / 番外已收集",
+		"# written by Array.save(); read back by Array.load()（与 ui_state.tjs 同款机制）",
+		"version=" + UIFlowStateVer,
+		"current=" + UIFlowCurrent,
+		"visited=" + vis.join(","),
+		"collected=" + col.join(","),
+		"count=" + vis.count + "/" + UIFlowNodeTable.count
+	];
+}
+
+function uiFlowSaveState()
+{
+	var lines = uiFlowStateLines();
+	var ok = false, report = "", winner = "";
+	for(var i = 0; i < UIFlowStatePaths.count; i++)
+	{
+		var p = UIFlowStatePaths[i];
+		try
+		{
+			var a = new Array();
+			for(var k = 0; k < lines.count; k++) a.push(lines[k]);
+			a.save(p, "w");
+			ok = true; winner = p; report += "[OK] " + p + "  ";
+			break;
+		}
+		catch(e)
+		{
+			report += "[FAIL] " + p + " (" + e.message + ")  ";
+		}
+	}
+	UIFlowStatePath = winner;
+	UIFlowStateReport = report;
+	uiFlowLog("save -> " + (ok ? "OK" : "FAILED") + " : " + report);
+	return ok;
+}
+
+function uiFlowApplyState(a)
+{
+	for(var i = 0; i < a.count; i++)
+	{
+		var line = "" + a[i];
+		if(line == "" || line.charAt(0) == "#") continue;
+		var eq = line.indexOf("=");
+		if(eq < 0) continue;
+		var key = line.substring(0, eq);
+		var val = line.substring(eq + 1);
+		if(key == "current")
+		{
+			UIFlowCurrent = val;
+		}
+		else if(key == "visited")
+		{
+			var pv = (val == "") ? [] : val.split(",");
+			for(var m = 0; m < pv.count; m++)
+			{
+				if(pv[m] == "") continue;
+				UIFlowVisited[pv[m]] = true;
+			}
+		}
+		else if(key == "collected")
+		{
+			var pc = (val == "") ? [] : val.split(",");
+			UIFragCollected = %[];
+			UIFragCollectedList = [];
+			for(var n = 0; n < pc.count; n++)
+			{
+				if(pc[n] == "") continue;
+				UIFragCollected[pc[n]] = true;
+				UIFragCollectedList.push(pc[n]);
+			}
+		}
+	}
+}
+
+function uiFlowLoadState()
+{
+	UIFlowVisited = %[];
+	UIFlowCurrent = "";
+	UIFragCollected = %[];
+	UIFragCollectedList = [];
+	for(var i = 0; i < UIFlowStatePaths.count; i++)
+	{
+		var p = UIFlowStatePaths[i];
+		// ★ M8：文件不存在时直接跳过——不再让 Array.load 抛"不能打开文件"，
+		//   否则引擎会为每次 miss 打一整段 "==== An exception occured at" dump，
+		//   巡演日志就永远不干净（异常本身是被 catch 的，但 dump 仍写进日志）。
+		var exists = false;
+		try { exists = Storages.isExistentStorage(p); } catch(e0) { exists = false; }
+		if(!exists) { uiFlowLog("load miss : " + p + " (不存在)"); continue; }
+		try
+		{
+			var a = new Array();
+			a.load(p);
+			uiFlowApplyState(a);
+			uiFlowLog("load -> OK : " + p + "（已读 " + uiFlowVisitedCount() + " 节点）");
+			return true;
+		}
+		catch(e)
+		{
+			uiFlowLog("load miss : " + p + " (" + e.message + ")");
+		}
+	}
+	uiFlowLog("load -> 首次运行，无状态文件");
+	return false;
+}
+
+function uiFlowVisitedCount()
+{
+	var n = 0;
+	for(var i = 0; i < UIFlowNodeTable.count; i++)
+		if(UIFlowVisited["" + UIFlowNodeTable[i].id] === true) n++;
+	return n;
+}
+
+// ------------------------------------------------------------
+// 三态判定（规则与 ui_flow_data.tjs 的 rules 字段一致）
+//   已读 visited > 可前往 available > 未解锁 locked
+// ------------------------------------------------------------
+function uiFlowStateOf(id)
+{
+	var k = "" + id;
+	if(UIFlowVisited[k] === true) return "visited";
+	var ins = UIFlowInEdges[k];
+	if(ins === void || ins.count == 0) return "available";   // 根节点恒可前往
+	for(var i = 0; i < ins.count; i++)
+	{
+		if(UIFlowVisited["" + ins[i].from] === true) return "available";
+	}
+	return "locked";
+}
+
+function uiFlowStateKey(state)
+{
+	if(state == "visited")   return "node_visited";
+	if(state == "available") return "node_available";
+	return "node_locked";
+}
+
+function uiFlowUnlockHint(id)
+{
+	var ins = UIFlowInEdges["" + id];
+	if(ins === void || ins.count == 0) return "无条件（起始节点）";
+	var parts = [];
+	for(var i = 0; i < ins.count; i++)
+		parts.push("先到达 " + ins[i].from);
+	return parts.join(" 或 ");
+}
+
+// 连线三态：源与目标均已读 = 已读；源已读 = 可通行；源未读 = 未解锁
+function uiFlowEdgeState(e)
+{
+	var fromV = (UIFlowVisited["" + e.from] === true);
+	var toV   = (UIFlowVisited["" + e.to] === true);
+	if(fromV && toV) return "visited";
+	if(fromV) return "available";
+	return "locked";
+}
+
+// 总线三态：任一源节点已读 = 可通行
+function uiFlowBusState(b)
+{
+	var srcs = b.sources;
+	for(var i = 0; i < srcs.count; i++)
+		if(UIFlowVisited["" + srcs[i]] === true) return "available";
+	return "locked";
+}
+
+// ------------------------------------------------------------
+// 布局同步：把三态颜色与文本写回 UILayoutData（绘制前调用）
+//   —— 这样 M2 的通用渲染器（uiWidgetDrawScreen）无需改动即可画出三态
+// ------------------------------------------------------------
+function uiFlowSyncFlowchart()
+{
+	if(!uiScreenExists("flowchart")) return;
+	var sc = UILayoutData.screens["flowchart"];
+	uiFlowBuildScroll();
+
+	// ★ M14：先把滚动偏移应用到节点/连线（本函数在通用渲染器绘制前被调用）
+	uiFlowApplyScroll(sc);
+
+	for(var i = 0; i < UIFlowNodeTable.count; i++)
+	{
+		var n = UIFlowNodeTable[i];
+		var st = uiFlowStateOf(n.id);
+		// _fill 现在是「三态色环」（画在方框图之下、外扩 8 px），色值逻辑不变
+		var fill = uiFlowEl(sc, n.el + "_fill");
+		if(fill !== void) fill.color = uiThemePalette(uiFlowStateKey(st));
+		var lab = uiFlowEl(sc, n.el + "_label");
+		if(lab !== void && lab.font !== void)
+			// ★ M14：方框图是**浅色**贴图 → 非未解锁态改用 @palette.node_locked（深灰）；
+			//   旧值 @palette.text_menu（近白）在新方框上不可见。
+			// ★ M18 修复（可读性实测）：**未解锁态也统一用 node_locked**。
+			//   原实现未解锁时改用 @palette.text_disabled（#8A8A96），但四种方框贴图并非都够浅 ——
+			//   实测对比度（WCAG，_工作\M18_证据\contrast.txt）：
+			//     node_locked   #4A4A56 在四种方框上 = 6.02 / 6.07 / 6.08 / 6.15  ✓（AA 要求 ≥ 4.5）
+			//     text_disabled #8A8A96 在四种方框上 = 1.49（重要章节蓝框）/ 2.14 / 2.35 / 2.38  ✗
+			//   其中「重要章节」方框是**饱和蓝**（底图 (117,174,246)），灰字在上面几乎读不出。
+			//   三态信息由方框外的色环承担（已读绿 / 可前往蓝 / 未解锁灰，已逐节点像素验证），
+			//   标签色不再兼作三态提示 —— 这是「一屏看全」下保证可读性的必要取舍。
+			lab.font.color = uiThemePalette("node_locked");
+	}
+
+	for(var j = 0; j < UIFlowData.edges.count; j++)
+	{
+		var e = UIFlowData.edges[j];
+		var key = uiFlowStateKey(uiFlowEdgeState(e));
+		var col = uiThemePalette(key);
+		for(var m = 0; m < e.els.count; m++)
+		{
+			var er = uiFlowEl(sc, e.els[m]);
+			if(er !== void) er.color = col;
+		}
+	}
+
+	for(var b = 0; b < UIFlowBusTable.count; b++)
+	{
+		var bus = UIFlowBusTable[b];
+		var bcol = uiThemePalette(uiFlowStateKey(uiFlowBusState(bus)));
+		var br = uiFlowEl(sc, bus.el);
+		if(br !== void) br.color = bcol;
+	}
+
+	var det = uiFlowEl(sc, "flow.detail");
+	if(det !== void)
+	{
+		// ★ M8 修复（D2）：原为 uiFlowNodeIndex（小写 u），与实际全局变量
+		//   UIFlowNodeIndex **大小写不符** → TJS2 抛「未找到 Member "uiFlowNodeIndex"」，
+		//   流程图整屏全黑。TJS2 区分大小写，且未定义标识符报的是"未找到 Member"。
+		var cur = UIFlowNodeIndex[UIFlowCurrent];
+		var s = "当前节点：" + UIFlowCurrent;
+		if(cur !== void) s = s + " " + cur.label;
+		s = s + "\n已读 " + uiFlowVisitedCount() + " / " + UIFlowNodeTable.count + " 节点";
+		// ★ M8：flow.detail 只有 260x3 行，提示语过长会折行后被 max_lines 截断
+		//   （巡演日志会报"截断文本"）。这里给消息留一行额度，超长即整句回退为短提示。
+		if(UIFlowMsg != "") s = s + "\n" + UIFlowMsg;
+		det.sample = s;
+	}
+
+	// ★ M14：滚动位置指示
+	var si = uiFlowEl(sc, "flow.scrollinfo");
+	if(si !== void)
+	{
+		var pages = (UIFlowPageStep > 0)
+			? (Math.floor(UIFlowScrollMax / UIFlowPageStep) + 1) : 1;
+		var cur = (UIFlowPageStep > 0)
+			? (Math.floor(UIFlowScroll / UIFlowPageStep) + 1) : 1;
+		if(cur > pages) cur = pages;
+		si.sample = "视口 " + cur + " / " + pages + "（" + UIFlowNodeTable.count + " 节点）";
+	}
+}
+
+function uiFlowSyncChapter()
+{
+	if(!uiScreenExists("chapter")) return;
+	var sc = UILayoutData.screens["chapter"];
+
+	// 高亮项与 M2 的 UIScrFocus 同步（点击/方向键都会写 UIScrFocus）
+	var f = 0;
+	if(UIScrFocus["chapter.list"] !== void) f = UIScrFocus["chapter.list"];
+	if(f < 0) f = 0;
+	if(f >= UIFlowActTable.count) f = UIFlowActTable.count - 1;
+	UIFlowChapterFocus = f;
+
+	var a = UIFlowActTable[f];
+	if(a === void) return;
+	var t = uiFlowEl(sc, "chapter.detail_title");
+	if(t !== void) t.sample = a.name;
+	var m = uiFlowEl(sc, "chapter.detail_meta");
+	if(m !== void) m.sample = "来源 " + a.source + " ｜ " + a.scenes + " 场景 ｜ " + a.lines + " 行";
+	var nt = uiFlowEl(sc, "chapter.detail_note");
+	if(nt !== void) nt.sample = a.note;
+	var c = uiFlowEl(sc, "chapter.detail_count");
+	if(c !== void)
+		c.sample = "第 " + (f + 1) + " / " + UIFlowActTable.count + " 幕"
+			+ ((UIFlowVisited["" + a.node] === true) ? "　（已读）" : "");
+}
+
+// ------------------------------------------------------------
+// 绘制：当前节点外框 + 键盘选中框（M2 通用渲染器不画这两样）
+// ------------------------------------------------------------
+function uiFlowFrame(stage, x, y, w, h, color, thick)
+{
+	stage.colorRect(x, y, w, thick, color, 255);
+	stage.colorRect(x, y + h - thick, w, thick, color, 255);
+	stage.colorRect(x, y, thick, h, color, 255);
+	stage.colorRect(x + w - thick, y, thick, h, color, 255);
+}
+
+function uiFlowDrawMarkers(stage)
+{
+	if(!uiScreenExists("flowchart")) return;
+	var sc = UILayoutData.screens["flowchart"];
+
+	var cur = UIFlowNodeIndex[UIFlowCurrent];
+	if(cur !== void)
+	{
+		var cf = uiFlowEl(sc, cur.el + "_fill");
+		if(cf !== void)
+			uiFlowFrame(stage, cf.x - UIFlowMarkerPad, cf.y - UIFlowMarkerPad,
+				cf.w + UIFlowMarkerPad + UIFlowMarkerPad, cf.h + UIFlowMarkerPad + UIFlowMarkerPad,
+				uiThemePalette("node_current"), UIFlowMarkerThick);
+	}
+
+	if(UIFlowCursor != "" && UIFlowCursor != UIFlowCurrent)
+	{
+		var cn = UIFlowNodeIndex[UIFlowCursor];
+		if(cn !== void)
+		{
+			var kf = uiFlowEl(sc, cn.el + "_fill");
+			if(kf !== void)
+				uiFlowFrame(stage, kf.x - UIFlowCursorPad, kf.y - UIFlowCursorPad,
+					kf.w + UIFlowCursorPad + UIFlowCursorPad, kf.h + UIFlowCursorPad + UIFlowCursorPad,
+					uiThemePalette("accent"), UIFlowCursorThick);
+		}
+	}
+}
+
+// ------------------------------------------------------------
+// 动作
+// ------------------------------------------------------------
+function uiFlowSelectNode(id)
+{
+	var nid = "" + id;
+	var n = UIFlowNodeIndex[nid];
+	if(n === void) return %[ handled: false, effect: "", msg: "没有节点 " + nid ];
+	UIFlowCursor = nid;
+	try { uiFlowScrollToCursor(); } catch(e0) { uiFlowErr("选中后滚动异常", e0); }
+
+	var st = uiFlowStateOf(nid);
+	if(st == "locked")
+	{
+		// 屏上提示要短（flow.detail 260x3 行）；完整信息走日志
+		UIFlowMsg = "【未解锁】" + nid + "：" + uiFlowUnlockHint(nid);
+		uiFlowLog("【未解锁】" + nid + " " + n.label + "：" + uiFlowUnlockHint(nid));
+		return %[ handled: true, effect: "", msg: UIFlowMsg ];
+	}
+
+	var before = uiFlowVisitedCount();
+	UIFlowVisited[nid] = true;
+	UIFlowCurrent = nid;
+	var after = uiFlowVisitedCount();
+	UIFlowMsg = "前往 " + nid + (st == "visited" ? "（已读）" : "（新解锁）");
+	uiFlowLog("前往 " + nid + " " + n.label + (st == "visited" ? "（已读节点）" : "（新解锁）")
+		+ "　已读 " + after + " / " + UIFlowNodeTable.count);
+	if(after != before) uiFlowSaveState();
+	return %[ handled: true, effect: "", msg: UIFlowMsg ];
+}
+
+function uiFlowEnterChapter(index)
+{
+	var idx = (index === void || index < 0) ? UIFlowChapterFocus : index;
+	if(idx < 0) idx = 0;
+	if(idx >= UIFlowActTable.count) idx = UIFlowActTable.count - 1;
+	var a = UIFlowActTable[idx];
+	if(a === void) return %[ handled: false, effect: "", msg: "没有第 " + (idx + 1) + " 幕" ];
+
+	var first = (UIFlowVisited["" + a.node] !== true);
+	UIFlowVisited["" + a.node] = true;
+	UIFlowCurrent = "" + a.node;
+	UIFlowChapterMsg = "进入「" + a.name + "」" + (first ? "（首次进入）" : "（重入）");
+	if(first) uiFlowSaveState();
+	uiFlowLog(UIFlowChapterMsg);
+
+	uiDialogReset();
+	uiScreenPush("dialog");
+	return %[ handled: true, effect: "", msg: UIFlowChapterMsg ];
+}
+
+function uiFlowOnOpen(action)
+{
+	if(action == "open_flowchart")
+	{
+		UIFlowCursor = UIFlowCurrent;
+		// 提示语必须短：flow.detail 只有 260x3 行（size 14），长句会折行后溢出被截断
+		UIFlowMsg = "点击节点 / Enter 前往";
+		// ★ M14：打开时把当前节点滚进视口（纵排长图，默认视口在顶部）
+		try { uiFlowScrollToCursor(); } catch(e) { uiFlowErr("打开时滚动异常", e); }
+	}
+	else if(action == "open_chapter")
+	{
+		UIFlowChapterMsg = "选择幕 → 进入（进入后该幕在流程图中标记为已读）";
+	}
+	else if(action == "open_fragment")
+	{
+		if(UIFragInitHook !== null) UIFragInitHook();
+	}
+}
+
+// ------------------------------------------------------------
+// 安装：包装 M2 的三个入口
+// ------------------------------------------------------------
+function uiFlowInstall()
+{
+	if(UIFlowInstalled) return true;
+	if(uiScreenDraw === void || uiActionDispatch === void || uiScreenKey === void)
+	{
+		UIFlowInstallNote = "(失败：ui_screens.tjs 尚未装载，请在 uiExec(\"ui_screens.tjs\") 之后装载本文件)";
+		uiFlowLog(UIFlowInstallNote);
+		return false;
+	}
+	try
+	{
+		UIFlowOrigDraw     = uiScreenDraw;
+		UIFlowOrigDispatch = uiActionDispatch;
+		UIFlowOrigKey      = uiScreenKey;
+
+		// ★ M8 修复（D3）：三个包装器**必须对自身逻辑全程 try/catch**——
+		//   本模块只应"加料"，任何内部异常都不得影响被包装的原函数。
+		//   出错时：记一行 [UI][FLOW][ERR]，并**回落到原渲染/原派发路径**。
+		//   （原实现里 uiFlowSyncFlowchart 抛错会直接把异常顶到 startup.tjs 的 redraw，
+		//     结果是该屏整屏全黑——对话框屏与流程图屏都栽在这上面。）
+		uiScreenDraw = function(stage)
+		{
+			var id = uiScreenCurrent();
+			try
+			{
+				uiFlowEnsureReady();
+				if(id == "flowchart") uiFlowSyncFlowchart();
+				else if(id == "chapter") uiFlowSyncChapter();
+				else if(id == "fragment" && UIFragDrawHook !== null) return UIFragDrawHook(stage);
+			}
+			catch(e)
+			{
+				uiFlowErr("draw 前置异常（屏=" + id + "）", e);
+			}
+
+			var n = null;
+			try
+			{
+				n = UIFlowOrigDraw(stage);
+			}
+			catch(e2)
+			{
+				uiFlowErr("原渲染器异常（屏=" + id + "）", e2);
+				return 0;
+			}
+			try
+			{
+				if(id == "flowchart") uiFlowDrawMarkers(stage);
+			}
+			catch(e3)
+			{
+				uiFlowErr("节点标记异常（屏=" + id + "）", e3);
+			}
+			return n;
+		};
+
+		uiActionDispatch = function(action, index)
+		{
+			var act = "" + action;
+			try
+			{
+				uiFlowEnsureReady();
+				if(act.indexOf("flow_node_") == 0) return uiFlowSelectNode(act.substring(10));
+				if(act == "chapter_enter") return uiFlowEnterChapter(index);
+				if(act == "fragment_enter" && UIFragDispatchHook !== null) return UIFragDispatchHook(index);
+				// ★ M14：流程图屏拦截翻页键（上翻/下翻两个 hit 走这里）；
+				//   其它屏的 page_prev/page_next 交回 M2 的列表翻页逻辑。
+				if((act == "page_prev" || act == "page_next") && uiScreenCurrent() == "flowchart")
+					return uiFlowPage((act == "page_next") ? 1 : -1);
+			}
+			catch(e)
+			{
+				uiFlowErr("dispatch 异常（action=" + act + "）", e);
+			}
+			var r = UIFlowOrigDispatch(action, index);   // 回落：原派发路径
+			try
+			{
+				if(act == "open_flowchart" || act == "open_chapter" || act == "open_fragment")
+					uiFlowOnOpen(act);
+			}
+			catch(e2)
+			{
+				uiFlowErr("onOpen 异常（action=" + act + "）", e2);
+			}
+			return r;
+		};
+
+		uiScreenKey = function(key)
+		{
+			var id = uiScreenCurrent();
+			try
+			{
+				uiFlowEnsureReady();
+				if(id == "flowchart") return uiFlowFlowchartKey(key);
+				if(id == "fragment" && UIFragKeyHook !== null) return UIFragKeyHook(key);
+			}
+			catch(e)
+			{
+				uiFlowErr("key 异常（屏=" + id + " key=" + key + "）", e);
+			}
+			return UIFlowOrigKey(key);                   // 回落：原按键路径
+		};
+
+		UIFlowInstalled = true;
+		UIFlowInstallNote = "(已安装：uiScreenDraw / uiActionDispatch / uiScreenKey 已包装)";
+		uiFlowLog(UIFlowInstallNote);
+		return true;
+	}
+	catch(e)
+	{
+		UIFlowInstallNote = "(失败：" + e.message + "；屏仍由 M2 通用渲染器按布局默认色绘制)";
+		uiFlowLog(UIFlowInstallNote);
+		return false;
+	}
+}
+
+// 流程图方向键：在节点表里前后移动选中；Enter = 前往；PageUp/PageDown = 滚动一屏
+function uiFlowFlowchartKey(key)
+{
+	// ★ M14：PageUp / PageDown 只滚动，不移动选中
+	if(key == UIFlowKeyPageUp || key == UIFlowKeyPageDown)
+	{
+		var pr = uiFlowPage((key == UIFlowKeyPageDown) ? 1 : -1);
+		return %[ handled: pr.handled, action: "move" ];
+	}
+	if(key == UIFlowKeyUp || key == UIFlowKeyDown || key == UIFlowKeyLeft || key == UIFlowKeyRight)
+	{
+		var n = UIFlowNodeTable.count;
+		var cur = -1;
+		for(var i = 0; i < n; i++)
+			if(("" + UIFlowNodeTable[i].id) == UIFlowCursor) { cur = i; break; }
+		if(cur < 0) cur = 0;
+		var step = (key == UIFlowKeyDown || key == UIFlowKeyRight) ? 1 : -1;
+		cur += step;
+		while(cur < 0) cur += n;
+		while(cur >= n) cur -= n;
+		UIFlowCursor = "" + UIFlowNodeTable[cur].id;
+		UIFlowMsg = "选中 " + UIFlowCursor + "（Enter 前往）";
+		try { uiFlowScrollToCursor(); } catch(e) { uiFlowErr("滚动跟随异常", e); }
+		return %[ handled: true, action: "move" ];
+	}
+	if(key == UIFlowKeyEnter)
+	{
+		if(UIFlowCursor == "") return %[ handled: false, action: "" ];
+		return %[ handled: true, action: "flow_node_" + UIFlowCursor ];
+	}
+	return %[ handled: false, action: "" ];
+}
+
+// ------------------------------------------------------------
+// 惰性初始化（首次绘制时）
+// ------------------------------------------------------------
+function uiFlowEnsureReady()
+{
+	if(UIFlowReady) return;
+	UIFlowReady = true;
+	uiFlowBuildIndex();
+	uiFlowBuildPaths();
+	UIFlowFirstRun = !uiFlowLoadState();
+	if(UIFlowCurrent == "" || UIFlowNodeIndex[UIFlowCurrent] === void)
+	{
+		// 首次运行：起始节点 = 无入边的节点（N01），规则见 UIFlowData.rules.root
+		for(var i = 0; i < UIFlowNodeTable.count; i++)
+		{
+			var id = "" + UIFlowNodeTable[i].id;
+			var ins = UIFlowInEdges[id];
+			if(ins === void || ins.count == 0) { UIFlowCurrent = id; break; }
+		}
+		if(UIFlowCurrent == "" && UIFlowNodeTable.count > 0)
+			UIFlowCurrent = "" + UIFlowNodeTable[0].id;
+		UIFlowVisited[UIFlowCurrent] = true;
+		// ★ M8 修复：原为 UIFlowSaveState（大写 U），与实际函数名 uiFlowSaveState
+		//   **大小写不符** → TJS2 抛「未找到 Member "UIFlowSaveState"」，首次运行
+		//   落状态失败（后续节点解锁状态写不进去）。同类坑第二次出现，故本文件
+		//   已用大小写不敏感扫描复核过全部标识符（见 M8 报告 §TJS2 踩坑清单）。
+		uiFlowSaveState();
+	}
+	UIFlowCursor = UIFlowCurrent;
+	uiFlowLog("ready : current=" + UIFlowCurrent + " 已读 " + uiFlowVisitedCount()
+		+ " / " + UIFlowNodeTable.count);
+}
+
+// 汇总行（供日志/诊断）
+function uiFlowSummary()
+{
+	return "flow=" + UIFlowCurrent + " 已读 " + uiFlowVisitedCount() + "/" + UIFlowNodeTable.count
+		+ " 碎片 " + UIFragCollectedList.count + "/" + UIFlowData.fragments.total
+		+ " | state=" + ((UIFlowStatePath != "") ? UIFlowStatePath : "(未写)")
+		+ " | install=" + UIFlowInstallNote
+		+ " | 包装器异常=" + UIFlowErrCount;
+}
+
+// ------------------------------------------------------------
+// 文件末尾自动安装（若 ui_screens.tjs 尚未装载则记一行日志、稍后由 uiFlowInstall() 重试）
+// ------------------------------------------------------------
+try { uiFlowInstall(); } catch(e) { uiFlowLog("install 异常：" + e.message); }

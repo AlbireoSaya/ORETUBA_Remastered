@@ -1,0 +1,5288 @@
+// ============================================================
+// otv_task_scene_frontend.tjs — OTV 连续场景前端（M01_01 -> M01_02）
+//
+// 输入：otv_scene_bundle.tjs（H33B otv_scene_frontend.py 由真实源生成）
+// 后端：ui_audio.tjs（只读复制）+ KiriKiri 原生 Layer/operateStretch/
+//       drawText/Bitmap/Timer/beginTransition。
+//
+// 相对上一轮新增：
+//   * 多场景：M01_01 NextScene -> M01_02；M01_02 NextScene -> M01_03 边界停止。
+//   * CharacterOpen/OpenBS/Action/ActionEnd/Delete（chrNNN/chract 真实派生）。
+//   * SpriteMove/SpriteMoveEnd（真实位置/Scale 插值）。
+//   * InOut rule mask：RULE000/048/049 走引擎 universal+rule；缺件显式 crossfade。
+//   * InOut_Act 保留为 crossfade（Type/Param 语义未证）。
+//   * EyeCatch mode 1（ec_bg31B 实件）。
+//   * CharaIcon 名称表 chips（图标素材不在已提取集，明确文字回退）。
+//   * CGFlag 映射 CGMODE 并会话内置位；原存档/画廊持久化未复刻。
+//   * Effect 42 blur 用 Param 半径 + 9 tap；其他 EffectNumber 明确 unresolved。
+//
+// 本轮增量（59 实际惰性库接口）：
+//   * 44A 入口/路线/事件（NextScene 归一化、Jump_Tag、局部 flag）。
+//   * 44B MessageSwitch 消费者（显式输入；不自动选择）。
+//   * BacklogMessage 只记录，不显示、不等待。
+//   * 选择后的 BacklogMessage -> NextScene -> 下一场景正文；
+//     仅组件测试态允许显式加载未标 loadable 的同源后继场景。
+//   * 测试入口只从 59 的 463 场景库取原文，不重解析、不剪任务。
+//
+// 本轮增量（正式资源链后续源接续）：
+//   * 48 SpriteQuake 族：只解析当前活体 sprite；无活体时保留 typed
+//     unresolved，不创建离层对象、不 alias。源 Texture 的创建/删除
+//     生命周期由 otvQuakeBindingForTask 标注（诊断用，不改目标选择）。
+//   * 按需真实场景消费：自然 NextScene 到达 + 前置场景已实际执行 +
+//     源图边 supported + 该场景任务语义全部有 handler + 41 资源账
+//     file-ready 时，运行时消费同一源场景文件；base 27 loadable 不改。
+//     S01_02E 等不再只因旧 whitelist/静态 stale 标记被永久挡住。
+//   * 显式接续接缝：otv_continue_seam.tjs 仅在测试部署存在时生效，
+//     从旧实跑 D1 末 NextScene 前态（CG flags 1,2,3）执行 task 51；
+//     不伪造存档、不恢复舞台、不声称完整自然链重跑。
+// ============================================================
+
+// H42B: independent original-canvas geometry adapter (no cover/fit).
+OtvUExec("otv_human_geometry_adapter.tjs");
+OtvUExec("otv_inout_act_adapter.tjs");
+// P: H42B static target has character visible height 630 (not 833); raw
+// texture content top=113; Y-scaling 720/544 produced top=-204 and cut the
+// head. Keep source logical height, x/offset scaling per H42B.
+OTV_HG_CHAR_SIZE_Y = 1.0;
+
+// H48: independent observed-effect family adapter.  The module owns the
+// source 40/40,0 bg_haze call and its explicit EffectEnd; it does not replace
+// the existing 42 blur or 53 noise paths.
+var OTV_FX_READY = false;
+try
+{
+	OtvUExec("otv_runtime_effect_adapter.tjs");
+	OTV_FX_READY = true;
+}
+catch(eFxAdapter)
+{
+	OTV_FX_READY = false;
+	try { Debug.message("[OTV] ERROR code=observed_effect_adapter"); } catch(eFxLog) { }
+}
+
+// 41 adapter v3 owns the negative-cache wait path.  This frontend does not
+// monkeypatch OtvResExists and does not rebind the Python service globals.
+
+// Per-run log: the launcher writes otv_test_log.tjs with a new run path.
+// Normal production startup has no such file and keeps the default log.
+var OTV_TEST_LOG = "";
+try { if(OtvUExists("otv_test_log.tjs")) OtvUExec("otv_test_log.tjs"); } catch(eTL) { }
+try {
+	// Common host owns per-run logging.
+} catch(eLog) { }
+
+// 41 formal resource task root.  The persistent builder writes the
+// per-candidate otv_resource_task_root.tjs; the fallback is this task's
+// explicit formal D so a directly copied G frontend still uses the G service.
+var OTV_RES_TASK_ROOT =
+	"D:/E盘暂存/codex借用/ISSUE-20261011-02/" +
+	"dispatch-20261101-node5-otv-formal-resource-consumption";
+try
+{
+	if(OtvUExists("otv_resource_task_root.tjs"))
+		OtvUExec("otv_resource_task_root.tjs");
+}
+catch(eRTRoot) { }
+
+var OTV_W = 1280;
+var OTV_H = 720;
+var OTV_MSG_BOX_H = 256;
+var OTV_MSG_BOX_Y = 720 - 256;
+
+var OTV_BUNDLE = null;
+var OTV_LIB_ACTIVE = false;
+var OTV_SCENES = [];
+var OTV_SCENE = null;
+// Unified scene state: the source chapter/scene title.  The StartUp
+// :SceneName is the scene default; each executed SetSceneName task overrides
+// it on the branch that actually runs.  The literal is never logged.
+var OTV_SCENE_TITLE = "";
+var OTV_SCENE_TITLE_SOURCE = "none";
+var OTV_SCENE_TITLE_TASK = -1;
+var OTV_SCENE_INDEX = -1;
+var OTV_TASKS = [];
+var OTV_RUN = [];
+var OTV_LABELS = [];
+var OTV_RES = [];
+
+var OTV_MAIN = null;
+var OTV_PRIM = null;
+var OTV_STAGE = null;
+var OTV_SNAP = null;
+var OTV_INOUT = null;
+var OTV_PREV = null;
+var OTV_BLACK = null;
+var OTV_TIMER = null;
+
+var OTV_SLOTS = [];
+var OTV_BS = null;          // SpriteBS 单槽：新 BS 替换旧 BS（修 MIS71a 压住 BG69）
+var OTV_FG = null;          // Sprite 单槽：最前景黑幕等
+var OTV_SPRITE_PRIORITY_USED = false; // SpritePriority 执行后，精灵层按源 Priority 交错绘制
+var OTV_RENDER_BUSY = false;
+var OTV_INPUT_BUSY = false;
+var OTV_CHARS = [];
+var OTV_IMG_PATH = [];
+var OTV_IMG_LAYER = [];
+var OTV_IMG_TRACE_ACTIVE = false;
+var OTV_IMG_TRACE_FIRST_SPRITEBG_DONE = false;
+var OTV_IMG_TRACE_TASK_ID = -1;
+
+var OTV_INDEX = 0;
+var OTV_STATE = "boot";
+var OTV_TICK = 0;
+var OTV_WAIT = null;
+var OTV_MSG = null;
+var OTV_MSG_VISIBLE = 1;
+var OTV_DIALOG = null;
+var OTV_EYE = null;
+var OTV_FADE = null;
+var OTV_EFFECT = null;
+var OTV_QUAKE = null;
+var OTV_FLASH = null;
+var OTV_NOISE = null;
+var OTV_BGM_FADE = null;
+var OTV_BGM_VOL = 0;
+var OTV_TRANS = null;
+
+var OTV_AUTO = false;
+var OTV_SHOT = false;
+var OTV_GEO_EVIDENCE = false;
+var OTV_GEO_PENDING = [];
+var OTV_GEO_CHAR_DONE = false;
+var OTV_SHOT_DONE = [false, false, false, false, false, false, false];
+
+var OTV_EXECUTED = 0;
+var OTV_SCENE_EXEC = 0;
+var OTV_BLOCKED = 0;
+var OTV_START_TICK = 0;
+var OTV_CLOSE_AT = 0;
+var OTV_CLOSING = false;
+var OTV_GLOBAL_FLAGS = %[];
+var OTV_CG_FLAGS = %[];
+var OTV_CG_LIST = [];
+
+// 44A/44B + BacklogMessage + component-test state.
+var OTV_ENTRY_READY = false;
+var OTV_CHOICE_READY = false;
+var OTV_BACKLOG_READY = false;
+// Normal entry is the source StartScene0 S01_01.  The historical M01_01
+// mid-story demo is explicit only: create otv_midstory_demo.txt to select it.
+// Missing entry-state/adapter/scene fails explicitly; no silent M01 fallback.
+var OTV_ENTRY_STATE_READY = false;
+var OTV_ENTRY_NATURAL = 1;
+// Declared before the boot block: the resume hook calls the normal-entry API
+// from otvBoot(), before the adapter's function section is reached.
+var OTV_NORMAL_ENTRY_LAST_ERROR = "";
+var OTV_MIDSTORY_DEMO = 0;
+var OTV_COMPONENT_TEST = null;
+var OTV_TEST_ACTIVE = false;
+var OTV_TEST_ALLOW_SCENES = [];
+var OTV_ASSET_TEST_ROOTS = [];
+var OTV_TEST_BODY_WAIT_LOGGED = false;
+// Persistent prepared-scene/resource overlay (relative to the game root).
+// The base 463 library stays at 27 loadable; the supplement may add only the
+// explicit source-proven scenes with their prepared files and resources.
+var OTV_RESOURCE_OVERLAY = "otv_scene_overlay";
+// Explicit automated-test drive.  Loaded only when otv_test_drive.tjs exists;
+// normal entry has no such file and carries no test flag.
+var OTV_TEST_MODE = false;
+var OTV_TEST_DRIVE = null;
+var OTV_DRIVE_MODE = "";
+var OTV_DRIVE_START_INDEX = 0;
+var OTV_DRIVE_SELECT = -1;
+var OTV_DRIVE_SELECTS = [];
+var OTV_DRIVE_SELECT_MAP_ACTIVE = false;
+var OTV_DRIVE_SELECT_USED = %[];
+var OTV_DRIVE_NOJUMP = 0;
+var OTV_DRIVE_STOP = "";
+var OTV_DRIVE_BOUNDARY_CHOICE_SCENE = "";
+var OTV_DRIVE_BOUNDARY_CHOICE_TASK = -1;
+var OTV_DRIVE_BOUNDARY_CHOICE_DONE = false;
+var OTV_DRIVE_CONTINUE_AFTER_BODY = 0;
+var OTV_DRIVE_SELECT_DONE = false;
+var OTV_DRIVE_NOJUMP_DONE = false;
+var OTV_DRIVE_SHOT_DONE = false;
+var OTV_DRIVE_BODY_SHOT_DONE = false;
+var OTV_DRIVE_NATURAL_WAIT_STOPPED = false;
+var OTV_DRIVE_PENDING_TICKS = 0;
+var OTV_DRIVE_EXIT_AT = 0;
+var OTV_DRIVE_EXIT_REASON = "";
+var OTV_DRIVE_START_TICK = 0;
+var OTV_DRIVE_STOP_TASK = -1;
+var OTV_DRIVE_STOP_SCENE = "";
+var OTV_DRIVE_HOLD_LOGGED = false;
+var OTV_DRIVE_CHOICE_COMMITTED = false;
+var OTV_DRIVE_BRANCH_BODY_STOPPED = false;
+// Explicit component fixture only: one internal stage screenshot after the
+// named source task has executed and the next rendered frame is available.
+var OTV_COMPONENT_SHOT_TASK = -1;
+var OTV_COMPONENT_SHOT_PENDING = -1;
+var OTV_COMPONENT_SHOT_DONE = false;
+
+// On-demand natural scene gate (otv_scene_on_demand.tjs, generated by the
+// builder from the 463 index + 41 file-ready resource account).  It never
+// rewrites loadable and never selects a scene by file name.
+var OTV_SCENE_DEMAND = null;
+// Explicit continuation seam data (test deployment only; normal entry has no
+// such file).  It is not a save and never runs on the normal S01_01 entry.
+var OTV_CONTINUE_SEAM = null;
+var OTV_SEAM_ACTIVE = false;
+
+function UISettingGet(key)
+{
+	if(key == "vol_voice" || key == "vol_bgm" || key == "vol_se") return 80;
+	return "off";
+}
+
+// ui_audio.tjs 在 uiAudioPlaySe 内直接读取 global.RSceneSeAudioProductResolvePath；
+// OTV 不加载 R 产品层，提供显式无效 resolver，走既有“无解析器用原路径”分支。
+function RSceneSeAudioProductResolvePath(path, kind) { return void; }
+
+function otvLog(s) { Debug.message("[OTV] " + s); }
+function otvImageTrace(stage, detail)
+{
+	if(!OTV_IMG_TRACE_ACTIVE) return;
+	var scene = "";
+	try { if(OTV_SCENE !== null && OTV_SCENE !== void) scene = OTV_SCENE.id; } catch(eTraceScene) { }
+	var tail = (detail != "") ? " " + detail : "";
+	otvLog("IMAGE_TRACE sc=" + scene + " id=" + OTV_IMG_TRACE_TASK_ID
+		+ " stage=" + stage + tail + " tick=" + OTV_TICK);
+}
+function otvInt(v, d)
+{
+	var n = d;
+	try
+	{
+		// TJS numeric coercion treats decimal-looking strings as octal in the
+		// Movie/Skip fields.  Parse the signed decimal digits explicitly.
+		var s = otvStr(v);
+		var sign = 1;
+		var i = 0;
+		if(s.charAt(0) == "-") { sign = -1; i = 1; }
+		else if(s.charAt(0) == "+") { i = 1; }
+		var out = "";
+		for(; i < s.length; i++)
+		{
+			var c = s.charAt(i);
+			if(c >= "0" && c <= "9") out += c;
+			else if(out != "") break;
+		}
+		if(out != "")
+		{
+			var dv = 0;
+			for(var j = 0; j < out.length; j++)
+			{
+				var dc = out.charAt(j);
+				var dg = 0;
+				if(dc == "1") dg = 1;
+				else if(dc == "2") dg = 2;
+				else if(dc == "3") dg = 3;
+				else if(dc == "4") dg = 4;
+				else if(dc == "5") dg = 5;
+				else if(dc == "6") dg = 6;
+				else if(dc == "7") dg = 7;
+				else if(dc == "8") dg = 8;
+				else if(dc == "9") dg = 9;
+				dv = dv * 10 + dg;
+			}
+			n = sign * dv;
+		}
+		else n = d;
+	}
+	catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+function otvFirstInt(v, d)
+{
+	var s = otvStr(v);
+	var i = 0;
+	while(i < s.length)
+	{
+		var c = s.charAt(i);
+		if(c >= "0" && c <= "9") break;
+		if(c == "-" && i + 1 < s.length) break;
+		i++;
+	}
+	var st = i;
+	if(i < s.length && s.charAt(i) == "-") i++;
+	while(i < s.length)
+	{
+		var c2 = s.charAt(i);
+		if(c2 < "0" || c2 > "9") break;
+		i++;
+	}
+	if(i <= st) return d;
+	return otvInt(s.substring(st, i), d);
+}
+
+function otvDigit(c)
+{
+	if(c == "0") return 0;
+	if(c == "1") return 1;
+	if(c == "2") return 2;
+	if(c == "3") return 3;
+	if(c == "4") return 4;
+	if(c == "5") return 5;
+	if(c == "6") return 6;
+	if(c == "7") return 7;
+	if(c == "8") return 8;
+	if(c == "9") return 9;
+	return -1;
+}
+
+function otvDecimal(v, d)
+{
+	var s = otvStr(v);
+	var i = 0;
+	while(i < s.length && (s.charAt(i) < "0" || s.charAt(i) > "9")) i++;
+	if(i >= s.length) return d;
+	var n = 0;
+	while(i < s.length)
+	{
+		var c = s.charAt(i);
+		var dg = otvDigit(c);
+		if(dg < 0) break;
+		n = n * 10 + dg;
+		i++;
+	}
+	return n;
+}
+
+function otvStr(v) { if(v === void || v === null) return ""; return "" + v; }
+
+// ------------------------------------------------------------
+// 主窗口
+// ------------------------------------------------------------
+// Window and input belong to the unified host.
+
+function otvMakeBlack()
+{
+	var l = null;
+	try
+	{
+		l = OtvUOwn(new Layer(OTV_MAIN, OTV_PRIM), "layer");
+		l.visible = false;
+		l.setImageSize(1, 1);
+		l.fillRect(0, 0, 1, 1, 0xff000000);
+	}
+	catch(e) { l = null; }
+	return l;
+}
+
+function otvResourcePath(rel)
+{
+	var p = otvStr(rel);
+	if(p == "") return p;
+	if(OTV_RESOURCE_OVERLAY != "")
+	{
+		var q = OTV_RESOURCE_OVERLAY + "/" + p;
+		try { if(OtvUExists(q)) return q; } catch(eP1) { }
+	}
+	try { if(OtvUExists(p)) return p; } catch(eP0) { }
+	return p;
+}
+
+function otvImageCandidates(key)
+{
+	var prefix = "assets/otv/";
+	var out = [];
+	var rel = key;
+	if(key.indexOf(prefix) == 0) rel = key.substring(prefix.length);
+	// Resource-demand bindings keep their authoritative absolute path.  The
+	// per-run builder mounts that same cache below the game root so Layer can
+	// resolve the image through the normal relative storage path.
+	var demandRoot = "";
+	try { if(typeof OtvResCacheRoot != "void") demandRoot = otvStr(OtvResCacheRoot); } catch(eDemandRoot) { demandRoot = ""; }
+	while(demandRoot.length > 0 && demandRoot.charAt(demandRoot.length - 1) == "/")
+		demandRoot = demandRoot.substring(0, demandRoot.length - 1);
+	var demandPrefix = demandRoot + "/resources/";
+	if(demandRoot != "" && key.indexOf(demandPrefix) == 0)
+	{
+		var demandRel = key.substring(demandPrefix.length);
+		if(demandRel.indexOf(prefix) == 0)
+			out.push("otv_demand_resource_cache/" + demandRel);
+	}
+	else if(demandRoot != "" && key.indexOf(prefix) == 0)
+	{
+		// The control map may bind the consumer's game-relative path.  The
+		// same file is mounted under the per-run demand cache, so try that
+		// relative path before the persistent overlay/game root.
+		out.push("otv_demand_resource_cache/" + key);
+	}
+	// Test-only: 41's bound choice-body assets take precedence so the test
+	// consumes the exact prepared binding rather than a same-named old file.
+	if(OTV_ASSET_TEST_ROOTS !== null && OTV_ASSET_TEST_ROOTS !== void && key.indexOf(prefix) == 0)
+	{
+		for(var i = 0; i < OTV_ASSET_TEST_ROOTS.count; i++)
+			out.push(OTV_ASSET_TEST_ROOTS[i] + "/" + rel);
+	}
+	// Normal persistent overlay: only the prepared scene resources live here.
+	if(OTV_RESOURCE_OVERLAY != "")
+		out.push(OTV_RESOURCE_OVERLAY + "/" + key);
+	out.push(key);
+	return out;
+}
+
+function otvImage(path)
+{
+	otvImageTrace("resolve_begin", "");
+	var key = otvStr(path);
+	var prefix = "assets/otv/";
+	otvImageTrace("key_ready", "key_len=" + key.length);
+	if(key == "") { otvImageTrace("empty_key", ""); return null; }
+	for(var i = 0; i < OTV_IMG_PATH.count; i++)
+		if(OTV_IMG_PATH[i] == key)
+		{
+			otvImageTrace("cache_hit", "index=" + i);
+			return OTV_IMG_LAYER[i];
+		}
+	otvImageTrace("candidate_prepare_begin", "");
+	var cands = otvImageCandidates(key);
+	if(key.toLowerCase().indexOf("cin028") >= 0)
+		otvLog("CHAR_IMAGE_CANDIDATES key_len=" + key.length + " count=" + cands.count);
+	otvImageTrace("candidate_prepare_end", "count=" + cands.count);
+	for(var c = 0; c < cands.count; c++)
+	{
+		var src = cands[c];
+		var ex = false;
+		otvImageTrace("storage_check_begin", "index=" + c + " path_len=" + src.length);
+		try { ex = OtvUExists(src); } catch(eEx) { ex = false; }
+		if(key.toLowerCase().indexOf("cin028") >= 0)
+			otvLog("CHAR_IMAGE_CANDIDATE index=" + c + " path_len=" + src.length +
+				" exists=" + (ex ? 1 : 0));
+		otvImageTrace("storage_check_end", "index=" + c + " exists=" + (ex ? 1 : 0));
+		if(!ex) continue;
+		var lay = null;
+		var imageStage = "layer_construct";
+		try
+		{
+			otvImageTrace("layer_construct_begin", "index=" + c);
+			lay = OtvUOwn(new Layer(OTV_MAIN, OTV_PRIM), "layer");
+			otvImageTrace("layer_construct_end", "index=" + c);
+			imageStage = "layer_hide";
+			otvImageTrace("layer_hide_begin", "index=" + c);
+			lay.visible = false;
+			otvImageTrace("layer_hide_end", "index=" + c);
+			imageStage = "layer_type";
+			otvImageTrace("layer_type_begin", "index=" + c);
+			lay.type = ltAlpha;
+			otvImageTrace("layer_type_end", "index=" + c);
+			imageStage = "load_images";
+			otvImageTrace("load_images_begin", "index=" + c);
+			lay.loadImages(OtvUPath(src));
+			otvImageTrace("load_images_end", "index=" + c);
+			imageStage = "size_to_image";
+			otvImageTrace("size_to_image_begin", "index=" + c);
+			lay.setSizeToImageSize();
+			otvImageTrace("size_to_image_end", "index=" + c);
+		}
+		catch(e) { if(key.toLowerCase().indexOf("cin028") >= 0) otvLog("CHAR_IMAGE_LOAD_FAIL stage=" + imageStage + " index=" + c); otvImageTrace("caught_exception", "stage=" + imageStage + " index=" + c); lay = null; }
+		var w = 0;
+		otvImageTrace("dimension_read_begin", "index=" + c + " layer_null=" + (lay === null ? 1 : 0));
+		try { w = lay.imageWidth; } catch(eW) { w = 0; }
+		otvImageTrace("dimension_read_end", "index=" + c + " width_positive=" + (w > 0 ? 1 : 0));
+		if(lay === null || w <= 0) continue;
+		otvImageTrace("candidate_usable", "index=" + c + " width_positive=1");
+		if(src.indexOf("otv_demand_resource_cache/") == 0)
+			otvLog("RES_OVERLAY key_len=" + key.length + " source=per_run_resource_cache tick=" + OTV_TICK);
+		else if(OTV_ASSET_TEST_ROOTS !== null && OTV_ASSET_TEST_ROOTS !== void && key.indexOf(prefix) == 0 && c < OTV_ASSET_TEST_ROOTS.count) otvLog("RES_OVERLAY key_len=" + key.length + " root_index=" + c + " tick=" + OTV_TICK);
+		else if(OTV_RESOURCE_OVERLAY != "" && src.indexOf(OTV_RESOURCE_OVERLAY + "/") == 0)
+			otvLog("RES_OVERLAY key_len=" + key.length + " source=persistent_overlay tick=" + OTV_TICK);
+		OTV_IMG_PATH.push(key);
+		OTV_IMG_LAYER.push(lay);
+		otvImageTrace("cache_insert", "index=" + c);
+		return lay;
+	}
+	otvImageTrace("candidates_exhausted", "count=" + cands.count);
+	return null;
+}
+function otvImgW(lay) { var w = 0; try { w = lay.imageWidth; } catch(e) { w = 0; } return w; }
+function otvImgH(lay) { var h = 0; try { h = lay.imageHeight; } catch(e) { h = 0; } return h; }
+
+// ------------------------------------------------------------
+// 基础绘制（目标层可变：STAGE 或 SNAP）
+// ------------------------------------------------------------
+function otvBlitBlackRectTo(layer, x, y, w, h, a)
+{
+	var aa = otvInt(a, 0);
+	if(aa <= 0) return;
+	if(aa > 255) aa = 255;
+	if(OTV_BLACK !== null)
+	{
+		layer.operateStretch(x, y, w, h, OTV_BLACK, 0, 0, 1, 1, omAlpha, aa, stNearest);
+		return;
+	}
+	layer.colorRect(x, y, w, h, 0x000000, aa);
+}
+
+function otvDrawLineTo(layer, x, y, s, size, color, opa)
+{
+	var t = otvStr(s);
+	if(t == "") return;
+	var o = (opa === void) ? 255 : opa;
+	layer.font.height = size;
+	var dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+	for(var i = 0; i < 4; i++)
+		layer.drawText(x + dirs[i][0], y + dirs[i][1], t, 0x000000, o, true, 0, 0, 0, 0, 0);
+	layer.drawText(x, y, t, color, o, true, 0, 0, 0, 0, 0);
+}
+
+function otvWrap(text, maxW, maxLines)
+{
+	var out = [];
+	var paras = otvStr(text).split("\n");
+	for(var pi = 0; pi < paras.count; pi++)
+	{
+		var para = paras[pi];
+		var line = "";
+		for(var ci = 0; ci < para.length; ci++)
+		{
+			var ch = para.charAt(ci);
+			var test = line + ch;
+			var tw = 0;
+			try { tw = OTV_STAGE.font.getTextWidth(test); } catch(eW) { tw = test.length * 24; }
+			if(tw > maxW && line != "") { out.push(line); line = ch; }
+			else line = test;
+		}
+		out.push(line);
+	}
+	var trunc = false;
+	if(out.count > maxLines) { trunc = true; while(out.count > maxLines) out.pop(); }
+	return %[ lines: out, truncated: trunc ];
+}
+
+// ------------------------------------------------------------
+// 背景/精灵槽
+// ------------------------------------------------------------
+function otvSlotDrawTo(layer, s, p)
+{
+	var opa = otvInt(s.opacity, 0);
+	if(opa <= 0) return;
+	var lay = s.layer;
+	if(lay === null || lay === void) return;
+	var w = Math.floor(s.w * s.scale);
+	var h = Math.floor(s.h * s.scale);
+	if(w <= 0 || h <= 0) return;
+	var sw = s.src_w;
+	var sh = s.src_h;
+	if(sw === void || sw === null || sw <= 0) sw = s.w;
+	if(sh === void || sh === null || sh <= 0) sh = s.h;
+	var dx = s.x - Math.floor(w / 2);
+	var dy = s.y - Math.floor(h / 2);
+	dx += otvInt(s.qx, 0);
+	dy += otvInt(s.qy, 0);
+	if(OTV_EFFECT !== null && OTV_EFFECT.active == true && OTV_EFFECT.priority == p && OTV_EFFECT.radius > 0)
+	{
+		var r = OTV_EFFECT.radius;
+		var wts = [4, 2, 2, 2, 2, 1, 1, 1, 1];
+		var ox = [0, -r, r, 0, 0, -r, r, -r, r];
+		var oy = [0, 0, 0, -r, r, -r, -r, r, r];
+		for(var i = 0; i < 9; i++)
+			layer.operateStretch(dx + ox[i], dy + oy[i], w, h, lay, 0, 0, sw, sh,
+				omAlpha, Math.floor(opa * wts[i] / 16), stNearest);
+	}
+	else
+		layer.operateStretch(dx, dy, w, h, lay, 0, 0, sw, sh, omAlpha, opa, stNearest);
+}
+
+function otvAdvanceSlot(s)
+{
+	if(s === null || s === void) return;
+	if(s.fadeLeft > 0)
+	{
+		s.fadeLeft--;
+		if(s.fadeLeft <= 0) s.opacity = s.target;
+		else s.opacity = Math.floor(s.target * (1.0 - s.fadeLeft * 1.0 / s.fadeFrames));
+	}
+	if(s.move !== null && s.move !== void)
+	{
+		var m = s.move;
+		if(m.left > 0) m.left--;
+		var pr = (m.frames > 0) ? (1.0 - m.left * 1.0 / m.frames) : 1.0;
+		s.x = m.fromX + (m.toX - m.fromX) * pr;
+		s.y = m.fromY + (m.toY - m.fromY) * pr;
+		s.scale = m.fromScale + (m.toScale - m.fromScale) * pr;
+		if(m.left <= 0) s.move = null;
+	}
+	if(otvInt(s.quakeLeft, 0) > 0)
+	{
+		s.quakeLeft = otvInt(s.quakeLeft, 0) - 1;
+		s.quakePhase = (otvInt(s.quakePhase, 0) + 1) % 4;
+		var qx = (s.quakePhase == 1 || s.quakePhase == 2) ? -otvInt(s.quakeAmpX, 0) : otvInt(s.quakeAmpX, 0);
+		var qy = (s.quakePhase == 0 || s.quakePhase == 1) ? -otvInt(s.quakeAmpY, 0) : otvInt(s.quakeAmpY, 0);
+		var qs = 1.0;
+		if(otvInt(s.quakeFade, 0) == 1 && otvInt(s.quakeFrames, 0) > 0)
+		{
+			// Candidate interpretation of source Fade=1: linearly ramp the
+			// inferred x/y amplitude over Time; the original curve is unknown.
+			qs = (otvInt(s.quakeFrames, 0) - otvInt(s.quakeLeft, 0)) * 1.0 / otvInt(s.quakeFrames, 0);
+			if(qs < 0) qs = 0;
+			if(qs > 1) qs = 1;
+			if(otvInt(s.quakeLeft, 0) <= 0) qs = 0;
+		}
+		s.qx = Math.floor(qx * qs);
+		s.qy = Math.floor(qy * qs);
+		if(s.quakeLeft <= 0)
+		{
+			var qtex = otvInt(s.tex_id, -1);
+			otvClearQuakeTarget(s);
+			otvLog("SPRITE_QUAKE action=end target=live tex=" + qtex
+				+ " reason=time_elapsed restored=1 tick=" + OTV_TICK);
+		}
+	}
+	if(s.fadeOut == 1 && s.fadeLeft <= 0) { s.opacity = 0; s.dead = 1; }
+}
+
+function otvSlotTick()
+{
+	otvAdvanceSlot(OTV_BS);
+	if(OTV_BS !== null && OTV_BS !== void && OTV_BS.dead == 1) OTV_BS = null;
+	otvAdvanceSlot(OTV_FG);
+	if(OTV_FG !== null && OTV_FG !== void && OTV_FG.dead == 1) OTV_FG = null;
+	for(var p = 0; p <= 10; p++)
+	{
+		var s = OTV_SLOTS[p];
+		otvAdvanceSlot(s);
+		if(s !== null && s !== void && s.dead == 1) OTV_SLOTS[p] = null;
+	}
+}
+
+function otvFindSpriteByTex(texId)
+{
+	if(OTV_BS !== null && OTV_BS !== void && OTV_BS.tex_id == texId) return OTV_BS;
+	if(OTV_FG !== null && OTV_FG !== void && OTV_FG.tex_id == texId) return OTV_FG;
+	for(var p = 0; p <= 10; p++)
+	{
+		var s = OTV_SLOTS[p];
+		if(s !== null && s !== void && s.tex_id == texId) return s;
+	}
+	return null;
+}
+
+// Source SpritePriority may carry a replacement marker (`<<BG06B>>`) instead of
+// a numeric :Texture; the tail comment name is the stable resource key there.
+function otvFindSpriteByName(texName)
+{
+	var n = otvStr(texName);
+	if(n == "") return null;
+	if(OTV_BS !== null && OTV_BS !== void && otvStr(OTV_BS.tex_name) == n) return OTV_BS;
+	if(OTV_FG !== null && OTV_FG !== void && otvStr(OTV_FG.tex_name) == n) return OTV_FG;
+	for(var p = 0; p <= 10; p++)
+	{
+		var s = OTV_SLOTS[p];
+		if(s !== null && s !== void && otvStr(s.tex_name) == n) return s;
+	}
+	return null;
+}
+
+function otvRemoveSpriteByTex(texId)
+{
+	for(var p = 0; p <= 10; p++)
+	{
+		var s = OTV_SLOTS[p];
+		if(s !== null && s !== void && s.tex_id == texId) OTV_SLOTS[p] = null;
+	}
+	if(OTV_BS !== null && OTV_BS !== void && OTV_BS.tex_id == texId) OTV_BS = null;
+	if(OTV_FG !== null && OTV_FG !== void && OTV_FG.tex_id == texId) OTV_FG = null;
+}
+
+function otvFindQuakeTarget(texId, secondarySelector)
+{
+	if(otvInt(texId, -1) < 0) return null;
+	var selector = otvInt(secondarySelector, -2147483648);
+	if(selector == -2147483648) return null;
+	if(OTV_BS !== null && OTV_BS !== void && OTV_BS.tex_id == texId
+		&& otvInt(OTV_BS.live_secondary_selector_known, 0) == 1
+		&& otvInt(OTV_BS.live_secondary_selector, -2147483648) == selector) return OTV_BS;
+	if(OTV_FG !== null && OTV_FG !== void && OTV_FG.tex_id == texId
+		&& otvInt(OTV_FG.live_secondary_selector_known, 0) == 1
+		&& otvInt(OTV_FG.live_secondary_selector, -2147483648) == selector) return OTV_FG;
+	for(var p = 0; p <= 10; p++)
+	{
+		var s = OTV_SLOTS[p];
+		if(s !== null && s !== void && s.tex_id == texId
+			&& otvInt(s.live_secondary_selector_known, 0) == 1
+			&& otvInt(s.live_secondary_selector, -2147483648) == selector) return s;
+	}
+	return null;
+}
+
+// Source-order lifecycle classifier for the quake diagnostic only.  The live
+// target is resolved by the exact native (secondary selector, Texture) pair;
+// this classifier never creates or aliases
+// a drawable object.  It answers why a source Texture has no live target at
+// the call site: prior drawable creation, prior delete, or none.
+function otvQuakeSourceNumber(q)
+{
+	var n = otvInt(q.sprite_number, -1);
+	if(n >= 0) return n;
+	try
+	{
+		if(q.props !== null && q.props !== void)
+		{
+			for(var i = 0; i < q.props.count; i++)
+			{
+				var p = q.props[i];
+				if(p !== null && p !== void && otvStr(p.k) == "SpriteNumber")
+					return otvInt(p.v, -1);
+			}
+		}
+	}
+	catch(eQN) { }
+	return -1;
+}
+
+function otvQuakeBindingForTask(t)
+{
+	var tex = otvInt(t.live_sprite_key_id, -1);
+	if(tex < 0) tex = otvInt(t.texture_id, -1);
+	if(tex < 0) tex = otvInt(t.sprite_tex_id, -1);
+	var selector = otvInt(t.live_sprite_key_selector, -1);
+	var out = %[ texture_id: tex, secondary_selector: selector,
+		texture_name: otvStr(t.texture_name), texture_res: "", resource_known: 0,
+		drawable_creations: 0, texture_loads: 0, matching_deletes: 0,
+		last_event: "none", last_event_task: -1, last_event_line: -1,
+		binding_state: "no_source_event", engine_semantics: "unknown" ];
+	if(tex < 0 || OTV_TASKS === null || OTV_TASKS === void) return out;
+	var before = otvInt(t.id, -1);
+	for(var i = 0; i < OTV_TASKS.count; i++)
+	{
+		var q = OTV_TASKS[i];
+		if(q === null || q === void) continue;
+		var qid = otvInt(q.id, -1);
+		if(before >= 0 && qid >= before) break;
+		var ty = otvStr(q.task_type);
+		if((ty == "Sprite" || ty == "SpriteBG" || ty == "SpriteBS")
+			&& otvInt(q.texture_id, -1) == tex)
+		{
+			out.drawable_creations++;
+			out.last_event = "drawable_create";
+			out.last_event_task = qid;
+			out.last_event_line = otvInt(q.line, -1);
+			if(otvStr(out.texture_name) == "") out.texture_name = otvStr(q.texture_name);
+		}
+		else if(ty == "LoadTexture" && otvInt(q.texture_id, -1) == tex)
+		{
+			out.texture_loads++;
+			out.last_event = "texture_load";
+			out.last_event_task = qid;
+			out.last_event_line = otvInt(q.line, -1);
+			if(otvStr(out.texture_name) == "") out.texture_name = otvStr(q.texture_name);
+		}
+		else if((ty == "SpriteDelete" || ty == "SpriteDeleteBG")
+			&& otvQuakeSourceNumber(q) == tex)
+		{
+			out.matching_deletes++;
+			out.last_event = "delete";
+			out.last_event_task = qid;
+			out.last_event_line = otvInt(q.line, -1);
+		}
+	}
+	if(out.last_event == "delete")
+		out.binding_state = (out.drawable_creations > 0) ? "deleted_before_call" : "source_delete_without_creation";
+	else if(out.last_event == "drawable_create")
+		out.binding_state = "source_drawable_present";
+	else if(out.last_event == "texture_load")
+		out.binding_state = "texture_loaded_only";
+	else
+		out.binding_state = "no_source_event";
+	return out;
+}
+
+function otvQuakeBindingForTexture(texId, beforeTaskId)
+{
+	var probe = %[ id: otvInt(beforeTaskId, -1), texture_id: otvInt(texId, -1),
+		live_sprite_key_id: otvInt(texId, -1), live_sprite_key_selector: -1,
+		texture_name: "", texture_res: "", sprite_tex_res: "" ];
+	return otvQuakeBindingForTask(probe);
+}
+
+function otvQuakeBindingLogFields(bind)
+{
+	if(bind === null || bind === void) return " source_binding=absent";
+	return " source_binding=" + otvStr(bind.binding_state)
+		+ " selector=" + otvInt(bind.secondary_selector, -1)
+		+ " src_creates=" + otvInt(bind.drawable_creations, 0)
+		+ " src_loads=" + otvInt(bind.texture_loads, 0)
+		+ " src_deletes=" + otvInt(bind.matching_deletes, 0)
+		+ " src_last=" + otvStr(bind.last_event)
+		+ " src_last_task=" + otvInt(bind.last_event_task, -1)
+		+ " src_last_line=" + otvInt(bind.last_event_line, -1)
+		+ " engine_bank=unknown";
+}
+
+function otvQuakeTargetLabel(q)
+{
+	if(q === null || q === void) return "absent";
+	return "live";
+}
+
+function otvClearQuakeTarget(q)
+{
+	if(q === null || q === void) return;
+	q.qx = 0; q.qy = 0;
+	q.quakeLeft = 0; q.quakeFrames = 0;
+	q.quakeAmpX = 0; q.quakeAmpY = 0;
+	q.quakePhase = 0; q.quakeFade = 0;
+}
+
+function otvSetCgFlag(t)
+{
+	var id = otvInt(t.cgflag, 0);
+	if(id <= 0) return;
+	var key = "" + id;
+	var isNew = false;
+	try { if(OTV_CG_FLAGS[key] === void) isNew = true; } catch(e) { isNew = true; }
+	if(isNew)
+	{
+		OTV_CG_FLAGS[key] = 1;
+		OTV_CG_LIST.push(id);
+	}
+	otvLog("CGFLAG id=" + id + " page=" + t.cgflag_page + " list=" + t.cgflag_list
+		+ " textures=" + t.cgflag_textures + " new=" + (isNew ? 1 : 0) + " tick=" + OTV_TICK);
+}
+
+// ------------------------------------------------------------
+// 角色（chrNNN + chract 派生）
+// ------------------------------------------------------------
+function otvCharFind(number)
+{
+	var key = otvStr(number);
+	for(var i = 0; i < OTV_CHARS.count; i++)
+		if(OTV_CHARS[i].number == key) return i;
+	return -1;
+}
+
+function otvCharSetRes(c, t)
+{
+	if(otvStr(t.char_res) == "") return true;
+	var lay = otvImage(t.char_res);
+	if(lay === null) return false;
+	c.res = t.char_res;
+	c.layer = lay;
+	c.w = otvImgW(lay);
+	c.h = otvImgH(lay);
+	return true;
+}
+
+function otvCharDrawTo(layer, wantBs)
+{
+	for(var i = 0; i < OTV_CHARS.count; i++)
+	{
+		var c = OTV_CHARS[i];
+		if(c.opacity <= 0 || c.layer === null) continue;
+		if((c.bs == 1) != wantBs) continue;
+		var w = c.w, h = c.h;
+		if(w <= 0 || h <= 0) continue;
+		var g = otvHgCharacterRect(w, h, c.x, c.y, c.offsetY);
+		if(OTV_GEO_EVIDENCE && OTV_SCENE.id == "M01_02" && OTV_GEO_CHAR_DONE != true && c.opacity > 0)
+		{
+			OTV_GEO_CHAR_DONE = true;
+			otvLog("GEO_CHAR src=" + w + "x" + h + " x=" + c.x + " y=" + c.y
+				+ " offsetY=" + c.offsetY + " draw=" + Math.floor(g.w) + "x" + Math.floor(g.h)
+				+ " left=" + Math.floor(g.x) + " top=" + Math.floor(g.y) + " tick=" + OTV_TICK);
+		}
+		layer.operateStretch(g.x + c.actionX, g.y + c.actionY, g.w, g.h, c.layer,
+			0, 0, w, h, omAlpha, Math.floor(c.opacity), stNearest);
+	}
+}
+
+function otvCharTick()
+{
+	var i = 0;
+	while(i < OTV_CHARS.count)
+	{
+		var c = OTV_CHARS[i];
+		if(c.fadeLeft > 0)
+		{
+			c.fadeLeft--;
+			if(c.fadeLeft <= 0) c.opacity = (c.fadeOut == 1) ? 0 : c.target;
+			else c.opacity = Math.floor(c.target * (1.0 - c.fadeLeft * 1.0 / c.fadeFrames));
+		}
+		if(c.moveLeft > 0)
+		{
+			c.moveLeft--;
+			var mt = (c.moveFrames > 0) ? (1.0 - c.moveLeft * 1.0 / c.moveFrames) : 1.0;
+			c.x = c.moveFromX + (c.moveToX - c.moveFromX) * mt;
+			c.y = c.moveFromY + (c.moveToY - c.moveFromY) * mt;
+			if(c.moveLeft <= 0) { c.x = c.moveToX; c.y = c.moveToY; }
+		}
+		if(c.actionFrames.count > 0 && c.actionLeft > 0)
+		{
+			var elapsed = c.actionTotal - c.actionLeft;
+			var f0 = c.actionFrames[0], f1 = c.actionFrames[0];
+			for(var k = 0; k < c.actionFrames.count; k++)
+			{
+				if(c.actionFrames[k].f <= elapsed) f0 = c.actionFrames[k];
+				if(c.actionFrames[k].f > elapsed) { f1 = c.actionFrames[k]; break; }
+			}
+			var span = f1.f - f0.f;
+			var pr = (span > 0) ? (elapsed - f0.f) * 1.0 / span : 1.0;
+			c.actionX = f0.x + (f1.x - f0.x) * pr;
+			c.actionY = f0.y + (f1.y - f0.y) * pr;
+			c.actionLeft--;
+			if(c.actionLeft <= 0)
+			{
+				if(c.actionLoop == 1) c.actionLeft = c.actionTotal;
+				else { c.actionX = 0; c.actionY = 0; c.actionFrames = []; }
+			}
+		}
+		if(c.fadeOut == 1 && c.opacity <= 0)
+		{
+			for(var q = i; q < OTV_CHARS.count - 1; q++) OTV_CHARS[q] = OTV_CHARS[q + 1];
+			OTV_CHARS.pop();
+			continue;
+		}
+		i++;
+	}
+}
+
+function otvCharOpen(t, isBs)
+{
+	var nspec = 1;
+	var hasSpecs = (t.char_specs !== void && t.char_specs !== null && t.char_specs.count > 0);
+	if(hasSpecs) nspec = t.char_specs.count;
+	var fr = otvInt(t.char_fade, 0);
+	if(fr <= 0 && t.char_fade_wait == 1) fr = 15;
+	var maxf = 0;
+	for(var si = 0; si < nspec; si++)
+	{
+		var number = t.char_number, res = t.char_res, name = t.char_name;
+		var offsetY = t.char_offset_y, px = t.pos_x, py = t.pos_y;
+		var prio = t.char_priority, color = t.char_color, gray = t.char_grayscale;
+		if(hasSpecs)
+		{
+			var sp = t.char_specs[si];
+			number = sp.number; res = sp.res; name = sp.name;
+			offsetY = sp.offset_y; px = sp.x; py = sp.y;
+			prio = sp.priority; color = sp.color; gray = sp.grayscale;
+			// Number demand binds the resolved image on the task.  The source
+			// spec may carry a short key or a relative path, so compare the
+			// per-run copy's basename/stem case-insensitively.
+			if(t.char_specs.count == 1 && typeof OtvResCacheRoot != "void")
+			{
+				var demandCache = otvStr(OtvResCacheRoot);
+				while(demandCache.length > 0 && demandCache.charAt(demandCache.length - 1) == "/")
+					demandCache = demandCache.substring(0, demandCache.length - 1);
+				var demandPrefix = demandCache + "/resources/";
+				var boundResource = otvStr(t.char_res);
+				var specResource = otvStr(res);
+				var boundRel = "";
+				if(demandCache != "" && boundResource.indexOf(demandPrefix) == 0)
+					boundRel = boundResource.substring(demandPrefix.length);
+				var boundName = boundRel;
+				var bs = boundName.lastIndexOf("/");
+				if(bs >= 0) boundName = boundName.substring(bs + 1);
+				var boundStem = boundName;
+				var bd = boundStem.lastIndexOf(".");
+				if(bd > 0) boundStem = boundStem.substring(0, bd);
+				var specName = specResource;
+				var ss = specName.lastIndexOf("/");
+				if(ss >= 0) specName = specName.substring(ss + 1);
+				var specStem = specName;
+				var sd = specStem.lastIndexOf(".");
+				if(sd > 0) specStem = specStem.substring(0, sd);
+				var exact = (boundRel != "" && boundRel == specResource);
+				var stem = (boundStem != "" && specStem != "" &&
+					boundStem.toLowerCase() == specStem.toLowerCase());
+				if(exact || stem)
+				{
+					res = boundResource;
+					otvLog("CHAR_RES_BIND task=" + t.id + " source=" +
+						(exact ? "per_run_exact_spec" : "per_run_stem_spec"));
+				}
+				else if(t.id == 47)
+					otvLog("CHAR_RES_NOMATCH task=" + t.id + " spec_len=" + specResource.length +
+						" bound_len=" + boundResource.length + " bound_stem=" + boundStem +
+						" spec_stem=" + specStem);
+			}
+		}
+		var key = otvStr(number);
+		if(key == "") { otvFail("char_number_missing"); return; }
+		var idx = otvCharFind(key);
+		var c = null;
+		if(idx < 0)
+		{
+			c = %[ number: key, res: "", layer: null, w: 0, h: 0,
+				x: px, y: py, offsetY: offsetY,
+				opacity: 255, target: 255, fadeFrames: 0, fadeLeft: 0, fadeOut: 0,
+				priority: prio, bs: isBs ? 1 : 0,
+				actionFrames: [], actionLeft: 0, actionTotal: 0, actionLoop: 0,
+				actionX: 0, actionY: 0,
+				moveFromX: 0, moveToX: 0, moveFromY: 0, moveToY: 0, moveFrames: 0, moveLeft: 0 ];
+			OTV_CHARS.push(c);
+		}
+		else c = OTV_CHARS[idx];
+		if(t.id == 47)
+		{
+			var _dbgRes = otvStr(res);
+			otvLog("CHAR_IMAGE_INPUT task=" + t.id + " res_len=" + _dbgRes.length +
+				" res_head=" + _dbgRes.substring(0, 48) +
+				" number=" + key + " specs=" + (hasSpecs ? t.char_specs.count : 0));
+		}
+		if(!otvCharSetRes(c, %[char_res: res])) { otvFail("char_image"); return; }
+		c.bs = isBs ? 1 : 0;
+		c.number = key;
+		c.x = px;
+		c.y = py;
+		c.offsetY = offsetY;
+		c.priority = prio;
+		c.actionX = 0; c.actionY = 0; c.actionFrames = []; c.actionLeft = 0;
+		c.moveFrames = 0; c.moveLeft = 0; c.moveFromX = c.x; c.moveFromY = c.y;
+		c.fadeFrames = fr; c.fadeLeft = fr; c.fadeOut = 0;
+		c.opacity = (fr > 0) ? 0 : 255;
+		c.target = 255;
+		if(fr > maxf) maxf = fr;
+		otvLog("CHAR op=open id=" + t.id + " res=" + name + " number=" + key
+			+ " bs=" + c.bs + " priority=" + c.priority + " fade=" + fr
+			+ " color_unapplied=" + ((otvStr(color) != "") ? 1 : 0)
+			+ " grayscale=" + otvInt(gray, 0) + " tick=" + OTV_TICK);
+	}
+	if(hasSpecs && nspec > 1) otvLog("CHAR op=open_multi id=" + t.id + " n=" + nspec + " tick=" + OTV_TICK);
+	otvGeoArmTask(t);
+	if(maxf > 0 && t.char_fade_wait == 1) otvWait(t, "timer", maxf);
+	else otvEndTask(t);
+}
+
+function otvCharMove(t)
+{
+	var key = otvStr(t.char_number);
+	var idx = otvCharFind(key);
+	if(idx < 0)
+	{
+		var c = %[ number: key, res: "", layer: null, w: 0, h: 0,
+			x: t.pos_x, y: t.pos_y, offsetY: t.char_offset_y,
+			opacity: 255, target: 255, fadeFrames: 0, fadeLeft: 0, fadeOut: 0,
+			priority: t.char_priority, bs: 0,
+			actionFrames: [], actionLeft: 0, actionTotal: 0, actionLoop: 0,
+			actionX: 0, actionY: 0,
+			moveFromX: t.pos_x, moveToX: t.pos_x, moveFromY: t.pos_y, moveToY: t.pos_y,
+			moveFrames: 0, moveLeft: 0 ];
+		OTV_CHARS.push(c);
+		idx = OTV_CHARS.count - 1;
+		if(!otvCharSetRes(c, t)) { otvFail("char_move_image"); return; }
+	}
+	var ch = OTV_CHARS[idx];
+	if(!otvCharSetRes(ch, t)) { otvFail("char_move_image"); return; }
+	var frames = otvInt(t.char_move_time, 0);
+	ch.moveFromX = ch.x; ch.moveFromY = ch.y;
+	ch.moveToX = t.pos_x; ch.moveToY = t.pos_y;
+	ch.moveFrames = frames; ch.moveLeft = frames;
+	if(frames <= 0) { ch.x = t.pos_x; ch.y = t.pos_y; }
+	otvLog("CHAR op=move id=" + t.id + " number=" + key + " to=" + t.pos_x + "," + t.pos_y
+		+ " frames=" + frames + " color_unapplied=1 tick=" + OTV_TICK);
+	if(t.char_move_wait == 1 && frames > 0) otvWait(t, "timer", frames);
+	else otvEndTask(t);
+}
+
+function otvCharAction(t)
+{
+	var nspec = 1;
+	var hasSpecs = (t.char_specs !== void && t.char_specs !== null && t.char_specs.count > 0);
+	if(hasSpecs) nspec = t.char_specs.count;
+	var maxf = 0;
+	for(var si = 0; si < nspec; si++)
+	{
+		var number = t.char_number, res = t.char_res, name = t.char_name;
+		var offsetY = t.char_offset_y, px = 640, py = 0, prio = t.char_priority;
+		var action = t.char_action, frames = t.char_action_frames;
+		var loop = t.char_action_loop, total = t.char_action_total;
+		if(hasSpecs)
+		{
+			var sp = t.char_specs[si];
+			number = sp.number; res = sp.res; name = sp.name;
+			offsetY = sp.offset_y; px = sp.x; py = sp.y; prio = sp.priority;
+			action = sp.action; frames = sp.action_frames;
+			loop = sp.action_loop; total = sp.action_total;
+		}
+		var key = otvStr(number);
+		var idx = otvCharFind(key);
+		if(idx < 0)
+		{
+			var c = %[ number: key, res: "", layer: null, w: 0, h: 0,
+				x: px, y: py, offsetY: offsetY,
+				opacity: 255, target: 255, fadeFrames: 0, fadeLeft: 0, fadeOut: 0,
+				priority: prio, bs: 0,
+				actionFrames: [], actionLeft: 0, actionTotal: 0, actionLoop: 0,
+				actionX: 0, actionY: 0,
+				moveFromX: 0, moveToX: 0, moveFromY: 0, moveToY: 0, moveFrames: 0, moveLeft: 0 ];
+			OTV_CHARS.push(c);
+			idx = OTV_CHARS.count - 1;
+		}
+		var ch = OTV_CHARS[idx];
+		if(!otvCharSetRes(ch, %[char_res: res])) { otvFail("char_action_image"); return; }
+		ch.actionFrames = frames;
+		ch.actionTotal = total;
+		ch.actionLeft = total;
+		ch.actionLoop = loop;
+		ch.actionX = 0; ch.actionY = 0;
+		if(total > maxf) maxf = total;
+		otvLog("CHAR op=action id=" + t.id + " action=" + action + " number=" + key
+			+ " frames=" + ch.actionTotal + " loop=" + ch.actionLoop + " tick=" + OTV_TICK);
+	}
+	if(hasSpecs && nspec > 1) otvLog("CHAR op=action_multi id=" + t.id + " n=" + nspec + " tick=" + OTV_TICK);
+	if(t.char_end_wait == 1 && maxf > 0) otvWait(t, "timer", maxf);
+	else otvEndTask(t);
+}
+
+function otvCharActionEnd(t)
+{
+	var key = otvStr(t.char_number);
+	var idx = otvCharFind(key);
+	if(idx < 0)
+	{
+		otvLog("CHAR op=action_end id=" + t.id + " missing_slot=1 tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	var ch = OTV_CHARS[idx];
+	if(!otvCharSetRes(ch, t)) { otvFail("char_end_image"); return; }
+	ch.actionFrames = []; ch.actionLeft = 0; ch.actionX = 0; ch.actionY = 0;
+	otvLog("CHAR op=action_end id=" + t.id + " res=" + t.char_name + " tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+function otvCharWait(t)
+{
+	var maxf = 0;
+	for(var i = 0; i < OTV_CHARS.count; i++)
+	{
+		var c = OTV_CHARS[i];
+		if(c.moveLeft > maxf) maxf = c.moveLeft;
+		if(c.actionLeft > maxf) maxf = c.actionLeft;
+		if(c.fadeLeft > maxf) maxf = c.fadeLeft;
+	}
+	otvLog("CHAR op=wait id=" + t.id + " frames=" + maxf + " tick=" + OTV_TICK);
+	if(maxf > 0) otvWait(t, "timer", maxf); else otvEndTask(t);
+}
+
+function otvCharDelete(t)
+{
+	var fr = otvInt(t.char_fade, 0);
+	if(fr <= 0) fr = 30;
+	for(var i = 0; i < OTV_CHARS.count; i++)
+	{
+		var c = OTV_CHARS[i];
+		c.fadeOut = 1;
+		c.fadeFrames = fr;
+		c.fadeLeft = fr;
+		c.target = 0;
+	}
+	otvLog("CHAR op=delete id=" + t.id + " n=" + OTV_CHARS.count
+		+ " fade=" + fr + " wait=" + t.char_fade_wait + " tick=" + OTV_TICK);
+	if(t.char_fade_wait == 1) { if(fr > 0) otvWait(t, "timer", fr); else otvEndTask(t); }
+	else otvEndTask(t);
+}
+
+// ------------------------------------------------------------
+// 消息/对话框/EyeCatch/淡变
+// ------------------------------------------------------------
+function otvMessageSet(t)
+{
+	var fs = 1.0;
+	try { fs = t.msg_font_scale * 1.0; } catch(eFs) { fs = 1.0; }
+	if(!(fs > 0)) fs = 1.0;
+	var size = Math.floor(28 * fs);
+	if(size < 10) size = 10;
+	if(size > 84) size = 84;
+	var step = Math.floor(size * 34 / 28);
+	if(step < size + 2) step = size + 2;
+	var maxLines = Math.floor((OTV_MSG_BOX_H - 52) / step);
+	if(maxLines < 1) maxLines = 1;
+	OTV_STAGE.font.height = size;
+	var r = otvWrap(t.text, 1140, maxLines);
+	var total = 0;
+	for(var i = 0; i < r.lines.count; i++) total += r.lines[i].length;
+	OTV_MSG = %[ task_id: t.id, text: t.text, name: t.name_text, lines: r.lines,
+		size: size, step: step, font_scale: fs,
+		total: total, reveal: 0, done: (total <= 0), truncated: r.truncated ];
+	if(fs != 1.0)
+		otvLog("TEXT_FONTSCALE id=" + t.id + " scale=" + fs + " size=" + size
+			+ " step=" + step + " max_lines=" + maxLines + " lines=" + r.lines.count + " tick=" + OTV_TICK);
+	if(r.truncated) otvLog("TEXT_OVERFLOW id=" + t.id);
+	if(otvStr(t.voice_res) != "")
+	{
+		var ok = false;
+		try { ok = uiAudioPlayVoice(otvResourcePath(t.voice_res)); } catch(eV) { ok = false; }
+		otvLog("AUDIO kind=voice action=" + (ok ? "play" : "missing") + " id=" + t.voice_id + " tick=" + OTV_TICK);
+	}
+}
+
+function otvDrawMessageTo(layer)
+{
+	var y0 = OTV_MSG_BOX_Y;
+	if(OTV_MSG_VISIBLE == 1)
+		otvBlitBlackRectTo(layer, 0, y0, OTV_W, OTV_MSG_BOX_H, 225);
+	else
+		// Window Visible=0 只隐藏窗口框；M01_01 Task710-900 仍是无语音正文，
+		// 不能把整条 Message 一起隐藏。保留半透明文字底衬，避免 BG69 上白字发虚。
+		otvBlitBlackRectTo(layer, 44, y0 + 4, OTV_W - 88, OTV_MSG_BOX_H - 8, 120);
+	if(otvStr(OTV_MSG.name) != "")
+		otvDrawLineTo(layer, 60, y0 + 12, OTV_MSG.name, 22, 0xffffff, 255);
+	var remain = otvInt(OTV_MSG.reveal, 0);
+	var yy = y0 + 52;
+	var size = otvInt(OTV_MSG.size, 28);
+	var step = otvInt(OTV_MSG.step, 34);
+	for(var i = 0; i < OTV_MSG.lines.count; i++)
+	{
+		var line = OTV_MSG.lines[i];
+		var show = "";
+		if(remain > 0)
+		{
+			var n = line.length;
+			if(n > remain) n = remain;
+			show = line.substring(0, n);
+			remain -= line.length;
+		}
+		otvDrawLineTo(layer, 60, yy, show, size, 0xffffff, 255);
+		yy += step;
+	}
+}
+
+function otvDrawChoiceTo(layer)
+{
+	var a = otvInt(OTV_DIALOG.alpha, 255);
+	if(a <= 0) return;
+	otvBlitBlackRectTo(layer, 0, 0, OTV_W, OTV_H, Math.floor(a * 0.65));
+	otvBlitBlackRectTo(layer, 140, 90, 1000, 540, Math.floor(a * 0.9));
+	var yy = 120;
+	if(otvStr(OTV_DIALOG.text) != "")
+	{
+		var r = otvWrap(OTV_DIALOG.text, 900, 4);
+		for(var i = 0; i < r.lines.count; i++)
+		{
+			otvDrawLineTo(layer, 190, yy, r.lines[i], 26, 0xffffff, a);
+			yy += 32;
+		}
+	}
+	for(var j = 0; j < OTV_DIALOG.count; j++)
+	{
+		var y0 = OtvChoiceRowY(j);
+		var sel = otvInt(OTV_DIALOG.sel, -1);
+		if(j == sel)
+			otvBlitBlackRectTo(layer, 180, y0 - 6, 920, 64, Math.floor(a * 0.55));
+		var lr = otvWrap("" + OTV_DIALOG.labels[j], 850, 2);
+		var ly = y0;
+		for(var k = 0; k < lr.lines.count; k++)
+		{
+			var line = (k == 0 ? ("" + (j + 1) + ". ") : "   ") + lr.lines[k];
+			otvDrawLineTo(layer, 200, ly, line, 26,
+				(j == sel) ? 0xffe080 : 0xffffff, a);
+			ly += 30;
+		}
+	}
+	otvDrawLineTo(layer, 190, 600, "1/2/3: select   Up/Down+Enter: select   Click: option", 18, 0xffd080, a);
+}
+
+function otvDrawDialogTo(layer)
+{
+	var a = otvInt(OTV_DIALOG.alpha, 255);
+	if(a <= 0) return;
+	if(OTV_DIALOG.mode == "message_switch") { otvDrawChoiceTo(layer); return; }
+	otvBlitBlackRectTo(layer, 0, 0, OTV_W, OTV_H, Math.floor(a * 0.65));
+	otvBlitBlackRectTo(layer, 140, 90, 1000, 540, Math.floor(a * 0.9));
+	layer.font.height = 28;
+	var r = otvWrap(OTV_DIALOG.text, 900, 8);
+	var yy = 130;
+	for(var i = 0; i < r.lines.count; i++)
+	{
+		otvDrawLineTo(layer, 190, yy, r.lines[i], 28, 0xffffff, a);
+		yy += 34;
+	}
+	// CharaIcon：图标素材不在已提取集；用名字表 chips 明确回退。
+	var chip = "CHARA: ";
+	if(OTV_DIALOG.names.count > 0)
+	{
+		var lim = OTV_DIALOG.names.count;
+		if(lim > 8) lim = 8;
+		for(var j = 0; j < lim; j++)
+		{
+			if(j > 0) chip += " / ";
+			chip += OTV_DIALOG.names[j];
+		}
+		if(OTV_DIALOG.names.count > 8) chip += " +" + (OTV_DIALOG.names.count - 8);
+	}
+	else chip += OTV_DIALOG.ids;
+	otvDrawLineTo(layer, 190, 566, chip, 18, 0xffd080, a);
+	otvDrawLineTo(layer, 190, 596, "Space/Enter: NoJump    J: Jump", 18, 0xffd080, a);
+}
+
+function otvDrawEyeTo(layer)
+{
+	if(OTV_EYE === null || OTV_EYE.active != true) return;
+	var lay = OTV_EYE.layer;
+	if(lay === null) return;
+	var opa = otvInt(OTV_EYE.opacity, 255);
+	if(opa <= 0) return;
+	layer.operateStretch(0, 0, OTV_W, OTV_H, lay, 0, 0, OTV_EYE.w, OTV_EYE.h,
+		omAlpha, opa, stNearest);
+}
+
+function otvEyeTick()
+{
+	OtvEcSyncTick();
+}
+
+function otvFadeStart(from, to, frames, mode)
+{
+	var fr = otvInt(frames, 0);
+	if(fr <= 0) { OTV_FADE = null; return; }
+	OTV_FADE = %[ active: true, from: from, to: to, frames: fr, left: fr, cur: from, mode: mode ];
+}
+function otvFadeTick()
+{
+	if(OTV_FADE === null || OTV_FADE.active != true) return;
+	if(OTV_FADE.left > 0) OTV_FADE.left--;
+	var pr = 1.0 - (OTV_FADE.left * 1.0 / OTV_FADE.frames);
+	if(OTV_FADE.mode == 1) OTV_FADE.cur = OTV_FADE.from + (OTV_FADE.to - OTV_FADE.from) * Math.sin(pr * Math.PI);
+	else OTV_FADE.cur = OTV_FADE.from + (OTV_FADE.to - OTV_FADE.from) * pr;
+	if(OTV_FADE.left <= 0)
+	{
+		OTV_FADE.cur = (OTV_FADE.mode == 1) ? OTV_FADE.from : OTV_FADE.to;
+		OTV_FADE.active = false;
+	}
+	OtvEcSyncFadeTick(OTV_FADE.cur, OTV_FADE.active);
+}
+
+// ------------------------------------------------------------
+// 引擎 universal/rule 转场（乒乓双缓冲，旧 STAGE -> 新 SNAP）
+// ------------------------------------------------------------
+function otvTransStart(t, kind, rule, frames)
+{
+	if(frames <= 0) return false;
+	OTV_SNAP.fillRect(0, 0, OTV_W, OTV_H, 0x00000000);
+	otvRenderTo(OTV_SNAP);
+	var ms = Math.floor(frames * 1000 / 60);
+	if(ms < 2) ms = 2;
+	var mode = "";
+	var fb = 0;
+	if(kind == "rule" && rule != "")
+	{
+		try
+		{
+			OTV_STAGE.beginTransition("universal", true, OTV_SNAP,
+				%[ time: ms, vague: 64, rule: rule ]);
+			mode = "universal";
+			otvLog("TRANS begin id=" + t.id + " kind=rule mode=universal rule=" + rule
+				+ " frames=" + frames + " tick=" + OTV_TICK);
+		}
+		catch(eR) { otvLog("TRANS rule_fail id=" + t.id + " rule=" + rule + " tick=" + OTV_TICK); }
+	}
+	if(mode == "")
+	{
+		try
+		{
+			OTV_STAGE.beginTransition("crossfade", true, OTV_SNAP, %[ time: ms ]);
+			mode = "crossfade";
+			fb = (kind == "rule") ? 1 : 0;
+			otvLog("TRANS begin id=" + t.id + " kind=" + kind + " mode=crossfade fallback=" + fb
+				+ " frames=" + frames + " tick=" + OTV_TICK);
+		}
+		catch(eC) { otvLog("TRANS fail id=" + t.id + " tick=" + OTV_TICK); }
+	}
+	if(mode == "")
+	{
+		otvRender();
+		return false;
+	}
+	OTV_TRANS = %[ active: true, frames: frames, left: frames + 30, mode: mode,
+		kind: kind, rule: rule, fallback: fb, id: t.id ];
+	return true;
+}
+
+function otvTransFinish(swapped, fallback)
+{
+	var tr = OTV_TRANS;
+	OTV_TRANS = null;
+	try { OTV_STAGE.visible = true; } catch(eV1) { }
+	try { OTV_SNAP.visible = false; } catch(eV2) { }
+	otvLog("TRANS end id=" + tr.id + " mode=" + tr.mode + " swapped=" + (swapped ? 1 : 0)
+		+ " fallback=" + (fallback ? 1 : 0) + " tick=" + OTV_TICK);
+}
+
+function otvTransTick()
+{
+	if(OTV_TRANS === null || OTV_TRANS.active != true) return true;
+	var swapped = false;
+	try { swapped = ((OTV_STAGE.visible != true) && (OTV_SNAP.visible == true)); } catch(eS) { swapped = false; }
+	if(swapped)
+	{
+		var t = OTV_STAGE; OTV_STAGE = OTV_SNAP; OTV_SNAP = t;
+		otvTransFinish(true, OTV_TRANS.fallback == 1);
+		return true;
+	}
+	if(OTV_TRANS.left > 0) OTV_TRANS.left--;
+	if(OTV_TRANS.left <= 0)
+	{
+		try { OTV_STAGE.stopTransition(); } catch(eStop) { }
+		try { swapped = ((OTV_STAGE.visible != true) && (OTV_SNAP.visible == true)); } catch(eS2) { swapped = false; }
+		if(swapped)
+		{
+			var q = OTV_STAGE; OTV_STAGE = OTV_SNAP; OTV_SNAP = q;
+			otvTransFinish(true, OTV_TRANS.fallback == 1);
+		}
+		else
+		{
+			otvRender();
+			otvTransFinish(false, true);
+		}
+		return true;
+	}
+	return false;
+}
+
+// ------------------------------------------------------------
+// 合成
+// ------------------------------------------------------------
+function otvNoiseDraw(layer)
+{
+	if(OTV_NOISE === null || OTV_NOISE.active != true) return;
+	var den = otvInt(OTV_NOISE.density, 128);
+	if(den <= 0) return;
+	var count = Math.floor(den * 0.75);
+	if(count < 8) count = 8;
+	if(count > 220) count = 220;
+	var seed = (OTV_TICK * 1103515245 + 12345) & 0x7fffffff;
+	for(var i = 0; i < count; i++)
+	{
+		seed = (seed * 1664525 + 1013904223) & 0x7fffffff;
+		var x = seed % OTV_W;
+		seed = (seed * 1664525 + 1013904223) & 0x7fffffff;
+		var y = seed % OTV_H;
+		var sz = 1 + (seed % 2);
+		var a = 48 + (seed % 96);
+		layer.colorRect(x, y, sz, sz, 0xffffff, a);
+	}
+}
+
+function otvRenderTo(layer)
+{
+	if(layer === null) return;
+	layer.fillRect(0, 0, OTV_W, OTV_H, 0xff000000);
+	if(OTV_SPRITE_PRIORITY_USED == true)
+	{
+		// SpritePriority scenes: the sprite layer (SpriteBG slots + SpriteBS +
+		// Sprite + CharacterOpenBS images) is drawn by source :Priority, not by
+		// the legacy fixed order.  Priorities are 0=front .. 10=back.
+		for(var p = 10; p >= 0; p--)
+		{
+			for(var q = 0; q <= 10; q++)
+			{
+				var s = OTV_SLOTS[q];
+				if(s !== null && s !== void && otvInt(s.priority, q) == p)
+					otvSlotDrawTo(layer, s, p);
+			}
+			if(OTV_BS !== null && OTV_BS !== void && otvInt(OTV_BS.priority, 10) == p)
+				otvSlotDrawTo(layer, OTV_BS, p);
+			if(OTV_FG !== null && OTV_FG !== void && otvInt(OTV_FG.priority, 10) == p)
+				otvSlotDrawTo(layer, OTV_FG, p);
+			if(typeof otvClDrawBsAt != "void") otvClDrawBsAt(layer, p);
+		}
+	}
+	else
+	{
+		otvClDrawTo(layer, true);
+		for(var pp = 10; pp >= 0; pp--)
+		{
+			var ss = OTV_SLOTS[pp];
+			if(ss !== null && ss !== void) otvSlotDrawTo(layer, ss, pp);
+		}
+		if(OTV_BS !== null && OTV_BS !== void) otvSlotDrawTo(layer, OTV_BS, OTV_BS.priority);
+		if(OTV_FG !== null && OTV_FG !== void) otvSlotDrawTo(layer, OTV_FG, OTV_FG.priority);
+	}
+	otvClDrawTo(layer, false);
+	if(OTV_FX_READY) OtvRuntimeEffect.Draw(layer, OTV_TICK);
+	otvNoiseDraw(layer);
+	if(OTV_MSG !== null) otvDrawMessageTo(layer);
+	otvDrawEyeTo(layer);
+	if(OTV_DIALOG !== null && OTV_DIALOG.active == true) otvDrawDialogTo(layer);
+	if(OTV_FADE !== null && OTV_FADE.active == true)
+		otvBlitBlackRectTo(layer, 0, 0, OTV_W, OTV_H, otvInt(OTV_FADE.cur, 0));
+	otvFlashDraw(layer);
+}
+function otvRender()
+{
+	if(OTV_STAGE === null || OTV_RENDER_BUSY || OTV_CLOSING) return;
+	OTV_RENDER_BUSY = true;
+	try
+	{
+		var qo = otvQuakeOffset();
+		if(qo[0] != 0 || qo[1] != 0) { try { OTV_STAGE.setPos(qo[0], qo[1]); } catch(eQ) { } }
+		otvRenderTo(OTV_STAGE);
+		if(qo[0] != 0 || qo[1] != 0) { try { OTV_STAGE.setPos(0, 0); } catch(eQ2) { } }
+	}
+	catch(eR) { otvLog("RENDER_ERROR tick=" + OTV_TICK); }
+	OTV_RENDER_BUSY = false;
+}
+
+// ------------------------------------------------------------
+// 等待/唤醒/任务
+// ------------------------------------------------------------
+function otvEndTask(t)
+{
+	otvLog("T sc=" + OTV_SCENE.id + " id=" + t.id + " type=" + t.task_type
+		+ " line=" + t.line + " phase=end tick=" + OTV_TICK);
+}
+
+function otvWait(t, kind, frames)
+{
+	OTV_WAIT = %[ sc: OTV_SCENE.id, id: t.id, type: t.task_type, line: t.line,
+		kind: kind, frames: frames, left: frames, choice: 0,
+		sprite_delete: otvInt(t.fadeout_sprite_delete, 0),
+		next_tag: "", jump_tag: "" ];
+	if(kind == "message") OTV_WAIT.left = OTV_AUTO ? 12 : 0;
+	if(kind == "eye") OTV_WAIT.left = OTV_AUTO ? 90 : 999999;
+	if(kind == "transition") OTV_WAIT.left = (OTV_TRANS !== null) ? OTV_TRANS.left : frames;
+	OTV_STATE = "waiting";
+	otvLog("WAIT sc=" + OTV_SCENE.id + " id=" + t.id + " kind=" + kind
+		+ " frames=" + OTV_WAIT.left + " tick=" + OTV_TICK);
+	if(kind == "message" && OTV_TEST_ACTIVE && OTV_TEST_BODY_WAIT_LOGGED != true
+		&& OTV_COMPONENT_TEST !== null && OTV_SCENE.id != OTV_COMPONENT_TEST.scene)
+	{
+		OTV_TEST_BODY_WAIT_LOGGED = true;
+		otvLog("COMPONENT_TEST_BODY_WAIT scene=" + OTV_SCENE.id
+			+ " id=" + t.id + " kind=message tick=" + OTV_TICK);
+	}
+}
+
+function otvJumpTag(name, fromId)
+{
+	var targetId = -1;
+	for(var i = 0; i < OTV_LABELS.count; i++)
+		if(OTV_LABELS[i].name == name) targetId = OTV_LABELS[i].id;
+	if(targetId < 0) { otvFail("unknown_tag"); return; }
+	var idx = -1;
+	for(var j = 0; j < OTV_RUN.count; j++)
+		if(OTV_RUN[j].id == targetId) idx = j;
+	if(idx < 0) { otvFail("tag_not_in_run"); return; }
+	otvLog("JUMP from=" + fromId + " tag=" + name + " to=" + targetId + " tick=" + OTV_TICK);
+	OTV_INDEX = idx;
+}
+
+function otvWake()
+{
+	var w = OTV_WAIT;
+	if(w === null) { OTV_STATE = "running"; return; }
+	OTV_WAIT = null;
+	OTV_STATE = "running";
+	otvLog("WAKE sc=" + w.sc + " id=" + w.id + " kind=" + w.kind + " tick=" + OTV_TICK);
+	otvLog("T sc=" + w.sc + " id=" + w.id + " type=" + w.type + " line=" + w.line
+		+ " phase=end tick=" + OTV_TICK);
+	if(w.kind == "dialog_fade" && OTV_DIALOG !== null) OTV_DIALOG.active = false;
+	if(w.type == "EyeCatchEnd") OtvEcSyncFinish("eye_end_fade_done");
+	if(w.type == "FadeOut" && otvInt(w.sprite_delete, 0) == 1)
+	{
+		OTV_BS = null;
+		OTV_FG = null;
+		for(var q = 0; q <= 10; q++) OTV_SLOTS[q] = null;
+		otvLog("SPRITE_DELETE source=fadeout id=" + w.id + " tick=" + OTV_TICK);
+	}
+	if(w.kind == "choice")
+	{
+		if(w.choice == 1)
+		{
+			if(OTV_DIALOG !== null) OTV_DIALOG.active = false;
+			otvJumpTag(w.jump_tag, w.id);
+		}
+		else otvJumpTag(w.next_tag, w.id);
+	}
+	if(w.kind == "message_switch")
+	{
+		if(OTV_DIALOG !== null) OTV_DIALOG.active = false;
+		if(w.choice_tag == "" || w.choice_tag === void) { otvFail("message_switch_target"); return; }
+		otvJumpTag(w.choice_tag, w.id);
+		return;
+	}
+}
+
+function otvWaitTick()
+{
+	var w = OTV_WAIT;
+	if(w === null) { OTV_STATE = "running"; return; }
+	if(w.kind == "se_native")
+	{
+		var seReady = OtvSeWaitPoll();
+		if(seReady < 0) { otvFail(OTV_SE_LAST_ERROR); return; }
+		if(seReady == 1) otvWake();
+		return;
+	}
+
+	if(w.kind == "message_switch") return;
+	if(w.kind == "movie") return;
+	if(w.kind == "actor_idle")
+	{
+		if(otvClMaxFrames() <= 0) otvWake();
+		return;
+	}
+	if(w.kind == "transition")
+	{
+		if(otvTransTick()) { otvWake(); return; }
+		return;
+	}
+	if(w.kind == "inout_act")
+	{
+		if(OiaTick()) return;
+		otvWake();
+		return;
+	}
+	if(w.kind == "message")
+	{
+		if(OTV_MSG !== null && OTV_MSG.done == true && OTV_AUTO == true)
+		{
+			if(w.left > 0) w.left--;
+			if(w.left <= 0) otvWake();
+		}
+		return;
+	}
+	if(w.kind == "choice")
+	{
+		if(OTV_AUTO == true)
+		{
+			if(w.left > 0) w.left--;
+			if(w.left <= 0) { w.choice = 0; otvWake(); }
+		}
+		return;
+	}
+	if(w.kind == "eye")
+	{
+		if(w.left > 0) w.left--;
+		if(w.left <= 0) otvWake();
+		return;
+	}
+	if(w.left > 0) w.left--;
+	if(w.kind == "dialog_fade" && OTV_DIALOG !== null && w.frames > 0)
+		OTV_DIALOG.alpha = Math.floor(255 * w.left / w.frames);
+	if(w.left <= 0) otvWake();
+}
+
+function otvFail(code)
+{
+	OTVU_LAST_REASON = "" + code;
+	OTV_BLOCKED++;
+	otvLog("ERROR code=" + code + " tick=" + OTV_TICK);
+	OTV_STATE = "blocked";
+	OTV_CLOSE_AT = OTV_TICK + 30;
+	otvLog("DONE status=blocked executed=" + OTV_EXECUTED + " blocked=" + OTV_BLOCKED
+		+ " scenes=" + (OTV_SCENE_INDEX + 1) + " tick=" + OTV_TICK);
+}
+
+function otvCancelAll(reason)
+{
+	if(typeof OtvSeCancel != "void") OtvSeCancel(reason);
+	if(OTV_FX_READY) OtvRuntimeEffect.Reset("cancel_all");
+	OtvEcSyncReset("cancel:" + reason);
+	OtvMovieClose("cancel:" + reason, false);
+	OiaCancel("cancel_all");
+	try { OtvChoiceCancel(); } catch(eCh) { }
+	var n = 0, bgm = 0, voice = 0, se = 0;
+	try { if(UIAudioBgmCur != "") { uiAudioStopBgm(); bgm = 1; n++; } } catch(e1) { }
+	try { if(UIAudioLastVoice != "") { uiAudioStopVoice(); voice = 1; n++; } } catch(e2) { }
+	try
+	{
+		for(var i = 0; i < UIAudioSeCur.count; i++) if(UIAudioSeCur[i] != "") se++;
+		if(se > 0) { uiAudioStopSeAll(); n += se; }
+	}
+	catch(e3) { }
+	OTV_BGM_FADE = null;
+	OTV_SLOTS = [];
+	for(var p = 0; p <= 10; p++) OTV_SLOTS.push(null);
+	OTV_BS = null;
+	OTV_FG = null;
+	OTV_CHARS = [];
+	OTV_SPRITE_PRIORITY_USED = false;
+	if(typeof otvClSceneReset != "void") otvClSceneReset();
+	OTV_MSG = null;
+	OTV_DIALOG = null;
+	OTV_EYE = null;
+	OTV_FADE = null;
+	OTV_EFFECT = null;
+	OTV_NOISE = null;
+	OTV_TRANS = null;
+	otvLog("CANCEL reason=" + reason + " n=" + n + " bgm=" + bgm + " voice=" + voice
+		+ " se=" + se + " tick=" + OTV_TICK);
+}
+
+function otvStageState(label)
+{
+	var bgm = 0, voice = 0, se = 0, slots = 0;
+	try { if(UIAudioBgmCur != "") bgm = 1; } catch(e1) { }
+	try { if(UIAudioLastVoice != "") voice = 1; } catch(e2) { }
+	try { for(var i = 0; i < UIAudioSeCur.count; i++) if(UIAudioSeCur[i] != "") se++; } catch(e3) { }
+	for(var p = 0; p <= 10; p++) if(OTV_SLOTS[p] !== null && OTV_SLOTS[p] !== void) slots++;
+	otvLog("SCENE_STATE " + label + " scene=" + (OTV_SCENE !== null ? OTV_SCENE.id : "boot")
+		+ " slots=" + slots + " chars=" + OTV_CHARS.count + " bs=" + (OTV_BS !== null ? 1 : 0)
+		+ " fg=" + (OTV_FG !== null ? 1 : 0)
+		+ " msgvis=" + OTV_MSG_VISIBLE
+		+ " bgm=" + bgm + " voice=" + voice + " se=" + se + " cg=" + OTV_CG_LIST.count
+		+ " tick=" + OTV_TICK);
+}
+
+function otvPrepareSceneSwitch()
+{
+	OtvEcSyncReset("scene_switch");
+	OtvMovieClose("scene_switch", false);
+	OiaCancel("scene_switch");
+	try { OtvChoiceCancel(); } catch(eCh) { }
+	OTV_WAIT = null;
+	OTV_MSG = null;
+	OTV_DIALOG = null;
+	OTV_EYE = null;
+	OTV_FADE = null;
+	OTV_EFFECT = null;
+	OTV_NOISE = null;
+	OTV_TRANS = null;
+}
+
+// ------------------------------------------------------------
+// 场景标题状态（源 StartUp :SceneName + SetSceneName 覆盖）
+//   OtvSceneStateSetTitle(text, source, taskId)  1 set / 0 empty startup / -1 empty task
+//   OtvSceneStateTitle()                          current literal (local caller only)
+//   OtvSceneStateInfo()                           scene/source/task/len metadata
+// ------------------------------------------------------------
+function OtvSceneStateSetTitle(text, source, taskId)
+{
+	var v = "";
+	try { v = "" + text; } catch(eT) { v = ""; }
+	if(v == "" && source != "startup") return -1;
+	OTV_SCENE_TITLE = v;
+	OTV_SCENE_TITLE_SOURCE = "" + source;
+	OTV_SCENE_TITLE_TASK = otvInt(taskId, -1);
+	otvLog("SCENE_NAME source=" + OTV_SCENE_TITLE_SOURCE + " task=" + OTV_SCENE_TITLE_TASK
+		+ " len=" + OTV_SCENE_TITLE.length + " set=" + (v == "" ? 0 : 1));
+	return (v == "" ? 0 : 1);
+}
+
+function OtvSceneStateTitle()
+{
+	return OTV_SCENE_TITLE;
+}
+
+function OtvSceneStateInfo()
+{
+	var sid = "";
+	try { if(OTV_SCENE !== null && OTV_SCENE !== void) sid = "" + OTV_SCENE.id; } catch(eS) { sid = ""; }
+	return %[ scene: sid, title: OTV_SCENE_TITLE, source: OTV_SCENE_TITLE_SOURCE,
+		task: OTV_SCENE_TITLE_TASK, len: OTV_SCENE_TITLE.length ];
+}
+
+function otvLoadScene(index, preserveStage)
+{
+	OiaCancel("load_scene");
+	if(typeof OtvResRestoreAll != "void") OtvResRestoreAll();
+	if(OTV_FX_READY) OtvRuntimeEffect.Reset("load_scene");
+	OTV_SCENE_INDEX = index;
+	OTV_SCENE = OTV_SCENES[index];
+	OtvSceneStateSetTitle(otvStr(OTV_SCENE.scene_name), "startup", -1);
+	OTV_TASKS = OTV_SCENE.tasks;
+	OTV_LABELS = OTV_SCENE.labels;
+	OTV_RUN = [];
+	// The source run set includes branch-local control tasks and labels that are
+	// intentionally absent from exec_task_ids. Keep those tasks in the runtime
+	// sequence so a committed choice can jump to its actual source label.
+	var runTaskIds = OTV_SCENE.run_task_ids;
+	if(runTaskIds === null || runTaskIds === void) runTaskIds = OTV_SCENE.exec_task_ids;
+	for(var i = 0; i < runTaskIds.count; i++)
+	{
+		var id = runTaskIds[i];
+		for(var j = 0; j < OTV_TASKS.count; j++)
+			if(OTV_TASKS[j].id == id) { OTV_RUN.push(OTV_TASKS[j]); break; }
+	}
+	// Branch-local control tasks (currently S04_03E's tasks under task 29) are
+	// part of the source run set but the current converter leaves them out of
+	// run_task_ids. Append them in source order so labels/choices resolve.
+	// This is a loader data-contract repair, not a second scheduler; it is a
+	// no-op for scenes whose run_task_ids already contain every control task.
+	var otvRunSeen = %[];
+	for(var rs = 0; rs < OTV_RUN.count; rs++) otvRunSeen["" + OTV_RUN[rs].id] = 1;
+	for(var rt = 0; rt < OTV_TASKS.count; rt++)
+	{
+		var rtask = OTV_TASKS[rt];
+		if(otvRunSeen["" + rtask.id] == 1) continue;
+		if(rtask.parent === null || rtask.parent === void) continue;
+		if(otvRunSeen["" + rtask.parent] != 1) continue;
+		var rty = "" + rtask.task_type;
+		if(rty != "Tag" && rty != "MessageSwitch_Tag" && rty != "NextScene"
+			&& rty != "End" && rty != "Jump_Tag" && rty != "FlagSwitch_Tag"
+			&& rty != "GlobalFlagSwitch_Tag" && rty != "GlobalFlagOperation"
+			&& rty != "FlagOperation" && rty != "Achievement"
+			&& rty != "SceneJumpDialog" && rty != "SceneJumpDialogEnd") continue;
+		OTV_RUN.push(rtask);
+		otvRunSeen["" + rtask.id] = 1;
+	}
+	OTV_INDEX = 0;
+	OTV_SCENE_EXEC = 0;
+	OTV_WAIT = null;
+	OTV_MSG = null;
+	OTV_DIALOG = null;
+	OTV_EYE = null;
+	OTV_FADE = null;
+	OTV_EFFECT = null;
+	OTV_NOISE = null;
+	OTV_TRANS = null;
+	if(preserveStage != true)
+	{
+		OTV_MSG_VISIBLE = 1;
+		OTV_SLOTS = [];
+		for(var p = 0; p <= 10; p++) OTV_SLOTS.push(null);
+		OTV_BS = null;
+		OTV_FG = null;
+		OTV_CHARS = [];
+		OTV_SPRITE_PRIORITY_USED = false;
+		if(typeof otvClSceneReset != "void") otvClSceneReset();
+	}
+	otvLog("SCENE id=" + OTV_SCENE.id + " index=" + index + " tasks=" + OTV_TASKS.count
+		+ " run=" + OTV_RUN.count + " source_run=" + runTaskIds.count
+		+ " exec=" + OTV_SCENE.exec_task_ids.count
+		+ " preserve=" + (preserveStage == true ? 1 : 0));
+}
+
+function OtvTestAllowsScene(id)
+{
+	if(OTV_TEST_ACTIVE != true) return false;
+	for(var i = 0; i < OTV_TEST_ALLOW_SCENES.count; i++)
+		if(OTV_TEST_ALLOW_SCENES[i] == id) return true;
+	return false;
+}
+
+function OtvTestPreparedPath(id)
+{
+	if(OTV_COMPONENT_TEST === null || OTV_COMPONENT_TEST === void) return "";
+	var a = OTV_COMPONENT_TEST.prepared_scene_paths;
+	if(a === null || a === void) return "";
+	for(var i = 0; i < a.count; i++)
+		if(a[i].id == id) return "" + a[i].path;
+	return "";
+}
+
+function OtvDemandScene(id)
+{
+	if(OTV_SCENE_DEMAND === null || OTV_SCENE_DEMAND === void) return null;
+	var rows = OTV_SCENE_DEMAND.scenes;
+	if(rows === null || rows === void) return null;
+	var want = "" + id;
+	for(var i = 0; i < rows.count; i++)
+		if(("" + rows[i].id) == want) return rows[i];
+	return null;
+}
+
+function OtvDemandEdgeSupported(from, to, sourceTaskId)
+{
+	var f = "" + from;
+	var t = "" + to;
+	if(OTV_SCENE_DEMAND !== null && OTV_SCENE_DEMAND !== void)
+	{
+		var rows = OTV_SCENE_DEMAND.edges;
+		if(rows !== null && rows !== void)
+			for(var i = 0; i < rows.count; i++)
+				if(("" + rows[i].from) == f && ("" + rows[i].to) == t) return true;
+	}
+	// Thread 122's frozen map supplements only an exact, statically resolved
+	// source NextScene task; it does not infer a target for NextTag/JumpNextTag.
+	if(typeof OtvResControlMapEdgeSupported != "void")
+	{
+		try
+		{
+			if(OtvResControlMapEdgeSupported(f, otvInt(sourceTaskId, -1), t) == 1)
+				return true;
+		}
+		catch(eMapEdge) { }
+	}
+	return false;
+}
+
+function OtvDemandTaskIsExec(sc, taskId)
+{
+	var ids = sc.exec_task_ids;
+	if(ids === null || ids === void) return false;
+	for(var i = 0; i < ids.count; i++)
+		if(otvInt(ids[i], -999999) == taskId) return true;
+	return false;
+}
+
+function OtvDemandFileExists(rel)
+{
+	var p = otvStr(rel);
+	if(p == "") return false;
+	var cands = otvImageCandidates(p);
+	for(var i = 0; i < cands.count; i++)
+	{
+		var ok = false;
+		try { ok = OtvUExists(cands[i]); } catch(eF0) { ok = false; }
+		if(ok) return true;
+	}
+	return false;
+}
+
+// 0=无需; 1=空字段按需; 2=失效路径清空后按需; 3=不可解析缺口。
+// A non-empty converted path that is not present in this deployment is not a
+// silent fallback: the source ID is kept and the 41 demand hook must supply it.
+function OtvDemandField(t, pathField, idField, idMin)
+{
+	var path = "";
+	var id = -1;
+	try { path = otvStr(t[pathField]); } catch(eP0) { path = ""; }
+	try { id = otvInt(t[idField], -1); } catch(eI0) { id = -1; }
+	if(path != "" && OtvDemandFileExists(path)) return 0;
+	if(path != "")
+	{
+		if(id >= idMin)
+		{
+			try { t[pathField] = ""; } catch(eC0) { }
+			return 2;
+		}
+		return 3;
+	}
+	if(id >= idMin) return 1;
+	return 0;
+}
+
+function OtvDemandCharField(t)
+{
+	var path = "";
+	try { path = otvStr(t.char_res); } catch(eC1) { path = ""; }
+	if(path != "" && OtvDemandFileExists(path)) return 0;
+	if(path != "") { try { t.char_res = ""; } catch(eC2) { } return 2; }
+	return 1;
+}
+
+function OtvDemandAvailable()
+{
+	if(typeof OtvResAvailable != "void")
+	{
+		try { return otvInt(OtvResAvailable(), 0); } catch(eA0) { }
+	}
+	return 0;
+}
+
+function otvDemandPreflight(sc, id)
+{
+	var demand = 0;
+	var cleared = 0;
+	var gaps = 0;
+	var reason = "";
+	var tasks = sc.tasks;
+	if(tasks === null || tasks === void) return %[ ok: 0, demand: 0, cleared: 0, gaps: 1, reason: "no_tasks" ];
+	for(var i = 0; i < tasks.count; i++)
+	{
+		var t = tasks[i];
+		if(t === null || t === void) continue;
+		if(!OtvDemandTaskIsExec(sc, otvInt(t.id, -1))) continue;
+		var ty = otvStr(t.task_type);
+		var r = 0;
+		if(ty == "BgmPlay") r = OtvDemandField(t, "bgm_res", "bgm_id", 0);
+		else if(ty == "SePlay") r = OtvDemandField(t, "se_res", "se_id", 0);
+		else if(ty == "Message") r = OtvDemandField(t, "voice_res", "voice_id", 1);
+		else if(ty == "Sprite" || ty == "SpriteBS" || ty == "SpriteBG"
+			|| ty == "LoadTexture")
+			r = OtvDemandField(t, "texture_res", "texture_id", 0);
+		// SpriteQuake is intentionally not a 41 demand field: the adapter's
+		// field map does not own it, and the 48 family resolves only a live
+		// source sprite.  A missing target stays an explicit unresolved
+		// diagnostic in otvSpriteQuake; it is not re-bound or materialised here.
+		else if(ty == "EyeCatch")
+		{
+			if(!(otvStr(t.eyecatch_res) == "" && ("" + t.eyecatch_index) == "-1"))
+				r = OtvDemandField(t, "eyecatch_res", "eyecatch_index", 0);
+		}
+		else if(ty == "InOut")
+		{
+			if(otvInt(t.time, 0) > 0) r = OtvDemandField(t, "rule_res", "rule_id", 0);
+		}
+		else if(ty == "CharacterOpen" || ty == "CharacterOpenBS"
+			|| ty == "CharacterAction" || ty == "CharacterActionEnd"
+			|| ty == "CharacterMove")
+			r = OtvDemandCharField(t);
+		if(r == 3)
+		{
+			gaps++;
+			if(reason == "") reason = "unresolved:" + ty;
+		}
+		else if(r == 1 || r == 2)
+		{
+			demand++;
+			if(r == 2) cleared++;
+		}
+	}
+	if(demand > 0 && OtvDemandAvailable() != 1)
+	{
+		gaps++;
+		if(reason == "") reason = "demand_unavailable";
+	}
+	if(gaps > 0)
+	{
+		if(reason == "") reason = "resource_gap";
+		return %[ ok: 0, demand: demand, cleared: cleared, gaps: gaps, reason: reason ];
+	}
+	return %[ ok: 1, demand: demand, cleared: cleared, gaps: 0, reason: "" ];
+}
+
+function OtvSceneLoadForEntry(next)
+{
+	// Alternate StartScene entry (component 1-4).  The base 27/436 decision is
+	// unchanged; entry_loadable is an additive source StartScene-chain gate.
+	// The current resource preflight still decides whether the scene is usable.
+	var entry = OtvLibEntry(next);
+	if(entry !== null && otvInt(entry.loadable, 0) == 1)
+	{
+		var normal = OtvLibLoadScene(next);
+		if(normal !== null && normal !== void)
+		{
+			otvLog("ENTRY_LOAD id=" + next + " mode=library loadable=1");
+			return normal;
+		}
+		otvLog("ENTRY_LOAD id=" + next + " mode=library_failed reason=" + OtvLibLastReason());
+	}
+	if(entry !== null && otvInt(entry.entry_loadable, 0) == 1)
+	{
+		var sc = OtvLibLoadSceneEntry(next);
+		if(sc !== null && sc !== void)
+		{
+			var pr = otvDemandPreflight(sc, next);
+			otvLog("ENTRY_DEMAND_CHECK id=" + next + " tasks=" + sc.tasks.count
+				+ " demand=" + pr.demand + " cleared=" + pr.cleared + " gaps=" + pr.gaps
+				+ " action=" + (pr.ok == 1 ? "accept" : "block") + " tick=" + OTV_TICK);
+			if(pr.ok == 1)
+			{
+				otvLog("ENTRY_LOAD id=" + next + " mode=entry_loadable demand="
+					+ pr.demand + " cleared=" + pr.cleared + " tick=" + OTV_TICK);
+				return sc;
+			}
+			OtvLibNote("entry_demand:" + pr.reason);
+		}
+		else otvLog("ENTRY_LOAD id=" + next + " mode=entry_loadable_failed reason=" + OtvLibLastReason());
+	}
+	return null;
+}
+
+function OtvSceneLoadForSwitch(next, sourceTaskId)
+{
+	// Production overlay first: a loadable entry is the normal path even under
+	// the explicit component test.  Test prepared/force is only the fallback
+	// for scenes the base index still marks blocked (e.g. S01_02C).
+	var entry = OtvLibEntry(next);
+	if(entry !== null && otvInt(entry.loadable, 0) == 1)
+	{
+		var normal = OtvLibLoadScene(next);
+		if(normal !== null && normal !== void)
+		{
+			otvLog("SCENE_LOAD id=" + next + " mode=library loadable=1 overlay="
+				+ ((entry.overlay == 1) ? 1 : 0));
+			return normal;
+		}
+		otvLog("SCENE_LOAD id=" + next + " mode=library_failed reason=" + OtvLibLastReason());
+	}
+	// Alternate-component natural continuation.  Only an additive
+	// entry_loadable scene on the same source StartScene component can use it;
+	// the current resource preflight still has to accept the scene.
+	if(OTV_ENTRY_NATURAL == 1 && OTV_TEST_ACTIVE != true
+		&& OTV_SCENE !== null && OTV_SCENE !== void
+		&& OTV_ENTRY_STATE_READY == true
+		&& entry !== null && otvInt(entry.entry_loadable, 0) == 1
+		&& OtvEntryStateComponentOf(next) >= 1 && OtvEntryStateComponentOf(next) <= 4
+		&& OtvEntryStateComponentOf(next) == OtvEntryStateComponentOf(OTV_SCENE.id))
+	{
+		var asc = OtvLibLoadSceneEntry(next);
+		if(asc !== null && asc !== void)
+		{
+			var apr = otvDemandPreflight(asc, next);
+			otvLog("SCENE_ENTRY_CHECK id=" + next + " from=" + OTV_SCENE.id
+				+ " component=" + OtvEntryStateComponentOf(next)
+				+ " tasks=" + asc.tasks.count + " demand=" + apr.demand
+				+ " cleared=" + apr.cleared + " gaps=" + apr.gaps
+				+ " action=" + (apr.ok == 1 ? "accept" : "block") + " tick=" + OTV_TICK);
+			if(apr.ok == 1)
+			{
+				otvLog("SCENE_LOAD id=" + next + " mode=entry_loadable from="
+					+ OTV_SCENE.id + " demand=" + apr.demand
+					+ " cleared=" + apr.cleared + " tick=" + OTV_TICK);
+				return asc;
+			}
+			OtvLibNote("entry_demand:" + apr.reason);
+		}
+		else otvLog("SCENE_LOAD id=" + next + " mode=entry_loadable_failed reason=" + OtvLibLastReason());
+	}
+	// On-demand natural consumption.  This is not a whitelist rewrite and not a
+	// component/test jump: the caller is executing a real source NextScene, the
+	// predecessor scene has executed, the 463-index edge is supported, the
+	// target passed the builder's supported-semantics/resource-file gate, and
+	// the runtime preflight found only 41-demandable fields.
+	if(OTV_ENTRY_NATURAL == 1 && OTV_TEST_ACTIVE != true
+		&& OTV_SCENE !== null && OTV_SCENE !== void
+		&& OTV_SCENE_EXEC >= 1
+		&& OTV_ENTRY_STATE_READY == true
+		&& OtvEntryStateComponentOf(OTV_SCENE.id) == 5
+		&& OtvDemandScene(next) !== null
+		&& OtvDemandEdgeSupported(OTV_SCENE.id, next, sourceTaskId))
+	{
+		var dsc = OtvLibLoadSceneDemand(next, "natural_successor");
+		if(dsc !== null && dsc !== void)
+		{
+			var pr = otvDemandPreflight(dsc, next);
+			otvLog("SCENE_DEMAND_CHECK id=" + next + " from=" + OTV_SCENE.id
+				+ " edge=1 tasks=" + dsc.tasks.count + " demand=" + pr.demand
+				+ " cleared=" + pr.cleared + " gaps=" + pr.gaps
+				+ " action=" + (pr.ok == 1 ? "accept" : "block")
+				+ " tick=" + OTV_TICK);
+			if(pr.ok == 1)
+			{
+				otvLog("SCENE_LOAD id=" + next + " mode=on_demand loadable=0 from="
+					+ OTV_SCENE.id + " demand=" + pr.demand
+					+ " cleared=" + pr.cleared + " tick=" + OTV_TICK);
+				return dsc;
+			}
+			OtvLibNote("demand:" + pr.reason);
+			otvLog("LIB_DEMAND_BLOCK id=" + next + " reason=" + pr.reason
+				+ " demand=" + pr.demand + " gaps=" + pr.gaps + " tick=" + OTV_TICK);
+		}
+		else OtvLibNote("demand_load_failed");
+	}
+	if(OtvTestAllowsScene(next))
+	{
+		var pp = OtvTestPreparedPath(next);
+		if(pp != "")
+		{
+			var prepared = null;
+			try { prepared = OtvLibLoadSceneAbs(pp, next, "component_test_prepared"); }
+			catch(eP) { prepared = null; }
+			if(prepared !== null && prepared !== void)
+			{
+				otvLog("COMPONENT_TEST_SCENE_LOAD id=" + next
+					+ " forced=1 prepared=1 reason=41_materialized_choice_body");
+				return prepared;
+			}
+			otvLog("COMPONENT_TEST_SCENE_LOAD id=" + next
+				+ " forced=0 prepared=1 reason=" + OtvLibLastReason());
+		}
+		var forced = null;
+		try { forced = OtvLibLoadSceneForce(next, "component_test"); }
+		catch(eF) { forced = null; }
+		if(forced !== null && forced !== void)
+		{
+			otvLog("COMPONENT_TEST_SCENE_LOAD id=" + next + " forced=1 reason=explicit_component_test");
+			return forced;
+		}
+		otvLog("COMPONENT_TEST_SCENE_LOAD id=" + next + " forced=0 reason=" + OtvLibLastReason());
+	}
+	return OtvLibLoadScene(next);
+}
+
+function otvSceneSwitch(t)
+{
+	var next = t.next_scene;
+	if(OTV_LIB_ACTIVE == true)
+	{
+		var sc = OtvSceneLoadForSwitch(next, otvInt(t.id, -1));
+		if(sc === null) { otvLog("LIB_BLOCK id=" + next + " reason=" + OtvLibLastReason() + " tick=" + OTV_TICK); otvBoundary(t, "library_scene_blocked", next); return; }
+		var fromL = OTV_SCENE.id;
+		otvEndTask(t);
+		otvLog("SCENE_DONE id=" + fromL + " next=" + next + " executed=" + OTV_SCENE_EXEC + " tick=" + OTV_TICK);
+		otvStageState("before_switch");
+		otvPrepareSceneSwitch();
+		OTV_SCENES = [sc];
+		// Each scene may open its own SceneJumpDialog; the test drive's
+		// one-shot NoJump flag must be re-armed for the new scene.
+		OTV_DRIVE_NOJUMP_DONE = false;
+		OTV_DRIVE_PENDING_TICKS = 0;
+		OTV_DRIVE_SHOT_DONE = false;
+		otvLoadScene(0, true);
+		if(OTV_ENTRY_NATURAL == 1 && OTV_ENTRY_STATE_READY == true)
+		{
+			var er = OtvEntryStateSceneEnter(next);
+			if(er < 0) otvLog("ENTRY_STATE scene_enter_failed scene=" + next + " error=" + OtvEntryStateLastError());
+			else if(er == 3) otvLog("ENTRY_STATE seam from=S01_14J2 to=M01_01 carry=1");
+		}
+		otvLog("SCENE_SWITCH from=" + fromL + " to=" + next + " library=1 tick=" + OTV_TICK);
+		if(typeof OtvPrefixResumeAfterSceneEntry != "void")
+		{
+			try { OtvPrefixResumeAfterSceneEntry(next, fromL); }
+			catch(ePRC) { otvLog("ERROR code=prefix_checkpoint_hook"); }
+		}
+		otvStageState("after_switch");
+		OTV_STATE = "running";
+		return;
+	}
+	var idx = -1;
+	for(var i = 0; i < OTV_SCENES.count; i++)
+		if(OTV_SCENES[i].id == next) idx = i;
+	if(idx < 0) { otvBoundary(t, "next_scene", next); return; }
+	var from = OTV_SCENE.id;
+	otvEndTask(t);
+	otvLog("SCENE_DONE id=" + from + " next=" + next + " executed=" + OTV_SCENE_EXEC
+		+ " tick=" + OTV_TICK);
+	otvStageState("before_switch");
+	otvPrepareSceneSwitch();
+	otvLoadScene(idx, true);
+	if(OTV_ENTRY_NATURAL == 1 && OTV_ENTRY_STATE_READY == true)
+	{
+		var er2 = OtvEntryStateSceneEnter(next);
+		if(er2 < 0) otvLog("ENTRY_STATE scene_enter_failed scene=" + next + " error=" + OtvEntryStateLastError());
+		else if(er2 == 3) otvLog("ENTRY_STATE seam from=S01_14J2 to=M01_01 carry=1");
+	}
+	otvLog("SCENE_SWITCH from=" + from + " to=" + next + " tick=" + OTV_TICK);
+	if(typeof OtvPrefixResumeAfterSceneEntry != "void")
+	{
+		try { OtvPrefixResumeAfterSceneEntry(next, from); }
+		catch(ePRC) { otvLog("ERROR code=prefix_checkpoint_hook"); }
+	}
+	otvStageState("after_switch");
+	OTV_STATE = "running";
+}
+
+function otvBoundary(t, status, next)
+{
+	otvEndTask(t);
+	otvLog("BOUNDARY sc=" + OTV_SCENE.id + " id=" + t.id + " next=" + next
+		+ " tick=" + OTV_TICK);
+	otvCancelAll("next_scene");
+	var cg = "";
+	for(var i = 0; i < OTV_CG_LIST.count; i++)
+	{
+		if(i > 0) cg += ",";
+		cg += OTV_CG_LIST[i];
+	}
+	otvLog("CGFLAGS set=" + cg + " count=" + OTV_CG_LIST.count + " tick=" + OTV_TICK);
+	otvLog("DONE status=" + status + " executed=" + OTV_EXECUTED + " blocked=" + OTV_BLOCKED
+		+ " scenes=" + (OTV_SCENE_INDEX + 1) + " tick=" + OTV_TICK);
+	OTV_STATE = "ended";
+	OTV_CLOSE_AT = OTV_TICK + 30;
+}
+
+// ------------------------------------------------------------
+// 资源/精灵/角色/效果具体任务
+// ------------------------------------------------------------
+function otvSprite(t)
+{
+	var p = otvInt(t.priority, 0);
+	if(p < 0) p = 0;
+	if(p > 10) p = 10;
+	var traceSpriteBG = (t.task_type == "SpriteBG" && !OTV_IMG_TRACE_FIRST_SPRITEBG_DONE);
+	if(traceSpriteBG)
+	{
+		OTV_IMG_TRACE_FIRST_SPRITEBG_DONE = true;
+		OTV_IMG_TRACE_TASK_ID = t.id;
+		OTV_IMG_TRACE_ACTIVE = true;
+		otvImageTrace("sprite_begin", "type=SpriteBG");
+	}
+	var lay = otvImage(t.texture_res);
+	if(traceSpriteBG)
+	{
+		otvImageTrace("sprite_image_return", "loaded=" + (lay === null ? 0 : 1));
+		OTV_IMG_TRACE_ACTIVE = false;
+	}
+	if(lay === null) { otvFail("sprite_image"); return; }
+	var w = otvImgW(lay), h = otvImgH(lay);
+	if(traceSpriteBG)
+		otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=sprite_dimensions width=" + w
+			+ " height=" + h + " tick=" + OTV_TICK);
+	if(w <= 0 || h <= 0) { otvFail("sprite_size"); return; }
+	var fr = (t.fade_in == 1) ? ((t.time > 0) ? t.time : 30) : 0;
+	var sc = t.sprite_scale;
+	if(sc <= 0) sc = 1.0;
+	if(traceSpriteBG)
+		otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=sprite_geometry_begin tick=" + OTV_TICK);
+	var g = otvHgSpriteRect(t.task_type, w, h, sc, t.pos_x, t.pos_y);
+	if(traceSpriteBG)
+		otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=sprite_geometry_end kind=" + g.kind + " tick=" + OTV_TICK);
+	var px = g.cx;
+	var py = g.cy;
+	otvLog("SPRITE_HG id=" + t.id + " kind=" + g.kind + " src=" + w + "x" + h
+		+ " src_scale=" + sc + " draw=" + Math.floor(g.w) + "x" + Math.floor(g.h)
+		+ " pos=" + Math.floor(px) + "," + Math.floor(py) + " tick=" + OTV_TICK);
+	var ruleOn = false;
+	if(t.sprite_rule > 0 && otvStr(t.rule_res) != "" && t.time > 0)
+	{
+		ruleOn = otvTransStart(t, "rule", t.rule_res, t.time);
+		if(ruleOn) fr = 0;
+	}
+	else if(t.sprite_rule > 0)
+		otvLog("SPRITE_RULE missing id=" + t.id + " rule=" + t.sprite_rule + " tick=" + OTV_TICK);
+	var slot = %[ layer: lay, tex_id: t.texture_id, tex_name: otvStr(t.texture_name), res: otvStr(t.texture_res), x: px, y: py,
+		w: g.w, h: g.h, src_w: g.src_w, src_h: g.src_h, scale: 1.0, opacity: (fr > 0 ? 0 : 255), target: 255,
+		fadeFrames: fr, fadeLeft: fr, fadeOut: 0, dead: 0, move: null, priority: p,
+		live_secondary_selector: otvInt(t.live_secondary_selector, -1),
+		live_secondary_selector_known: otvInt(t.live_secondary_selector_known, 0) ];
+	var slotName = "BG" + p;
+	var cleared = 0;
+	var clearedFg = 0;
+	var isM04 = (OTV_SCENE !== null && OTV_SCENE !== void && OTV_SCENE.id.indexOf("M04_") == 0);
+	if(t.task_type == "SpriteBS")
+	{
+		// P chapters keep the original BS layer-clearing behavior. M04 source
+		// has SpriteDeleteBG(183/1) proving BG slots survive BS/BG replacement.
+		if(!isM04)
+		{
+			for(var i = 0; i <= 10; i++) if(OTV_SLOTS[i] !== null) { OTV_SLOTS[i] = null; cleared++; }
+			if(OTV_FG !== null) { OTV_FG = null; clearedFg++; }
+		}
+		OTV_BS = slot;
+		slotName = "BS";
+	}
+	else if(t.task_type == "Sprite")
+	{
+		OTV_FG = slot;
+		slotName = "FG";
+	}
+	else
+	{
+		// P chapters keep the original BG clearing behavior; M04 layers are independent.
+		if(!isM04)
+		{
+			if(OTV_BS !== null) { OTV_BS = null; cleared++; }
+			if(OTV_FG !== null) { OTV_FG = null; clearedFg++; }
+		}
+		OTV_SLOTS[p] = slot;
+	}
+	if(cleared > 0 || clearedFg > 0) otvLog("SPRITE_LAYER clear=" + cleared + " clear_fg=" + clearedFg + " new=" + slotName + " tick=" + OTV_TICK);
+	otvLog("SPRITE slot=" + slotName + " tex=" + t.texture_id + " res=" + t.texture_res
+		+ " scale=" + sc + " fade=" + fr + " rule=" + t.sprite_rule
+		+ " grayscale=" + otvInt(t.sprite_grayscale, 0) + " tick=" + OTV_TICK);
+	if(t.cgflag > 0) otvSetCgFlag(t);
+	otvRender();
+	if(OTV_SHOT && t.task_type == "SpriteBS" && t.texture_id == 911 && OTV_SHOT_DONE[5] != true)
+	{
+		OTV_SHOT_DONE[5] = true;
+		otvExportShot("otv_shot_06_cg_mis71a.png");
+	}
+	if(OTV_SHOT && t.task_type == "SpriteBS" && t.texture_id == 251 && OTV_SHOT_DONE[6] != true)
+	{
+		OTV_SHOT_DONE[6] = true;
+		otvExportShot("otv_shot_07_bg69.png");
+	}
+	otvGeoArmTask(t);
+	if(ruleOn) { otvWait(t, "transition", t.time); return; }
+	if(t.fade_wait == 1 && fr > 0) otvWait(t, "timer", fr);
+	else otvEndTask(t);
+}
+
+// Source SpritePriority: :Texture/:SpriteNumber/:Sprite + :Priority, no time.
+// The target is a live sprite-layer object (SpriteBG slot / SpriteBS / Sprite)
+// or a CharacterOpenBS image addressed by its :Number tuple.  It only changes
+// the layer order; it never creates, moves, fades or deletes anything.
+function otvSpritePriority(t)
+{
+	var p = otvInt(t.priority, -1);
+	if(p < 0) p = otvInt(otvTaskProp(t, "Priority"), -1);
+	if(p < 0) { otvFail("sprite_priority_value"); return; }
+	if(p > 10) p = 10;
+	var raw = otvStr(otvTaskProp(t, "Texture"));
+	if(raw == "") raw = otvStr(otvTaskProp(t, "SpriteNumber"));
+	if(raw == "") raw = otvStr(otvTaskProp(t, "Sprite"));
+	var name = otvStr(t.texture_name);
+	var target = null;
+	var kind = "";
+	if(raw.indexOf(",") >= 0)
+	{
+		if(typeof otvClFind != "void")
+		{
+			var ci = otvClFind(raw);
+			if(ci >= 0) { target = OTV_CHARS[ci]; kind = "character"; }
+		}
+	}
+	else
+	{
+		// Replacement markers (`<<BG06B>>`) are not numeric texture ids; the
+		// tail comment name is the stable resource key in that case.
+		if(raw.indexOf("<") >= 0) target = otvFindSpriteByName(name);
+		else
+		{
+			var tex = otvInt(t.texture_id, -1);
+			if(tex < 0) tex = otvInt(raw, -1);
+			if(tex >= 0) target = otvFindSpriteByTex(tex);
+			if(target === null) target = otvFindSpriteByName(name);
+		}
+		if(target !== null) kind = "sprite";
+	}
+	if(target === null)
+	{
+		otvLog("SPRITE_PRIORITY missing id=" + t.id + " p=" + p + " tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	if(kind == "character")
+	{
+		target.z = p;
+		// 24 CSV targets are live character images; 22 are CharacterOpenBS
+		// (drawn by otvClDrawBsAt), 2 are CharacterOpen objects in the normal
+		// character array.  The latter need the same z-sort as
+		// CharacterPriority; no separate sprite-layer copy exists here.
+		if(target.bs != 1) OTV_CL_PRIORITY_SORT = true;
+	}
+	else target.priority = p;
+	OTV_SPRITE_PRIORITY_USED = true;
+	otvLog("SPRITE_PRIORITY id=" + t.id + " kind=" + kind
+		+ " key=" + ((kind == "character") ? otvStr(target.key) : otvStr(target.tex_name))
+		+ " p=" + p + " tick=" + OTV_TICK);
+	otvRender();
+	otvEndTask(t);
+}
+
+function otvSpriteDelete(t)
+{
+	var p = otvInt(t.priority, -1);
+	if(t.task_type == "SpriteDeleteBG" && otvInt(t.sprite_number, -1) > 0)
+	{
+		var tex = otvInt(t.sprite_number, -1);
+		var s = otvFindSpriteByTex(tex);
+		if(s === null)
+		{
+			otvLog("SPRITE_DELETE type=SpriteDeleteBG number=" + tex + " missing=1 tick=" + OTV_TICK);
+			otvEndTask(t);
+			return;
+		}
+		var fr = otvInt(t.sprite_delete_time, 0);
+		if(otvInt(t.sprite_delete_fade, 0) == 1 && fr > 0)
+		{
+			s.fadeOut = 1; s.target = 0; s.fadeFrames = fr; s.fadeLeft = fr;
+			otvLog("SPRITE_DELETE type=SpriteDeleteBG number=" + tex + " fade=1 frames=" + fr
+				+ " wait=" + t.sprite_delete_wait + " tex=" + t.texture_id + " tick=" + OTV_TICK);
+			if(t.sprite_delete_wait == 1) otvWait(t, "timer", fr); else otvEndTask(t);
+			return;
+		}
+		otvRemoveSpriteByTex(tex);
+		otvLog("SPRITE_DELETE type=SpriteDeleteBG number=" + tex + " fade=0 missing=0 tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	if(t.task_type == "SpriteDeleteBG")
+	{
+		if(OTV_BS !== null) OTV_BS = null;
+		for(var i = 0; i <= 10; i++) OTV_SLOTS[i] = null;
+	}
+	else
+	{
+		if(OTV_FG !== null) OTV_FG = null;
+		if(p >= 0 && p <= 10) OTV_SLOTS[p] = null;
+		else for(var j = 0; j <= 10; j++) OTV_SLOTS[j] = null;
+	}
+	otvLog("SPRITE_DELETE type=" + t.task_type + " slot=" + p + " tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+function otvSpriteMove(t)
+{
+	var s = otvFindSpriteByTex(t.sprite_tex_id);
+	if(s === null) { otvLog("SPRITE_MOVE missing tex=" + t.sprite_tex_id + " tick=" + OTV_TICK); otvEndTask(t); return; }
+	var toScale = t.sprite_scale;
+	if(toScale <= 0) toScale = 1.0;
+	s.move = %[ fromX: s.x, fromY: s.y, fromScale: s.scale,
+		toX: t.pos_x, toY: t.pos_y, toScale: toScale,
+		frames: t.move_time, left: t.move_time ];
+	otvLog("SPRITE_MOVE op=begin id=" + t.id + " tex=" + t.sprite_tex_id
+		+ " from=" + s.x + "," + s.y + "," + s.scale
+		+ " to=" + t.pos_x + "," + t.pos_y + "," + toScale
+		+ " frames=" + t.move_time + " tick=" + OTV_TICK);
+	if(t.move_wait == 1 && t.move_time > 0) otvWait(t, "timer", t.move_time);
+	else otvEndTask(t);
+}
+
+function otvSpriteMoveEnd(t)
+{
+	var s = otvFindSpriteByTex(t.sprite_tex_id);
+	if(s !== null && s.move !== null && s.move !== void)
+	{
+		s.x = s.move.toX; s.y = s.move.toY; s.scale = s.move.toScale; s.move = null;
+	}
+	otvLog("SPRITE_MOVE op=end id=" + t.id + " tex=" + t.sprite_tex_id + " tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+// SpriteQuake target must be a live slot matching both native key fields. Candidate
+// interpretation maps Param[0:2] to x/y amplitude over Time; the PSV source
+// does not prove units, remaining Param words, exact Fade curve, or layer
+// order. Wait is carried by the existing scheduler. Texture is not an image
+// request in this task; never synthesize an off-list image or alias another slot.
+function otvSpriteQuake(t)
+{
+	var tex = otvInt(t.live_sprite_key_id, -1);
+	if(tex < 0) tex = otvInt(t.texture_id, -1);
+	if(tex < 0) tex = otvInt(t.sprite_tex_id, -1);
+	var selector = otvInt(t.live_sprite_key_selector, -1);
+	var frames = otvInt(t.time, 0);
+	var ps = otvStr(t.param).split(",");
+	var ax = (ps.count > 0) ? otvInt(ps[0], 0) : 0;
+	var ay = (ps.count > 1) ? otvInt(ps[1], 0) : 0;
+	var fade = (otvInt(t.effect_fade, 0) > 0) ? 1 : 0;
+	var wait = otvInt(t.wait_flag, 0);
+	var isStop = (frames <= 0 || (ax == 0 && ay == 0));
+	var s = otvFindQuakeTarget(tex, selector);
+	var bind = (s === null) ? otvQuakeBindingForTask(t) : null;
+	if(isStop)
+	{
+		if(s === null)
+		{
+			otvLog("SPRITE_QUAKE action=end target=unresolved key=" + tex
+				+ " selector=" + selector + " time=" + frames + " wait=" + wait
+				+ " reason=no_live_source_object"
+				+ otvQuakeBindingLogFields(bind) + " tick=" + OTV_TICK);
+			otvEndTask(t);
+			return;
+		}
+		var left = otvInt(s.quakeLeft, 0);
+		if(left <= 0)
+		{
+			otvClearQuakeTarget(s);
+			otvLog("SPRITE_QUAKE action=end target=" + otvQuakeTargetLabel(s)
+				+ " tex=" + tex + " remaining=0 restored=1 wait=" + wait
+				+ " tick=" + OTV_TICK);
+			otvEndTask(t);
+			return;
+		}
+		if(wait == 1)
+		{
+			otvLog("SPRITE_QUAKE action=end target=" + otvQuakeTargetLabel(s)
+				+ " tex=" + tex + " wait_remaining=" + left + " tick=" + OTV_TICK);
+			otvWait(t, "sprite_quake", left);
+			return;
+		}
+		otvClearQuakeTarget(s);
+		otvLog("SPRITE_QUAKE action=end target=" + otvQuakeTargetLabel(s)
+			+ " tex=" + tex + " remaining=" + left + " restored=1 wait=0"
+			+ " tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	if(s === null)
+	{
+		otvLog("SPRITE_QUAKE action=start target=unresolved key=" + tex
+			+ " selector=" + selector + " time=" + frames + " amp=" + ax + "," + ay
+			+ " reason=no_live_source_object"
+			+ otvQuakeBindingLogFields(bind) + " tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	s.quakeFrames = frames;
+	s.quakeLeft = frames;
+	s.quakeAmpX = ax;
+	s.quakeAmpY = ay;
+	s.quakePhase = 0;
+	s.quakeFade = fade;
+	s.qx = 0;
+	s.qy = 0;
+	otvLog("SPRITE_QUAKE action=start target=" + otvQuakeTargetLabel(s)
+		+ " key=" + tex + " selector=" + selector + " time=" + frames
+		+ " amp=" + ax + "," + ay + " fade=" + fade + " wait=" + wait
+		+ " tick=" + OTV_TICK);
+	if(wait == 1) otvWait(t, "timer", frames); else otvEndTask(t);
+}
+
+function otvDialogBegin(t)
+{
+	var dnm = [];
+	try { if(t.chara_icon_names !== null && t.chara_icon_names !== void) dnm = t.chara_icon_names; } catch(eDN) { dnm = []; }
+	var dids = "";
+	try { dids = "" + t.chara_icon_ids; } catch(eDI) { dids = ""; }
+	var dcount = 0;
+	try { dcount = otvInt(t.chara_icon_count, 0); } catch(eDC) { dcount = 0; }
+	var dtext = otvStr(t.text);
+	var dnon = false;
+	for(var dti = 0; dti < dtext.length; dti++)
+	{
+		var dch = dtext.charAt(dti);
+		if(dch != " " && dch != "　" && dch != "\t" && dch != "\r" && dch != "\n") { dnon = true; break; }
+	}
+	if(!dnon) { dtext = ""; otvLog("DIALOG_BLANK text_blank=1 tick=" + OTV_TICK); }
+	OTV_DIALOG = %[ active: true, text: dtext, alpha: 255,
+		names: dnm, ids: dids, choice: 0 ];
+	otvLog("CHARAICON ids=" + dids + " count=" + dcount + " tick=" + OTV_TICK);
+	otvLog("DEP id=" + t.id + " next=" + t.next_tag + " jump=" + t.jump_tag);
+	otvWait(t, "choice", 30);
+	OTV_WAIT.next_tag = t.next_tag;
+	OTV_WAIT.jump_tag = t.jump_tag;
+	otvRender();
+}
+
+function otvDialogEnd(t)
+{
+	var fr = otvInt(t.fade_frames, 0);
+	if(fr <= 0)
+	{
+		if(OTV_DIALOG !== null) OTV_DIALOG.active = false;
+		otvEndTask(t);
+		return;
+	}
+	otvWait(t, "dialog_fade", fr);
+}
+
+function otvMessageBegin(t)
+{
+	otvMessageSet(t);
+	otvRender();
+	otvWait(t, "message", 0);
+}
+
+function otvEyeCatch(t)
+{
+	var res = t.eyecatch_res;
+	if(res == "" && ("" + t.eyecatch_index) == "32") res = "assets/otv/images/eyecatch/EC34.png";
+	// S01_02C Task91 source EyeCatch Image "0,-1", Color 0,0,0,255: no file
+	// image exists in the 41 binding index.  Render the source black colour as
+	// a target-adaptation veil; do not invent a file or claim original pixels.
+	if(res == "" && ("" + t.eyecatch_index) == "-1")
+	{
+		var bl = OtvUOwn(new Layer(OTV_MAIN, OTV_PRIM), "layer");
+		bl.visible = false;
+		bl.setImageSize(OTV_W, OTV_H);
+		bl.fillRect(0, 0, OTV_W, OTV_H, 0xff000000);
+		OtvEcSyncBegin(t, bl, OTV_W, OTV_H);
+		otvLog("EYECATCH mode=color index=-1 color=0,0,0,255 target_adaptation=black_veil tick=" + OTV_TICK);
+		otvRender();
+		otvEndTask(t);
+		return;
+	}
+	var lay = otvImage(res);
+	if(lay === null) { otvFail("eyecatch_image"); return; }
+	OtvEcSyncBegin(t, lay, otvImgW(lay), otvImgH(lay));
+	otvLog("EYECATCH mode=" + t.eyecatch_mode + " index=" + t.eyecatch_index
+		+ " res=" + t.eyecatch_res + " tick=" + OTV_TICK);
+	otvRender();
+	if(OTV_SHOT && OTV_SCENE.id == "M01_01" && OTV_SHOT_DONE[2] != true)
+	{
+		OTV_SHOT_DONE[2] = true;
+		otvExportShot("otv_shot_03_eyecatch.png");
+	}
+	if(OTV_SHOT && OTV_SCENE.id == "M01_02" && t.eyecatch_mode == "1" && OTV_SHOT_DONE[4] != true)
+	{
+		OTV_SHOT_DONE[4] = true;
+		otvExportShot("otv_shot_05_m01_02_eyecatch.png");
+	}
+	// Source EyeCatch has no Wait; continue to SePlay/FadeOut in the same
+	// otvStep guard window. EyeCatchEnd remains the explicit terminator.
+	otvEndTask(t);
+}
+
+function otvEyeCatchEnd(t)
+{
+	var fr = otvInt(t.fade_frames, 0);
+	if(OtvEcSyncEndRequest(t, fr))
+	{
+		otvWait(t, "timer", fr);
+		return;
+	}
+	otvLog("EYECATCH_END tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+function otvEffectStart(t)
+{
+	if(OTV_FX_READY && OtvRuntimeEffect.Start(t, OTV_TICK) == 1)
+	{
+		otvEndTask(t);
+		return;
+	}
+	if(t.effect_id == 42)
+	{
+		var ps = otvStr(t.param).split(",");
+		var rr = (ps.count > 0) ? Math.floor(otvInt(ps[0], 0) / 2) : 2;
+		if(rr < 1) rr = 1;
+		if(rr > 8) rr = 8;
+		OTV_EFFECT = %[ active: true, number: 42, priority: t.priority, radius: rr ];
+		otvLog("EFFECT number=42 action=blur priority=" + t.priority + " radius=" + rr + " tick=" + OTV_TICK);
+	}
+	else if(t.effect_id == 53)
+	{
+		var ps = otvStr(t.param);
+		var comma = ps.indexOf(",");
+		var head = (comma >= 0) ? ps.substring(0, comma) : ps;
+		var den = otvDecimal(head, 128);
+		if(den < 0) den = 0;
+		if(den > 255) den = 255;
+		OTV_NOISE = %[ active: true, number: 53, density: den, fade: otvInt(t.effect_fade, 0) ];
+		otvLog("EFFECT number=53 action=noise density=" + den + " fade=" + otvInt(t.effect_fade, 0)
+			+ " priority=" + t.priority + " tick=" + OTV_TICK);
+	}
+	else
+	{
+		otvLog("EFFECT number=" + t.effect_number + " action=unknown priority=" + t.priority + " tick=" + OTV_TICK);
+	}
+	otvEndTask(t);
+}
+
+function otvEffectEnd(t)
+{
+	if(OTV_FX_READY && OtvRuntimeEffect.End(t, OTV_TICK) == 1)
+	{
+		otvEndTask(t);
+		return;
+	}
+	if(t.effect_id == 53)
+	{
+		OTV_NOISE = null;
+		otvLog("EFFECT number=53 action=noise_end tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	if(OTV_EFFECT !== null && OTV_EFFECT.number == t.effect_id)
+	{
+		OTV_EFFECT = null;
+		otvLog("EFFECT number=" + t.effect_id + " action=clear tick=" + OTV_TICK);
+	}
+	else
+		otvLog("EFFECT number=" + t.effect_id + " action=clear_no_active tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+function otvQuakeStart(t)
+{
+	var p = otvStr(t.quake_param).split(",");
+	var amp = Math.floor(otvDecimal(t.quake_param, 8) / 2);
+	if(amp < 1) amp = 1;
+	if(amp > 12) amp = 12;
+	var frames = otvInt(t.quake_time, 0);
+	if(frames < 1) frames = 1;
+	OTV_QUAKE = %[ left: frames, total: frames, amp: amp, phase: 0 ];
+	otvLog("QUAKE action=start amp=" + amp + " frames=" + frames + " wait=" + t.quake_wait + " tick=" + OTV_TICK);
+	if(t.quake_wait == 1) otvWait(t, "timer", frames); else otvEndTask(t);
+}
+
+function otvQuakeEnd(t)
+{
+	OTV_QUAKE = null;
+	otvLog("QUAKE action=end tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+function otvQuakeTick()
+{
+	if(OTV_QUAKE === null) return;
+	OTV_QUAKE.phase = (OTV_QUAKE.phase + 1) % 4;
+	if(OTV_QUAKE.left > 0) OTV_QUAKE.left--;
+	if(OTV_QUAKE.left <= 0) OTV_QUAKE = null;
+}
+
+function otvQuakeOffset()
+{
+	if(OTV_QUAKE === null || OTV_QUAKE.left <= 0) return [0, 0];
+	var a = OTV_QUAKE.amp;
+	var ph = OTV_QUAKE.phase;
+	return [ (ph == 1 || ph == 2) ? -a : a, (ph == 0 || ph == 1) ? -a : a ];
+}
+
+function otvFlashStart(t)
+{
+	var fi = otvInt(t.flash_in, 0);
+	var fo = otvInt(t.flash_out, 0);
+	if(fi < 0) fi = 0;
+	if(fo < 0) fo = 0;
+	var total = fi + fo;
+	if(total <= 0) { otvEndTask(t); return; }
+	OTV_FLASH = %[ left: total, total: total, in_frames: fi, out_frames: fo, alpha: 0 ];
+	otvLog("FLASH action=start in=" + fi + " out=" + fo + " color_unapplied=1 tick=" + OTV_TICK);
+	otvEndTask(t);
+}
+
+function otvFlashTick()
+{
+	if(OTV_FLASH === null) return;
+	if(OTV_FLASH.left > 0) OTV_FLASH.left--;
+	var elapsed = OTV_FLASH.total - OTV_FLASH.left;
+	var a = 0;
+	if(elapsed < OTV_FLASH.in_frames && OTV_FLASH.in_frames > 0)
+		a = Math.floor(255.0 * elapsed / OTV_FLASH.in_frames);
+	else if(OTV_FLASH.out_frames > 0)
+		a = Math.floor(255.0 * OTV_FLASH.left / OTV_FLASH.out_frames);
+	if(a < 0) a = 0;
+	if(a > 255) a = 255;
+	OTV_FLASH.alpha = a;
+	if(OTV_FLASH.left <= 0) OTV_FLASH = null;
+}
+
+function otvFlashDraw(layer)
+{
+	if(OTV_FLASH === null || OTV_FLASH.alpha <= 0) return;
+	layer.colorRect(0, 0, OTV_W, OTV_H, 0xffffff, OTV_FLASH.alpha);
+}
+
+function otvMovieWake()
+{
+	if(OTV_WAIT !== null && OTV_WAIT.kind == "movie") otvWake();
+}
+
+function otvTaskProp(t, key)
+{
+	try
+	{
+		var a = t.props;
+		for(var i = 0; i < a.count; i++) if(("" + a[i].k) == key) return "" + a[i].v;
+	}
+	catch(e) { }
+	return "";
+}
+
+function otvInoutLookahead()
+{
+	for(var i = OTV_INDEX; i < OTV_RUN.count && i < OTV_INDEX + 8; i++)
+	{
+		var ty = OTV_RUN[i].task_type;
+		if(ty == "InOut_Act") return true;
+		if(ty == "SpriteBS" || ty == "CharacterOpenBS" || ty == "SpriteBG"
+			|| ty == "Sprite" || ty == "CharacterOpen") return false;
+	}
+	return false;
+}
+
+function otvMovieApplyProps(t)
+{
+	var keys = ["Movie", "EndWait", "Skip", "Loop"];
+	for(var i = 0; i < keys.length; i++)
+	{
+		var v = otvTaskProp(t, keys[i]);
+		if(v != "") t[keys[i]] = v;
+	}
+}
+
+function otvStoryLogValue(v)
+{
+	var s = otvStr(v);
+	var out = "";
+	for(var i = 0; i < s.length; i++)
+	{
+		var c = s.charAt(i);
+		if(c == "\r") out += "\\r";
+		else if(c == "\n") out += "\\n";
+		else out += c;
+	}
+	return out;
+}
+
+function otvStoryFieldForError(defaultField, code)
+{
+	var s = "" + code;
+	if(s.substring(0, 9) == "flag_name") return "FlagName";
+	if(s.substring(0, 5) == "param") return "Param";
+	if(s.substring(0, 8) == "next_tag") return "next_tag";
+	return defaultField;
+}
+
+// Preserve the real scene/task/source field/type/value/phase on a story-state
+// failure.  The value is a control token (Action/Operator/Param/ID), never the
+// story text; CR/LF is escaped so the key=value line remains one line.
+function otvStoryStateErrorContext(t, defaultField, phase, code)
+{
+	var field = otvStoryFieldForError(defaultField, code);
+	var value = "";
+	var flag = "";
+	try { value = otvStoryLogValue(otvTaskProp(t, field)); } catch(eVal) { value = ""; }
+	try { flag = otvStoryLogValue(otvTaskProp(t, "FlagName")); } catch(eFlag) { flag = ""; }
+	otvLog("GLOBAL_FLAG_ERROR scene=" + OTV_SCENE.id + " task=" + otvInt(t.id, -1)
+		+ " source_line=" + otvInt(t.line, -1)
+		+ " flag=" + flag + " field=" + field
+		+ " type=" + typeof value + " phase=" + phase
+		+ " code=" + code + " value=" + value);
+}
+
+// ------------------------------------------------------------
+// InOut Type8 source preset bridge (authoritative control-map row)
+// ------------------------------------------------------------
+// The 463-scene library was converted before the source `//rule_in` preset
+// existed, so its two annotated Type8 rows still embed the falsified RULE{N}
+// alias (RULE008).  The frozen control map row (scene|task|type) is the
+// authoritative identity: it carries rule:4 -> RULE003.PNG for those rows.
+// Resolve that row through the existing resource-demand adapter before
+// dispatch, so the target renderer calls universal+rule with the source mask.
+// The old fail-closed path stays in place when the map has no requestable
+// preset: an unannotated Type8 is still never aliased to RULE007/RULE008.
+function otvType8PresetChoice(t)
+{
+	if(t === null || t === void) return null;
+	if(("" + t.task_type) != "InOut") return null;
+	if(otvInt(t.arg_type, -1) != 8) return null;
+	if(typeof OtvResControlMapResourceChoice == "void") return null;
+	var scene = "";
+	try { scene = "" + OTV_SCENE.id; } catch(eT8Scene) { return null; }
+	var taskId = otvInt(t.id, -1);
+	if(scene == "" || taskId < 0) return null;
+	var choice = null;
+	try { choice = OtvResControlMapResourceChoice(scene, taskId, "Type"); }
+	catch(eT8Choice) { choice = null; }
+	if(choice === null || choice === void) return null;
+	if(("" + choice.action) != "request") return null;
+	return choice;
+}
+
+function otvType8PresetBind(t)
+{
+	var choice = otvType8PresetChoice(t);
+	if(choice === null || choice === void) return 0;
+	if(typeof OtvResBindMappedTask == "void") return 0;
+	var scene = "";
+	var taskId = -1;
+	try { scene = "" + OTV_SCENE.id; } catch(eT8Scene2) { return 0; }
+	taskId = otvInt(t.id, -1);
+	if(scene == "" || taskId < 0) return 0;
+	var ok = 0;
+	try { ok = otvInt(OtvResBindMappedTask(t, scene, taskId, "Type"), 0); }
+	catch(eT8Bind) { ok = 0; }
+	if(ok != 1) return 0;
+	if(otvStr(t.rule_res) == "") return 0;
+	t.trans_kind = "rule";
+	t.rule_missing = 0;
+	otvLog("TYPE8_MAP_BIND id=" + t.id + " arg=" + t.arg_type + " key=" + choice.key
+		+ " rule=" + t.rule_res + " frames=" + t.time + " tick=" + OTV_TICK);
+	return 1;
+}
+
+function otvExecTask(t)
+{
+	otvLog("T sc=" + OTV_SCENE.id + " id=" + t.id + " type=" + t.task_type
+		+ " line=" + t.line + " phase=begin tick=" + OTV_TICK);
+	var traceSpriteBG = (t.task_type == "SpriteBG" && !OTV_IMG_TRACE_FIRST_SPRITEBG_DONE);
+	if(traceSpriteBG)
+		otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=task_dispatch_begin tick=" + OTV_TICK);
+	OTV_EXECUTED++;
+	OTV_SCENE_EXEC++;
+	if((t.task_type == "SpriteBS" || t.task_type == "CharacterOpenBS"
+		|| t.task_type == "SpriteBG" || t.task_type == "Sprite"
+		|| t.task_type == "CharacterOpen"))
+	{
+		if(traceSpriteBG)
+			otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=inout_lookahead_begin tick=" + OTV_TICK);
+		var doInoutLookahead = otvInoutLookahead();
+		if(traceSpriteBG)
+			otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=inout_lookahead_end result="
+				+ (doInoutLookahead ? 1 : 0) + " tick=" + OTV_TICK);
+		if(doInoutLookahead)
+		{
+			if(traceSpriteBG)
+				otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=inout_capture_begin tick=" + OTV_TICK);
+			OiaCapture(OTV_STAGE, OTV_PREV);
+			if(traceSpriteBG)
+				otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=inout_capture_end tick=" + OTV_TICK);
+		}
+	}
+
+	var ty = t.task_type;
+	var hasResHook = (typeof OtvResHookTask != "void");
+	if(traceSpriteBG)
+		otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=resource_hook_begin present="
+			+ (hasResHook ? 1 : 0) + " tick=" + OTV_TICK);
+	if(hasResHook) OtvResHookTask(t);
+	if(traceSpriteBG)
+		otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=resource_hook_end tick=" + OTV_TICK);
+	// Type8 preset bridge: the map row is authoritative for the two
+	// source-annotated rows; no map row keeps the existing fail-closed path.
+	if(ty == "InOut") otvType8PresetBind(t);
+	if(ty == "StartUp") { otvEndTask(t); return; }
+	if(ty == "LoadTexture")
+	{
+		if(otvImage(t.texture_res) === null) { otvFail("load_texture"); return; }
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "TaskList") { otvEndTask(t); return; }
+	if(ty == "Tag") { otvLog("TAG name=" + t.tag_name + " id=" + t.id); otvEndTask(t); return; }
+	if(ty == "Message") { otvMessageBegin(t); return; }
+	if(ty == "SceneJumpDialog") { otvDialogBegin(t); return; }
+	if(ty == "SceneJumpDialogEnd") { otvDialogEnd(t); return; }
+	if(ty == "Window")
+	{
+		OTV_MSG_VISIBLE = otvInt(t.visible, 1);
+		otvLog("WINDOW visible=" + OTV_MSG_VISIBLE + " msg_text=1");
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "BgmPlay")
+	{
+		OTV_BGM_FADE = null;
+		var bOk = false;
+		try { bOk = uiAudioPlayBgm(otvResourcePath(t.bgm_res)); } catch(eB) { bOk = false; }
+		otvLog("AUDIO kind=bgm action=play id=" + t.bgm_id + " ok=" + (bOk ? 1 : 0) + " tick=" + OTV_TICK);
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "BgmStop")
+	{
+		var div = otvInt(t.div, 0);
+		if(div > 0)
+		{
+			OTV_BGM_VOL = 0;
+			try { if(UIAudioBgm !== null && UIAudioBgm !== void) OTV_BGM_VOL = UIAudioBgm.volume; } catch(eV) { }
+			OTV_BGM_FADE = %[ left: div, frames: div ];
+			otvLog("AUDIO kind=bgm action=fadeout frames=" + div + " tick=" + OTV_TICK);
+		}
+		else { try { uiAudioStopBgm(); } catch(eS) { } otvLog("AUDIO kind=bgm action=stop tick=" + OTV_TICK); }
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "SePlay")
+	{
+		var seOk = OtvSePlay(t);
+		if(seOk < 0) { otvFail(OTV_SE_LAST_ERROR); return; }
+		OtvEcSyncNoteSe(t, true, OTV_SE_LAST_LANE);
+		if(seOk == 0) otvWait(t, "se_native", 0); else otvEndTask(t);
+		return;
+	}
+	if(ty == "SeStop")
+	{
+		var seStop = OtvSeStop(t);
+		if(seStop < 0) { otvFail(OTV_SE_LAST_ERROR); return; }
+		if(seStop == 0) otvWait(t, "se_native", 0); else otvEndTask(t);
+		return;
+	}
+	if(ty == "EffectStart") { otvEffectStart(t); return; }
+	if(ty == "EffectEnd") { otvEffectEnd(t); return; }
+	if(ty == "SpriteBG" || ty == "SpriteBS" || ty == "Sprite")
+	{
+		if(traceSpriteBG)
+			otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=sprite_dispatch tick=" + OTV_TICK);
+		otvSprite(t);
+		if(traceSpriteBG)
+			otvLog("IMAGE_TRACE sc=" + OTV_SCENE.id + " id=" + t.id + " stage=sprite_return tick=" + OTV_TICK);
+		return;
+	}
+	if(ty == "SpriteDelete" || ty == "SpriteDeleteBG") { otvSpriteDelete(t); return; }
+	if(ty == "SpriteMove") { otvSpriteMove(t); return; }
+	if(ty == "SpriteMoveEnd") { otvSpriteMoveEnd(t); return; }
+	if(ty == "SpritePriority") { otvSpritePriority(t); return; }
+	if(ty == "SpriteQuake") { otvSpriteQuake(t); return; }
+	if(ty == "CharacterOpen") { otvClOpen(t, false); return; }
+	if(ty == "CharacterOpenBS") { otvClOpen(t, true); return; }
+	if(ty == "CharacterAction") { otvClAction(t); return; }
+	if(ty == "CharacterActionEnd") { otvClActionEnd(t); return; }
+	if(ty == "CharacterDelete") { otvClDelete(t); return; }
+	if(ty == "CharacterWait") { otvClWait(t); return; }
+	if(ty == "CharacterStop") { otvClStop(t); return; }
+	if(ty == "CharacterMove") { otvClMove(t); return; }
+	if(ty == "CharacterPriority") { otvClPriority(t); return; }
+	if(ty == "EffectQuake") { otvQuakeStart(t); return; }
+	if(ty == "EffectQuakeEnd") { otvQuakeEnd(t); return; }
+	if(ty == "Flash") { otvFlashStart(t); return; }
+	if(ty == "InOut")
+	{
+		if(t.time <= 0) { otvEndTask(t); return; }
+		// Type8 without a source //rule_in preset is not a neutral crossfade.
+		// Keep it fail-closed (no fake transition) until the preset is known.
+		if(otvStr(t.trans_kind) == "unknown_type8")
+		{
+			otvLog("TYPE8_BLOCK id=" + t.id + " rule_id=" + t.rule_id + " tick=" + OTV_TICK);
+			otvEndTask(t);
+			return;
+		}
+		if(otvStr(t.trans_kind) == "rule" && otvStr(t.rule_res) != "")
+			otvLog("TYPE8_PRESET id=" + t.id + " rule_id=" + t.rule_id + " rule=" + t.rule_res
+				+ " frames=" + t.time + " tick=" + OTV_TICK);
+		if(otvTransStart(t, t.trans_kind, t.rule_res, t.time)) otvWait(t, "transition", t.time);
+		else otvEndTask(t);
+		return;
+	}
+	if(ty == "InOut_Act")
+	{
+		if(OiaStart(t, OTV_STAGE, OTV_INOUT, OTV_PREV, otvRenderTo))
+			otvWait(t, "inout_act", t.time);
+		else otvEndTask(t);
+		return;
+	}
+	if(ty == "FadeOut")
+	{
+		otvFadeStart(0, 255, t.time, 0);
+		OtvEcSyncNoteFadeStart(t, t.time);
+		if(t.time > 0) otvWait(t, "timer", t.time);
+		else
+		{
+			if(otvInt(t.fadeout_sprite_delete, 0) == 1)
+			{
+				OTV_BS = null; OTV_FG = null;
+				for(var qs = 0; qs <= 10; qs++) OTV_SLOTS[qs] = null;
+				otvLog("SPRITE_DELETE source=fadeout id=" + t.id + " tick=" + OTV_TICK);
+			}
+			otvEndTask(t);
+		}
+		return;
+	}
+	if(ty == "FadeIn")
+	{
+		otvFadeStart(255, 0, t.time, 0);
+		if(t.time > 0) otvWait(t, "timer", t.time); else { OTV_FADE = null; otvEndTask(t); }
+		return;
+	}
+	if(ty == "TimeWait")
+	{
+		if(t.time > 0) otvWait(t, "timer", t.time); else otvEndTask(t);
+		return;
+	}
+	if(ty == "EyeCatch") { otvEyeCatch(t); return; }
+	if(ty == "EyeCatchEnd") { otvEyeCatchEnd(t); return; }
+	if(ty == "BacklogMessage")
+	{
+		if(OTV_BACKLOG_READY != true) { otvFail("backlog_module_missing"); return; }
+		if(OtvBacklogRecord(t) < 0) { otvFail("backlog_record_failed"); return; }
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "SetSceneName")
+	{
+		var snt = "";
+		try { snt = "" + t.scene_name; } catch(eSN) { snt = ""; }
+		if(snt == "") snt = otvTaskProp(t, "SceneName");
+		if(OtvSceneStateSetTitle(snt, "task", t.id) < 0) { otvFail("scene_name_missing"); return; }
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "NextScene")
+	{
+		var ns = t.next_scene;
+		if(OTV_ENTRY_READY == true)
+		{
+			ns = OtvEntryNextSceneTarget(t);
+			if(ns == "") { otvFail("next_scene_target"); return; }
+		}
+		if(ns == "" || ns === void) { otvFail("next_scene_target"); return; }
+		t.next_scene = ns;
+		otvSceneSwitch(t);
+		return;
+	}
+	if(ty == "Jump_Tag")
+	{
+		if(OTV_ENTRY_READY != true) { otvFail("entry_adapter_missing"); return; }
+		var jt = OtvEntryJumpTag(t);
+		if(jt == "") { otvFail("jump_tag_target"); return; }
+		otvEndTask(t);
+		otvJumpTag(jt, t.id);
+		return;
+	}
+	if(ty == "FlagOperation")
+	{
+		if(OTV_ENTRY_STATE_READY != true) { otvFail("entry_state_adapter_missing"); return; }
+		if(OtvEntryStateFlagOperation(t) < 0) { otvFail("save_flag_operation_failed"); return; }
+		otvEndTask(t);
+		return;
+	}
+	if(ty == "FlagSwitch_Tag")
+	{
+		if(OTV_ENTRY_STATE_READY != true) { otvFail("entry_state_adapter_missing"); return; }
+		var es = OtvEntryStateFlagSwitch(t);
+		if(es < 0) { otvFail("save_flag_switch_failed"); return; }
+		otvEndTask(t);
+		if(es == 1)
+		{
+			var et = OtvEntryJumpTag(t);
+			if(et == "") { otvFail("local_flag_switch_target"); return; }
+			otvJumpTag(et, t.id);
+		}
+		return;
+	}
+	if(ty == "MessageSwitch_Tag")
+	{
+		if(OTV_CHOICE_READY != true) { otvFail("choice_consumer_missing"); return; }
+		var cr = 0;
+		try { cr = OtvChoiceBegin(t); } catch(eCB) { cr = 0; }
+		if(cr != 1) { otvFail("message_switch_incomplete"); return; }
+		OTV_DIALOG = OtvChoiceDialog();
+		if(OTV_DIALOG === null) { OtvChoiceCancel(); otvFail("message_switch_dialog"); return; }
+		otvRender();
+		otvWait(t, "message_switch", 0);
+		OTV_WAIT.choice = -1;
+		OTV_WAIT.choice_tag = "";
+		return;
+	}
+	if(ty == "End") { otvBoundary(t, "end", ""); return; }
+	if(ty == "MoviePlay")
+	{
+		var mv = otvTaskProp(t, "Movie");
+		var ew = otvTaskProp(t, "EndWait");
+		var sk = otvTaskProp(t, "Skip");
+		var lp = otvTaskProp(t, "Loop");
+		otvLog("MOVIE_SRC movie=" + mv + " endwait=" + ew + " skip=" + sk + " loop=" + lp + " tick=" + OTV_TICK);
+		var mt = %[ id: t.id, task_type: "MoviePlay", Movie: otvInt(mv, -1), EndWait: otvInt(ew, 0), Skip: otvInt(sk, -999), SkipSource: otvInt(sk, -999), Loop: otvInt(lp, 0) ];
+		OTV_MOVIE_TASK_SKIP = otvInt(sk, -999);
+		var mr = OtvMoviePlayTask(mt);
+		if(mr == 1) { otvWait(t, "movie", 0); return; }
+		if(mr == 0) { otvEndTask(t); return; }
+		otvFail("movie_play_failed"); return;
+	}
+	if(ty == "MovieStop")
+	{
+		var mt = %[ id: t.id, task_type: "MovieStop", EndWait: otvInt(otvTaskProp(t, "EndWait"), 0) ];
+		var ms = OtvMovieStopTask(mt);
+		if(ms == 1) { otvWait(t, "movie", 0); return; }
+		if(ms == 0) { otvEndTask(t); return; }
+		otvFail("movie_stop_failed"); return;
+	}
+	if(ty == "GlobalFlagOperation")
+	{
+		var fr = OtvStoryFlagOperationTask(t);
+		if(fr < 0) { otvStoryStateErrorContext(t, "Action", "begin", OtvStoryLastError()); otvFail("global_flag_operation_failed"); return; }
+		otvEndTask(t); return;
+	}
+	if(ty == "GlobalFlagSwitch_Tag")
+	{
+		var sr = OtvStoryFlagSwitchTask(t);
+		if(sr < 0) { otvStoryStateErrorContext(t, "Operator", "begin", OtvStoryLastError()); otvFail("global_flag_switch_failed"); return; }
+		otvEndTask(t);
+		if(sr == 1) otvJumpTag(t.next_tag, t.id);
+		return;
+	}
+	if(ty == "Achievement")
+	{
+		var ar = OtvStoryAchievementTask(t);
+		if(ar < 0) { otvStoryStateErrorContext(t, "ID", "begin", OtvStoryLastError()); otvFail("achievement_failed"); return; }
+		otvEndTask(t); return;
+	}
+	otvFail("unknown_task_type:" + ty);
+}
+
+// ------------------------------------------------------------
+// 输入
+// ------------------------------------------------------------
+function otvSelectChoice(i)
+{
+	var tag = "";
+	try { tag = OtvChoiceSelect(i); } catch(eCS) { tag = ""; }
+	if(tag == "")
+	{
+		try { OtvChoiceCancel(); } catch(eCC) { }
+		OTV_DIALOG = null;
+		otvFail("message_switch_select_failed");
+		return;
+	}
+	OTV_WAIT.choice = i;
+	OTV_WAIT.choice_tag = tag;
+	try
+	{
+		var st = OtvEntryStateStats();
+		otvLog("CHOICE_RESULT task=" + OTV_WAIT.id + " choice=" + i + " tag=" + tag
+			+ " save_ops=" + st.save_ops + " mode=" + st.mode + " tick=" + OTV_TICK);
+	}
+	catch(eSR) { otvLog("CHOICE_RESULT task=" + OTV_WAIT.id + " choice=" + i + " tag=" + tag + " tick=" + OTV_TICK); }
+	if(OTV_TEST_DRIVE !== null && OTV_TEST_DRIVE !== void) OTV_DRIVE_CHOICE_COMMITTED = true;
+	if(OTV_DIALOG !== null) OTV_DIALOG.active = false;
+	otvWake();
+}
+
+// ------------------------------------------------------------
+// Explicit automated-test drive (test deployment only)
+// The normal entry has no otv_test_drive.tjs.  This code performs only
+// in-game calls; it does not touch OS focus/global mouse/keyboard.
+// ------------------------------------------------------------
+function otvDriveSceneId()
+{
+	try { if(OTV_SCENE !== null && OTV_SCENE !== void) return "" + OTV_SCENE.id; } catch(eS) { }
+	return "(none)";
+}
+
+function otvDriveLogShot(role)
+{
+	var name = "otv_test_" + role + ".png";
+	var ok = false;
+	try { ok = otvExportShot(name); } catch(eS) { ok = false; }
+	otvLog("TEST_SHOT role=" + role + " name=" + name + " ok=" + (ok ? 1 : 0)
+		+ " scene=" + otvDriveSceneId() + " tick=" + OTV_TICK);
+}
+
+function otvDriveNoJump(w)
+{
+	otvLog("NOJUMP_ENTER task=" + w.id + " next_len=" + ("" + w.next_tag).length + " tick=" + OTV_TICK);
+	var jt = "" + w.next_tag;
+	OTV_WAIT = null;
+	OTV_STATE = "running";
+	if(OTV_DIALOG !== null) OTV_DIALOG.active = false;
+	var tid = -1;
+	for(var i = 0; i < OTV_LABELS.count; i++) if(OTV_LABELS[i].name == jt) tid = OTV_LABELS[i].id;
+	var idx = -1;
+	for(var j = 0; j < OTV_RUN.count; j++) if(OTV_RUN[j].id == tid) idx = j;
+	otvLog("NOJUMP_RESOLVE label=" + tid + " idx=" + idx + " labels=" + OTV_LABELS.count + " run=" + OTV_RUN.count);
+	if(tid < 0 || idx < 0) { otvFail("drive_nojump_target"); return; }
+	otvLog("INPUT source=test_cli programmatic=1 action=nojump direct=1"
+		+ " task=" + w.id + " scene=" + otvDriveSceneId() + " target=" + tid + " tick=" + OTV_TICK);
+	OTV_INDEX = idx;
+	otvLog("NOJUMP_SET idx=" + OTV_INDEX + " tick=" + OTV_TICK);
+}
+
+function otvDriveStop(reason)
+{
+	if(OTV_DRIVE_EXIT_AT > 0) return;
+	OTV_DRIVE_EXIT_REASON = "" + reason;
+	OTV_DRIVE_EXIT_AT = OTV_TICK + 24;
+	otvLog("TEST_STOP reason=" + reason + " scene=" + otvDriveSceneId()
+		+ " id=" + ((OTV_WAIT === null) ? -1 : OTV_WAIT.id)
+		+ " kind=" + ((OTV_WAIT === null) ? "" : OTV_WAIT.kind)
+		+ " tick=" + OTV_TICK);
+}
+
+function otvDriveSelectionForWait(w)
+{
+	if(OTV_DRIVE_SELECT_MAP_ACTIVE == true)
+	{
+		var scene = otvDriveSceneId();
+		var key = scene + ":" + w.id;
+		if(OTV_DRIVE_SELECT_USED[key] == 1) return null;
+		for(var i = 0; i < OTV_DRIVE_SELECTS.count; i++)
+		{
+			var row = OTV_DRIVE_SELECTS[i];
+			var rowScene = "";
+			var rowTask = -1;
+			var rowChoice = -1;
+			try { rowScene = "" + row.scene; rowTask = otvInt(row.task, -1); rowChoice = otvInt(row.choice, -1); }
+			catch(eRow) { continue; }
+			if(rowScene == scene && rowTask == w.id && rowChoice >= 0)
+				return %[ key: key, choice: rowChoice, scene: scene, task: w.id ];
+		}
+		return null;
+	}
+	if(OTV_DRIVE_SELECT >= 0 && OTV_DRIVE_SELECT_DONE != true)
+		return %[ key: otvDriveSceneId() + ":" + w.id, choice: OTV_DRIVE_SELECT,
+			scene: otvDriveSceneId(), task: w.id ];
+	return null;
+}
+
+function otvDriveTick()
+{
+	if(OTV_TEST_DRIVE === null || OTV_TEST_DRIVE === void) return;
+	if(OTV_STATE == "waiting" && OTV_WAIT !== null)
+		otvLog("DRIVE wait kind=" + OTV_WAIT.kind + " type=" + OTV_WAIT.type + " tick=" + OTV_TICK);
+	if(OTV_DRIVE_HOLD_LOGGED == true) return;
+	if(OTV_DRIVE_STOP == "choice_branch_body" && OTV_DRIVE_CHOICE_COMMITTED == true
+		&& OTV_STATE == "waiting" && OTV_WAIT !== null)
+	{
+		if(OTV_DRIVE_BRANCH_BODY_STOPPED != true && OTV_WAIT.kind == "message"
+			&& OTV_MSG !== null && OTV_MSG.done == true)
+		{
+			OTV_DRIVE_BRANCH_BODY_STOPPED = true;
+			otvDriveLogShot("choice_branch_body");
+			otvLog("TEST_BRANCH_BODY scene=" + otvDriveSceneId() + " id=" + OTV_WAIT.id
+				+ " kind=message done=1 tick=" + OTV_TICK);
+			otvDriveStop("choice_branch_body_reached");
+		}
+		return;
+	}
+	if(OTV_DRIVE_EXIT_AT > 0)
+	{
+		if(OTV_TICK >= OTV_DRIVE_EXIT_AT && OTV_CLOSING != true)
+		{
+			OTV_CLOSING = true;
+			OTV_DRIVE_HOLD_LOGGED = true;
+			try { if(OTV_TIMER !== null) OTV_TIMER.enabled = false; } catch(eT) { }
+			otvLog("TEST_HOLD reason=" + OTV_DRIVE_EXIT_REASON + " controlled_exit=launcher"
+				+ " scene=" + otvDriveSceneId() + " tick=" + OTV_TICK);
+			OTV_DRIVE_EXIT_AT = 0;
+		}
+		return;
+	}
+	if(OTV_STATE == "blocked")
+	{
+		if(OTV_DRIVE_SHOT_DONE != true)
+		{
+			OTV_DRIVE_SHOT_DONE = true;
+			otvDriveLogShot("blocked");
+		}
+		otvLog("TEST_BLOCK scene=" + otvDriveSceneId() + " tick=" + OTV_TICK
+			+ " blocked=" + OTV_BLOCKED + " reason=frontend_blocked");
+		otvDriveStop("frontend_blocked");
+		return;
+	}
+	if(OTV_STATE != "waiting" || OTV_WAIT === null) return;
+	var w = OTV_WAIT;
+	if(OTV_DRIVE_STOP == "next_choice" && OTV_DRIVE_BOUNDARY_CHOICE_DONE == true
+		&& (w.kind == "message_switch" || w.kind == "choice"))
+	{
+		var nextSelection = (w.kind == "message_switch") ? otvDriveSelectionForWait(w) : null;
+		if(nextSelection === null)
+		{
+			otvLog("TEST_POST_CHOICE_BOUNDARY scene=" + otvDriveSceneId()
+				+ " id=" + w.id + " kind=" + w.kind + " tick=" + OTV_TICK);
+			otvDriveStop("post_choice_natural_boundary");
+			return;
+		}
+	}
+	if(w.kind == "message_switch")
+	{
+		OTV_DRIVE_PENDING_TICKS++;
+		if(OTV_DRIVE_SHOT_DONE != true && OTV_DRIVE_PENDING_TICKS >= 12)
+		{
+			OTV_DRIVE_SHOT_DONE = true;
+			otvDriveLogShot("choice_pending");
+		}
+		if(OTV_DRIVE_MODE == "natural" && OTV_DRIVE_STOP == "first_wait"
+			&& OTV_DRIVE_PENDING_TICKS >= 12 && OTV_DRIVE_NATURAL_WAIT_STOPPED != true)
+		{
+			OTV_DRIVE_NATURAL_WAIT_STOPPED = true;
+			otvLog("TEST_CHOICE_PENDING scene=" + otvDriveSceneId() + " id=" + w.id
+				+ " kind=message_switch pending=1 tick=" + OTV_TICK);
+			otvDriveStop("natural_choice_pending");
+			return;
+		}
+		var selection = otvDriveSelectionForWait(w);
+		if(selection !== null && OTV_DRIVE_PENDING_TICKS >= 24)
+		{
+			OTV_DRIVE_SELECT_USED[selection.key] = 1;
+			if(OTV_DRIVE_SELECT_MAP_ACTIVE != true) OTV_DRIVE_SELECT_DONE = true;
+			otvLog("INPUT source=test_cli programmatic=1 action=select"
+				+ " index=" + selection.choice + " scene=" + selection.scene
+				+ " task=" + w.id + " tick=" + OTV_TICK);
+			otvSelectChoice(selection.choice);
+			if(OTV_STATE != "blocked" && selection.scene == OTV_DRIVE_BOUNDARY_CHOICE_SCENE
+				&& selection.task == OTV_DRIVE_BOUNDARY_CHOICE_TASK)
+				OTV_DRIVE_BOUNDARY_CHOICE_DONE = true;
+			OTV_DRIVE_PENDING_TICKS = 0;
+		}
+		return;
+	}
+	if(w.kind == "choice" && w.type == "SceneJumpDialog")
+	{
+		if(OTV_DRIVE_NOJUMP == 1 && OTV_DRIVE_NOJUMP_DONE != true)
+		{
+			OTV_DRIVE_NOJUMP_DONE = true;
+			otvDriveNoJump(w);
+		}
+		return;
+	}
+	if(w.kind == "message" && OTV_DRIVE_STOP == "scene_body"
+		&& (OTV_DRIVE_STOP_SCENE == "" || otvDriveSceneId() == OTV_DRIVE_STOP_SCENE))
+	{
+		if(OTV_MSG !== null && OTV_MSG.done == true && OTV_DRIVE_BODY_SHOT_DONE != true)
+		{
+			OTV_DRIVE_BODY_SHOT_DONE = true;
+			otvDriveLogShot("scene_body");
+			otvLog("TEST_SCENE_BODY scene=" + otvDriveSceneId() + " id=" + w.id
+				+ " kind=message done=1 continue=" + OTV_DRIVE_CONTINUE_AFTER_BODY
+				+ " tick=" + OTV_TICK);
+			if(OTV_DRIVE_CONTINUE_AFTER_BODY != 1)
+				otvDriveStop("scene_body_reached");
+		}
+		return;
+	}
+	if(w.kind == "message" && OTV_DRIVE_STOP == "body_wait")
+	{
+		if(OTV_MSG !== null && OTV_MSG.done == true && OTV_DRIVE_BODY_SHOT_DONE != true)
+		{
+			OTV_DRIVE_BODY_SHOT_DONE = true;
+			otvDriveLogShot("body");
+			otvLog("TEST_BODY scene=" + otvDriveSceneId() + " id=" + w.id
+				+ " kind=message done=1 tick=" + OTV_TICK);
+			otvDriveStop("body_wait_reached");
+		}
+		return;
+	}
+	if(w.kind == "message" && (OTV_DRIVE_STOP == "first_message" || OTV_DRIVE_STOP == "first_wait"))
+	{
+		if(OTV_MSG !== null && OTV_MSG.done == true && OTV_DRIVE_BODY_SHOT_DONE != true)
+		{
+			OTV_DRIVE_BODY_SHOT_DONE = true;
+			otvDriveLogShot("natural_first_message");
+			otvLog("TEST_BODY scene=" + otvDriveSceneId() + " id=" + w.id
+				+ " kind=message done=1 tick=" + OTV_TICK);
+			otvDriveStop("natural_first_message");
+		}
+		return;
+	}
+}
+
+function otvHandleClick(x, y)
+{
+	if(OTV_STATE != "waiting" || OTV_WAIT === null) return;
+	if(OTV_WAIT.kind == "message")
+	{
+		if(OTV_MSG !== null && OTV_MSG.done != true)
+		{
+			OTV_MSG.reveal = OTV_MSG.total;
+			OTV_MSG.done = true;
+			// 不在输入回调里直接操作 Layer，统一交给 otvTick 渲染，避免快点重入 fillRect。
+		}
+		else otvWake();
+		return;
+	}
+	if(OTV_WAIT.kind == "message_switch")
+	{
+		var ci = -1;
+		try { ci = OtvChoiceHitTest(x, y); } catch(eCH) { ci = -1; }
+		if(ci < 0) { otvLog("CHOICE_CLICK action=outside"); return; }
+		otvSelectChoice(ci);
+		return;
+	}
+	if(OTV_WAIT.kind == "choice") { OTV_WAIT.choice = 0; otvWake(); return; }
+	if(OTV_WAIT.kind == "eye") { otvWake(); return; }
+}
+
+function otvOnClick(x, y)
+{
+	if(OTV_INPUT_BUSY) return;
+	OTV_INPUT_BUSY = true;
+	try { otvHandleClick(x, y); }
+	catch(eI) { otvLog("INPUT_ERROR tick=" + OTV_TICK); }
+	OTV_INPUT_BUSY = false;
+}
+function otvOnKey(key)
+{
+	if(OTV_STATE == "waiting" && OTV_WAIT !== null && OTV_WAIT.kind == "message_switch")
+	{
+		if(key == 27)
+		{
+			try { OtvChoiceCancel(); } catch(eC0) { }
+			try { OtvURequestStop("user_escape"); } catch(eC1) { }
+			return;
+		}
+		var kn = 0;
+		try { kn = OtvChoiceCount(); } catch(eC2) { kn = 0; }
+		if(key >= 49 && key <= 51)
+		{
+			var ki = key - 49;
+			if(ki < kn) otvSelectChoice(ki);
+			else otvLog("CHOICE_KEY action=ignored index=" + ki + " count=" + kn);
+			return;
+		}
+		if(key == 38 || key == 40)
+		{
+			if(OTV_DIALOG !== null)
+			{
+				var ks = otvInt(OTV_DIALOG.sel, -1);
+				if(ks < 0) ks = 0;
+				else ks += (key == 40) ? 1 : -1;
+				if(ks < 0) ks = kn - 1;
+				if(ks >= kn) ks = 0;
+				OTV_DIALOG.sel = ks;
+				otvLog("CHOICE_HIGHLIGHT index=" + ks);
+			}
+			return;
+		}
+		if(key == 13)
+		{
+			if(OTV_DIALOG !== null && otvInt(OTV_DIALOG.sel, -1) >= 0)
+				otvSelectChoice(OTV_DIALOG.sel);
+			else
+				otvLog("CHOICE_ENTER action=no_highlight");
+			return;
+		}
+		if(key == 32) { otvLog("CHOICE_SPACE action=ignored"); return; }
+		return;
+	}
+	if(key == 27) { try { OtvURequestStop("user_escape"); } catch(eC) { } return; }
+	if(key == 32 || key == 13) { otvOnClick(0, 0); return; }
+	if(key == 74 && OTV_STATE == "waiting" && OTV_WAIT !== null && OTV_WAIT.kind == "choice")
+	{
+		OTV_WAIT.choice = 1;
+		otvWake();
+	}
+}
+
+// ------------------------------------------------------------
+// 截图/主循环/启动
+// ------------------------------------------------------------
+function otvGeoFindSlot(tex)
+{
+	if(OTV_BS !== null && OTV_BS !== void && otvInt(OTV_BS.tex_id, -999) == tex && otvInt(OTV_BS.opacity, 0) >= 250 && OTV_BS.fadeLeft <= 0) return OTV_BS;
+	if(OTV_FG !== null && OTV_FG !== void && otvInt(OTV_FG.tex_id, -999) == tex && otvInt(OTV_FG.opacity, 0) >= 250 && OTV_FG.fadeLeft <= 0) return OTV_FG;
+	for(var p = 0; p <= 10; p++)
+	{
+		var s = OTV_SLOTS[p];
+		if(s !== null && s !== void && otvInt(s.tex_id, -999) == tex && otvInt(s.opacity, 0) >= 250 && s.fadeLeft <= 0) return s;
+	}
+	return null;
+}
+
+function otvGeoArmTask(t)
+{
+	if(OTV_GEO_EVIDENCE != true) return;
+	if(OTV_SCENE === null || OTV_SCENE.id != "M01_02") return;
+	var nm = otvStr(t.name);
+	var target = "";
+	var tex = -1;
+	if(nm == "Task610") { target = "P_M01_02_Task610_gate"; tex = 164; }
+	else if(nm == "Task1340") { target = "P_M01_02_Task1340_gate"; tex = 164; }
+	else if(nm == "Task220") { target = "P_M01_02_Task220_cg"; tex = 911; }
+	else if(nm == "Task360") { target = "P_M01_02_Task360_kob"; tex = 704; }
+	else if(nm == "Task1030") { target = "P_M01_02_Task1030_cg"; tex = 913; }
+	else if(nm == "Task1070") { target = "P_M01_02_Task1070_cg"; tex = 912; }
+	if(target == "") return;
+	for(var i = 0; i < OTV_GEO_PENDING.count; i++)
+		if(OTV_GEO_PENDING[i].name == target) return;
+	OTV_GEO_PENDING.push(%[ name: target, kind: "slot", tex: tex, start: OTV_TICK, delay: 0, ready: 0, id: t.id ]);
+	otvLog("GEO_ARM target=" + target + " kind=slot tex=" + tex + " id=" + t.id + " tick=" + OTV_TICK);
+}
+
+function otvGeoArmChar()
+{
+	if(OTV_GEO_EVIDENCE != true) return;
+	if(OTV_SCENE === null || OTV_SCENE.id != "M01_02") return;
+	var target = "P_M01_02_Task700_char";
+	for(var i = 0; i < OTV_GEO_PENDING.count; i++)
+		if(OTV_GEO_PENDING[i].name == target) return;
+	OTV_GEO_PENDING.push(%[ name: target, kind: "char", tex: -1, start: OTV_TICK, delay: 0, ready: 0, id: 700 ]);
+	otvLog("GEO_ARM target=" + target + " kind=char tick=" + OTV_TICK);
+}
+
+function otvGeoArmAction()
+{
+	if(OTV_GEO_EVIDENCE != true) return;
+	if(OTV_SCENE === null || OTV_SCENE.id != "M01_02") return;
+	var target = "P_M01_02_Task1620_action";
+	for(var i = 0; i < OTV_GEO_PENDING.count; i++)
+		if(OTV_GEO_PENDING[i].name == target) return;
+	OTV_GEO_PENDING.push(%[ name: target, kind: "action", tex: -1, start: OTV_TICK, delay: 0, ready: 0, id: 1620 ]);
+	otvLog("GEO_ARM target=" + target + " kind=action tick=" + OTV_TICK);
+}
+
+function otvGeoShotNow(name)
+{
+	if(OTV_GEO_EVIDENCE != true) return;
+	for(var i = 0; i < OTV_GEO_PENDING.count; i++)
+		if(OTV_GEO_PENDING[i].name == name) return;
+	OTV_GEO_PENDING.push(%[ name: name, kind: "now", tex: -1, start: OTV_TICK, delay: 0, ready: 0, id: -1 ]);
+	otvLog("GEO_ARM target=" + name + " kind=now tick=" + OTV_TICK);
+}
+
+function otvGeoEvidenceTick()
+{
+	if(OTV_GEO_EVIDENCE != true || OTV_GEO_PENDING.count <= 0) return;
+	for(var i = OTV_GEO_PENDING.count - 1; i >= 0; i--)
+	{
+		var p = OTV_GEO_PENDING[i];
+		if(p.delay > 0) { p.delay--; continue; }
+		var ready = false;
+		var state = "";
+		if(p.kind == "now") { ready = true; state = "immediate"; }
+		else if(p.kind == "slot")
+		{
+			var slot = otvGeoFindSlot(p.tex);
+			if(slot === null)
+			{
+				if(OTV_TICK - p.start > 120) { otvLog("GEO_ABORT target=" + p.name + " reason=slot_gone tex=" + p.tex + " tick=" + OTV_TICK); OTV_GEO_PENDING.erase(i); }
+				continue;
+			}
+			p.ready++;
+			if(p.ready >= 2) { ready = true; state = "slot_stable tex=" + p.tex + " op=" + otvInt(slot.opacity, 0); }
+		}
+		else if(p.kind == "char")
+		{
+			var cr = false;
+			for(var ci = 0; ci < OTV_CHARS.count; ci++)
+				if(OTV_CHARS[ci].opacity >= 250 && OTV_CHARS[ci].layer !== null) { cr = true; break; }
+			if(!cr) { if(OTV_TICK - p.start > 120) { otvLog("GEO_ABORT target=" + p.name + " reason=char_gone tick=" + OTV_TICK); OTV_GEO_PENDING.erase(i); } continue; }
+			p.ready++;
+			if(p.ready >= 2) { ready = true; state = "char_stable"; }
+		}
+		else if(p.kind == "action")
+		{
+			var ar = false;
+			for(var ai = 0; ai < OTV_CHARS.count; ai++)
+				if(OTV_CHARS[ai].actionLeft > 0 && OTV_CHARS[ai].opacity >= 250) { ar = true; break; }
+			if(!ar) { if(OTV_TICK - p.start > 120) { otvLog("GEO_ABORT target=" + p.name + " reason=action_gone tick=" + OTV_TICK); OTV_GEO_PENDING.erase(i); } continue; }
+			p.ready++;
+			if(p.ready >= 4) { ready = true; state = "action_active"; }
+		}
+		if(!ready) continue;
+		var ok = otvExportShot(p.name + ".png");
+		otvLog("GEO_SHOT target=" + p.name + " kind=" + p.kind + " " + state + " ok=" + (ok ? 1 : 0) + " tick=" + OTV_TICK);
+		OTV_GEO_PENDING.erase(i);
+	}
+}
+
+function otvExportShot(name)
+{
+	if(OTV_STAGE === null) return false;
+	var dir = "";
+	try { dir = "" + Debug.logLocation; } catch(eD) { dir = ""; }
+	if(dir == "") { otvLog("SHOT name=" + name + " ok=0"); return false; }
+	var last = dir.charAt(dir.length - 1);
+	if(last != "\\" && last != "/") dir += "\\";
+	try
+	{
+		var bmp = new Bitmap();
+		OTV_STAGE.copyToBitmapFromMainImage(bmp);
+		bmp.save(OTVU_REQUEST.outputRoot + "/" + name, "png");
+		otvLog("SHOT name=" + name + " ok=1 tick=" + OTV_TICK);
+		return true;
+	}
+	catch(eS) { otvLog("SHOT name=" + name + " ok=0 tick=" + OTV_TICK); return false; }
+}
+
+function otvBgmFadeTick()
+{
+	if(OTV_BGM_FADE === null) return;
+	if(OTV_BGM_FADE.left > 0) OTV_BGM_FADE.left--;
+	try
+	{
+		if(UIAudioBgm !== null && UIAudioBgm !== void && OTV_BGM_FADE.frames > 0)
+			UIAudioBgm.volume = Math.floor(OTV_BGM_VOL * OTV_BGM_FADE.left / OTV_BGM_FADE.frames);
+	}
+	catch(eV) { }
+	if(OTV_BGM_FADE.left <= 0)
+	{
+		try { uiAudioStopBgm(); } catch(eS) { }
+		try { if(UIAudioBgm !== null && UIAudioBgm !== void) UIAudioBgm.volume = OTV_BGM_VOL; } catch(eR) { }
+		OTV_BGM_FADE = null;
+		otvLog("AUDIO kind=bgm action=stop tick=" + OTV_TICK);
+	}
+}
+
+function otvStep()
+{
+	var guard = 0;
+	while(OTV_STATE == "running" && guard < 32)
+	{
+		guard++;
+		if(OTV_INDEX >= OTV_RUN.count)
+		{
+			otvLog("DONE status=end_of_list executed=" + OTV_EXECUTED + " blocked=" + OTV_BLOCKED
+				+ " scenes=" + (OTV_SCENE_INDEX + 1) + " tick=" + OTV_TICK);
+			OTV_STATE = "ended";
+			OTV_CLOSE_AT = OTV_TICK + 30;
+			return;
+		}
+		var t = OTV_RUN[OTV_INDEX];
+		OTV_INDEX++;
+		otvExecTask(t);
+		if(OTV_COMPONENT_SHOT_TASK >= 0 && t.id == OTV_COMPONENT_SHOT_TASK
+			&& OTV_COMPONENT_SHOT_DONE != true)
+		{
+			OTV_COMPONENT_SHOT_DONE = true;
+			OTV_COMPONENT_SHOT_PENDING = t.id;
+		}
+		otvAudioMuteApply();
+		if(OTV_TEST_DRIVE !== null && OTV_DRIVE_STOP_TASK > 0 && t.id == OTV_DRIVE_STOP_TASK)
+		{
+			otvDriveStop("task_stop_" + t.id);
+			return;
+		}
+	}
+}
+
+function otvTick()
+{
+	OTV_TICK++;
+	try { if(typeof OtvSeTick != "void") OtvSeTick(); }
+	catch(eSeTick) { otvFail("se_tick_exception:" + eSeTick); return; }
+	if(OTV_FX_READY) OtvRuntimeEffect.Tick(OTV_TICK);
+	if(OTV_TEST_DRIVE !== null && OTV_TICK < 80) otvLog("TICK " + OTV_TICK + " state=" + OTV_STATE);
+	if(OTV_STATE == "boot") return;
+	if(OTV_CLOSING) return;
+	if(OTV_STATE == "ended" || OTV_STATE == "blocked")
+	{
+		otvDriveTick();
+		if(OTV_CLOSING) return;
+		if(OTV_TEST_DRIVE !== null && OTV_DRIVE_HOLD_LOGGED != true)
+		{
+			OTV_DRIVE_HOLD_LOGGED = true;
+			OTV_CLOSING = true;
+			try { if(OTV_TIMER !== null) OTV_TIMER.enabled = false; } catch(eT0) { }
+			otvLog("TEST_HOLD reason=native_close_suppressed controlled_exit=launcher"
+				+ " scene=" + otvDriveSceneId() + " tick=" + OTV_TICK);
+			return;
+		}
+		if(OTV_CLOSE_AT > 0 && OTV_TICK >= OTV_CLOSE_AT)
+		{
+			OTV_CLOSING = true;
+			try { if(OTV_TIMER !== null) OTV_TIMER.enabled = false; } catch(eT) { }
+			otvLog("WINDOW_CLOSE source=self timer_stopped=1 tick=" + OTV_TICK);
+			OtvURequestStop("source_terminal");
+		}
+		return;
+	}
+	if(OTV_STATE == "hold")
+	{
+		otvDriveTick();
+		return;
+	}
+	if(OTV_TRANS !== null && OTV_TRANS.active == true)
+	{
+		if(OTV_STATE == "waiting") otvWaitTick();
+		return;
+	}
+
+	OtvMovieTick();
+	otvSlotTick();
+	otvClTick();
+	otvQuakeTick();
+	otvFlashTick();
+	otvEyeTick();
+	if(OTV_FADE !== null && OTV_FADE.active == true) otvFadeTick();
+	otvBgmFadeTick();
+	otvAudioMuteApply();
+	if(OTV_MSG !== null && OTV_MSG.done != true)
+	{
+		OTV_MSG.reveal += 6;
+		if(OTV_MSG.reveal >= OTV_MSG.total) { OTV_MSG.reveal = OTV_MSG.total; OTV_MSG.done = true; }
+	}
+	if(OTV_STATE == "waiting") otvWaitTick();
+	if(OTV_STATE == "running") otvStep();
+	otvAudioMuteApply();
+	otvRender();
+	if(OTV_COMPONENT_SHOT_PENDING >= 0)
+	{
+		var shotId = OTV_COMPONENT_SHOT_PENDING;
+		OTV_COMPONENT_SHOT_PENDING = -1;
+		var shotOk = otvExportShot("otv_component_task_" + shotId + ".png");
+		otvLog("COMPONENT_SHOT task=" + shotId + " ok=" + (shotOk ? 1 : 0)
+			+ " tick=" + OTV_TICK);
+	}
+	OtvEcSyncAfterRender();
+	otvGeoEvidenceTick();
+	otvDriveTick();
+
+	if(OTV_SHOT && OTV_SHOT_DONE[0] != true && OTV_SCENE.id == "M01_01"
+		&& OTV_SLOTS[1] !== null && OTV_SLOTS[1] !== void && OTV_SLOTS[1].opacity >= 250)
+	{
+		OTV_SHOT_DONE[0] = true;
+		otvExportShot("otv_shot_01_first_image.png");
+	}
+	if(OTV_SHOT && OTV_SHOT_DONE[1] != true && OTV_SCENE.id == "M01_01"
+		&& OTV_MSG !== null && OTV_MSG.done == true && OTV_MSG.task_id == 10)
+	{
+		OTV_SHOT_DONE[1] = true;
+		otvExportShot("otv_shot_02_message.png");
+	}
+	if(OTV_SHOT && OTV_SHOT_DONE[3] != true && OTV_SCENE.id == "M01_02"
+		&& OTV_CHARS.count > 0 && OTV_CHARS[0].opacity >= 200 && OTV_TRANS === null)
+	{
+		OTV_SHOT_DONE[3] = true;
+		otvExportShot("otv_shot_04_m01_02_character.png");
+	}
+}
+
+function otvSeamStartM09()
+{
+	if(!OtvUExists("otv_seam_start.txt")) return;
+	var idx = -1;
+	for(var i = 0; i < OTV_SCENES.count; i++) if(OTV_SCENES[i].id == "M09_01") idx = i;
+	if(idx < 0) { otvLog("SEAM_START missing M09_01"); return; }
+	otvLoadScene(idx, false);
+	var lay = otvImage("assets/otv/images/etc/black.png");
+	if(lay !== null)
+	{
+		var w = otvImgW(lay), h = otvImgH(lay);
+		OTV_FG = %[ layer: lay, tex_id: 0, x: 640, y: 360, w: w, h: h,
+			src_w: w, src_h: h, scale: 1.0, opacity: 255, target: 255,
+			fadeFrames: 0, fadeLeft: 0, fadeOut: 0, dead: 0, move: null, priority: 1 ];
+	}
+	OTV_MSG_VISIBLE = 0;
+	var ids = [238,239,240,284,306,285,241,242,332,243,244,245,246,247,248,249,250,331,333,330];
+	for(var j = 0; j < ids.length; j++)
+	{
+		var key = "" + ids[j];
+		try { if(OTV_CG_FLAGS[key] === void) { OTV_CG_FLAGS[key] = 1; OTV_CG_LIST.push(ids[j]); } } catch(eC) { }
+	}
+	otvLog("SEAM_START scene=M09_01 source=Y_M08_boundary fg=1 chars=0 cg=20 audio_omitted=1 tick=" + OTV_TICK);
+}
+
+function otvBoot()
+{
+	if(OTV_BUNDLE === null || OTV_BUNDLE === void) { otvFail("bundle_missing"); return; }
+	OTV_SCENES = OTV_BUNDLE.scenes;
+	OTV_RES = OTV_BUNDLE.resources;
+	OTV_AUTO = false;
+	OTV_SHOT = false;
+	OTV_GEO_EVIDENCE = false;
+	OTV_GEO_CHAR_DONE = false;
+	OTV_MIDSTORY_DEMO = 0;
+	try { if(OtvUExists("otv_midstory_demo.txt")) { OTV_MIDSTORY_DEMO = 1; OTV_ENTRY_NATURAL = 0; } } catch(eMD) { }
+	OTV_AUTO = (OTVU_REQUEST.auto == true);
+	try { OTV_SHOT = OtvUExists("otv_shot.txt"); } catch(eS) { OTV_SHOT = false; }
+	try { OTV_GEO_EVIDENCE = OtvUExists("otv_geo_evidence.txt"); } catch(eG) { OTV_GEO_EVIDENCE = false; }
+	var okRes = 0;
+	for(var r = 0; r < OTV_RES.count; r++)
+	{
+		var ok = false;
+		try { ok = OtvUExists(OTV_RES[r].path); } catch(eR) { ok = false; }
+		if(ok) okRes++;
+		otvLog("RES n=" + (r + 1) + " total=" + OTV_RES.count + " kind=" + OTV_RES[r].kind + " ok=" + (ok ? 1 : 0));
+	}
+	otvLog("BOOT schema=" + OTV_BUNDLE.schema + " scenes=" + OTV_SCENES.count
+		+ " resources=" + OTV_RES.count + " auto=" + (OTV_AUTO ? 1 : 0));
+	otvLog("LIMIT inout_act=adapter9_type8_fallback chara_icon=name_chips cgflag=session_only color_tint=unapplied effect_other=unresolved(noise53=snow;42=blur) charmove=source_x_y quake=stage_setpos flash=white blur=9tap_approx entry44=44A choice44=44B backlog=record_only message_switch=explicit_input");
+	if(okRes != OTV_RES.count) { otvFail("resource_missing"); return; }
+	OTV_TEST_ACTIVE = (OTV_COMPONENT_TEST !== null && OTV_COMPONENT_TEST !== void);
+	if(OTV_TEST_ACTIVE)
+	{
+		OTV_TEST_ALLOW_SCENES = OTV_COMPONENT_TEST.allow_successor_scenes;
+		if(OTV_TEST_ALLOW_SCENES === null || OTV_TEST_ALLOW_SCENES === void) OTV_TEST_ALLOW_SCENES = [];
+		OTV_ASSET_TEST_ROOTS = OTV_COMPONENT_TEST.asset_test_roots;
+		if(OTV_ASSET_TEST_ROOTS === null || OTV_ASSET_TEST_ROOTS === void) OTV_ASSET_TEST_ROOTS = [];
+		otvLog("COMPONENT_TEST active=1 mode=" + OTV_COMPONENT_TEST.mode
+			+ " scene=" + OTV_COMPONENT_TEST.scene
+			+ " start_tag=" + OTV_COMPONENT_TEST.start_tag
+			+ " runtime_start=" + OTV_COMPONENT_TEST.runtime_start_task
+			+ " choice=" + OTV_COMPONENT_TEST.runtime_choice_task
+			+ " allow=" + OTV_TEST_ALLOW_SCENES.count
+			+ " roots=" + OTV_ASSET_TEST_ROOTS.count);
+		var testIdx = -1;
+		for(var ti = 0; ti < OTV_SCENES.count; ti++)
+			if(OTV_SCENES[ti].id == OTV_COMPONENT_TEST.scene) testIdx = ti;
+		if(testIdx < 0) { otvFail("component_test_scene_missing"); return; }
+		otvLoadScene(testIdx, false);
+		if(OTV_ENTRY_STATE_READY == true)
+		{
+			var exs = OtvEntryStateBeginExplicit(OTV_COMPONENT_TEST.scene, 4, 1);
+			if(exs === null) { otvFail("entry_state_explicit_failed"); return; }
+			otvLog("ENTRY_STATE explicit scene=" + OTV_COMPONENT_TEST.scene
+				+ " component=4 reset_save=1 mode=" + exs.mode);
+		}
+		var testTag = "";
+		var testStartTask = -1;
+		var testShotTask = -1;
+		try { testTag = "" + OTV_COMPONENT_TEST.start_tag; } catch(eTag) { testTag = ""; }
+		try { testStartTask = otvInt(OTV_COMPONENT_TEST.start_task, -1); }
+		catch(eStartTask) { testStartTask = -1; }
+		try { testShotTask = otvInt(OTV_COMPONENT_TEST.shot_task, -1); }
+		catch(eShotTask) { testShotTask = -1; }
+		OTV_COMPONENT_SHOT_TASK = testShotTask;
+		if(testTag != "") otvJumpTag(testTag, -1);
+		if(testStartTask >= 0)
+		{
+			// Explicit component fixture only: start at a real source task id
+			// in this scene.  Prior tasks are intentionally not executed, so
+			// this is not a natural entry and must be recorded as such.
+			var startIdx = -1;
+			for(var sj = 0; sj < OTV_RUN.count; sj++)
+				if(otvInt(OTV_RUN[sj].id, -1) == testStartTask) { startIdx = sj; break; }
+			if(startIdx < 0) { otvFail("component_test_start_task_missing"); return; }
+			OTV_INDEX = startIdx;
+		}
+		else if(testTag == "") { otvFail("component_test_start_missing"); return; }
+		OTV_STATE = "running";
+		OTV_START_TICK = OTV_TICK;
+		otvLog("COMPONENT_TEST_START scene=" + OTV_COMPONENT_TEST.scene
+			+ " tag=" + testTag + " task=" + testStartTask + " tick=" + OTV_TICK);
+		return;
+	}
+	if(OTV_SEAM_ACTIVE)
+	{
+		// Explicit continuation seam.  It is data-driven (otv_continue_seam.tjs)
+		// and only exists in an explicit continuation deployment.  The old real
+		// run ended D1 at source task 51 / NextScene S01_02E with CGFLAGS 1,2,3;
+		// this seam starts at that exact source task, seeds only those observed
+		// session CG flags, and does not claim a save, stage carry or a rerun of
+		// the six-scene chain.
+		var sm = OTV_CONTINUE_SEAM;
+		var sEntry = otvStr(sm.scene);
+		var sFrom = otvStr(sm.edge_from);
+		var sTo = otvStr(sm.edge_to);
+		var sTask = otvInt(sm.start_task, -1);
+		if(OTV_ENTRY_STATE_READY != true) { otvFail("continue_seam_entry_state"); return; }
+		if(sEntry == "" || sFrom == "" || sTo == "" || sEntry != sFrom
+			|| OtvEntryStateComponentOf(sFrom) != 5
+			|| OtvEntryStateComponentOf(sTo) != 5 || sTask < 0)
+		{ otvFail("continue_seam_shape"); return; }
+		if(OtvDemandEdgeSupported(sFrom, sTo) != true)
+		{ otvFail("continue_seam_edge"); return; }
+		OtvEntryStateColdBootGlobals();
+		var seb = OtvEntryStateBeginNatural(1, 0);
+		if(seb === null) { otvFail("continue_seam_begin"); return; }
+		var sec = OtvEntryStateSceneEnter(sEntry);
+		if(sec < 0) { otvFail("continue_seam_scene_enter"); return; }
+		var ssc = OtvSceneLoadForSwitch(sEntry);
+		if(ssc === null) { otvFail("continue_seam_scene_load:" + OtvLibLastReason()); return; }
+		OTV_SCENES = [ssc];
+		otvLoadScene(0, false);
+		var sIdx = -1;
+		for(var si = 0; si < OTV_RUN.count; si++)
+			if(otvInt(OTV_RUN[si].id, -1) == sTask) { sIdx = si; break; }
+		if(sIdx < 0) { otvFail("continue_seam_task"); return; }
+		OTV_INDEX = sIdx;
+		var scg = sm.cg_flags;
+		if(scg !== null && scg !== void)
+		{
+			for(var ci = 0; ci < scg.count; ci++)
+			{
+				var cv = otvInt(scg[ci], -1);
+				if(cv < 0) continue;
+				if(OTV_CG_FLAGS["" + cv] === void)
+				{
+					OTV_CG_FLAGS["" + cv] = 1;
+					OTV_CG_LIST.push(cv);
+				}
+			}
+		}
+		OTV_STATE = "running";
+		OTV_START_TICK = OTV_TICK;
+		otvLog("CONTINUE_SEAM_ENTRY mode=natural component=5 scene=" + sEntry
+			+ " begin_contract=proof1 save_reset=0 global=cold_boot");
+		otvLog("CONTINUE_SEAM mode=" + otvStr(sm.mode) + " from=" + sFrom
+			+ " to=" + sTo + " entry=" + sEntry + " choice=" + otvInt(sm.choice, -1)
+			+ " tag=" + otvStr(sm.tag) + " start_task=" + sTask
+			+ " cg_flags=" + otvStr(sm.cg_flags_text)
+			+ " stage_carry=0 saved_state=0 provenance=" + otvStr(sm.provenance)
+			+ " tick=" + OTV_TICK);
+		return;
+	}
+	if(OTV_ENTRY_NATURAL == 1)
+	{
+		if(OTV_TEST_MODE == true && OTV_DRIVE_MODE == "resume")
+		{
+			if(typeof OtvPrefixResumeBoot != "void" && OtvPrefixResumeBoot() == 1) return;
+			otvFail("prefix_resume_boot_failed");
+			return;
+		}
+		if(OTV_ENTRY_STATE_READY != true) { otvFail("natural_entry_state_missing"); return; }
+		OtvEntryStateColdBootGlobals();
+		var esd = null;
+		if(OTV_DRIVE_START_INDEX > 0)
+			esd = OtvEntryStateBeginAlternate(OTV_DRIVE_START_INDEX, 2, 1);
+		else
+			esd = OtvEntryStateBeginNatural(1, 1);
+		if(esd !== null)
+		{
+			var nidx = -1;
+			for(var ei = 0; ei < OTV_SCENES.count; ei++) if(OTV_SCENES[ei].id == esd.scene) nidx = ei;
+			if(nidx < 0)
+			{
+				otvLog("ENTRY_STATE natural_scene_missing scene=" + esd.scene + " action=library_required");
+				if(OTV_LIB_ACTIVE == true)
+				{
+					var nsc = (OTV_DRIVE_START_INDEX > 0)
+						? OtvSceneLoadForEntry(esd.scene)
+						: OtvSceneLoadForSwitch(esd.scene);
+					if(nsc !== null) { OTV_SCENES = [nsc]; nidx = 0; }
+					else otvLog("ENTRY_STATE library_block scene=" + esd.scene + " reason=" + OtvLibLastReason());
+				}
+			}
+			if(nidx < 0) { otvFail("natural_entry_scene_missing"); return; }
+			otvLoadScene(nidx, false);
+			OTV_STATE = "running";
+			OTV_START_TICK = OTV_TICK;
+			otvLog("START scenes=" + OTV_SCENES.count + " entry=" + esd.scene
+				+ " entry_kind=" + (OTV_DRIVE_START_INDEX > 0 ? "alternate" : "natural")
+				+ " start_index=" + OTV_DRIVE_START_INDEX
+				+ " mode=" + esd.mode + " tick=" + OTV_TICK);
+			return;
+		}
+		otvFail("natural_entry_state_failed");
+		return;
+	}
+	otvLoadScene(0, false);
+	otvLog("ENTRY_STATE natural=0 explicit_midstory=1 scene=" + OTV_SCENES[0].id);
+	otvSeamStartM09();
+	OTV_STATE = "running";
+	OTV_START_TICK = OTV_TICK;
+	otvLog("START scenes=" + OTV_SCENES.count + " tick=" + OTV_TICK);
+}
+
+function OtvUnifiedBoot()
+{
+	OtvUAttach();
+	OiaInit(OTV_W, OTV_H);
+	try { OiaSetType8Strict(1); } catch(eT8) { }
+	OiaBind(OTV_STAGE, OTV_INOUT, OTV_PREV);
+	// Keep native Window class intact; shared host owns it.
+	OTV_BLACK = otvMakeBlack();
+	try { OtvUExec("ui_audio.tjs"); } catch(eAM) { otvLog("ERROR code=audio_module"); }
+	try { OtvUExec("otv_audio_test_mute_adapter.tjs"); } catch(eMute) { otvLog("ERROR code=audio_mute_module"); }
+	try { OtvUExec("otv_eyecatch_sync_adapter.tjs"); } catch(eEC) { otvLog("ERROR code=eyecatch_sync_module"); }
+	try { OtvUExec("otv_movie_task_adapter.tjs"); } catch(eMV) { otvLog("ERROR code=movie_task_module"); }
+	OtvUExec("otv_se_lifecycle.tjs");
+	try { uiAudioInit(); } catch(eAI) { otvLog("ERROR code=audio_init"); }
+	OtvSeInit();
+	otvAudioMuteApply();
+	try { otvLog("AUDIO_INIT voice=" + (UIAudioVoiceOk ? 1 : 0) + " bgm=" + (UIAudioBgmOk ? 1 : 0)); }
+	catch(eAS) { otvLog("AUDIO_INIT unavailable"); }
+	try { OtvEcSyncBoot(); } catch(eEB) { otvLog("EC_SYNC boot_fail"); }
+	try { OtvMovieInit(OTV_MAIN, OTV_W, OTV_H, otvLog, otvMovieWake); } catch(eMVB) { otvLog("ERROR code=movie_init"); }
+	try { if(OtvUExists("otv_audio_test_mute.txt")) OtvMovieSetAudioMute(true); } catch(eMM) { otvLog("ERROR code=movie_test_mute"); }
+	try { OtvUExec("otv_global_story_state.tjs"); OtvStoryStateInit(otvLog); } catch(eGSB) { otvLog("ERROR code=global_story_state_init"); }
+	// 44A entry/route/event adapter, 44B MessageSwitch consumer and the
+	// BacklogMessage record-only module.  Missing modules fail explicitly.
+	try
+	{
+		try { OtvEntryInit(otvLog); }
+		catch(eEA) { OtvUExec("otv_story_entry_events.tjs"); OtvEntryInit(otvLog); }
+		OTV_ENTRY_READY = true;
+	}
+	catch(eEE) { OTV_ENTRY_READY = false; otvLog("ERROR code=story_entry_events"); }
+	try
+	{
+		try { OtvEntryStateInit(otvLog); }
+		catch(eES0) { OtvUExec("otv_entry_state_adapter.tjs"); OtvEntryStateInit(otvLog); }
+		OTV_ENTRY_STATE_READY = true;
+	}
+	catch(eES) { OTV_ENTRY_STATE_READY = false; otvLog("ERROR code=entry_state_adapter"); }
+	try
+	{
+		try { OtvChoiceInit(otvLog); }
+		catch(eCA) { OtvUExec("otv_story_choice_consumer.tjs"); OtvChoiceInit(otvLog); }
+		OTV_CHOICE_READY = true;
+	}
+	catch(eCC) { OTV_CHOICE_READY = false; otvLog("ERROR code=story_choice_consumer"); }
+	try
+	{
+		try { OtvBacklogInit(otvLog); }
+		catch(eBA) { OtvUExec("otv_backlog_message.tjs"); OtvBacklogInit(otvLog); }
+		OTV_BACKLOG_READY = true;
+	}
+	catch(eBB) { OTV_BACKLOG_READY = false; otvLog("ERROR code=backlog_message_module"); }
+	otvLog("STORY_READY entry44=" + (OTV_ENTRY_READY ? 1 : 0)
+		+ " choice44=" + (OTV_CHOICE_READY ? 1 : 0)
+		+ " backlog=" + (OTV_BACKLOG_READY ? 1 : 0)
+		+ " entry_state=" + (OTV_ENTRY_STATE_READY ? 1 : 0));
+	try { OtvUExec("otv_prefix_resume.tjs"); }
+	catch(ePRM) { otvLog("PREFIX_RESUME module_absent action=normal_unaffected"); }
+	OtvUExec("otv_canvas_mapping.tjs");
+	OtvUExec("otv_scene_bundle.tjs");
+	try { OtvUExec("otv_scene_library.tjs"); } catch(eLib) { otvLog("ERROR code=scene_library_module"); }
+	// 41 formal demand adapter: load only when the deployment carries it.
+	// The G service keeps its frozen index/materializer and writes only below
+	// the explicit task root.  The builder writes otv_resource_task_root.tjs
+	// into the candidate; the fallback keeps a directly copied G frontend on
+	// the same formal task root.  Missing sentinel/service leaves the hook
+	// disabled without a second wrapper or a frontend cache shim.
+	try
+	{
+		if(OtvUExists("otv_resource_demand_adapter.tjs"))
+		{
+			OtvUExec("otv_resource_demand_adapter.tjs");
+			if(typeof OtvResConfigure != "void")
+			{
+				var resTaskRoot = OTV_RES_TASK_ROOT;
+				OtvUConfigureResources();
+				OtvResEnabled = 1;
+				OtvResInstall();
+				otvLog("RES_DEMAND_READY enabled=" + OtvResEnabled
+					+ " available=" + OtvResAvailable()
+					+ " reason=" + OtvResDisabledReason()
+					+ " task_root=" + OtvResTaskRoot);
+			}
+		}
+		else otvLog("RES_DEMAND adapter_absent action=disabled");
+	}
+	catch(eRes) { otvLog("ERROR code=resource_demand_adapter"); }
+	// 41 adapter v3 clears TVPAutoPathCache inside OtvResWaitFor.  The former
+	// 33-side OtvResExists monkeypatch and 200 ms frontend cache shim are
+	// intentionally absent, and no Python service globals are rebound.
+	try { OtvUExec(OTV_LIB_ROOT + "/index.tjs"); OTV_LIB_ACTIVE = true; } catch(eLibIdx) { OTV_LIB_ACTIVE = false; }
+	if(OTV_LIB_ACTIVE == true)
+	{
+		var ovn = -1;
+		try { ovn = OtvLibApplySupplement(); } catch(eSup) { ovn = -1; }
+		otvLog("LIB_SUPPLEMENT_RESULT applied=" + ovn + " reason=" + OtvLibLastReason()
+			+ " base=463/27 overlay_root=" + OTV_RESOURCE_OVERLAY);
+	}
+	// On-demand natural-scene gate table.  It is a production artifact generated
+	// by build_otv_scene_candidate.py; a missing/stale table leaves the base
+	// loadable path unchanged instead of silently forcing scenes.
+	try
+	{
+		if(OtvUExists("otv_scene_on_demand.tjs"))
+		{
+			OtvUExec("otv_scene_on_demand.tjs");
+			var odc = OTV_SCENE_DEMAND.counts;
+			otvLog("SCENE_DEMAND_TABLE schema=" + OTV_SCENE_DEMAND.schema
+				+ " eligible=" + odc.eligible + " edges=" + odc.edges
+				+ " base_loadable=" + OTV_SCENE_DEMAND.base.loadable
+				+ " effective=" + OTV_SCENE_DEMAND.base.effective);
+		}
+		else otvLog("SCENE_DEMAND_TABLE absent action=base_loadable_only");
+	}
+	catch(eDemandTbl) { OTV_SCENE_DEMAND = null; otvLog("ERROR code=scene_demand_table"); }
+	// Explicit automated-test drive: only the test deployment writes this file.
+	// The normal entry has no drive and ignores the component-test config.
+	try
+	{
+		if(OtvUExists("otv_test_drive.tjs"))
+		{
+			OtvUExec("otv_test_drive.tjs");
+			OTV_TEST_MODE = true;
+		}
+	}
+	catch(eTD) { OTV_TEST_DRIVE = null; OTV_TEST_MODE = false; otvLog("ERROR code=test_drive"); }
+	if(OTV_TEST_DRIVE !== null && OTV_TEST_DRIVE !== void)
+	{
+		try { OTV_DRIVE_MODE = "" + OTV_TEST_DRIVE.mode; } catch(eM0) { OTV_DRIVE_MODE = ""; }
+		try { OTV_DRIVE_START_INDEX = otvInt(OTV_TEST_DRIVE.start_index, 0); } catch(eSI0) { OTV_DRIVE_START_INDEX = 0; }
+		try { OTV_DRIVE_SELECT = otvInt(OTV_TEST_DRIVE.select, -1); } catch(eS0) { OTV_DRIVE_SELECT = -1; }
+		try
+		{
+			OTV_DRIVE_SELECTS = OTV_TEST_DRIVE.selections;
+			OTV_DRIVE_SELECT_MAP_ACTIVE = (OTV_DRIVE_SELECTS !== null && OTV_DRIVE_SELECTS !== void
+				&& OTV_DRIVE_SELECTS.count > 0);
+		}
+		catch(eSm0) { OTV_DRIVE_SELECTS = []; OTV_DRIVE_SELECT_MAP_ACTIVE = false; }
+		try { OTV_DRIVE_NOJUMP = otvInt(OTV_TEST_DRIVE.nojump, 0); } catch(eN0) { OTV_DRIVE_NOJUMP = 0; }
+		try { OTV_DRIVE_STOP = "" + OTV_TEST_DRIVE.stop; } catch(eP0) { OTV_DRIVE_STOP = ""; }
+		try { OTV_DRIVE_BOUNDARY_CHOICE_SCENE = "" + OTV_TEST_DRIVE.boundary_after_choice_scene; }
+		catch(eBCS0) { OTV_DRIVE_BOUNDARY_CHOICE_SCENE = ""; }
+		try { OTV_DRIVE_BOUNDARY_CHOICE_TASK = otvInt(OTV_TEST_DRIVE.boundary_after_choice_task, -1); }
+		catch(eBCT0) { OTV_DRIVE_BOUNDARY_CHOICE_TASK = -1; }
+		try { OTV_DRIVE_CONTINUE_AFTER_BODY = otvInt(OTV_TEST_DRIVE.continue_after_body, 0); }
+		catch(eCB0) { OTV_DRIVE_CONTINUE_AFTER_BODY = 0; }
+		try { OTV_DRIVE_STOP_TASK = otvInt(OTV_TEST_DRIVE.stop_task, -1); } catch(eST0) { OTV_DRIVE_STOP_TASK = -1; }
+		try { OTV_DRIVE_STOP_SCENE = "" + OTV_TEST_DRIVE.stop_scene; } catch(eSS0) { OTV_DRIVE_STOP_SCENE = ""; }
+		OTV_DRIVE_START_TICK = OTV_TICK;
+		OTV_DRIVE_SELECT_USED = %[];
+		otvLog("TEST_DRIVE mode=" + OTV_DRIVE_MODE + " start_index=" + OTV_DRIVE_START_INDEX
+			+ " select=" + OTV_DRIVE_SELECT
+			+ " nojump=" + OTV_DRIVE_NOJUMP + " stop=" + OTV_DRIVE_STOP
+			+ " continue_after_body=" + OTV_DRIVE_CONTINUE_AFTER_BODY
+			+ " stop_scene=" + OTV_DRIVE_STOP_SCENE
+			+ " stop_task=" + OTV_DRIVE_STOP_TASK
+			+ " select_map=" + (OTV_DRIVE_SELECT_MAP_ACTIVE == true ? OTV_DRIVE_SELECTS.count : 0)
+			+ " boundary_choice=" + OTV_DRIVE_BOUNDARY_CHOICE_SCENE + ":" + OTV_DRIVE_BOUNDARY_CHOICE_TASK);
+	}
+	// Explicit component-test entry.  It is consumed only through the explicit
+	// test-drive file above; a leftover config in a normal run stays inert.
+	try
+	{
+		if(OtvUExists("otv_component_test.tjs"))
+		{
+			if(OTV_TEST_MODE == true) OtvUExec("otv_component_test.tjs");
+			else otvLog("COMPONENT_TEST ignored reason=normal_mode_no_test_drive");
+		}
+	}
+	catch(eCT) { OTV_COMPONENT_TEST = null; otvLog("ERROR code=component_test_entry"); }
+	// Explicit continuation seam data.  The normal S01_01 entry has no such
+	// file; start.cmd refuses to run if one is left in game/.  This is data,
+	// not a save, and the frontend logs the exact seeded/omitted state.
+	try
+	{
+		if(OtvUExists("otv_continue_seam.tjs"))
+		{
+			OtvUExec("otv_continue_seam.tjs");
+			OTV_SEAM_ACTIVE = (OTV_CONTINUE_SEAM !== null && OTV_CONTINUE_SEAM !== void);
+			if(OTV_SEAM_ACTIVE)
+				otvLog("CONTINUE_SEAM_LOAD from=" + otvStr(OTV_CONTINUE_SEAM.from)
+					+ " to=" + otvStr(OTV_CONTINUE_SEAM.scene)
+					+ " start_task=" + otvInt(OTV_CONTINUE_SEAM.start_task, -1)
+					+ " saved_state=0");
+		}
+	}
+	catch(eSeam) { OTV_CONTINUE_SEAM = null; OTV_SEAM_ACTIVE = false; otvLog("ERROR code=continue_seam_data"); }
+	OtvUExec("otv_character_lifecycle_adapter.tjs");
+	otvClInstall();
+	OtvUExec("otv_character_geo_bridge.tjs");
+	otvBoot();
+	OTV_TIMER = new Timer(otvTick, '');
+	OTV_TIMER.interval = 16;
+	OtvUOwn(OTV_TIMER, "timer");
+	OTV_TIMER.enabled = true;
+	otvRender();
+}
+// 126 route-state hook candidate: capture/restore only at a validated scene-entry boundary.
+function OtvStoryRouteCheckpointCaptureAtSceneEntry()
+{
+	if(OTV_ENTRY_STATE_READY != true || OTV_SCENE === null || OTV_SCENE === void || OTV_INDEX != 0)
+		return -1;
+	var snap = OtvEntryStateCheckpointCapture(OTV_SCENE.id, OTV_INDEX);
+	if(snap !== null && snap !== void)
+	{
+		// Chapter state consumed by the route checkpoint contract.
+		snap.scene_title = OTV_SCENE_TITLE;
+		snap.scene_title_source = OTV_SCENE_TITLE_SOURCE;
+		snap.scene_title_task = OTV_SCENE_TITLE_TASK;
+	}
+	return snap;
+}
+
+function OtvStoryRouteCheckpointValidate(snapshot)
+{
+	if(OTV_ENTRY_STATE_READY != true) return -1;
+	var r = OtvEntryStateCheckpointValidate(snapshot);
+	if(r < 0) return r;
+	try
+	{
+		// TJS2 typeof: exists as String -> "String"; absent member -> "undefined".
+		var tv = typeof snapshot.scene_title;
+		if(tv != "String" && tv != "void" && tv != "undefined") return -1;
+		var sv = typeof snapshot.scene_title_source;
+		if(sv != "String" && sv != "void" && sv != "undefined") return -1;
+	}
+	catch(eTV) { return -1; }
+	return r;
+}
+
+function OtvStoryRouteCheckpointRestoreLoadedScene(snapshot)
+{
+	if(OTV_ENTRY_STATE_READY != true) return -1;
+	if(OtvEntryStateCheckpointValidate(snapshot) < 0) return -1;
+	if(OTV_SCENE === null || OTV_SCENE === void || OTV_SCENE.id != snapshot.scene || OTV_INDEX != 0)
+		return -1;
+	var restored = OtvEntryStateBeginResume(snapshot);
+	if(restored === null || restored === void) return -1;
+	try
+	{
+		if(typeof snapshot.scene_title == "String")
+			OtvSceneStateSetTitle("" + snapshot.scene_title,
+				(typeof snapshot.scene_title_source == "String") ? ("" + snapshot.scene_title_source) : "checkpoint",
+				otvInt(snapshot.scene_title_task, -1));
+	}
+	catch(eTR) { return -1; }
+	return 1;
+}
+
+// ------------------------------------------------------------
+// Normal scene-entry presentation state (engine-owned payload).
+//
+// This is not a save format and writes no file.  The caller
+// (otv_prefix_resume.tjs) embeds the returned dictionary in its own
+// checkpoint envelope.  Capture is legal only at a validated scene-entry
+// boundary (OTV_INDEX == 0) with no pending Wait/movie/transition/choice.
+// Restore validates every referenced image and active audio file before
+// mutating live state. The entry payload preserves live layer, character,
+// audio path/status/position/volume state and rejects pending task activity.
+// ------------------------------------------------------------
+function OtvNormalEntryStateSetError(reason)
+{
+	OTV_NORMAL_ENTRY_LAST_ERROR = "" + reason;
+}
+function OtvNormalEntryStateLastError()
+{
+	return OTV_NORMAL_ENTRY_LAST_ERROR;
+}
+function OtvNormalEntryStateFlagInt(v)
+{
+	// Normalize only the exact Boolean/numeric 0/1 stage domain. Bitwise
+	// conversion materializes a TJS Integer for the /2 serialized contract.
+	if(v === true) return (1 | 0);
+	if(v === false) return (0 | 0);
+	var kind = typeof v;
+	if(kind != "Integer" && kind != "Real" && kind != "Number") return null;
+	var n = 0;
+	try { n = 0 + v; } catch(eF) { return null; }
+	if(n != 0 && n != 1) return null;
+	return (n | 0);
+}
+function OtvNormalEntryStateInt(v, d)
+{
+	try { if(v === void || v === null) return d; return Math.floor(0 + v); }
+	catch(e) { return d; }
+}
+function OtvNormalEntryStateFloat(v, d)
+{
+	try { if(v === void || v === null) return d; return 0.0 + v; }
+	catch(e) { return d; }
+}
+function OtvNormalEntryStateStr(v)
+{
+	try { if(v === void || v === null) return ""; return "" + v; }
+	catch(e) { return ""; }
+}
+function OtvNormalEntryStateOptStr(v)
+{
+	if(v === void || v === null) return null;
+	try { return "" + v; } catch(e) { return null; }
+}
+function OtvNormalEntryStateCanonInt(v)
+{
+	// TJS2 Math.floor returns a Real variant even for integral values; the
+	// serialized normal-entry contract needs an actual Integer.  Accept only
+	// exact numeric values and materialize Integer through a bitwise op.
+	var kind = typeof v;
+	if(kind == "Integer")
+	{
+		var i = 0 + v;
+		if(i < -2147483648 || i > 2147483647) return null;
+		return (i | 0);
+	}
+	if(kind == "Real")
+	{
+		var n = 0.0 + v;
+		if(n != n) return null;
+		if(n < -2147483648 || n > 2147483647) return null;
+		if(Math.floor(n) != n) return null;
+		return (n | 0);
+	}
+	return null;
+}
+function OtvNormalEntryStateSafeValue(v)
+{
+	if(v === null) return "null";
+	if(v === void) return "void";
+	var kind = typeof v;
+	if(kind == "String")
+	{
+		var s = "";
+		try { s = "" + v; } catch(eS) { s = ""; }
+		return "len=" + s.length;
+	}
+	if(kind == "Integer" || kind == "Real")
+	{
+		try { return "" + v; } catch(eN) { return kind; }
+	}
+	if(kind == "Boolean") return (v ? "true" : "false");
+	return kind;
+}
+
+function OtvNormalEntryStateSlotRow(s, kind)
+{
+	if(s === null || s === void) return null;
+	var row = %[];
+	row.kind = "" + kind;
+	row.priority = OtvNormalEntryStateInt(s.priority, 0);
+	row.tex_id = OtvNormalEntryStateInt(s.tex_id, -1);
+	row.tex_name = OtvNormalEntryStateStr(s.tex_name);
+	row.res = OtvNormalEntryStateStr(s.res);
+	row.x = OtvNormalEntryStateFloat(s.x, 0.0);
+	row.y = OtvNormalEntryStateFloat(s.y, 0.0);
+	row.w = OtvNormalEntryStateFloat(s.w, 0.0);
+	row.h = OtvNormalEntryStateFloat(s.h, 0.0);
+	row.src_w = OtvNormalEntryStateFloat(s.src_w, 0.0);
+	row.src_h = OtvNormalEntryStateFloat(s.src_h, 0.0);
+	row.scale = OtvNormalEntryStateFloat(s.scale, 1.0);
+	row.opacity = OtvNormalEntryStateInt(s.opacity, 0);
+	row.target = OtvNormalEntryStateInt(s.target, 255);
+	row.fade_frames = OtvNormalEntryStateInt(s.fadeFrames, 0);
+	row.fade_left = OtvNormalEntryStateInt(s.fadeLeft, 0);
+	row.fade_out = OtvNormalEntryStateInt(s.fadeOut, 0);
+	row.dead = OtvNormalEntryStateInt(s.dead, 0);
+	row.live_secondary_selector = OtvNormalEntryStateInt(s.live_secondary_selector, -1);
+	row.live_secondary_selector_known = OtvNormalEntryStateInt(s.live_secondary_selector_known, 0);
+	row.qx = OtvNormalEntryStateInt(s.qx, 0);
+	row.qy = OtvNormalEntryStateInt(s.qy, 0);
+	row.quake_left = OtvNormalEntryStateInt(s.quakeLeft, 0);
+	row.quake_phase = OtvNormalEntryStateInt(s.quakePhase, 0);
+	row.quake_amp_x = OtvNormalEntryStateInt(s.quakeAmpX, 0);
+	row.quake_amp_y = OtvNormalEntryStateInt(s.quakeAmpY, 0);
+	row.quake_fade = OtvNormalEntryStateInt(s.quakeFade, 0);
+	row.quake_frames = OtvNormalEntryStateInt(s.quakeFrames, 0);
+	row.move = null;
+	if(s.move !== null && s.move !== void)
+	{
+		var m = s.move;
+		row.move = %[ fromX: OtvNormalEntryStateFloat(m.fromX, 0.0),
+			toX: OtvNormalEntryStateFloat(m.toX, 0.0),
+			fromY: OtvNormalEntryStateFloat(m.fromY, 0.0),
+			toY: OtvNormalEntryStateFloat(m.toY, 0.0),
+			fromScale: OtvNormalEntryStateFloat(m.fromScale, 1.0),
+			toScale: OtvNormalEntryStateFloat(m.toScale, 1.0),
+			frames: OtvNormalEntryStateInt(m.frames, 0),
+			left: OtvNormalEntryStateInt(m.left, 0) ];
+	}
+	return row;
+}
+
+function OtvNormalEntryStateCharRow(c)
+{
+	if(c === null || c === void) return null;
+	var row = %[];
+	row.key = OtvNormalEntryStateStr(c.key);
+	row.table = OtvNormalEntryStateInt(c.table, -1);
+	row.individual = OtvNormalEntryStateInt(c.individual, -1);
+	row.number = OtvNormalEntryStateStr(c.number);
+	row.sprite = OtvNormalEntryStateStr(c.sprite);
+	row.res = OtvNormalEntryStateStr(c.res);
+	row.w = OtvNormalEntryStateFloat(c.w, 0.0);
+	row.h = OtvNormalEntryStateFloat(c.h, 0.0);
+	row.x = OtvNormalEntryStateFloat(c.x, 640.0);
+	row.y = OtvNormalEntryStateFloat(c.y, 0.0);
+	row.offsetY = OtvNormalEntryStateInt(c.offsetY, 0);
+	row.opacity = OtvNormalEntryStateInt(c.opacity, 255);
+	row.target = OtvNormalEntryStateInt(c.target, 255);
+	row.fadeFrom = OtvNormalEntryStateInt(c.fadeFrom, 255);
+	row.fadeFrames = OtvNormalEntryStateInt(c.fadeFrames, 0);
+	row.fadeLeft = OtvNormalEntryStateInt(c.fadeLeft, 0);
+	row.fadeOut = OtvNormalEntryStateInt(c.fadeOut, 0);
+	row.priority = OtvNormalEntryStateInt(c.priority, 0);
+	row.z = OtvNormalEntryStateInt(c.z, 0);
+	row.bs = OtvNormalEntryStateInt(c.bs, 0);
+	row.sourcePosition = OtvNormalEntryStateOptStr(c.sourcePosition);
+	row.sourceCenter = OtvNormalEntryStateOptStr(c.sourceCenter);
+	row.sourceScale = OtvNormalEntryStateOptStr(c.sourceScale);
+	row.sourcePriority = OtvNormalEntryStateOptStr(c.sourcePriority);
+	row.sourceColor = OtvNormalEntryStateOptStr(c.sourceColor);
+	row.sourceGrayscale = OtvNormalEntryStateOptStr(c.sourceGrayscale);
+	row.actionFrames = [];
+	if(c.actionFrames !== null && c.actionFrames !== void)
+	{
+		for(var i = 0; i < c.actionFrames.count; i++)
+		{
+			var fr = c.actionFrames[i];
+			row.actionFrames.push(%[ f: OtvNormalEntryStateInt(fr.f, 0),
+				x: OtvNormalEntryStateFloat(fr.x, 0.0),
+				y: OtvNormalEntryStateFloat(fr.y, 0.0) ]);
+		}
+	}
+	row.actionLeft = OtvNormalEntryStateInt(c.actionLeft, 0);
+	row.actionTotal = OtvNormalEntryStateInt(c.actionTotal, 0);
+	row.actionLoop = OtvNormalEntryStateInt(c.actionLoop, 0);
+	row.actionX = OtvNormalEntryStateFloat(c.actionX, 0.0);
+	row.actionY = OtvNormalEntryStateFloat(c.actionY, 0.0);
+	row.moveFromX = OtvNormalEntryStateFloat(c.moveFromX, 0.0);
+	row.moveToX = OtvNormalEntryStateFloat(c.moveToX, 0.0);
+	row.moveFromY = OtvNormalEntryStateFloat(c.moveFromY, 0.0);
+	row.moveToY = OtvNormalEntryStateFloat(c.moveToY, 0.0);
+	row.moveFrames = OtvNormalEntryStateInt(c.moveFrames, 0);
+	row.moveLeft = OtvNormalEntryStateInt(c.moveLeft, 0);
+	row.occluded = OtvNormalEntryStateInt(c.occluded, 0);
+	return row;
+}
+
+function OtvNormalEntryStateBufferStatus(buf)
+{
+	if(buf === null || buf === void) return "unload";
+	var raw = null;
+	try { raw = buf.status; } catch(eS) { return null; }
+	if(raw === void || raw === null) return null;
+	var state = "" + raw;
+	if(state != "play" && state != "stop" && state != "unload") return null;
+	return state;
+}
+
+function OtvNormalEntryStateAudioPosition(buf, state)
+{
+	if(buf === null || buf === void || state != "play") return (0 | 0);
+	var raw = null;
+	try { raw = 0 + buf.position; } catch(eP) { return null; }
+	if(!(raw >= 0)) return null;
+	var n = OtvNormalEntryStateCanonInt(raw);
+	if(n === null || n < 0) return null;
+	return n;
+}
+
+function OtvNormalEntryStateAudioVolume(buf, state)
+{
+	if(buf === null || buf === void || state == "unload") return (0 | 0);
+	var raw = null;
+	try { raw = 0 + buf.volume; } catch(eV) { return null; }
+	var n = OtvNormalEntryStateCanonInt(raw);
+	if(n === null || n < 0 || n > 100000) return null;
+	return n;
+}
+
+function OtvNormalEntryStateAudioPaused(buf, state)
+{
+	if(buf === null || buf === void || state != "play") return (0 | 0);
+	var raw = null;
+	try { raw = buf.paused; } catch(eP) { return null; }
+	if(raw === true || raw === 1) return (1 | 0);
+	if(raw === false || raw === 0) return (0 | 0);
+	return null;
+}
+
+function OtvNormalEntryStateAudioCapture(buf, path, name)
+{
+	var state = OtvNormalEntryStateBufferStatus(buf);
+	if(state === null)
+	{
+		var rawStatus = "?";
+		try { rawStatus = OtvNormalEntryStateSafeValue(buf.status); } catch(eR) { rawStatus = "?"; }
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name
+			+ ":status:type=" + typeof buf.status + ":value=" + rawStatus);
+		return null;
+	}
+	if(typeof path != "String")
+	{
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name
+			+ ":path:type=" + typeof path + ":value=" + OtvNormalEntryStateSafeValue(path));
+		return null;
+	}
+	var source = OtvNormalEntryStateStr(path);
+	if(state == "unload" && source != "")
+	{
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name
+			+ ":path:unload_with_identity:len=" + source.length);
+		return null;
+	}
+	var position = OtvNormalEntryStateAudioPosition(buf, state);
+	if(position === null)
+	{
+		var rawPos = "?";
+		try { rawPos = OtvNormalEntryStateSafeValue(buf.position); } catch(eP2) { rawPos = "?"; }
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name
+			+ ":position_ms:type=" + typeof buf.position + ":value=" + rawPos);
+		return null;
+	}
+	var volume = OtvNormalEntryStateAudioVolume(buf, state);
+	if(volume === null)
+	{
+		var rawVol = "?";
+		try { rawVol = OtvNormalEntryStateSafeValue(buf.volume); } catch(eV2) { rawVol = "?"; }
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name
+			+ ":volume:type=" + typeof buf.volume + ":value=" + rawVol);
+		return null;
+	}
+	var paused = OtvNormalEntryStateAudioPaused(buf, state);
+	if(paused === null)
+	{
+		var rawPaused = "?";
+		try { rawPaused = OtvNormalEntryStateSafeValue(buf.paused); } catch(eP3) { rawPaused = "?"; }
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name
+			+ ":paused:type=" + typeof buf.paused + ":value=" + rawPaused);
+		return null;
+	}
+	if(state == "play" && source == "")
+	{
+		OtvNormalEntryStateSetError("normal_entry_capture_audio_row:" + name + ":path:empty_with_play");
+		return null;
+	}
+	return %[ path: source, status: state, position_ms: position, volume: volume, paused: paused ];
+}
+
+function OtvNormalEntryStateAudioStatusValid(state)
+{
+	return state == "play" || state == "stop" || state == "unload";
+}
+
+function OtvNormalEntryStateAudioRowIssue(path, state, position, volume, paused)
+{
+	if(typeof path != "String")
+		return "path:type=" + typeof path + ":value=" + OtvNormalEntryStateSafeValue(path);
+	if(typeof state != "String")
+		return "status:type=" + typeof state + ":value=" + OtvNormalEntryStateSafeValue(state);
+	if(!OtvNormalEntryStateAudioStatusValid(state))
+		return "status:value=" + state;
+	var pos = OtvNormalEntryStateCanonInt(position);
+	if(pos === null)
+		return "position_ms:type=" + typeof position + ":value=" + OtvNormalEntryStateSafeValue(position);
+	var vol = OtvNormalEntryStateCanonInt(volume);
+	if(vol === null)
+		return "volume:type=" + typeof volume + ":value=" + OtvNormalEntryStateSafeValue(volume);
+	var pause = OtvNormalEntryStateCanonInt(paused);
+	if(pause === null)
+		return "paused:type=" + typeof paused + ":value=" + OtvNormalEntryStateSafeValue(paused);
+	if(pos < 0 || pos > 2147483647) return "position_ms:range:value=" + pos;
+	if(vol < 0 || vol > 100000) return "volume:range:value=" + vol;
+	if(pause != 0 && pause != 1) return "paused:range:value=" + pause;
+	if(state == "play" && OtvNormalEntryStateStr(path) == "")
+		return "path:empty_with_play";
+	if(state == "unload" && OtvNormalEntryStateStr(path) != "")
+		return "path:unload_with_identity:len=" + OtvNormalEntryStateStr(path).length;
+	if(state != "play" && (pos != 0 || pause != 0))
+		return "status:nonplay_position:value=" + pos + ":paused=" + pause;
+	if(state == "unload" && vol != 0)
+		return "volume:unload_nonzero:value=" + vol;
+	return "";
+}
+
+function OtvNormalEntryStateAudioPathExists(path)
+{
+	if(OtvNormalEntryStateStr(path) == "") return true;
+	var exists = false;
+	try { exists = OtvUExists(OtvNormalEntryStateStr(path)); } catch(eX) { exists = false; }
+	return exists == true;
+}
+
+function OtvNormalEntryStateCapture()
+{
+	if(typeof OtvSePendingCount != "void" && OtvSePendingCount() > 0)
+	{ OtvNormalEntryStateSetError("normal_entry_se_fade_pending"); return null; }
+	OtvNormalEntryStateSetError("");
+	if(OTV_SCENE === null || OTV_SCENE === void) { OtvNormalEntryStateSetError("normal_entry_no_scene"); return null; }
+	if(OTV_ENTRY_STATE_READY != true) { OtvNormalEntryStateSetError("normal_entry_story_state_unready"); return null; }
+	if(OTV_INDEX != 0) { OtvNormalEntryStateSetError("normal_entry_not_scene_entry"); return null; }
+	if(OTV_WAIT !== null) { OtvNormalEntryStateSetError("normal_entry_pending_wait"); return null; }
+	if(OTV_MSG !== null) { OtvNormalEntryStateSetError("normal_entry_message_active"); return null; }
+	if(OTV_DIALOG !== null) { OtvNormalEntryStateSetError("normal_entry_dialog_active"); return null; }
+	if(OTV_EYE !== null) { OtvNormalEntryStateSetError("normal_entry_eye_active"); return null; }
+	if(OTV_TRANS !== null) { OtvNormalEntryStateSetError("normal_entry_transition_active"); return null; }
+	if(OTV_FADE !== null) { OtvNormalEntryStateSetError("normal_entry_fade_active"); return null; }
+	if(OTV_EFFECT !== null) { OtvNormalEntryStateSetError("normal_entry_effect_active"); return null; }
+	if(OTV_QUAKE !== null) { OtvNormalEntryStateSetError("normal_entry_quake_active"); return null; }
+	if(OTV_FLASH !== null) { OtvNormalEntryStateSetError("normal_entry_flash_active"); return null; }
+	if(OTV_NOISE !== null) { OtvNormalEntryStateSetError("normal_entry_noise_active"); return null; }
+	if(OTV_BGM_FADE !== null) { OtvNormalEntryStateSetError("normal_entry_bgm_fade_active"); return null; }
+	var movie = -2, movieKnown = false;
+	try
+	{
+		if(typeof OtvMovieActiveId != "void")
+		{
+			var movieRaw = OtvMovieActiveId();
+			if(movieRaw !== void && movieRaw !== null) { movie = otvInt(movieRaw, -2); movieKnown = (movie >= -1); }
+		}
+	}
+	catch(eM) { movieKnown = false; }
+	if(!movieKnown) { OtvNormalEntryStateSetError("normal_entry_movie_state_unknown"); return null; }
+	if(movie >= 0) { OtvNormalEntryStateSetError("normal_entry_movie_active"); return null; }
+	var choice = -1, choiceKnown = false;
+	try { if(typeof OtvChoiceCount != "void") { choice = otvInt(OtvChoiceCount(), -1); choiceKnown = true; } } catch(eC) { choiceKnown = false; }
+	if(!choiceKnown || choice < 0) { OtvNormalEntryStateSetError("normal_entry_choice_state_unknown"); return null; }
+	if(choice > 0) { OtvNormalEntryStateSetError("normal_entry_choice_pending"); return null; }
+
+	var slots = [];
+	for(var p = 0; p <= 10; p++)
+	{
+		var slotRow = OtvNormalEntryStateSlotRow(OTV_SLOTS[p], "slot");
+		if(slotRow !== null && OtvNormalEntryStateStr(slotRow.res) == "")
+		{ OtvNormalEntryStateSetError("normal_entry_slot_unbound"); return null; }
+		slots.push(slotRow);
+	}
+	var bsRow = OtvNormalEntryStateSlotRow(OTV_BS, "bs");
+	if(bsRow !== null && OtvNormalEntryStateStr(bsRow.res) == "")
+	{ OtvNormalEntryStateSetError("normal_entry_bs_unbound"); return null; }
+	var fgRow = OtvNormalEntryStateSlotRow(OTV_FG, "fg");
+	if(fgRow !== null && OtvNormalEntryStateStr(fgRow.res) == "")
+	{ OtvNormalEntryStateSetError("normal_entry_fg_unbound"); return null; }
+
+	var chars = [];
+	for(var ci = 0; ci < OTV_CHARS.count; ci++)
+	{
+		var charRow = OtvNormalEntryStateCharRow(OTV_CHARS[ci]);
+		if(charRow === null || OtvNormalEntryStateStr(charRow.res) == "")
+		{ OtvNormalEntryStateSetError("normal_entry_char_unbound"); return null; }
+		chars.push(charRow);
+	}
+
+	var bgmPath = "", voicePath = "";
+	var bgmBuffer = null, voiceBuffer = null, seBuffers = null, sePathsSource = null;
+	if(typeof UIAudioBgmCur != "String" || typeof UIAudioLastVoice != "String")
+	{ OtvNormalEntryStateSetError("normal_entry_audio_identity_missing"); return null; }
+	try { bgmPath = OtvNormalEntryStateStr(UIAudioBgmCur); bgmBuffer = UIAudioBgm; } catch(eB0) { OtvNormalEntryStateSetError("normal_entry_bgm_provider_missing"); return null; }
+	try { voicePath = OtvNormalEntryStateStr(UIAudioLastVoice); voiceBuffer = UIAudioVoice; } catch(eV0) { OtvNormalEntryStateSetError("normal_entry_voice_provider_missing"); return null; }
+	try { seBuffers = UIAudioSe; sePathsSource = UIAudioSeCur; } catch(eS0) { seBuffers = null; sePathsSource = null; }
+	if(seBuffers === null || seBuffers === void || sePathsSource === null || sePathsSource === void
+		|| seBuffers.count != 12 || sePathsSource.count != 12)
+	{ OtvNormalEntryStateSetError("normal_entry_se_provider_missing"); return null; }
+	var bgmAudio = OtvNormalEntryStateAudioCapture(bgmBuffer, bgmPath, "bgm");
+	if(bgmAudio === null) return null;
+	var voiceAudio = OtvNormalEntryStateAudioCapture(voiceBuffer, voicePath, "voice");
+	if(voiceAudio === null) return null;
+	var sePaths = [], seStatuses = [], sePositions = [], seVolumes = [], sePaused = [];
+	var activeAudio = 0;
+	if(bgmAudio.status == "play") activeAudio = 1;
+	if(voiceAudio.status == "play") activeAudio = 1;
+	for(var si = 0; si < 12; si++)
+	{
+		var seBuffer = seBuffers[si];
+		if(typeof sePathsSource[si] != "String") { OtvNormalEntryStateSetError("normal_entry_se_identity_missing:" + si); return null; }
+		var sePath = OtvNormalEntryStateStr(sePathsSource[si]);
+		var seAudio = OtvNormalEntryStateAudioCapture(seBuffer, sePath, "se[" + si + "]");
+		if(seAudio === null) return null;
+		sePaths.push(seAudio.path);
+		seStatuses.push(seAudio.status);
+		sePositions.push(seAudio.position_ms);
+		seVolumes.push(seAudio.volume);
+		sePaused.push(seAudio.paused);
+		if(seAudio.status == "play") activeAudio = 1;
+	}
+	var secondaryBgm = null;
+	try { if(typeof UIAudioBgmB != "void") secondaryBgm = UIAudioBgmB; } catch(eB1) { secondaryBgm = null; }
+	if(secondaryBgm !== null && secondaryBgm !== void)
+	{
+		var secondaryStatus = OtvNormalEntryStateBufferStatus(secondaryBgm);
+		if(secondaryStatus === null) { OtvNormalEntryStateSetError("normal_entry_secondary_bgm_state_unknown"); return null; }
+		if(secondaryStatus == "play")
+		{ OtvNormalEntryStateSetError("normal_entry_secondary_bgm_unbound"); return null; }
+	}
+
+	var stageSpritePriorityUsed = OtvNormalEntryStateFlagInt(OTV_SPRITE_PRIORITY_USED);
+	var stageMessageVisible = OtvNormalEntryStateFlagInt(OTV_MSG_VISIBLE);
+	if(stageSpritePriorityUsed === null || stageMessageVisible === null)
+	{
+		OtvNormalEntryStateSetError("normal_entry_stage_flag_source_type:sprite_priority_used="
+			+ typeof OTV_SPRITE_PRIORITY_USED + "/" + OtvNormalEntryStateStr(OTV_SPRITE_PRIORITY_USED)
+			+ ",msg_visible=" + typeof OTV_MSG_VISIBLE + "/" + OtvNormalEntryStateStr(OTV_MSG_VISIBLE));
+		return null;
+	}
+	return %[ schema: "otv-normal-entry-state/2",
+		scene: OtvNormalEntryStateStr(OTV_SCENE.id), task_index: 0,
+		stage: %[ sprite_priority_used: stageSpritePriorityUsed,
+			msg_visible: stageMessageVisible,
+			slots: slots, bs: bsRow, fg: fgRow ],
+		chars: chars,
+		audio: %[ bgm: bgmAudio.path, bgm_status: bgmAudio.status,
+			bgm_position_ms: bgmAudio.position_ms, bgm_volume: bgmAudio.volume, bgm_paused: bgmAudio.paused,
+			se: sePaths, se_status: seStatuses, se_position_ms: sePositions, se_volume: seVolumes, se_paused: sePaused,
+			voice: voiceAudio.path, voice_status: voiceAudio.status,
+			voice_position_ms: voiceAudio.position_ms, voice_volume: voiceAudio.volume, voice_paused: voiceAudio.paused,
+			active: activeAudio ],
+		waits: %[ pending: 0, movie: 0, transition: 0, eye: 0, dialog: 0, message: 0, choice: 0 ] ];
+}
+
+function OtvNormalEntryStateRowValid(row, kind)
+{
+	if(row === null || row === void) return true;
+	if(OtvNormalEntryStateStr(row.kind) != kind) return false;
+	if(OtvNormalEntryStateStr(row.res) == "") return false;
+	var p = OtvNormalEntryStateInt(row.priority, -1);
+	if(p < 0 || p > 10) return false;
+	if(OtvNormalEntryStateFloat(row.scale, 0.0) <= 0.0) return false;
+	if(OtvNormalEntryStateFloat(row.w, 0.0) <= 0.0) return false;
+	if(OtvNormalEntryStateFloat(row.h, 0.0) <= 0.0) return false;
+	return true;
+}
+
+function OtvNormalEntryStateValidate(state)
+{
+	OtvNormalEntryStateSetError("");
+	if(state === null || state === void) { OtvNormalEntryStateSetError("normal_entry_state_missing"); return -1; }
+	var schema = "", scene = "";
+	try { schema = "" + state.schema; scene = "" + state.scene; }
+	catch(e0) { OtvNormalEntryStateSetError("normal_entry_state_shape"); return -1; }
+	if(schema != "otv-normal-entry-state/2") { OtvNormalEntryStateSetError("normal_entry_schema"); return -1; }
+	if(scene == "") { OtvNormalEntryStateSetError("normal_entry_scene"); return -1; }
+	var taskIndex = OtvNormalEntryStateCanonInt(state.task_index);
+	if(taskIndex === null || taskIndex != 0)
+	{ OtvNormalEntryStateSetError("normal_entry_task_index:type=" + typeof state.task_index + ":value=" + OtvNormalEntryStateSafeValue(state.task_index)); return -1; }
+	var stage = null, chars = null, audio = null, waits = null;
+	try { stage = state.stage; chars = state.chars; audio = state.audio; waits = state.waits; }
+	catch(e1) { OtvNormalEntryStateSetError("normal_entry_state_shape"); return -1; }
+	if(stage === null || stage === void || chars === null || chars === void
+		|| audio === null || audio === void || waits === null || waits === void)
+	{ OtvNormalEntryStateSetError("normal_entry_state_section"); return -1; }
+	var slots = null;
+	try { slots = stage.slots; } catch(e2) { slots = null; }
+	if(slots === null || slots === void || slots.count != 11)
+	{ OtvNormalEntryStateSetError("normal_entry_slot_count"); return -1; }
+	for(var p = 0; p < 11; p++)
+		if(!OtvNormalEntryStateRowValid(slots[p], "slot"))
+		{ OtvNormalEntryStateSetError("normal_entry_slot_row:" + p); return -1; }
+	if(!OtvNormalEntryStateRowValid(stage.bs, "bs"))
+	{ OtvNormalEntryStateSetError("normal_entry_bs_row"); return -1; }
+	if(!OtvNormalEntryStateRowValid(stage.fg, "fg"))
+	{ OtvNormalEntryStateSetError("normal_entry_fg_row"); return -1; }
+	var spu = OtvNormalEntryStateCanonInt(stage.sprite_priority_used);
+	var mv = OtvNormalEntryStateCanonInt(stage.msg_visible);
+	if(spu === null || mv === null)
+	{
+		OtvNormalEntryStateSetError("normal_entry_stage_flag_type:sprite_priority_used="
+			+ typeof stage.sprite_priority_used + "/" + OtvNormalEntryStateSafeValue(stage.sprite_priority_used)
+			+ ",msg_visible=" + typeof stage.msg_visible + "/" + OtvNormalEntryStateSafeValue(stage.msg_visible));
+		return -1;
+	}
+	if((spu != 0 && spu != 1) || (mv != 0 && mv != 1))
+	{ OtvNormalEntryStateSetError("normal_entry_stage_flags:spu=" + spu + ":msg=" + mv); return -1; }
+	for(var ci = 0; ci < chars.count; ci++)
+	{
+		var cr = chars[ci];
+		if(cr === null || cr === void || OtvNormalEntryStateStr(cr.res) == ""
+			|| OtvNormalEntryStateStr(cr.number) == "")
+		{ OtvNormalEntryStateSetError("normal_entry_char_row:" + ci); return -1; }
+	}
+	var se = null, seStatus = null, sePosition = null, seVolume = null, sePaused = null;
+	try { se = audio.se; seStatus = audio.se_status; sePosition = audio.se_position_ms; seVolume = audio.se_volume; sePaused = audio.se_paused; }
+	catch(e3) { se = null; }
+	if(se === null || se === void || se.count != 12
+		|| seStatus === null || seStatus === void || seStatus.count != 12
+		|| sePosition === null || sePosition === void || sePosition.count != 12
+		|| seVolume === null || seVolume === void || seVolume.count != 12
+		|| sePaused === null || sePaused === void || sePaused.count != 12)
+	{ OtvNormalEntryStateSetError("normal_entry_se_count"); return -1; }
+	var bgmIssue = OtvNormalEntryStateAudioRowIssue(audio.bgm, audio.bgm_status,
+		audio.bgm_position_ms, audio.bgm_volume, audio.bgm_paused);
+	if(bgmIssue != "")
+	{ OtvNormalEntryStateSetError("normal_entry_validate_audio_row:bgm:" + bgmIssue); return -1; }
+	var voiceIssue = OtvNormalEntryStateAudioRowIssue(audio.voice, audio.voice_status,
+		audio.voice_position_ms, audio.voice_volume, audio.voice_paused);
+	if(voiceIssue != "")
+	{ OtvNormalEntryStateSetError("normal_entry_validate_audio_row:voice:" + voiceIssue); return -1; }
+	var computedActive = 0;
+	if(audio.bgm_status == "play") computedActive = 1;
+	if(audio.voice_status == "play") computedActive = 1;
+	for(var si = 0; si < 12; si++)
+	{
+		var seIssue = OtvNormalEntryStateAudioRowIssue(se[si], seStatus[si],
+			sePosition[si], seVolume[si], sePaused[si]);
+		if(seIssue != "")
+		{ OtvNormalEntryStateSetError("normal_entry_validate_audio_row:se[" + si + "]:" + seIssue); return -1; }
+		if(seStatus[si] == "play") computedActive = 1;
+	}
+	var declaredActive = OtvNormalEntryStateCanonInt(audio.active);
+	if(declaredActive === null)
+	{ OtvNormalEntryStateSetError("normal_entry_audio_active_type:type=" + typeof audio.active + ":value=" + OtvNormalEntryStateSafeValue(audio.active)); return -1; }
+	if((declaredActive != 0 && declaredActive != 1) || declaredActive != computedActive)
+	{ OtvNormalEntryStateSetError("normal_entry_audio_active_flag:declared=" + declaredActive + ":computed=" + computedActive); return -1; }
+	var wp = OtvNormalEntryStateCanonInt(waits.pending);
+	var wm = OtvNormalEntryStateCanonInt(waits.movie);
+	var wt = OtvNormalEntryStateCanonInt(waits.transition);
+	var we = OtvNormalEntryStateCanonInt(waits.eye);
+	var wd = OtvNormalEntryStateCanonInt(waits.dialog);
+	var wg = OtvNormalEntryStateCanonInt(waits.message);
+	var wc = OtvNormalEntryStateCanonInt(waits.choice);
+	if(wp === null || wm === null || wt === null || we === null
+		|| wd === null || wg === null || wc === null)
+	{ OtvNormalEntryStateSetError("normal_entry_wait_type:pending=" + typeof waits.pending
+		+ ":movie=" + typeof waits.movie + ":transition=" + typeof waits.transition
+		+ ":eye=" + typeof waits.eye + ":dialog=" + typeof waits.dialog
+		+ ":message=" + typeof waits.message + ":choice=" + typeof waits.choice); return -1; }
+	if(wp != 0 || wm != 0 || wt != 0 || we != 0 || wd != 0 || wg != 0 || wc != 0)
+	{ OtvNormalEntryStateSetError("normal_entry_wait_active:pending=" + wp + ":movie=" + wm
+		+ ":transition=" + wt + ":eye=" + we + ":dialog=" + wd + ":message=" + wg + ":choice=" + wc); return -1; }
+	return 1;
+}
+
+function OtvNormalEntryStateSlotBuild(row, lay)
+{
+	var s = %[];
+	s.layer = lay;
+	s.tex_id = OtvNormalEntryStateInt(row.tex_id, -1);
+	s.tex_name = OtvNormalEntryStateStr(row.tex_name);
+	s.res = OtvNormalEntryStateStr(row.res);
+	s.x = OtvNormalEntryStateFloat(row.x, 0.0);
+	s.y = OtvNormalEntryStateFloat(row.y, 0.0);
+	s.w = OtvNormalEntryStateFloat(row.w, 0.0);
+	s.h = OtvNormalEntryStateFloat(row.h, 0.0);
+	s.src_w = OtvNormalEntryStateFloat(row.src_w, 0.0);
+	s.src_h = OtvNormalEntryStateFloat(row.src_h, 0.0);
+	s.scale = OtvNormalEntryStateFloat(row.scale, 1.0);
+	s.opacity = OtvNormalEntryStateInt(row.opacity, 0);
+	s.target = OtvNormalEntryStateInt(row.target, 255);
+	s.fadeFrames = OtvNormalEntryStateInt(row.fade_frames, 0);
+	s.fadeLeft = OtvNormalEntryStateInt(row.fade_left, 0);
+	s.fadeOut = OtvNormalEntryStateInt(row.fade_out, 0);
+	s.dead = OtvNormalEntryStateInt(row.dead, 0);
+	s.live_secondary_selector = OtvNormalEntryStateInt(row.live_secondary_selector, -1);
+	s.live_secondary_selector_known = OtvNormalEntryStateInt(row.live_secondary_selector_known, 0);
+	s.qx = OtvNormalEntryStateInt(row.qx, 0);
+	s.qy = OtvNormalEntryStateInt(row.qy, 0);
+	s.quakeLeft = OtvNormalEntryStateInt(row.quake_left, 0);
+	s.quakePhase = OtvNormalEntryStateInt(row.quake_phase, 0);
+	s.quakeAmpX = OtvNormalEntryStateInt(row.quake_amp_x, 0);
+	s.quakeAmpY = OtvNormalEntryStateInt(row.quake_amp_y, 0);
+	s.quakeFade = OtvNormalEntryStateInt(row.quake_fade, 0);
+	s.quakeFrames = OtvNormalEntryStateInt(row.quake_frames, 0);
+	s.move = null;
+	if(row.move !== null && row.move !== void)
+	{
+		var m = row.move;
+		s.move = %[ fromX: OtvNormalEntryStateFloat(m.fromX, 0.0),
+			toX: OtvNormalEntryStateFloat(m.toX, 0.0),
+			fromY: OtvNormalEntryStateFloat(m.fromY, 0.0),
+			toY: OtvNormalEntryStateFloat(m.toY, 0.0),
+			fromScale: OtvNormalEntryStateFloat(m.fromScale, 1.0),
+			toScale: OtvNormalEntryStateFloat(m.toScale, 1.0),
+			frames: OtvNormalEntryStateInt(m.frames, 0),
+			left: OtvNormalEntryStateInt(m.left, 0) ];
+	}
+	return s;
+}
+
+function OtvNormalEntryStateCharBuild(row, lay)
+{
+	var c = %[];
+	c.layer = lay;
+	c.key = OtvNormalEntryStateStr(row.key);
+	c.table = OtvNormalEntryStateInt(row.table, -1);
+	c.individual = OtvNormalEntryStateInt(row.individual, -1);
+	c.number = OtvNormalEntryStateStr(row.number);
+	c.sprite = OtvNormalEntryStateStr(row.sprite);
+	c.res = OtvNormalEntryStateStr(row.res);
+	c.w = OtvNormalEntryStateFloat(row.w, 0.0);
+	c.h = OtvNormalEntryStateFloat(row.h, 0.0);
+	c.x = OtvNormalEntryStateFloat(row.x, 640.0);
+	c.y = OtvNormalEntryStateFloat(row.y, 0.0);
+	c.offsetY = OtvNormalEntryStateInt(row.offsetY, 0);
+	c.opacity = OtvNormalEntryStateInt(row.opacity, 255);
+	c.target = OtvNormalEntryStateInt(row.target, 255);
+	c.fadeFrom = OtvNormalEntryStateInt(row.fadeFrom, 255);
+	c.fadeFrames = OtvNormalEntryStateInt(row.fadeFrames, 0);
+	c.fadeLeft = OtvNormalEntryStateInt(row.fadeLeft, 0);
+	c.fadeOut = OtvNormalEntryStateInt(row.fadeOut, 0);
+	c.priority = OtvNormalEntryStateInt(row.priority, 0);
+	c.z = OtvNormalEntryStateInt(row.z, 0);
+	c.bs = OtvNormalEntryStateInt(row.bs, 0);
+	c.sourcePosition = OtvNormalEntryStateOptStr(row.sourcePosition);
+	c.sourceCenter = OtvNormalEntryStateOptStr(row.sourceCenter);
+	c.sourceScale = OtvNormalEntryStateOptStr(row.sourceScale);
+	c.sourcePriority = OtvNormalEntryStateOptStr(row.sourcePriority);
+	c.sourceColor = OtvNormalEntryStateOptStr(row.sourceColor);
+	c.sourceGrayscale = OtvNormalEntryStateOptStr(row.sourceGrayscale);
+	c.actionFrames = [];
+	if(row.actionFrames !== null && row.actionFrames !== void)
+	{
+		for(var i = 0; i < row.actionFrames.count; i++)
+		{
+			var fr = row.actionFrames[i];
+			c.actionFrames.push(%[ f: OtvNormalEntryStateInt(fr.f, 0),
+				x: OtvNormalEntryStateFloat(fr.x, 0.0),
+				y: OtvNormalEntryStateFloat(fr.y, 0.0) ]);
+		}
+	}
+	c.actionLeft = OtvNormalEntryStateInt(row.actionLeft, 0);
+	c.actionTotal = OtvNormalEntryStateInt(row.actionTotal, 0);
+	c.actionLoop = OtvNormalEntryStateInt(row.actionLoop, 0);
+	c.actionX = OtvNormalEntryStateFloat(row.actionX, 0.0);
+	c.actionY = OtvNormalEntryStateFloat(row.actionY, 0.0);
+	c.moveFromX = OtvNormalEntryStateFloat(row.moveFromX, 0.0);
+	c.moveToX = OtvNormalEntryStateFloat(row.moveToX, 0.0);
+	c.moveFromY = OtvNormalEntryStateFloat(row.moveFromY, 0.0);
+	c.moveToY = OtvNormalEntryStateFloat(row.moveToY, 0.0);
+	c.moveFrames = OtvNormalEntryStateInt(row.moveFrames, 0);
+	c.moveLeft = OtvNormalEntryStateInt(row.moveLeft, 0);
+	c.occluded = OtvNormalEntryStateInt(row.occluded, 0);
+	return c;
+}
+
+function OtvNormalEntryStateAudioPlanRow(path, status, position, volume, paused, name)
+{
+	var issue = OtvNormalEntryStateAudioRowIssue(path, status, position, volume, paused);
+	if(issue != "")
+	{
+		OtvNormalEntryStateSetError("normal_entry_restore_audio_row:" + name + ":" + issue);
+		return null;
+	}
+	var pos = OtvNormalEntryStateCanonInt(position);
+	var vol = OtvNormalEntryStateCanonInt(volume);
+	var pause = OtvNormalEntryStateCanonInt(paused);
+	if(pos === null || vol === null || pause === null)
+	{
+		OtvNormalEntryStateSetError("normal_entry_restore_audio_row:" + name
+			+ ":canonical:position=" + typeof position + ":volume=" + typeof volume + ":paused=" + typeof paused);
+		return null;
+	}
+	if(status == "play" && !OtvNormalEntryStateAudioPathExists(path))
+	{
+		OtvNormalEntryStateSetError("normal_entry_restore_audio_resource:" + name
+			+ ":len=" + OtvNormalEntryStateStr(path).length);
+		return null;
+	}
+	return %[ path: OtvNormalEntryStateStr(path), status: status,
+		position_ms: pos, volume: vol, paused: pause ];
+}
+
+function OtvNormalEntryStateAudioPlan(audio)
+{
+	var bgm = OtvNormalEntryStateAudioPlanRow(audio.bgm, audio.bgm_status,
+		audio.bgm_position_ms, audio.bgm_volume, audio.bgm_paused, "bgm");
+	if(bgm === null) return null;
+	var voice = OtvNormalEntryStateAudioPlanRow(audio.voice, audio.voice_status,
+		audio.voice_position_ms, audio.voice_volume, audio.voice_paused, "voice");
+	if(voice === null) return null;
+	var se = [];
+	for(var i = 0; i < 12; i++)
+	{
+		var row = OtvNormalEntryStateAudioPlanRow(audio.se[i], audio.se_status[i],
+			audio.se_position_ms[i], audio.se_volume[i], audio.se_paused[i], "se[" + i + "]");
+		if(row === null) return null;
+		se.push(row);
+	}
+	return %[ bgm: bgm, voice: voice, se: se ];
+}
+
+function OtvNormalEntryStateAudioSeek(buf, name, expected)
+{
+	if(expected <= 0) return 1;
+	if(buf === null || buf === void)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_provider:" + name); return -1; }
+	try { 0 + buf.position; }
+	catch(e0)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_seek:" + name
+		+ ":position_read:type=" + typeof buf.position); return -1; }
+	// sound/WaveIntf.cpp: WaveSoundBuffer.position is a read/write property
+	// in milliseconds (getter converts samples to ms; setter converts back).
+	// setPos in the same source belongs to Layer (x,y,z), not to the sound
+	// buffer, so it must not be used as the audio seek entry.
+	try { buf.position = expected; }
+	catch(e1)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_seek:" + name
+		+ ":expected=" + expected + ":write_rejected:type=" + typeof buf.position); return -1; }
+	var actual = -1;
+	try { actual = 0 + buf.position; }
+	catch(e3)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_seek:" + name
+		+ ":expected=" + expected + ":readback_failed"); return -1; }
+	if(actual < expected - 50 || actual > expected + 50)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_seek:" + name
+		+ ":expected=" + expected + ":actual=" + actual); return -1; }
+	return 1;
+}
+
+function OtvNormalEntryStateAudioVolumeApply(buf, name, expected)
+{
+	if(buf === null || buf === void)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_provider:" + name); return -1; }
+	try { buf.volume = expected; }
+	catch(e0)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_volume:" + name
+		+ ":expected=" + expected + ":write_rejected:type=" + typeof buf.volume); return -1; }
+	var actual = -1;
+	try { actual = 0 + buf.volume; }
+	catch(e1)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_volume:" + name
+		+ ":expected=" + expected + ":readback_failed"); return -1; }
+	if(actual != expected)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_volume:" + name
+		+ ":expected=" + expected + ":actual=" + actual); return -1; }
+	return 1;
+}
+
+function OtvNormalEntryStateAudioPausedApply(buf, name, expected)
+{
+	if(buf === null || buf === void)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_provider:" + name); return -1; }
+	try { buf.paused = (expected == 1); }
+	catch(e0)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_paused:" + name
+		+ ":expected=" + expected + ":write_rejected:type=" + typeof buf.paused); return -1; }
+	var raw = null;
+	try { raw = buf.paused; }
+	catch(e1)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_paused:" + name
+		+ ":expected=" + expected + ":readback_failed"); return -1; }
+	var actual = -1;
+	if(raw === true || raw === 1) actual = 1;
+	else if(raw === false || raw === 0) actual = 0;
+	if(actual != expected)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_paused:" + name
+		+ ":expected=" + expected + ":actual=" + OtvNormalEntryStateSafeValue(raw)); return -1; }
+	return 1;
+}
+
+function OtvNormalEntryStateAudioAbort()
+{
+	try { uiAudioStopSeAll(); } catch(e1) { }
+	try { uiAudioStopVoice(); } catch(e2) { }
+	try { uiAudioStopBgm(); } catch(e3) { }
+}
+
+function OtvNormalEntryStateAudioRestoreFail(reason)
+{
+	OtvNormalEntryStateSetError(reason);
+	OtvNormalEntryStateAudioAbort();
+	return -1;
+}
+
+function OtvNormalEntryStateRestore(state)
+{
+	OtvNormalEntryStateSetError("");
+	if(OtvNormalEntryStateValidate(state) < 0) return -1;
+	if(OTV_SCENE === null || OTV_SCENE === void)
+	{ OtvNormalEntryStateSetError("normal_entry_no_current_scene"); return -1; }
+	if(OTV_ENTRY_STATE_READY != true)
+	{ OtvNormalEntryStateSetError("normal_entry_story_state_unready"); return -1; }
+	if(OtvNormalEntryStateStr(OTV_SCENE.id) != OtvNormalEntryStateStr(state.scene))
+	{ OtvNormalEntryStateSetError("normal_entry_scene_mismatch"); return -1; }
+	if(OTV_INDEX != 0)
+	{ OtvNormalEntryStateSetError("normal_entry_not_scene_entry"); return -1; }
+	if(OTV_WAIT !== null) { OtvNormalEntryStateSetError("normal_entry_restore_pending_wait"); return -1; }
+	if(OTV_MSG !== null || OTV_DIALOG !== null || OTV_EYE !== null || OTV_TRANS !== null
+		|| OTV_FADE !== null || OTV_EFFECT !== null || OTV_QUAKE !== null || OTV_FLASH !== null
+		|| OTV_NOISE !== null || OTV_BGM_FADE !== null)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_activity_pending"); return -1; }
+	var restoreMovie = -2, restoreMovieKnown = false;
+	try
+	{
+		if(typeof OtvMovieActiveId != "void")
+		{
+			var restoreMovieRaw = OtvMovieActiveId();
+			if(restoreMovieRaw !== void && restoreMovieRaw !== null)
+			{ restoreMovie = otvInt(restoreMovieRaw, -2); restoreMovieKnown = (restoreMovie >= -1); }
+		}
+	}
+	catch(eRM) { restoreMovieKnown = false; }
+	if(!restoreMovieKnown || restoreMovie >= 0)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_movie_pending"); return -1; }
+	var restoreChoice = -1, restoreChoiceKnown = false;
+	try
+	{
+		if(typeof OtvChoiceCount != "void")
+		{
+			var restoreChoiceRaw = OtvChoiceCount();
+			if(restoreChoiceRaw !== void && restoreChoiceRaw !== null)
+			{ restoreChoice = otvInt(restoreChoiceRaw, -1); restoreChoiceKnown = (restoreChoice >= 0); }
+		}
+	}
+	catch(eRC) { restoreChoiceKnown = false; }
+	if(!restoreChoiceKnown || restoreChoice > 0)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_choice_pending"); return -1; }
+	var audio = state.audio;
+	if(typeof uiAudioStopSeAll == "void" || typeof uiAudioStopVoice == "void" || typeof uiAudioStopBgm == "void"
+		|| typeof uiAudioPlaySe == "void" || typeof uiAudioPlayVoice == "void" || typeof uiAudioPlayBgm == "void")
+	{ OtvNormalEntryStateSetError("normal_entry_restore_audio_provider_missing"); return -1; }
+	var audioPlan = OtvNormalEntryStateAudioPlan(audio);
+	if(audioPlan === null) return -1;
+	var nativeSeIds = OtvSeRestoreIdentityPlan(audioPlan.se);
+	if(nativeSeIds === null) return -1;
+	var stage = state.stage;
+	var stageSpritePriorityUsed = OtvNormalEntryStateFlagInt(stage.sprite_priority_used);
+	var stageMessageVisible = OtvNormalEntryStateFlagInt(stage.msg_visible);
+	if(stageSpritePriorityUsed === null || stageMessageVisible === null)
+	{ OtvNormalEntryStateSetError("normal_entry_restore_stage_flags"); return -1; }
+	var slotRows = stage.slots;
+	var slotBuilds = [];
+	for(var p = 0; p < 11; p++)
+	{
+		var row = slotRows[p];
+		var lay = null;
+		if(row !== null && row !== void)
+		{
+			lay = otvImage(OtvNormalEntryStateStr(row.res));
+			if(lay === null)
+			{ OtvNormalEntryStateSetError("normal_entry_resource_missing:" + OtvNormalEntryStateStr(row.res)); return -1; }
+		}
+		slotBuilds.push((row === null || row === void) ? null : OtvNormalEntryStateSlotBuild(row, lay));
+	}
+	var bsBuild = null;
+	if(stage.bs !== null && stage.bs !== void)
+	{
+		var bsLayer = otvImage(OtvNormalEntryStateStr(stage.bs.res));
+		if(bsLayer === null)
+		{ OtvNormalEntryStateSetError("normal_entry_resource_missing:" + OtvNormalEntryStateStr(stage.bs.res)); return -1; }
+		bsBuild = OtvNormalEntryStateSlotBuild(stage.bs, bsLayer);
+	}
+	var fgBuild = null;
+	if(stage.fg !== null && stage.fg !== void)
+	{
+		var fgLayer = otvImage(OtvNormalEntryStateStr(stage.fg.res));
+		if(fgLayer === null)
+		{ OtvNormalEntryStateSetError("normal_entry_resource_missing:" + OtvNormalEntryStateStr(stage.fg.res)); return -1; }
+		fgBuild = OtvNormalEntryStateSlotBuild(stage.fg, fgLayer);
+	}
+	var charRows = state.chars;
+	var charBuilds = [];
+	for(var ci = 0; ci < charRows.count; ci++)
+	{
+		var clay = otvImage(OtvNormalEntryStateStr(charRows[ci].res));
+		if(clay === null)
+		{ OtvNormalEntryStateSetError("normal_entry_resource_missing:" + OtvNormalEntryStateStr(charRows[ci].res)); return -1; }
+		charBuilds.push(OtvNormalEntryStateCharBuild(charRows[ci], clay));
+	}
+	// Resolve/validate every stage and audio input before touching live state.
+	// Apply audio first so an audio-contract failure cannot leave a half-stage.
+	try { uiAudioStopSeAll(); uiAudioStopVoice(); uiAudioStopBgm(); }
+	catch(eAS) { return OtvNormalEntryStateAudioRestoreFail("normal_entry_restore_audio_clear_failed"); }
+	if(audioPlan.bgm.status == "play")
+	{
+		if(uiAudioPlayBgm(audioPlan.bgm.path) != true)
+			return OtvNormalEntryStateAudioRestoreFail("normal_entry_restore_audio_play:bgm");
+		if(OtvNormalEntryStateAudioSeek(UIAudioBgm, "bgm", audioPlan.bgm.position_ms) < 0)
+		{ OtvNormalEntryStateAudioAbort(); return -1; }
+		if(OtvNormalEntryStateAudioVolumeApply(UIAudioBgm, "bgm", audioPlan.bgm.volume) < 0)
+		{ OtvNormalEntryStateAudioAbort(); return -1; }
+		if(OtvNormalEntryStateAudioPausedApply(UIAudioBgm, "bgm", audioPlan.bgm.paused) < 0)
+		{ OtvNormalEntryStateAudioAbort(); return -1; }
+	}
+	else
+	{
+		UIAudioBgmCur = (audioPlan.bgm.status == "stop") ? audioPlan.bgm.path : "";
+		if(UIAudioBgm !== null && UIAudioBgm !== void)
+		{
+			if(OtvNormalEntryStateAudioVolumeApply(UIAudioBgm, "bgm", audioPlan.bgm.volume) < 0)
+			{ OtvNormalEntryStateAudioAbort(); return -1; }
+		}
+	}
+	if(audioPlan.voice.status == "play")
+	{
+		if(uiAudioPlayVoice(audioPlan.voice.path) != true)
+			return OtvNormalEntryStateAudioRestoreFail("normal_entry_restore_audio_play:voice");
+		if(OtvNormalEntryStateAudioSeek(UIAudioVoice, "voice", audioPlan.voice.position_ms) < 0)
+		{ OtvNormalEntryStateAudioAbort(); return -1; }
+		if(OtvNormalEntryStateAudioVolumeApply(UIAudioVoice, "voice", audioPlan.voice.volume) < 0)
+		{ OtvNormalEntryStateAudioAbort(); return -1; }
+		if(OtvNormalEntryStateAudioPausedApply(UIAudioVoice, "voice", audioPlan.voice.paused) < 0)
+		{ OtvNormalEntryStateAudioAbort(); return -1; }
+	}
+	else
+	{
+		UIAudioLastVoice = (audioPlan.voice.status == "stop") ? audioPlan.voice.path : "";
+		if(UIAudioVoice !== null && UIAudioVoice !== void)
+		{
+			if(OtvNormalEntryStateAudioVolumeApply(UIAudioVoice, "voice", audioPlan.voice.volume) < 0)
+			{ OtvNormalEntryStateAudioAbort(); return -1; }
+		}
+	}
+	for(var sei = 0; sei < 12; sei++)
+	{
+		var seRow = audioPlan.se[sei];
+		var laneBuf = null;
+		try { laneBuf = UIAudioSe[sei]; }
+		catch(eSeBuffer)
+		{ return OtvNormalEntryStateAudioRestoreFail("normal_entry_restore_audio_provider:se[" + sei + "]"); }
+		if(seRow.status == "play")
+		{
+			if(uiAudioPlaySe(seRow.path, sei) != true)
+				return OtvNormalEntryStateAudioRestoreFail("normal_entry_restore_audio_play:se[" + sei + "]");
+			try { laneBuf = UIAudioSe[sei]; }
+			catch(eSeBuffer2)
+			{ return OtvNormalEntryStateAudioRestoreFail("normal_entry_restore_audio_provider:se[" + sei + "]"); }
+			if(OtvNormalEntryStateAudioSeek(laneBuf, "se[" + sei + "]", seRow.position_ms) < 0)
+			{ OtvNormalEntryStateAudioAbort(); return -1; }
+			if(OtvNormalEntryStateAudioVolumeApply(laneBuf, "se[" + sei + "]", seRow.volume) < 0)
+			{ OtvNormalEntryStateAudioAbort(); return -1; }
+			if(OtvNormalEntryStateAudioPausedApply(laneBuf, "se[" + sei + "]", seRow.paused) < 0)
+			{ OtvNormalEntryStateAudioAbort(); return -1; }
+		}
+		else
+		{
+			UIAudioSeCur[sei] = (seRow.status == "stop") ? seRow.path : "";
+			if(laneBuf !== null && laneBuf !== void)
+			{
+				if(OtvNormalEntryStateAudioVolumeApply(laneBuf, "se[" + sei + "]", seRow.volume) < 0)
+				{ OtvNormalEntryStateAudioAbort(); return -1; }
+			}
+		}
+	}
+	OtvSeCommitRestore(nativeSeIds);
+	// All external references and audio rows passed; mutate the live stage.
+	OTV_SLOTS = slotBuilds;
+	OTV_BS = bsBuild;
+	OTV_FG = fgBuild;
+	OTV_CHARS = charBuilds;
+	OTV_MSG_VISIBLE = stageMessageVisible;
+	OTV_SPRITE_PRIORITY_USED = (stageSpritePriorityUsed == 1);
+	otvRender();
+	return 1;
+}

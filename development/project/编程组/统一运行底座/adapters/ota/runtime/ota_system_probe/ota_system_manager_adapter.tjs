@@ -1,0 +1,457 @@
+// ota_system_manager_adapter.tjs
+// -----------------------------------------------------------------------------
+// Adapter between the existing R system manager/resource native and the OTA
+// system SOB manager consumer.
+//
+// It does not modify or replace any existing file:
+//   * wraps the existing global RSceneSystemManagerNativeHandles/Invoke with
+//     the exact same save-and-delegate pattern used by the other OTA adapters;
+//   * installs a supplemental ELG resolver over the existing resolver.  The
+//     eleven real eyecatch resources are the only added rows: the nine
+//     first-eyecatch rows plus SYS/EC_EPI.ELG and SYS/EC_BG03.ELG, which the
+//     real 13_5b second eyecatch requested in the 155ag run; every other name
+//     is delegated to the existing resolver unchanged;
+//   * aliases the two archive names that the real script asks for without
+//     zero padding (EC_113 -> EC_0113, EC_BG1 -> EC_BG01).
+//
+// The resolver rows contain only technical metadata: real archive entry,
+// decoded PNG path, size, ELG offset, source hash and PNG hash.  No script
+// text, PE bytes or asset payload is embedded.
+// -----------------------------------------------------------------------------
+
+var OTASystemManagerAdapterVersion = 'ota-system-manager-adapter/3';
+var OTASystemManagerAdapterInstalled = 0;
+var OTASystemManagerAdapterWorld = void;
+var OTASystemManagerAdapterOriginalHandles = void;
+var OTASystemManagerAdapterOriginalInvoke = void;
+var OTASystemManagerAdapterOriginalResolver = void;
+var OTASystemManagerAdapterCalls = 0;
+var OTASystemManagerAdapterRouted = 0;
+var OTASystemManagerAdapterResolverInstalls = 0;
+var OTASystemManagerAdapterLastError = '';
+var OTASystemManagerAdapterResolveRows = 0;
+
+var OTASystemManagerAdapterRows = [
+    %[key:'sys/ec3_name1.elg', original_name:'SYS/EC3_NAME1.ELG', archive:'SYS.LPK',
+      entry:'ec3_name1.elg', png:'ota_ec3_name1.png', w:283, h:24,
+      offset_x:326, offset_y:36, source_bytes:4377,
+      content_hash:'31cb87a298f724deb462be46fb6229f7a52ee4957c6967eab92d8881c4b458a4',
+      source_hash:'8d705feccaebdeaa8b217498c45e03319330339c64d5ed1e7f8d5811fe1ab746',
+      aliases:[]],
+    %[key:'sys/ec_line1.elg', original_name:'SYS/EC_LINE1.ELG', archive:'SYS.LPK',
+      entry:'ec_line1.elg', png:'ota_ec_line1.png', w:474, h:10,
+      offset_x:301, offset_y:60, source_bytes:220,
+      content_hash:'18441ac5f6c2094d5872758b65162ec652567ac87ce36a0d93811a2233f1cf05',
+      source_hash:'13edc0c418f6bddfb1600aedc2122b8e4c1ffa3f1476b8e68c15f105912bee26',
+      aliases:[]],
+    %[key:'sys/ec3_chap.elg', original_name:'SYS/EC3_CHAP.ELG', archive:'SYS.LPK',
+      entry:'ec3_chap.elg', png:'ota_ec3_chap.png', w:212, h:17,
+      offset_x:326, offset_y:71, source_bytes:3176,
+      content_hash:'013bb3536034c7ff2806b0a9407f6e714e615fe2557e60c97087e663dcf169cc',
+      source_hash:'3629d3c5277cdcb84ee3b08453ece689170105b38b60a1c3d0632f8c2301f1b0',
+      aliases:[]],
+    %[key:'sys/ec_line2.elg', original_name:'SYS/EC_LINE2.ELG', archive:'SYS.LPK',
+      entry:'ec_line2.elg', png:'ota_ec_line2.png', w:474, h:10,
+      offset_x:301, offset_y:560, source_bytes:220,
+      content_hash:'18441ac5f6c2094d5872758b65162ec652567ac87ce36a0d93811a2233f1cf05',
+      source_hash:'8e55089b080872bde16bc6363557b949f0442235328b9aa137fa985182f867c6',
+      aliases:[]],
+    %[key:'sys/ec1_wing1.elg', original_name:'SYS/EC1_WING1.ELG', archive:'SYS.LPK',
+      entry:'ec1_wing1.elg', png:'ota_ec1_wing1.png', w:101, h:17,
+      offset_x:647, offset_y:570, source_bytes:1640,
+      content_hash:'b265ad9a20ef6d1a93a81da8d2fb088addda43751cc0cf71a84e7cebdac275a4',
+      source_hash:'db946380ed78241c3eaff32d6ed3f273566112e494e4eed373ef845189dbdb48',
+      aliases:[]],
+    %[key:'sys/ec_0113.elg', original_name:'SYS/EC_0113.ELG', archive:'SYS.LPK',
+      entry:'ec_0113.elg', png:'ota_ec_0113.png', w:224, h:24,
+      offset_x:0, offset_y:0, source_bytes:2677,
+      content_hash:'d10b1530796d27e7b4a7114bec1d885d29cf388cc1c221046a0ee78c3b790968',
+      source_hash:'dc6d4a376408250183378b9a7a396ee50232b874eef1e60c421e2fe2be31d996',
+      aliases:['sys/ec_113.elg']],
+    %[key:'sys/ec3_bg.elg', original_name:'SYS/EC3_BG.ELG', archive:'SYS.LPK',
+      entry:'ec3_bg.elg', png:'ota_ec3_bg.png', w:800, h:600,
+      offset_x:0, offset_y:0, source_bytes:327512,
+      content_hash:'d047678715048a734ad9afd129cba63541c7e2158afc2eec2789542642f1d852',
+      source_hash:'7e2b27412dfd4a3bfc8cbb83b7781b95fa83fa78ba4b66322e34223347722524',
+      aliases:[]],
+    %[key:'sys/ec_bg01.elg', original_name:'SYS/EC_BG01.ELG', archive:'SYS.LPK',
+      entry:'ec_bg01.elg', png:'ota_ec_bg01.png', w:388, h:570,
+      offset_x:0, offset_y:0, source_bytes:586572,
+      content_hash:'4b8e3742da683f98d3685458af6ab20d646560400f9a301ac08e5312273f1329',
+      source_hash:'026d80349e18bea567ae3f8cefd6836184b1f6f0498fbe1a0e3bc1b43441b52e',
+      aliases:['sys/ec_bg1.elg']],
+    %[key:'sys/ec_back.elg', original_name:'SYS/EC_BACK.ELG', archive:'SYS.LPK',
+      entry:'ec_back.elg', png:'ota_ec_back.png', w:259, h:570,
+      offset_x:15, offset_y:17, source_bytes:160,
+      content_hash:'6d242f8f026d81e6816fc00a147a914f3f49e74a9156dcc9f6f2aaf014e1e5dd',
+      source_hash:'eaa98458656b3a4bfedb25d9fb63dc740c6c9d4dba0786bbe43ca9ca9064d6b9',
+      aliases:[]],
+    %[key:'sys/ec_epi.elg', original_name:'SYS/EC_EPI.ELG', archive:'SYS.LPK',
+      entry:'ec_epi.elg', png:'ota_ec_epi.png', w:224, h:24,
+      offset_x:0, offset_y:0, source_bytes:1595,
+      content_hash:'6324e9560cc357173be1776be27ad33f5dd4c060c20fc4d7c4a67e944c1274da',
+      source_hash:'8cce71d9221e8b74928bdb0ace67d665ad67cbae4489d731fca234acfcc4c84c',
+      aliases:[]],
+    %[key:'sys/ec_bg03.elg', original_name:'SYS/EC_BG03.ELG', archive:'SYS.LPK',
+      entry:'ec_bg03.elg', png:'ota_ec_bg03.png', w:388, h:570,
+      offset_x:0, offset_y:0, source_bytes:614922,
+      content_hash:'14dd9bd051114812a8472f95809cd0d8eaf6b33f064debc6dffb63f1b7569990',
+      source_hash:'d4961eceabc9db95d69e6a84bb519c6a92905f8f0daa7070fa1c698bafb60295',
+      aliases:[]]
+];
+
+function OSMAMissing(value)
+{
+    var t = typeof value;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || value === null);
+}
+
+function OSMAIsFunction(value)
+{
+    if (OSMAMissing(value)) return 0;
+    try { if (value instanceof 'Function') return 1; } catch (e0) { }
+    try { return (typeof value == 'Function') ? 1 : 0; } catch (e1) { }
+    return 0;
+}
+
+function OSMAGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OSMAErrorText(e)
+{
+    if (OSMAMissing(e)) return 'void';
+    try { if (!OSMAMissing(e.message)) return '' + e.message; } catch (e1) { }
+    return '' + e;
+}
+
+function OSMALog(code, detail)
+{
+    try { OTASceneLog('[OTA][SYSTEM-MANAGER-ADAPTER] ' + code + ' ' + detail); }
+    catch (e0)
+    {
+        try { Debug.message('[OTA][SYSTEM-MANAGER-ADAPTER] ' + code + ' ' + detail); }
+        catch (e1) { }
+    }
+}
+
+function OSMAStorageExists(path)
+{
+    if (OSMAMissing(path) || path == '') return 0;
+    var storages = OSMAGlobal('Storages');
+    if (OSMAMissing(storages)) return 0;
+    try { return storages.isExistentStorage('' + path) ? 1 : 0; }
+    catch (e0) { return 0; }
+}
+
+function OSMAExists(path)
+{
+    var fn = OSMAGlobal('RSceneELGResolverStorageExists');
+    if (OSMAIsFunction(fn) == 1)
+    {
+        try { return fn(path) ? 1 : 0; } catch (e0) { }
+    }
+    return OSMAStorageExists(path);
+}
+
+function OSMAExistingPath(row)
+{
+    if (OSMAMissing(row)) return '';
+    var candidates = row.path_candidates;
+    if (!OSMAMissing(candidates))
+    {
+        var i = 0;
+        while (i < candidates.count)
+        {
+            var path = '' + candidates[i];
+            if (path != '' && OSMAExists(path) == 1) return path;
+            i = i + 1;
+        }
+    }
+    return '';
+}
+
+function OSMANormalizeName(value)
+{
+    var text = '' + value;
+    var out = '';
+    var i = 0;
+    while (i < text.length)
+    {
+        var ch = text.charAt(i);
+        if (ch == '\\') ch = '/';
+        out += ch;
+        i = i + 1;
+    }
+    out = out.toLowerCase();
+    while (out.length > 0 && (out.charAt(0) == '/' || out.charAt(0) == '.'))
+        out = out.substring(1);
+    var scriptIndex = out.indexOf('script/');
+    if (scriptIndex == 0) out = out.substring(7);
+    return out;
+}
+
+function OSMAFindRow(name)
+{
+    var key = OSMANormalizeName(name);
+    var i = 0;
+    while (i < OTASystemManagerAdapterRows.count)
+    {
+        var row = OTASystemManagerAdapterRows[i];
+        if (row.key == key) return row;
+        var aliases = row.aliases;
+        if (!OSMAMissing(aliases))
+        {
+            var j = 0;
+            while (j < aliases.count)
+            {
+                if (('' + aliases[j]) == key) return row;
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return void;
+}
+
+function OSMARowPaths(row)
+{
+    // Production paths only: the nine decoded PNGs are deployed once under the
+    // game root (single copy).  The probe tree keeps the same relative layout.
+    var name = '' + row.png;
+    return [
+        'elg_assets/images/ota/sys/' + name,
+        'elg_assets/images/sys/' + name,
+        'ota_system_probe/elg/ota/sys/' + name
+    ];
+}
+
+class OTASystemManagerAdapterResolver
+{
+    var world;
+    var fallback;
+    var ota_adapter;
+
+    function OTASystemManagerAdapterResolver(world, fallback)
+    {
+        this.world = world;
+        this.fallback = fallback;
+        this.ota_adapter = 1;
+    }
+
+    function resolve(req)
+    {
+        if (OSMAMissing(req)) return %[ok:0, code:'RESOURCE_REQUEST_MISSING'];
+        var name = '';
+        try { if (!OSMAMissing(req.name)) name = '' + req.name; } catch (eName) { name = ''; }
+        if (name == '') return %[ok:0, code:'RESOURCE_REQUEST_MISSING'];
+        var row = OSMAFindRow(name);
+        if (!OSMAMissing(row))
+        {
+            var rowWithPaths = %[
+                png:row.png,
+                path_candidates:OSMARowPaths(row)
+            ];
+            var path = OSMAExistingPath(rowWithPaths);
+            if (path == '')
+                return %[ok:0, code:'RESOURCE_FILE_MISSING', resource_id:name,
+                    detail:OSMARowPaths(row)[0]];
+            OTASystemManagerAdapterResolveRows = (0 + OTASystemManagerAdapterResolveRows) + 1;
+            return %[
+                ok:1,
+                resource_id:name,
+                path:path,
+                w:0 + row.w,
+                h:0 + row.h,
+                offset_x:0 + row.offset_x,
+                offset_y:0 + row.offset_y,
+                archive:'' + row.archive,
+                entry:'' + row.entry,
+                content_hash:'' + row.content_hash,
+                source_hash:'' + row.source_hash,
+                source:'ota_system_manager_adapter_row'
+            ];
+        }
+        if (!OSMAMissing(this.fallback))
+        {
+            var fn = void;
+            try { fn = this.fallback.resolve; } catch (eFallback) { fn = void; }
+            if (OSMAIsFunction(fn) == 1)
+            {
+                try { return fn(req); } catch (eResolve) {
+                    return %[ok:0, code:'RESOURCE_FALLBACK_EXCEPTION',
+                        detail:OSMAErrorText(eResolve), resource_id:name];
+                }
+            }
+        }
+        return %[ok:0, code:'RESOURCE_NOT_BOUND', resource_id:name];
+    }
+}
+
+function OSMAFindFallback()
+{
+    var globals = ['RSceneELGResolverCurrent', 'RSceneSystemResourceResolverCurrent'];
+    var i = 0;
+    while (i < globals.count)
+    {
+        var candidate = OSMAGlobal(globals[i]);
+        if (!OSMAMissing(candidate))
+        {
+            try { if (OSMAIsFunction(candidate.resolve) == 1) return candidate; }
+            catch (e0) { }
+        }
+        i = i + 1;
+    }
+    return void;
+}
+
+function OSMAEnsureResolver(world)
+{
+    if (OSMAMissing(world)) return 0;
+    var stateFn = OSMAGlobal('RSceneSystemResourceState');
+    if (OSMAIsFunction(stateFn) != 1)
+    {
+        OTASystemManagerAdapterLastError = 'OTA_SYSTEM_MANAGER_RESOURCE_STATE_MISSING';
+        return 0;
+    }
+    var state = void;
+    try { state = stateFn(world, 1); } catch (eState) { state = void; }
+    if (OSMAMissing(state))
+    {
+        OTASystemManagerAdapterLastError = 'OTA_SYSTEM_MANAGER_RESOURCE_STATE_UNAVAILABLE';
+        return 0;
+    }
+    var current = void;
+    try { current = state.resolver; } catch (eCurrent) { current = void; }
+    if (!OSMAMissing(current))
+    {
+        try { if (current.ota_adapter == 1) return 1; } catch (eAdapter) { }
+    }
+    var fallback = current;
+    if (OSMAMissing(fallback) || OSMAIsFunction(fallback.resolve) != 1)
+        fallback = OSMAFindFallback();
+    var resolver = new OTASystemManagerAdapterResolver(world, fallback);
+    state.resolver = resolver;
+    state.resolver_source = 'ota_system_manager_adapter/3';
+    OTASystemManagerAdapterOriginalResolver = fallback;
+    OTASystemManagerAdapterResolverInstalls = (0 + OTASystemManagerAdapterResolverInstalls) + 1;
+    OSMALog('RESOLVER', 'installed rows=' + OTASystemManagerAdapterRows.count
+        + ' fallback=' + (OSMAMissing(fallback) ? 'none' : 'existing'));
+    return 1;
+}
+
+function OTMASafeHandles(address)
+{
+    var a = address & 0xffffffff;
+    var fn = OSMAGlobal('OTASystemManagerNativeHandles');
+    if (OSMAIsFunction(fn) == 1)
+    {
+        try { if (fn(a) == 1) return 1; } catch (e0) { }
+    }
+    return 0;
+}
+
+function OTMAAdapterHandles(address)
+{
+    if (OTMASafeHandles(address) == 1) return 1;
+    if (OSMAIsFunction(OTASystemManagerAdapterOriginalHandles) == 1)
+        return OTASystemManagerAdapterOriginalHandles(address);
+    return 0;
+}
+
+function OTMAAdapterInvoke(world, address, frame)
+{
+    OTASystemManagerAdapterCalls = (0 + OTASystemManagerAdapterCalls) + 1;
+    if (OTMASafeHandles(address) == 1)
+    {
+        OTASystemManagerAdapterRouted = (0 + OTASystemManagerAdapterRouted) + 1;
+        if (!OSMAMissing(world)) OSMAEnsureResolver(world);
+        var invoke = OSMAGlobal('OTASystemManagerNativeInvoke');
+        if (OSMAIsFunction(invoke) != 1)
+            throw new global.Exception('OTA_SYSTEM_MANAGER_NATIVE_INVOKE_MISSING');
+        return invoke(world, address, frame);
+    }
+    if (OSMAIsFunction(OTASystemManagerAdapterOriginalInvoke) == 1)
+        return OTASystemManagerAdapterOriginalInvoke(world, address, frame);
+    throw new global.Exception('OTA_SYSTEM_MANAGER_ORIGINAL_INVOKE_MISSING');
+}
+
+function OTASystemManagerAdapterInstall(world)
+{
+    if (!OSMAMissing(world)) OTASystemManagerAdapterWorld = world;
+    if (OTASystemManagerAdapterInstalled == 1)
+    {
+        if (!OSMAMissing(world)) OSMAEnsureResolver(world);
+        return 1;
+    }
+    if (OSMAMissing(OSMAGlobal('OTASystemManagerNativeHandles')))
+    {
+        try { UOTAExecStorage('ota_system_manager_native.tjs'); }
+        catch (eLoad) {
+            OTASystemManagerAdapterLastError = 'OTA_SYSTEM_MANAGER_NATIVE_LOAD_FAILED:'
+                + OSMAErrorText(eLoad);
+            OSMALog('ERROR', OTASystemManagerAdapterLastError);
+            return 0;
+        }
+    }
+    if (OSMAIsFunction(OSMAGlobal('OTASystemManagerNativeHandles')) != 1)
+    {
+        OTASystemManagerAdapterLastError = 'OTA_SYSTEM_MANAGER_NATIVE_MODULE_MISSING';
+        OSMALog('ERROR', OTASystemManagerAdapterLastError);
+        return 0;
+    }
+    var originalHandles = OSMAGlobal('RSceneSystemManagerNativeHandles');
+    var originalInvoke = OSMAGlobal('RSceneSystemManagerNativeInvoke');
+    if (OSMAIsFunction(originalHandles) != 1 || OSMAIsFunction(originalInvoke) != 1)
+    {
+        OTASystemManagerAdapterLastError = 'OTA_SYSTEM_MANAGER_EXISTING_CONSUMER_MISSING';
+        OSMALog('ERROR', OTASystemManagerAdapterLastError);
+        return 0;
+    }
+    OTASystemManagerAdapterOriginalHandles = originalHandles;
+    OTASystemManagerAdapterOriginalInvoke = originalInvoke;
+    global.RSceneSystemManagerNativeHandles = OTMAAdapterHandles;
+    global.RSceneSystemManagerNativeInvoke = OTMAAdapterInvoke;
+    global.OTASystemManagerAdapterInstall = OTASystemManagerAdapterInstall;
+    global.OTASystemManagerAdapterDescribe = OTASystemManagerAdapterDescribe;
+    OTASystemManagerAdapterInstalled = 1;
+    if (!OSMAMissing(world)) OSMAEnsureResolver(world);
+    OSMALog('INSTALL', 'version=' + OTASystemManagerAdapterVersion
+        + ' rows=' + OTASystemManagerAdapterRows.count + ' core=existing');
+    return 1;
+}
+
+function OTASystemManagerAdapterDescribe()
+{
+    var native = void;
+    var fn = OSMAGlobal('OTASystemManagerNativeDescribe');
+    if (OSMAIsFunction(fn) == 1)
+    {
+        try { native = fn(); } catch (e0) { native = void; }
+    }
+    return %[
+        schema:'ota-system-manager-adapter/1',
+        version:OTASystemManagerAdapterVersion,
+        installed:OTASystemManagerAdapterInstalled,
+        calls:OTASystemManagerAdapterCalls,
+        routed:OTASystemManagerAdapterRouted,
+        rows:OTASystemManagerAdapterRows.count,
+        resolver_installs:OTASystemManagerAdapterResolverInstalls,
+        resolver_rows:OTASystemManagerAdapterResolveRows,
+        last_error:OTASystemManagerAdapterLastError,
+        native:native,
+        policy:'wrap existing RSceneSystemManagerNativeHandles/Invoke; delegate every other address; supplemental resolver only for the eleven real eyecatch ELGs'
+    ];
+}
+
+// Self-install is safe: it only wraps the existing global manager functions.
+// The world-dependent resolver is installed on the first real invoke.
+if (OSMAIsFunction(OSMAGlobal('RSceneSystemManagerNativeHandles')) == 1
+    && OSMAIsFunction(OSMAGlobal('RSceneSystemManagerNativeInvoke')) == 1)
+{
+    OTASystemManagerAdapterInstall(void);
+}
+
+global.OTASystemManagerAdapterInstall = OTASystemManagerAdapterInstall;
+global.OTASystemManagerAdapterDescribe = OTASystemManagerAdapterDescribe;

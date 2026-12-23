@@ -1,0 +1,2923 @@
+// ============================================================
+// r_scene_presentation_business.tjs
+// K09 presentation business provider, out8 (B117 first-scene tail mapping repair).
+//
+// B117 tail change:
+//   The real target BGM backend already owns the original 41D420 cache as
+//   backend.cachedNumber.  The five PE references to 0x530EB0 are the
+//   compare/store sites of that same cache.  This provider therefore publishes
+//   the real backend.cachedNumber through the canonical memory interface to
+//   the original global read view at 0x530EB0 on backend creation, on target
+//   audio reset, and after every helper41D420 invocation.  It never writes the
+//   PE static .data initial value and never guesses the current number.
+//
+// out7 mapping repair:
+//   Publishing a value alone was not enough: canonical RMemoryWrite8 calls
+//   RMemoryFind(..., true) before storing into dirty, so the real world raised
+//   UNMAPPED_MEMORY while 0x530EB0 was absent from world.memory.regions.
+//   publishBgmCachedNumber now appends one exact four-byte writable region for
+//   the original global view, following the existing 105 native-table
+//   region-append method.  Its read_byte decomposes the real
+//   backend.cachedNumber in little-endian order; the existing canonical dirty
+//   write interface is still used unchanged.  An already covering writable
+//   region is reused.  No PE range is mapped and no static zero is substituted
+//   for currentNumber.
+//
+// B117 active-object binding (this change):
+//   ctx+0x470 is the original BGM/audio active object, not a generic integer
+//   state cell.  After the real BgmHost and BgmNumberBackend exist and the
+//   product provider is attached, this business allocates one target-owned
+//   logical object region with the same RMemoryRegionCopy append method used
+//   by the 104/105 product modules, then publishes that region's 32-bit base
+//   as a stable handle in an exact four-byte writable ctx+0x470 region.  The
+//   handle resolves only to this business's real BgmHost dispatcher/player and
+//   target media device; no unknown original heap address is copied and no
+//   arbitrary test pointer is substituted.
+//
+//   helper4642E0 follows the derived native contract: resolve the same handle,
+//   cancel dispatcher event IDs 10000/10001/10002 through the existing
+//   dispatchClear/destroy/freeNode interface, call the existing real
+//   media/device stop callback, clear the real target player paths and
+//   +D8/+DC/+E4 buffer state, and report the known empty state.  Idle calls do
+//   not fabricate an asynchronous completion.  helper43E0A0's native
+//   message-pump/byte+0x20D/skip-input return semantics remain an explicitly
+//   pending long tail; computeActiveState is still coarse timer activity only.
+//
+// The ten-entry chain owns two known logical banks, b0 and b1.  Every bank
+// record is created with its job and metadata fields before any native helper
+// can read it.  No target-device empty state is treated as an unknown heap.
+//
+// Helper callbacks are contextual functions owned by this business instance;
+// they do not depend on an ownerless global current-business lookup.
+//
+// out5 ABI repair: the actual 56 source-record wrapper invokes helper432880 and
+// then applies RSourcePresentationRecordHelperNegative, which requires an
+// Integer EAX-like result.  helper432880 and the two other sign-tested helpers
+// (helper435370, helper43E0A0) therefore return Integer values.  Duration/token
+// metadata that out4 returned as a dictionary is stored in business fields
+// instead.  All helper side effects and exceptions remain in place.
+//
+// out4 clock contract is preserved: this module keeps one business/media
+// logical clock.  RScenePresentationBusinessTick(business, now) is the publish
+// point; the caller must pass the same monotonic `now` that it gave to the
+// scheduler update.  Media events created afterwards continue from that time.
+// The K05 clock invariant lives in the scheduler module and is neither removed
+// nor relaxed.
+// ============================================================
+
+var RScenePresentationBusinessVersion = 'r-scene-presentation-business/9';
+var RScenePresentationBusinessCurrent = void;
+var RScenePresentationBusinessBgmGlobalRegionKind = 'target_bgm_cached_number_global_view';
+var RScenePresentationBusinessBgmActiveObjectKind = 'target_bgm_active_object';
+var RScenePresentationBusinessBgmActiveObjectSlotKind = 'target_bgm_active_object_slot';
+var RScenePresentationBusinessBgmActiveObjectCtxOffset = 0x470;
+var RScenePresentationBusinessBgmActiveObjectSize = 0x400;
+var RScenePresentationBusinessBgmActiveObjectPreferredBase = 0x53400000;
+var RScenePresentationBusinessBgmActiveObjectStopEventIds = [0x2710, 0x2711, 0x2712];
+
+function RScenePresentationBusinessGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RScenePresentationBusinessIsMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RScenePresentationBusinessIsObjectLike(v)
+{
+    if (RScenePresentationBusinessIsMissing(v)) return 0;
+    var t = typeof v;
+    return (t == 'Object' || t == 'Class' || t == 'Instance' || t == 'Dictionary' || t == 'Function');
+}
+
+function RScenePresentationBusinessIsFunction(v)
+{
+    if (RScenePresentationBusinessIsMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch(e) { }
+    var t = typeof v;
+    return (t == 'Function' || t == 'function');
+}
+
+function RScenePresentationBusinessIsInteger(v)
+{
+    return (typeof v == 'Integer');
+}
+
+function RScenePresentationBusinessU32(v)
+{
+    if (RScenePresentationBusinessIsMissing(v)) return 0;
+    return (0 + v) & 0xffffffff;
+}
+
+function RScenePresentationBusinessAdd(a, b)
+{
+    return ((0 + a) + (0 + b)) & 0xffffffff;
+}
+
+function RScenePresentationBusinessBool(v)
+{
+    if (RScenePresentationBusinessIsMissing(v)) return 0;
+    if (v == true) return 1;
+    return (RScenePresentationBusinessU32(v) != 0) ? 1 : 0;
+}
+
+function RScenePresentationBusinessBgmGlobalReadByte(off)
+{
+    var o = this;
+    if (RScenePresentationBusinessIsMissing(o)
+        || RScenePresentationBusinessIsMissing(o.business))
+        throw new Exception('RPR_BUSINESS_BGM_GLOBAL_VIEW_CONTEXT_MISSING');
+    var size = 4;
+    if (typeof o.size == 'Integer' && (0 + o.size) > 0)
+        size = 0 + o.size;
+    if (typeof off != 'Integer' || off < 0 || off >= size)
+        throw new Exception('RPR_BUSINESS_BGM_GLOBAL_VIEW_RANGE:' + ('' + off));
+    var b = o.business;
+    var n = RScenePresentationBusinessU32(b.bgm_cached_number);
+    if (!RScenePresentationBusinessIsMissing(b.bgm_backend))
+        n = RScenePresentationBusinessU32(b.bgm_backend.cachedNumber);
+    var shift = (off & 3) * 8;
+    return (n >> shift) & 0xff;
+}
+
+function RScenePresentationBusinessBgmActiveObjectSlotReadByte(off)
+{
+    var o = this;
+    if (RScenePresentationBusinessIsMissing(o)
+        || RScenePresentationBusinessIsMissing(o.business))
+        throw new Exception('RPR_BUSINESS_BGM_ACTIVE_SLOT_CONTEXT_MISSING');
+    var size = 4;
+    if (typeof o.size == 'Integer' && (0 + o.size) > 0)
+        size = 0 + o.size;
+    if (typeof off != 'Integer' || off < 0 || off >= size)
+        throw new Exception('RPR_BUSINESS_BGM_ACTIVE_SLOT_RANGE:' + ('' + off));
+    var h = 0;
+    if (o.business.bgm_active_object_bound == 1)
+        h = RScenePresentationBusinessU32(o.business.bgm_active_object_handle);
+    var shift = (off & 3) * 8;
+    return (h >> shift) & 0xff;
+}
+
+function RScenePresentationBusinessBgmActiveObjectReadByte(off)
+{
+    var o = this;
+    if (RScenePresentationBusinessIsMissing(o)
+        || RScenePresentationBusinessIsMissing(o.business))
+        throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_CONTEXT_MISSING');
+    var size = RScenePresentationBusinessBgmActiveObjectSize;
+    if (typeof o.size == 'Integer' && (0 + o.size) > 0)
+        size = 0 + o.size;
+    if (typeof off != 'Integer' || off < 0 || off >= size)
+        throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_RANGE:' + ('' + off));
+    var b = o.business;
+    var host = b.bgm_host;
+    var player = void;
+    var n = 0;
+    var shift = 0;
+    if (off == 0x20d)
+    {
+        if (!RScenePresentationBusinessIsMissing(host)
+            && RScenePresentationBusinessIsObjectLike(host)
+            && !RScenePresentationBusinessIsMissing(host.manager))
+            n = RScenePresentationBusinessU32(host.manager.stateFlag20D);
+        return n & 0xff;
+    }
+    if (!RScenePresentationBusinessIsMissing(host)
+        && RScenePresentationBusinessIsObjectLike(host))
+        player = host.player;
+    if (!RScenePresentationBusinessIsMissing(player))
+    {
+        if (off >= 0xd8 && off < 0xdc)
+        {
+            n = RScenePresentationBusinessU32(player.bufferD8);
+            shift = (off - 0xd8) * 8;
+            return (n >> shift) & 0xff;
+        }
+        if (off >= 0xdc && off < 0xe0)
+        {
+            n = RScenePresentationBusinessU32(player.bufferDC);
+            shift = (off - 0xdc) * 8;
+            return (n >> shift) & 0xff;
+        }
+        if (off == 0xe4)
+            return RScenePresentationBusinessU32(player.flagE4) & 0xff;
+    }
+    return 0;
+}
+
+function RScenePresentationBusinessExceptionText(e)
+{
+    if (RScenePresentationBusinessIsMissing(e)) return 'void';
+    try { if (!RScenePresentationBusinessIsMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function RScenePresentationBusinessRequireGlobal(name)
+{
+    var f = RScenePresentationBusinessGlobal(name);
+    if (RScenePresentationBusinessIsMissing(f) || !RScenePresentationBusinessIsFunction(f))
+        throw new Exception('RPR_BUSINESS_GLOBAL_MISSING:' + name);
+    return f;
+}
+
+function RScenePresentationBusinessGetRecordConstants()
+{
+    var k = RScenePresentationBusinessGlobal('RSourcePresentationRecordConstants');
+    if (RScenePresentationBusinessIsMissing(k) || !RScenePresentationBusinessIsObjectLike(k)
+        || RScenePresentationBusinessIsFunction(k))
+        throw new Exception('RPR_BUSINESS_GLOBAL_OBJECT_MISSING:RSourcePresentationRecordConstants');
+    return k;
+}
+
+function RScenePresentationBusinessString(v)
+{
+    if (RScenePresentationBusinessIsMissing(v)) return '';
+    return '' + v;
+}
+
+function RScenePresentationBusinessHexDigit(n)
+{
+    return '0123456789abcdef'.charAt(n & 0x0f);
+}
+
+function RScenePresentationBusinessHex8(v)
+{
+    var u = v & 0xffffffff;
+    var s = '';
+    var i = 7;
+    while (i >= 0)
+    {
+        s = s + RScenePresentationBusinessHexDigit((u >> (i * 4)) & 0x0f);
+        i = i - 1;
+    }
+    return s;
+}
+
+function RScenePresentationBusinessHash32(text)
+{
+    var s = '' + text;
+    var h = 5381;
+    var i = 0;
+    while (i < s.length)
+    {
+        h = (((h << 5) & 0xffffffff) - h + ((#s.charAt(i)) & 0xff)) & 0xffffffff;
+        i = i + 1;
+    }
+    return h;
+}
+
+function RScenePresentationBusinessHash64(text)
+{
+    var s = '' + text;
+    return RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#0'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#1'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#2'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#3'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#4'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#5'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#6'))
+         + RScenePresentationBusinessHex8(RScenePresentationBusinessHash32(s + '#7'));
+}
+
+function RScenePresentationBusinessIsHex(v)
+{
+    var s = '' + v;
+    if (s.length < 8 || s.length > 128) return 0;
+    var h = '0123456789abcdefABCDEF';
+    var i = 0;
+    while (i < s.length)
+    {
+        if (h.indexOf(s.charAt(i)) < 0) return 0;
+        i = i + 1;
+    }
+    return 1;
+}
+
+function RScenePresentationBusinessBasename(path)
+{
+    var s = '' + path;
+    var i = s.length - 1;
+    while (i >= 0)
+    {
+        if (s.charAt(i) == '/') return s.substring(i + 1);
+        i = i - 1;
+    }
+    return s;
+}
+
+function RScenePresentationBusinessSourceSha(options, world, profile)
+{
+    var s = '';
+    if (!RScenePresentationBusinessIsMissing(options.source_sha))
+        s = '' + options.source_sha;
+    if (s == '') s = '' + world.bundle.source.sha256;
+    if (RScenePresentationBusinessIsHex(s)) return s;
+    return RScenePresentationBusinessHash64('' + profile + '|' + world.id);
+}
+
+function RScenePresentationBusinessProviderCheck(r, code)
+{
+    if (RScenePresentationBusinessIsMissing(r))
+        throw new Exception(code + ':EMPTY_RESULT');
+    if (RScenePresentationBusinessIsInteger(r))
+    {
+        if ((0 + r) != 0) return 1;
+        throw new Exception(code + ':FALSE');
+    }
+    if (!RScenePresentationBusinessIsObjectLike(r))
+        throw new Exception(code + ':INVALID_RESULT');
+    if (RScenePresentationBusinessIsMissing(r.ok) || (0 + r.ok) != 1)
+    {
+        var detail = '';
+        if (!RScenePresentationBusinessIsMissing(r.code)) detail = ':' + ('' + r.code);
+        throw new Exception(code + detail);
+    }
+    return 1;
+}
+
+function RScenePresentationBusinessNewBackgroundBank(bank)
+{
+    return %[
+        bank: bank,
+        resource_name: '',
+        background: void,
+        image: void,
+        metadata: %[
+            profile: '',
+            archive: '',
+            entry: '',
+            original_name: '',
+            content_hash: '',
+            source_kind: 'PIC',
+            r_archive_entry_count: -1,
+            selection_subset_entry_count: -1
+        ],
+        job: %[
+            kind: 'background',
+            status: 'idle',
+            event_id: '',
+            visual_applied: 0,
+            resolved_path: '',
+            source_kind: 'PIC'
+        ],
+        path: '',
+        w: 0,
+        h: 0,
+        source_kind: ''
+    ];
+}
+
+function RScenePresentationBusinessNewEffectBank(bank)
+{
+    return %[
+        bank: bank,
+        active: 0,
+        status: 'idle',
+        mode: 0,
+        family: '',
+        params: [],
+        token_id: '',
+        wait_active: 0,
+        effect_applied: 0,
+        effect_status: '',
+        effect_code: '',
+        factory_result: 'not_attempted',
+        factory_profile: '',
+        runtime_registration: 'unverified',
+        native_helper_return: void,
+        immediate_completion_code: void,
+        job: %[
+            kind: 'effect60',
+            status: 'idle',
+            event_id: '',
+            token_id: '',
+            family: '',
+            mode: 0,
+            parameter_count: 0,
+            duration_ms: 0,
+            factory_result: 'not_attempted',
+            native_helper_return: void,
+            immediate_completion_code: void,
+            physical_mapping: 'pending'
+        ],
+        metadata: %[
+            source_kind: '',
+            source: 'rpresent60_native_nine_args',
+            physical_mapping: 'pending'
+        ]
+    ];
+}
+
+function RScenePresentationBusinessNewMetadataBank(type)
+{
+    return %[
+        type: type,
+        reset_value: 0,
+        logical_time: 0,
+        source: 'helper439070'
+    ];
+}
+
+class RScenePresentationBusinessVisualResolver
+{
+    var business;
+
+    function RScenePresentationBusinessVisualResolver(business)
+    {
+        this.business = business;
+    }
+
+    function resolve(desc, ctx)
+    {
+        if (RScenePresentationBusinessIsMissing(desc) || !RScenePresentationBusinessIsObjectLike(desc))
+            return %[ok: 0, code: 'VISUAL_DESCRIPTOR_MISSING'];
+        var path = desc.resolved_path;
+        if (RScenePresentationBusinessIsMissing(path) || ('' + path) == '')
+            return %[ok: 0, code: 'VISUAL_PATH_MISSING'];
+        var identity = %[
+            profile: desc.profile,
+            archive: desc.archive,
+            entry: desc.entry,
+            original_name: desc.original_name,
+            content_hash: desc.content_hash,
+            path: '' + path
+        ];
+        return %[ok: 1, path: '' + path, validated_identity: identity];
+    }
+}
+
+class RScenePresentationBusinessBgmHost
+{
+    var business;
+    var last_error;
+    var dispatcher;
+    var manager;
+    var player;
+    var fade_backend;
+    var cross_dispatcher;
+    var cross_backend;
+    var cross_product;
+    var cancelled_jobs;
+
+    function RScenePresentationBusinessBgmHost(business)
+    {
+        this.business = business;
+        this.last_error = '';
+        this.dispatcher = %[jobs: [], count: 0, clear_count: 0, last_clear: 0];
+        this.dispatcher.destroy = (this.queueDestroy incontextof this);
+        this.dispatcher.freeNode = (this.queueFreeNode incontextof this);
+        this.manager = %[stateFlag20D: 0];
+        this.player = %[currentPath: '', secondPath: '', targetVolume: 0,
+            bufferD8: void, bufferDC: void, flagE4: 0];
+        this.fade_backend = %[];
+        this.fade_backend.dispatchClear = (this.dispatchClear incontextof this);
+        this.fade_backend.comparePath = (this.comparePath incontextof this);
+        this.fade_backend.eligibility = (this.eligibility incontextof this);
+        this.fade_backend.setVolume = (this.setVolume incontextof this);
+        this.fade_backend.play = (this.play incontextof this);
+        this.fade_backend.stop = (this.fadeStop incontextof this);
+        this.fade_backend.addJob = (this.addJob incontextof this);
+        this.cross_dispatcher = %[jobs: [], count: 0, clear_count: 0, last_clear: 0];
+        this.cross_dispatcher.destroy = (this.queueDestroy incontextof this);
+        this.cross_dispatcher.freeNode = (this.queueFreeNode incontextof this);
+        this.cross_backend = void;
+        this.cross_product = void;
+        var crossCreate = RScenePresentationBusinessGlobal('RBgmCrossfadeProductCreate');
+        if (RScenePresentationBusinessIsFunction(crossCreate))
+        {
+            var crossOptions = %[
+                host: this,
+                manager: this.manager,
+                presentation: this.business.presentation,
+                profile: this.business.profile
+            ];
+            var injected = this.business.crossfade_options;
+            if (!RScenePresentationBusinessIsMissing(injected)
+                && RScenePresentationBusinessIsObjectLike(injected))
+            {
+                if (!RScenePresentationBusinessIsMissing(injected.buffers))
+                    crossOptions.buffers = injected.buffers;
+                if (!RScenePresentationBusinessIsMissing(injected.path_exists))
+                    crossOptions.path_exists = injected.path_exists;
+                if (!RScenePresentationBusinessIsMissing(injected.initial_path))
+                    crossOptions.initial_path = injected.initial_path;
+                if (!RScenePresentationBusinessIsMissing(injected.target_volume100))
+                    crossOptions.target_volume100 = injected.target_volume100;
+            }
+            var crossResult = crossCreate(crossOptions);
+            if (!RScenePresentationBusinessIsMissing(crossResult)
+                && RScenePresentationBusinessIsObjectLike(crossResult)
+                && (0 + crossResult.ok) == 1)
+            {
+                this.cross_product = crossResult.product;
+                this.cross_backend = crossResult.backend;
+            }
+            else
+            {
+                var crossCode = RScenePresentationBusinessIsMissing(crossResult)
+                    ? 'NO_RESULT' : ('' + crossResult.code);
+                this.last_error = 'RPR_BUSINESS_BGM_CROSS_PRODUCT:' + crossCode;
+            }
+        }
+        else
+            this.last_error = 'RPR_BUSINESS_BGM_CROSS_PRODUCT_MISSING';
+        this.cancelled_jobs = 0;
+    }
+
+    function jobCount()
+    {
+        var n = this.dispatcher.count;
+        if (!RScenePresentationBusinessIsMissing(this.cross_dispatcher)
+            && typeof this.cross_dispatcher.count == 'Integer')
+            n = n + this.cross_dispatcher.count;
+        return n;
+    }
+
+    function stop()
+    {
+        var r = this.business.stopBgmTarget(0);
+        if (!RScenePresentationBusinessIsMissing(r) && !RScenePresentationBusinessIsMissing(r.ok)
+            && (0 + r.ok) != 1)
+            this.last_error = 'BGM_STOP:' + ('' + r.code);
+        return;
+    }
+
+    function formatNumber(kind, number)
+    {
+        return this.business.formatBgmNumber('' + kind, 0 + number);
+    }
+
+    function resolveInitial(path)
+    {
+        return this.business.resolveBgmInitial('' + path);
+    }
+
+    function directPlay(outPath, secondPath, flag)
+    {
+        var second = RScenePresentationBusinessIsMissing(secondPath) ? '' : ('' + secondPath);
+        return this.business.bgmDirectPlay('' + outPath, second, 0 + flag);
+    }
+
+    function allocate(size)
+    {
+        return %[active: 1, size: 0 + size, kind: '', path: '', second_path: '', flag: 0];
+    }
+
+    function construct(kind, job, p1, p2)
+    {
+        if (!RScenePresentationBusinessIsMissing(job) && RScenePresentationBusinessIsObjectLike(job))
+        {
+            job.kind = '' + kind;
+            job.parameter1 = 0 + p1;
+            job.parameter2 = 0 + p2;
+            job.duration = 0 + p1;
+        }
+        return job;
+    }
+
+    function initialize(kind, job, args)
+    {
+        var mode = '' + kind;
+        if (mode == 'cross')
+        {
+            if (this.cross_product === void || this.cross_backend === void)
+            {
+                this.business.bgm_last_job_status = 'blocked_crossfade_product';
+                this.business.last_error = 'RPR_BUSINESS_BGM_CROSSFADE_PRODUCT_MISSING';
+                return 1;
+            }
+            if (RScenePresentationBusinessIsMissing(job)
+                || !RScenePresentationBusinessIsObjectLike(job))
+            {
+                this.business.bgm_last_job_status = 'cross_job_missing';
+                this.business.last_error = 'RPR_BUSINESS_BGM_CROSS_JOB_MISSING';
+                return 1;
+            }
+            var product = this.cross_product;
+            var prepare = product.prepare;
+            if (RScenePresentationBusinessIsFunction(prepare))
+            {
+                var prepareCall = prepare incontextof product;
+                prepareCall(this);
+            }
+            var manager = this.manager;
+            var dispatcher = this.dispatcher;
+            if (RScenePresentationBusinessIsMissing(args)) args = [];
+            if (args.count > 0 && RScenePresentationBusinessIsObjectLike(args[0]))
+                dispatcher = args[0];
+            var path1 = (args.count > 2) ? args[2] : void;
+            var path2 = (args.count > 3) ? args[3] : void;
+            var flag = (args.count > 4) ? args[4] : 0;
+            var targetVol = 0xffffffff;
+            if (!RScenePresentationBusinessIsMissing(job.cross_target_volume))
+                targetVol = RScenePresentationBusinessU32(job.cross_target_volume);
+            else
+            {
+                var tvFn = product.targetVolume100;
+                if (RScenePresentationBusinessIsFunction(tvFn))
+                {
+                    var tvCall = tvFn incontextof product;
+                    targetVol = RScenePresentationBusinessU32(tvCall());
+                }
+            }
+            var duration = 0;
+            if (!RScenePresentationBusinessIsMissing(job.parameter1))
+                duration = RScenePresentationBusinessU32(job.parameter1);
+            if (!RScenePresentationBusinessIsMissing(job.cross_duration))
+                duration = RScenePresentationBusinessU32(job.cross_duration);
+            var overlap = 0;
+            if (!RScenePresentationBusinessIsMissing(job.parameter2))
+                overlap = RScenePresentationBusinessU32(job.parameter2);
+            if (!RScenePresentationBusinessIsMissing(job.cross_overlap))
+                overlap = RScenePresentationBusinessU32(job.cross_overlap);
+            var seedVol = ((targetVol & 0x80000000) != 0) ? 0 : targetVol;
+            var state = RBgmCrossCreate(duration, overlap, seedVol, 0, manager);
+            job.duration = state.duration;
+            job.overlap = state.overlap;
+            job.delay = state.delay;
+            job.total = state.total;
+            job.newVol = state.newVol;
+            job.oldVol = state.oldVol;
+            job.startTick = 0;
+            job.state = 0;
+            job.started = 0;
+            job.oldActive = 1;
+            job.eligibilityPlayer = 0;
+            job.manager = manager;
+            job.cross_old_index = manager.currentIndex & 0xffffffff;
+            job.cross_new_index = (job.cross_old_index == 0) ? 1 : 0;
+            var init = RBgmCrossInit(job, dispatcher, manager, path1, path2, flag,
+                targetVol, this.cross_backend);
+            this.business.bgm_job_is_pending = (this.jobCount() > 0) ? 1 : 0;
+            if (init == 0)
+                this.business.bgm_last_job_status = 'queued';
+            else if (RScenePresentationBusinessU32(init) == 0xffffffff)
+                this.business.bgm_last_job_status = 'skipped_existing';
+            else if (init == 2)
+                this.business.bgm_last_job_status = 'load_failed';
+            else if (init == 3)
+                this.business.bgm_last_job_status = 'add_job_failed';
+            else if (RScenePresentationBusinessU32(init) == 0xfffffffe)
+                this.business.bgm_last_job_status = 'cross_disabled';
+            else
+                this.business.bgm_last_job_status =
+                    'initializer_returned_' + RScenePresentationBusinessHex8(init);
+            return init;
+        }
+        var presentation = this.business.presentation;
+        var volumeFn = presentation.bgmTargetVolume;
+        var volumeCall = volumeFn incontextof presentation;
+        this.player.targetVolume = RScenePresentationBusinessU32(volumeCall());
+        var path1 = (args.count > 3) ? args[3] : void;
+        var path2 = (args.count > 4) ? args[4] : void;
+        var flag = (args.count > 5) ? args[5] : 0;
+        var init = RBgmFadeInit(mode, job, args[0], args[1], args[2],
+            path1, path2, flag, this.fade_backend);
+        this.business.bgm_job_is_pending = (this.jobCount() > 0) ? 1 : 0;
+        this.business.bgm_last_job_status = (init == 0)
+            ? ((this.dispatcher.count > 0) ? 'queued' : 'skipped_existing')
+            : 'initializer_returned_' + RScenePresentationBusinessHex8(init);
+        return init;
+    }
+
+    function destroy(job, flag)
+    {
+        if (!RScenePresentationBusinessIsMissing(job) && RScenePresentationBusinessIsObjectLike(job))
+        {
+            if (('' + job.kind) == 'cross'
+                && !RScenePresentationBusinessIsMissing(this.cross_product))
+            {
+                var discard = this.cross_product.discard;
+                if (RScenePresentationBusinessIsFunction(discard))
+                {
+                    var discardCall = discard incontextof this.cross_product;
+                    discardCall(job);
+                }
+            }
+            job.active = 0;
+            job.destroyed = 1;
+        }
+    }
+
+    function queueDestroy(job, flag)
+    {
+        if (!RScenePresentationBusinessIsMissing(job)
+            && RScenePresentationBusinessU32(job.cancelled) != 1
+            && !RScenePresentationBusinessIsMissing(job.fadeState)
+            && (job.fadeState.state & 0xff) == 2)
+        {
+            this.business.bgm_job_completed_count = this.business.bgm_job_completed_count + 1;
+            this.business.bgm_last_job_status = 'completed';
+            if ('' + job.kind == 'out')
+            {
+                this.player.currentPath = '';
+                this.player.secondPath = '';
+            }
+        }
+        if (!RScenePresentationBusinessIsMissing(job)
+            && RScenePresentationBusinessU32(job.cancelled) == 1
+            && ('' + job.kind) == 'cross'
+            && !RScenePresentationBusinessIsMissing(this.cross_product))
+        {
+            var cancel = this.cross_product.cancel;
+            if (RScenePresentationBusinessIsFunction(cancel))
+            {
+                var cancelCall = cancel incontextof this.cross_product;
+                cancelCall(job);
+            }
+        }
+        job.active = 0;
+        job.destroyed = 1;
+        job.fadeState = void;
+        return 0;
+    }
+
+    function queueFreeNode(job)
+    {
+        job.prevJob = void;
+        job.nextJob = void;
+        return 0;
+    }
+
+    function clearDispatcherQueue(queue, eventId)
+    {
+        if (RScenePresentationBusinessIsMissing(queue)
+            || RScenePresentationBusinessIsMissing(queue.jobs)
+            || typeof queue.jobs.count != 'Integer')
+            return 0;
+        var removed = 0;
+        var i = 0;
+        while (i < queue.jobs.count)
+        {
+            var job = queue.jobs[i];
+            if (RScenePresentationBusinessIsMissing(job))
+            {
+                i = i + 1;
+                continue;
+            }
+            var match = 1;
+            if (!RScenePresentationBusinessIsMissing(job.event_id)
+                && ('' + job.event_id) != '')
+                match = (RScenePresentationBusinessU32(job.event_id)
+                    == RScenePresentationBusinessU32(eventId)) ? 1 : 0;
+            if (match == 1)
+            {
+                job.cancelled = 1;
+                this.queueDestroy(job, 1);
+                this.queueFreeNode(job);
+                queue.jobs.erase(i);
+                if (queue.count > 0)
+                    queue.count = queue.count - 1;
+                removed = removed + 1;
+                this.cancelled_jobs = this.cancelled_jobs + 1;
+            }
+            else
+                i = i + 1;
+        }
+        return removed;
+    }
+
+    function dispatchClear(dispatcher, eventId)
+    {
+        if (RScenePresentationBusinessIsMissing(dispatcher))
+            throw new Exception('RPR_BUSINESS_BGM_DISPATCHER_MISSING');
+        dispatcher.clear_count = dispatcher.clear_count + 1;
+        dispatcher.last_clear = eventId & 0xffffffff;
+        var removed = this.clearDispatcherQueue(this.dispatcher, eventId);
+        if (this.cross_dispatcher !== dispatcher)
+        {
+            this.cross_dispatcher.clear_count = this.cross_dispatcher.clear_count + 1;
+            this.cross_dispatcher.last_clear = eventId & 0xffffffff;
+            removed = removed + this.clearDispatcherQueue(this.cross_dispatcher, eventId);
+        }
+        return removed;
+    }
+
+    function comparePath(a, b)
+    {
+        if (RScenePresentationBusinessIsMissing(b)) return 1;
+        return ('' + a == '' + b) ? 0 : 1;
+    }
+
+    function eligibility(player)
+    {
+        var presentation = this.business.presentation;
+        var fn = presentation.bgmIsPlaying;
+        var call = fn incontextof presentation;
+        return call();
+    }
+
+    function setVolume(manager, value, mask, flag)
+    {
+        var presentation = this.business.presentation;
+        var fn = presentation.setBgmTargetVolume;
+        var call = fn incontextof presentation;
+        call(value & 0xffffffff);
+        this.business.bgm_last_volume = value & 0xffffffff;
+        return 0;
+    }
+
+    function play(manager, path1, path2, flag)
+    {
+        var second = RScenePresentationBusinessIsMissing(path2) ? '' : ('' + path2);
+        this.business.bgmDirectPlay('' + path1, second, 0 + flag);
+        this.player.currentPath = this.business.bgm_path;
+        this.player.secondPath = this.business.bgm_second_path;
+        return 0;
+    }
+
+    function fadeStop(manager)
+    {
+        this.business.stopBgmTarget(1);
+        this.player.currentPath = '';
+        this.player.secondPath = '';
+        return 0;
+    }
+
+    function addJob(dispatcher, job, arg0, arg1, arg2)
+    {
+        var queue = dispatcher;
+        if (('' + job.kind) == 'cross')
+            queue = this.cross_dispatcher;
+        if (queue.count == 0 && this.business.bgm_scheduler_timer_active == 0)
+            this.business.scheduleBgmSchedulerTimer();
+        job.dueTick = this.business.bgmCurrentTick();
+        job.interval = 50;
+        job.remaining = 0;
+        job.pausedWord = 0;
+        job.killByte = 0;
+        job.destroyed = 0;
+        job.prevJob = void;
+        job.nextJob = void;
+        job.fadeMode = '' + job.kind;
+        job.fadeState = job;
+        job.fadeBackend = (('' + job.kind) == 'cross')
+            ? this.cross_backend : this.fade_backend;
+        queue.jobs.add(job);
+        queue.count = queue.count + 1;
+        this.business.bgm_job_started_count = this.business.bgm_job_started_count + 1;
+        this.business.bgm_job_is_pending = 1;
+        this.business.bgm_last_job_kind = '' + job.kind;
+        this.business.bgm_last_job_status = 'queued';
+        return 0;
+    }
+
+    function tickSchedulerQueues(tick)
+    {
+        var tickFunction = RScenePresentationBusinessRequireGlobal('RBgmSchedulerTick');
+        var clockCall = this.business.bgmCurrentTick incontextof this.business;
+        var tickCall = tickFunction incontextof global;
+        tickCall(this.dispatcher, tick, clockCall);
+        if (!RScenePresentationBusinessIsMissing(this.cross_dispatcher)
+            && this.cross_dispatcher.count > 0
+            && !RScenePresentationBusinessIsMissing(this.cross_product))
+        {
+            var crossTick = this.cross_product.tick;
+            if (RScenePresentationBusinessIsFunction(crossTick))
+            {
+                var crossCall = crossTick incontextof this.cross_product;
+                crossCall(this.cross_dispatcher, tick, this.cross_backend, this);
+            }
+        }
+        return this.jobCount();
+    }
+}
+
+class RScenePresentationBusiness
+{
+    var options;
+    var crossfade_options;
+    var world;
+    var backend;
+    var scheduler;
+    var resolver;
+    var presentation;
+    var profile;
+    var source_sha;
+    var logical_time;
+    var visual_resolver;
+    var visual;
+    var object_banks; // S2903 two original owner queues, created lazily
+    var media_device;
+    var media_state;
+    var bgm_host;
+    var bgm_backend;
+    var helper_map;
+    var record_owner;
+    var record_constants;
+    var descriptors;
+    var effect_backend;
+    var backgrounds;
+    var bg_banks;
+    var effect_banks;
+    var metadata_banks;
+    var duration_jobs;
+    var pending;
+    var visual_seq;
+    var visual_group_seq;
+    var media_seq;
+    var timer_seq;
+    var commit_flag;
+    var commit_value;
+    var external_active;
+    var last_zero_active_object;
+    var last_visual_result;
+    var last_media_result;
+    var bgm_initial_number;
+    var bgm_cached_number;
+    var bgm_global_sync_count;
+    var bgm_global_last_sync;
+    var bgm_global_last_source;
+    var bgm_global_region;
+    var bgm_active_object_handle;
+    var bgm_active_object_region;
+    var bgm_active_object_slot_region;
+    var bgm_active_object_slot;
+    var bgm_active_object_bound;
+    var bgm_active_object_bind_count;
+    var bgm_active_object_stop_count;
+    var bgm_active_object_empty_count;
+    var bgm_active_object_dispatch_clear_count;
+    var bgm_active_object_cancelled_count;
+    var bgm_active_object_last_result;
+    var bgm_path;
+    var bgm_second_path;
+    var bgm_fallback_used;
+    var bgm_job_is_pending;
+    var bgm_last_result;
+    var bgm_scheduler_timer_active;
+    var bgm_scheduler_token_id;
+    var bgm_job_started_count;
+    var bgm_job_completed_count;
+    var bgm_last_job_kind;
+    var bgm_last_job_status;
+    var bgm_last_scheduler_tick;
+    var bgm_last_volume;
+    var audio_reset_result;
+    var background_count;
+    var effect_count;
+    var effect_complete_count;
+    var effect_pending_count;
+    var bgm_count;
+    var bgm_dual_intent_count;
+    var commit_count;
+    var bank_reset_count;
+    var zero_active_count;
+    var duration_count;
+    var duration_complete_count;
+    var visual_reset_count;
+    var timer_active_count;
+    var last_error;
+    var last_duration_status;
+    var last_duration_ms;
+    var last_duration_token_id;
+    var last_duration_b0;
+    var last_duration_b2;
+    var last_commit_provider_applied;
+    var last_active_state;
+    var last_effect_cancel_bank;
+    var last_effect_cancel_count;
+
+    function RScenePresentationBusiness(options)
+    {
+        var bg0 = RScenePresentationBusinessNewBackgroundBank(0);
+        var bg1 = RScenePresentationBusinessNewBackgroundBank(1);
+        this.options = options;
+        this.crossfade_options = void;
+        try { this.crossfade_options = options.crossfade_options; } catch(e) { this.crossfade_options = void; }
+        this.world = options.world;
+        this.backend = options.backend;
+        this.scheduler = options.scheduler;
+        this.resolver = options.resolver;
+        this.presentation = options.presentation;
+        this.profile = RScenePresentationBusinessIsMissing(options.profile)
+            ? 'rpresentation' : ('' + options.profile);
+        this.source_sha = RScenePresentationBusinessSourceSha(options, options.world, this.profile);
+        this.logical_time = RScenePresentationBusinessIsMissing(options.logical_time)
+            ? 0 : (0 + options.logical_time);
+        this.visual_resolver = void;
+        this.visual = void;
+        this.media_device = options.media_device;
+        this.media_state = void;
+        this.bgm_host = void;
+        this.bgm_backend = void;
+        this.helper_map = %[];
+        this.record_owner = void;
+        this.record_constants = void;
+        this.descriptors = [];
+        this.effect_backend = void;
+        if (!RScenePresentationBusinessIsMissing(options.effect_backend))
+            this.effect_backend = options.effect_backend;
+        this.backgrounds = %[b0: bg0, b1: bg1];
+        this.bg_banks = %[b0: bg0, b1: bg1];
+        this.effect_banks = %[
+            b0: RScenePresentationBusinessNewEffectBank(0),
+            b1: RScenePresentationBusinessNewEffectBank(1)
+        ];
+        this.metadata_banks = %[
+            t0: RScenePresentationBusinessNewMetadataBank(0),
+            t1: RScenePresentationBusinessNewMetadataBank(1),
+            t2: RScenePresentationBusinessNewMetadataBank(2)
+        ];
+        this.duration_jobs = %[];
+        this.pending = [];
+        this.visual_seq = 0;
+        this.visual_group_seq = 0;
+        this.media_seq = 0;
+        this.timer_seq = 0;
+        this.commit_flag = 0;
+        this.commit_value = 0;
+        this.external_active = 0;
+        this.last_zero_active_object = 0;
+        this.last_visual_result = void;
+        this.last_media_result = void;
+        this.bgm_initial_number = 0;
+        this.bgm_cached_number = 0;
+        this.bgm_global_sync_count = 0;
+        this.bgm_global_last_sync = -1;
+        this.bgm_global_last_source = '';
+        this.bgm_global_region = void;
+        this.bgm_active_object_handle = 0;
+        this.bgm_active_object_region = void;
+        this.bgm_active_object_slot_region = void;
+        this.bgm_active_object_slot = 0;
+        this.bgm_active_object_bound = 0;
+        this.bgm_active_object_bind_count = 0;
+        this.bgm_active_object_stop_count = 0;
+        this.bgm_active_object_empty_count = 0;
+        this.bgm_active_object_dispatch_clear_count = 0;
+        this.bgm_active_object_cancelled_count = 0;
+        this.bgm_active_object_last_result = void;
+        this.bgm_path = '';
+        this.bgm_second_path = '';
+        this.bgm_fallback_used = 0;
+        this.bgm_job_is_pending = 0;
+        this.bgm_last_result = void;
+        this.bgm_scheduler_timer_active = 0;
+        this.bgm_scheduler_token_id = '';
+        this.bgm_job_started_count = 0;
+        this.bgm_job_completed_count = 0;
+        this.bgm_last_job_kind = '';
+        this.bgm_last_job_status = 'idle';
+        this.bgm_last_scheduler_tick = 0;
+        this.bgm_last_volume = -1;
+        this.audio_reset_result = void;
+        this.background_count = 0;
+        this.effect_count = 0;
+        this.effect_complete_count = 0;
+        this.effect_pending_count = 0;
+        this.bgm_count = 0;
+        this.bgm_dual_intent_count = 0;
+        this.commit_count = 0;
+        this.bank_reset_count = 0;
+        this.zero_active_count = 0;
+        this.duration_count = 0;
+        this.duration_complete_count = 0;
+        this.visual_reset_count = 0;
+        this.timer_active_count = 0;
+        this.last_error = '';
+        this.last_duration_status = '';
+        this.last_duration_ms = 0;
+        this.last_duration_token_id = '';
+        this.last_duration_b0 = 0;
+        this.last_duration_b2 = 0;
+        this.last_commit_provider_applied = 0;
+        this.last_active_state = 0;
+        this.last_effect_cancel_bank = -1;
+        this.last_effect_cancel_count = 0;
+    }
+
+    function requireDependencies()
+    {
+        if (RScenePresentationBusinessIsMissing(this.options)
+            || !RScenePresentationBusinessIsObjectLike(this.options))
+            throw new Exception('RPR_BUSINESS_OPTIONS_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.world)
+            || !RScenePresentationBusinessIsObjectLike(this.world))
+            throw new Exception('RPR_BUSINESS_WORLD_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.backend)
+            || !RScenePresentationBusinessIsObjectLike(this.backend))
+            throw new Exception('RPR_BUSINESS_BACKEND_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.scheduler)
+            || !RScenePresentationBusinessIsObjectLike(this.scheduler))
+            throw new Exception('RPR_BUSINESS_SCHEDULER_REQUIRED');
+        if (!RScenePresentationBusinessIsFunction(this.scheduler.schedule)
+            || !RScenePresentationBusinessIsFunction(this.scheduler.cancel))
+            throw new Exception('RPR_BUSINESS_SCHEDULER_ADAPTER_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.resolver)
+            || !RScenePresentationBusinessIsObjectLike(this.resolver))
+            throw new Exception('RPR_BUSINESS_RESOLVER_REQUIRED');
+        if (!RScenePresentationBusinessIsFunction(this.resolver.resolve)
+            || !RScenePresentationBusinessIsFunction(this.resolver.exists)
+            || !RScenePresentationBusinessIsFunction(this.resolver.formatBgmNumber))
+            throw new Exception('RPR_BUSINESS_RESOLVER_ADAPTER_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.presentation)
+            || !RScenePresentationBusinessIsObjectLike(this.presentation))
+            throw new Exception('RPR_BUSINESS_PRESENTATION_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.world.memory))
+            throw new Exception('RPR_BUSINESS_WORLD_MEMORY_REQUIRED');
+        if (RScenePresentationBusinessIsMissing(this.world.memory.regions)
+            || typeof this.world.memory.regions.count != 'Integer')
+            throw new Exception('RPR_BUSINESS_WORLD_MEMORY_REGIONS_REQUIRED');
+        RScenePresentationBusinessRequireGlobal('RMemoryRegionCopy');
+        RScenePresentationBusinessRequireGlobal('RSourceTextRecordMemRead8');
+        RScenePresentationBusinessRequireGlobal('RSourceTextRecordMemRead32');
+        RScenePresentationBusinessRequireGlobal('RSourceTextRecordMemWrite32');
+        RScenePresentationBusinessRequireGlobal('RSourcePresentationRecordMakeOwner');
+        RScenePresentationBusinessRequireGlobal('RSourcePresentationRecordInstall');
+        RScenePresentationBusinessRequireGlobal('RSceneEngineHostRegisterAction');
+        RScenePresentationBusinessRequireGlobal('RSceneVisualEventsCreate');
+        RScenePresentationBusinessRequireGlobal('RSceneVisualEventsConsume');
+        RScenePresentationBusinessRequireGlobal('RSceneVisualEventsResetVisualState');
+        RScenePresentationBusinessRequireGlobal('RSceneMediaEventsCreate');
+        RScenePresentationBusinessRequireGlobal('RSceneMediaEventsHandleEvent');
+        RScenePresentationBusinessRequireGlobal('RSceneMediaEventsUpdate');
+        RScenePresentationBusinessRequireGlobal('RBgmNumberBackendCreate');
+        if (RScenePresentationBusinessIsMissing(this.media_device))
+            RScenePresentationBusinessRequireGlobal('RSMEMakeUiAudioMovieDevice');
+        this.record_constants = RScenePresentationBusinessGetRecordConstants();
+    }
+
+    function createVisual()
+    {
+        var vopts = %[
+            resolver: this.visual_resolver,
+            scheduler: this.scheduler,
+            capabilities: %[],
+            profile: this.profile
+        ];
+        var r = RSceneVisualEventsCreate(this.backend, vopts);
+        if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r)
+            || r.ok != 1)
+        {
+            var code = RScenePresentationBusinessIsMissing(r) ? 'NO_RESULT' : ('' + r.code);
+            throw new Exception('RPR_BUSINESS_VISUAL_CREATE_FAILED:' + code);
+        }
+        return r.adapter;
+    }
+
+    function createMedia()
+    {
+        if (RScenePresentationBusinessIsMissing(this.media_device))
+        {
+            var mk = RScenePresentationBusinessRequireGlobal('RSMEMakeUiAudioMovieDevice');
+            this.media_device = mk(%[owner: 'K09.presentation.media']);
+        }
+        var mopts = %[
+            owner: 'K09.presentation',
+            profile: this.profile,
+            device: this.media_device,
+            resolver: RScenePresentationBusinessMediaResolve,
+            resolver_owner: 'K09.presentation.resolver',
+            resolver_data: %[business: this]
+        ];
+        var st = RSceneMediaEventsCreate(mopts);
+        if (RScenePresentationBusinessIsMissing(st) || !RScenePresentationBusinessIsObjectLike(st)
+            || st.ok != 1)
+        {
+            var code = RScenePresentationBusinessIsMissing(st) ? 'NO_RESULT' : ('' + st.code);
+            throw new Exception('RPR_BUSINESS_MEDIA_CREATE_FAILED:' + code);
+        }
+        return st;
+    }
+
+    function initialize()
+    {
+        this.requireDependencies();
+        this.visual_resolver = new RScenePresentationBusinessVisualResolver(this);
+        this.visual = this.createVisual();
+        this.media_state = this.createMedia();
+        this.audio_reset_result = this.resetTargetAudio();
+        this.bgm_host = new RScenePresentationBusinessBgmHost(this);
+        var create = RScenePresentationBusinessRequireGlobal('RBgmNumberBackendCreate');
+        this.bgm_backend = create(this.bgm_host, 0);
+        this.bgm_cached_number = 0;
+        this.syncBgmGlobalFromBackend('create');
+        this.helper_map = this.makeHelperMap();
+        this.bindBgmActiveObject('initialize');
+        return this;
+    }
+
+    function makeHelperMap()
+    {
+        var m = %[];
+        m.helper4371C0 = (this.helper4371C0 incontextof this);
+        m.helper433F30 = (this.helper433F30 incontextof this);
+        m.helper433C30 = (this.helper433C30 incontextof this);
+        m.helper439070 = (this.helper439070 incontextof this);
+        m.helper435370 = (this.helper435370 incontextof this);
+        m.helper435430 = (this.helper435430 incontextof this);
+        m.helper435520 = (this.helper435520 incontextof this);
+        m.helper437530 = (this.helper437530 incontextof this);
+        m.helper432880 = (this.helper432880 incontextof this);
+        m.helper41D420 = (this.helper41D420 incontextof this);
+        m.helper43E0A0 = (this.helper43E0A0 incontextof this);
+        m.helper4642E0 = (this.helper4642E0 incontextof this);
+        return m;
+    }
+
+    function read32(address)
+    {
+        return RSourceTextRecordMemRead32(this.world.memory, address & 0xffffffff);
+    }
+
+    function write32(address, value)
+    {
+        RSourceTextRecordMemWrite32(this.world.memory, address & 0xffffffff, value & 0xffffffff);
+    }
+
+    function bgmGlobalNumberAddress()
+    {
+        var k = this.record_constants;
+        if (!RScenePresentationBusinessIsMissing(k)
+            && !RScenePresentationBusinessIsMissing(k.global_530EB0))
+            return RScenePresentationBusinessU32(k.global_530EB0);
+        var g = RScenePresentationBusinessGlobal('RSourcePresentationRecordConstants');
+        if (!RScenePresentationBusinessIsMissing(g)
+            && !RScenePresentationBusinessIsMissing(g.global_530EB0))
+            return RScenePresentationBusinessU32(g.global_530EB0);
+        return 0x530EB0;
+    }
+
+    function findBgmGlobalRegion(address)
+    {
+        var memory = this.world.memory;
+        if (RScenePresentationBusinessIsMissing(memory)
+            || RScenePresentationBusinessIsMissing(memory.regions)
+            || typeof memory.regions.count != 'Integer')
+            throw new Exception('RPR_BUSINESS_WORLD_MEMORY_REGIONS_MISSING');
+        var a = RScenePresentationBusinessU32(address);
+        var end = a + 4;
+        var i = 0;
+        while (i < memory.regions.count)
+        {
+            var r = memory.regions[i];
+            if (!RScenePresentationBusinessIsMissing(r)
+                && typeof r.base == 'Integer' && typeof r.size == 'Integer'
+                && (0 + r.size) > 0)
+            {
+                var rb = RScenePresentationBusinessU32(r.base);
+                var re = rb + (0 + r.size);
+                if (rb <= a && end <= re)
+                    return r;
+                if (a < re && rb < end)
+                    throw new Exception('RPR_BUSINESS_BGM_GLOBAL_REGION_PARTIAL_OVERLAP:'
+                        + RScenePresentationBusinessHex8(a));
+            }
+            i = i + 1;
+        }
+        return void;
+    }
+
+    function ensureBgmGlobalRegion()
+    {
+        var memory = this.world.memory;
+        var address = this.bgmGlobalNumberAddress();
+        var end = address + 4;
+        if (address <= 0 || end > 0x7fffffff)
+            throw new Exception('RPR_BUSINESS_BGM_GLOBAL_ADDRESS_INVALID:'
+                + RScenePresentationBusinessHex8(address));
+        var existing = this.findBgmGlobalRegion(address);
+        if (!RScenePresentationBusinessIsMissing(existing))
+        {
+            if (typeof existing.writable != 'Integer' || (0 + existing.writable) != 1)
+                throw new Exception('RPR_BUSINESS_BGM_GLOBAL_REGION_READONLY:'
+                    + RScenePresentationBusinessHex8(address));
+            if (!RScenePresentationBusinessIsMissing(existing.kind)
+                && ('' + existing.kind) == RScenePresentationBusinessBgmGlobalRegionKind)
+            {
+                existing.business = this;
+                existing.memory = memory;
+                existing.read_byte = RScenePresentationBusinessBgmGlobalReadByte incontextof existing;
+            }
+            this.bgm_global_region = existing;
+            return existing;
+        }
+        if (typeof this.world.source_base == 'Integer' && typeof this.world.source_end == 'Integer'
+            && this.world.source_end > this.world.source_base
+            && address < this.world.source_end && this.world.source_base < end)
+            throw new Exception('RPR_BUSINESS_BGM_GLOBAL_REGION_OVERLAPS_SOURCE:'
+                + RScenePresentationBusinessHex8(address));
+        var region = %[
+            base: address,
+            size: 4,
+            writable: 1,
+            business: this,
+            memory: memory,
+            kind: RScenePresentationBusinessBgmGlobalRegionKind,
+            region_name: 'bgm_cached_number_global_view'
+        ];
+        region.read_byte = RScenePresentationBusinessBgmGlobalReadByte incontextof region;
+        var copyFn = RScenePresentationBusinessRequireGlobal('RMemoryRegionCopy');
+        var out = copyFn(region);
+        if (RScenePresentationBusinessIsMissing(out))
+            throw new Exception('RPR_BUSINESS_BGM_GLOBAL_REGION_COPY_FAILED');
+        if (typeof out.base != 'Integer' || RScenePresentationBusinessU32(out.base) != address
+            || typeof out.size != 'Integer' || (0 + out.size) != 4)
+            throw new Exception('RPR_BUSINESS_BGM_GLOBAL_REGION_COPY_MISMATCH:'
+                + RScenePresentationBusinessHex8(address));
+        if (typeof out.writable != 'Integer' || (0 + out.writable) != 1)
+            throw new Exception('RPR_BUSINESS_BGM_GLOBAL_REGION_NOT_WRITABLE:'
+                + RScenePresentationBusinessHex8(address));
+        out.business = this;
+        out.memory = memory;
+        out.kind = RScenePresentationBusinessBgmGlobalRegionKind;
+        out.region_name = 'bgm_cached_number_global_view';
+        out.read_byte = RScenePresentationBusinessBgmGlobalReadByte incontextof out;
+        memory.regions.push(out);
+        this.bgm_global_region = out;
+        return out;
+    }
+
+    function bgmActiveObjectSlotAddress()
+    {
+        if (typeof this.world.ctx != 'Integer' || (0 + this.world.ctx) <= 0)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_CTX_INVALID');
+        var a = RScenePresentationBusinessAdd(this.world.ctx,
+            RScenePresentationBusinessBgmActiveObjectCtxOffset);
+        if (a <= 0 || a + 4 > 0x7fffffff)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_SLOT_RANGE:'
+                + RScenePresentationBusinessHex8(a));
+        return a;
+    }
+
+    function findCanonicalRegion(address, size, code)
+    {
+        var memory = this.world.memory;
+        if (RScenePresentationBusinessIsMissing(memory)
+            || RScenePresentationBusinessIsMissing(memory.regions)
+            || typeof memory.regions.count != 'Integer')
+            throw new Exception('RPR_BUSINESS_WORLD_MEMORY_REGIONS_MISSING');
+        var a = RScenePresentationBusinessU32(address);
+        var sz = 0 + size;
+        var end = a + sz;
+        var i = 0;
+        while (i < memory.regions.count)
+        {
+            var r = memory.regions[i];
+            if (!RScenePresentationBusinessIsMissing(r)
+                && typeof r.base == 'Integer' && typeof r.size == 'Integer'
+                && (0 + r.size) > 0)
+            {
+                var rb = RScenePresentationBusinessU32(r.base);
+                var re = rb + (0 + r.size);
+                if (rb <= a && end <= re)
+                    return r;
+                if (a < re && rb < end)
+                    throw new Exception('' + code + ':' + RScenePresentationBusinessHex8(a));
+            }
+            i = i + 1;
+        }
+        return void;
+    }
+
+    function findBgmActiveObjectBase(size)
+    {
+        var memory = this.world.memory;
+        var base = RScenePresentationBusinessU32(RScenePresentationBusinessBgmActiveObjectPreferredBase);
+        var guard = 0;
+        while (guard < 0x1000)
+        {
+            if (base <= 0 || base + size > 0x7fffffff)
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_BASE_RANGE:'
+                    + RScenePresentationBusinessHex8(base));
+            var badEnd = -1;
+            var i = 0;
+            while (i < memory.regions.count)
+            {
+                var r = memory.regions[i];
+                if (!RScenePresentationBusinessIsMissing(r)
+                    && typeof r.base == 'Integer' && typeof r.size == 'Integer'
+                    && (0 + r.size) > 0)
+                {
+                    var rb = RScenePresentationBusinessU32(r.base);
+                    var re = rb + (0 + r.size);
+                    if (base < re && rb < base + size)
+                    {
+                        if (re > badEnd) badEnd = re;
+                    }
+                }
+                i = i + 1;
+            }
+            if (typeof this.world.source_base == 'Integer' && typeof this.world.source_end == 'Integer'
+                && this.world.source_end > this.world.source_base
+                && base < this.world.source_end && this.world.source_base < base + size)
+            {
+                if (this.world.source_end > badEnd) badEnd = this.world.source_end;
+            }
+            if (badEnd < 0) return base;
+            var next = badEnd;
+            var rem = next % 0x1000;
+            if (rem != 0) next = next + (0x1000 - rem);
+            if (next <= base)
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_BASE_NO_PROGRESS:'
+                    + RScenePresentationBusinessHex8(next));
+            base = next;
+            guard = guard + 1;
+        }
+        throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_BASE_EXHAUSTED');
+        return 0;
+    }
+
+    function appendBgmCanonicalRegion(region, kind, name)
+    {
+        var memory = this.world.memory;
+        if (RScenePresentationBusinessIsMissing(region)
+            || typeof region.base != 'Integer' || typeof region.size != 'Integer')
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_INVALID');
+        var base = RScenePresentationBusinessU32(region.base);
+        var size = 0 + region.size;
+        if (base <= 0 || size <= 0 || base + size > 0x7fffffff)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_RANGE:'
+                + RScenePresentationBusinessHex8(base));
+        var end = base + size;
+        if (typeof this.world.source_base == 'Integer' && typeof this.world.source_end == 'Integer'
+            && this.world.source_end > this.world.source_base
+            && base < this.world.source_end && this.world.source_base < end)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_OVERLAPS_SOURCE:'
+                + RScenePresentationBusinessHex8(base));
+        var i = 0;
+        while (i < memory.regions.count)
+        {
+            var r = memory.regions[i];
+            if (!RScenePresentationBusinessIsMissing(r)
+                && typeof r.base == 'Integer' && typeof r.size == 'Integer'
+                && (0 + r.size) > 0
+                && base < r.base + r.size && r.base < end)
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_OVERLAP:'
+                    + RScenePresentationBusinessHex8(base));
+            i = i + 1;
+        }
+        var copyFn = RScenePresentationBusinessRequireGlobal('RMemoryRegionCopy');
+        var out = copyFn(region);
+        if (RScenePresentationBusinessIsMissing(out))
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_COPY_FAILED');
+        if (typeof out.base != 'Integer' || RScenePresentationBusinessU32(out.base) != base
+            || typeof out.size != 'Integer' || (0 + out.size) != size)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_COPY_MISMATCH:'
+                + RScenePresentationBusinessHex8(base));
+        if (typeof out.writable != 'Integer' || (0 + out.writable) != 1)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_REGION_NOT_WRITABLE:'
+                + RScenePresentationBusinessHex8(base));
+        out.kind = '' + kind;
+        out.owner = '99-presentation-business';
+        out.region_name = '' + name;
+        out.memory = memory;
+        out.host = global;
+        out.business = this;
+        memory.regions.push(out);
+        return out;
+    }
+
+    function ensureBgmActiveObjectRegion()
+    {
+        var memory = this.world.memory;
+        var size = RScenePresentationBusinessBgmActiveObjectSize;
+        var existing = this.bgm_active_object_region;
+        if (!RScenePresentationBusinessIsMissing(existing)
+            && typeof existing.base == 'Integer' && typeof existing.size == 'Integer'
+            && (0 + existing.size) >= size)
+        {
+            var eb = RScenePresentationBusinessU32(existing.base);
+            var found = this.findCanonicalRegion(eb, size,
+                'RPR_BUSINESS_BGM_ACTIVE_OBJECT_REGION_OVERLAP');
+            if (!RScenePresentationBusinessIsMissing(found) && found === existing)
+            {
+                existing.business = this;
+                existing.memory = memory;
+                existing.host = global;
+                existing.read_byte = RScenePresentationBusinessBgmActiveObjectReadByte incontextof existing;
+                return existing;
+            }
+        }
+        var base = this.findBgmActiveObjectBase(size);
+        if (!RScenePresentationBusinessIsMissing(this.findCanonicalRegion(base, size,
+            'RPR_BUSINESS_BGM_ACTIVE_OBJECT_REGION_OVERLAP')))
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_REGION_FOUND_UNBOUND:'
+                + RScenePresentationBusinessHex8(base));
+        var bytes = [];
+        var i = 0;
+        while (i < size)
+        {
+            bytes.push(0);
+            i = i + 1;
+        }
+        var region = %[
+            base: base,
+            size: size,
+            writable: 1,
+            bytes: bytes,
+            kind: RScenePresentationBusinessBgmActiveObjectKind,
+            region_name: 'bgm_active_object'
+        ];
+        region.read_byte = RScenePresentationBusinessBgmActiveObjectReadByte incontextof region;
+        var out = this.appendBgmCanonicalRegion(region,
+            RScenePresentationBusinessBgmActiveObjectKind, 'bgm_active_object');
+        out.bytes = bytes;
+        out.business = this;
+        out.read_byte = RScenePresentationBusinessBgmActiveObjectReadByte incontextof out;
+        this.bgm_active_object_region = out;
+        return out;
+    }
+
+    function ensureBgmActiveObjectSlotRegion()
+    {
+        var memory = this.world.memory;
+        var address = this.bgmActiveObjectSlotAddress();
+        this.bgm_active_object_slot = address;
+        var existing = this.findCanonicalRegion(address, 4,
+            'RPR_BUSINESS_BGM_ACTIVE_OBJECT_SLOT_OVERLAP');
+        if (!RScenePresentationBusinessIsMissing(existing))
+        {
+            if (typeof existing.writable != 'Integer' || (0 + existing.writable) != 1)
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_SLOT_READONLY:'
+                    + RScenePresentationBusinessHex8(address));
+            if (!RScenePresentationBusinessIsMissing(existing.kind)
+                && ('' + existing.kind) == RScenePresentationBusinessBgmActiveObjectSlotKind)
+            {
+                existing.business = this;
+                existing.memory = memory;
+                existing.read_byte = RScenePresentationBusinessBgmActiveObjectSlotReadByte incontextof existing;
+            }
+            this.bgm_active_object_slot_region = existing;
+            return existing;
+        }
+        if (typeof this.world.source_base == 'Integer' && typeof this.world.source_end == 'Integer'
+            && this.world.source_end > this.world.source_base
+            && address < this.world.source_end && this.world.source_base < address + 4)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_SLOT_OVERLAPS_SOURCE:'
+                + RScenePresentationBusinessHex8(address));
+        var region = %[
+            base: address,
+            size: 4,
+            writable: 1,
+            kind: RScenePresentationBusinessBgmActiveObjectSlotKind,
+            region_name: 'bgm_active_object_slot'
+        ];
+        region.read_byte = RScenePresentationBusinessBgmActiveObjectSlotReadByte incontextof region;
+        var out = this.appendBgmCanonicalRegion(region,
+            RScenePresentationBusinessBgmActiveObjectSlotKind, 'bgm_active_object_slot');
+        out.business = this;
+        out.memory = memory;
+        out.read_byte = RScenePresentationBusinessBgmActiveObjectSlotReadByte incontextof out;
+        this.bgm_active_object_slot_region = out;
+        return out;
+    }
+
+    function bindBgmActiveObject(source)
+    {
+        var memory = this.world.memory;
+        if (RScenePresentationBusinessIsMissing(memory)
+            || RScenePresentationBusinessIsMissing(memory.regions)
+            || typeof memory.regions.count != 'Integer')
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_MEMORY_MISSING');
+        var slot = this.bgmActiveObjectSlotAddress();
+        var objectRegion = this.ensureBgmActiveObjectRegion();
+        var handle = RScenePresentationBusinessU32(objectRegion.base);
+        if (handle <= 0)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_HANDLE_INVALID');
+        var slotRegion = this.ensureBgmActiveObjectSlotRegion();
+        this.bgm_active_object_handle = handle;
+        this.bgm_active_object_slot = slot;
+        var attached = 0;
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation)
+            && RScenePresentationBusinessIsFunction(this.presentation.attachBgmActiveObject))
+        {
+            var af = this.presentation.attachBgmActiveObject;
+            var call = af incontextof this.presentation;
+            var ar = call(this, handle, slot);
+            if (RScenePresentationBusinessIsMissing(ar)
+                || !RScenePresentationBusinessIsObjectLike(ar)
+                || (0 + ar.ok) != 1)
+            {
+                var code = RScenePresentationBusinessIsMissing(ar) ? 'NO_RESULT' : ('' + ar.code);
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_PROVIDER_ATTACH_FAILED:' + code);
+            }
+            attached = 1;
+        }
+        this.write32(slot, handle);
+        var verify = this.read32(slot);
+        if (verify != handle)
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_SLOT_WRITE_FAILED:'
+                + RScenePresentationBusinessHex8(slot));
+        this.bgm_active_object_bound = 1;
+        this.bgm_active_object_bind_count = this.bgm_active_object_bind_count + 1;
+        var label = 'unknown';
+        if (!RScenePresentationBusinessIsMissing(source)) label = '' + source;
+        this.bgm_active_object_last_result = %[
+            ok: 1,
+            status: 'bound',
+            handle: handle,
+            slot: slot,
+            object_base: handle,
+            object_size: 0 + objectRegion.size,
+            provider_attached: attached,
+            slot_region_kind: RScenePresentationBusinessIsMissing(slotRegion.kind)
+                ? '' : ('' + slotRegion.kind),
+            source: label
+        ];
+        return this.bgm_active_object_last_result;
+    }
+
+    function resolveBgmActiveObject(activeObject)
+    {
+        if (RScenePresentationBusinessIsMissing(activeObject))
+            return %[ok: 0, code: 'RPR_BUSINESS_BGM_ACTIVE_OBJECT_MISSING'];
+        var h = RScenePresentationBusinessU32(activeObject);
+        if (h == 0)
+            return %[ok: 1, empty: 1, handle: 0, status: 'known_empty'];
+        if (this.bgm_active_object_bound != 1)
+            return %[ok: 0, code: 'RPR_BUSINESS_BGM_ACTIVE_OBJECT_NOT_BOUND', handle: h];
+        if (h != RScenePresentationBusinessU32(this.bgm_active_object_handle))
+            return %[ok: 0, code: 'RPR_BUSINESS_BGM_ACTIVE_OBJECT_UNKNOWN_HANDLE',
+                handle: h, bound_handle: RScenePresentationBusinessU32(this.bgm_active_object_handle)];
+        if (RScenePresentationBusinessIsMissing(this.bgm_host)
+            || !RScenePresentationBusinessIsObjectLike(this.bgm_host))
+            return %[ok: 0, code: 'RPR_BUSINESS_BGM_HOST_MISSING', handle: h];
+        return %[
+            ok: 1,
+            empty: 0,
+            handle: h,
+            status: 'bound',
+            host: this.bgm_host,
+            object_region: this.bgm_active_object_region,
+            slot_region: this.bgm_active_object_slot_region
+        ];
+    }
+
+    function stopActiveBgmObject(activeObject)
+    {
+        var bound = this.resolveBgmActiveObject(activeObject);
+        if (bound.ok != 1)
+        {
+            this.bgm_active_object_last_result = bound;
+            return bound;
+        }
+        var handle = RScenePresentationBusinessU32(bound.handle);
+        var objectBase = 0;
+        if (!RScenePresentationBusinessIsMissing(this.bgm_active_object_region))
+            objectBase = RScenePresentationBusinessU32(this.bgm_active_object_region.base);
+        if (bound.empty == 1)
+        {
+            this.bgm_active_object_empty_count = this.bgm_active_object_empty_count + 1;
+            this.bgm_active_object_last_result = %[
+                ok: 1,
+                status: 'known_empty',
+                state: 'known_empty',
+                handle: 0,
+                slot: this.bgm_active_object_slot,
+                jobs_before: 0,
+                jobs_after: 0,
+                dispatch_clear_calls: 0,
+                cancelled_jobs: 0,
+                stop_result: void,
+                physical: 'none',
+                player_cleared: 0,
+                known_empty: 1,
+                object_region_base: objectBase
+            ];
+            return this.bgm_active_object_last_result;
+        }
+        var host = this.bgm_host;
+        var dispatcher = host.dispatcher;
+        if (RScenePresentationBusinessIsMissing(dispatcher)
+            || typeof dispatcher.count != 'Integer'
+            || RScenePresentationBusinessIsMissing(dispatcher.jobs))
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_DISPATCHER_MISSING');
+        var jobsBefore = host.jobCount();
+        var jobsListed = 0;
+        if (typeof dispatcher.jobs.count == 'Integer')
+            jobsListed = 0 + dispatcher.jobs.count;
+        if (jobsListed > jobsBefore) jobsBefore = jobsListed;
+        var player = host.player;
+        var manager = host.manager;
+        var pathBefore = '' + this.bgm_path;
+        var secondBefore = '' + this.bgm_second_path;
+        var playerPath = '';
+        var playerSecond = '';
+        var bufferD8Active = 0;
+        var bufferDCActive = 0;
+        var flagActive = 0;
+        if (!RScenePresentationBusinessIsMissing(player))
+        {
+            if (!RScenePresentationBusinessIsMissing(player.currentPath))
+                playerPath = '' + player.currentPath;
+            if (!RScenePresentationBusinessIsMissing(player.secondPath))
+                playerSecond = '' + player.secondPath;
+            if (!RScenePresentationBusinessIsMissing(player.bufferD8)
+                && RScenePresentationBusinessU32(player.bufferD8) != 0) bufferD8Active = 1;
+            if (!RScenePresentationBusinessIsMissing(player.bufferDC)
+                && RScenePresentationBusinessU32(player.bufferDC) != 0) bufferDCActive = 1;
+            if (!RScenePresentationBusinessIsMissing(player.flagE4)
+                && RScenePresentationBusinessU32(player.flagE4) != 0) flagActive = 1;
+        }
+        var hadAudio = 0;
+        if (jobsBefore > 0 || pathBefore != '' || secondBefore != ''
+            || playerPath != '' || playerSecond != ''
+            || bufferD8Active == 1 || bufferDCActive == 1 || flagActive == 1)
+            hadAudio = 1;
+        if (hadAudio != 1)
+        {
+            this.bgm_active_object_empty_count = this.bgm_active_object_empty_count + 1;
+            this.bgm_active_object_last_result = %[
+                ok: 1,
+                status: 'known_empty',
+                state: 'known_empty',
+                handle: handle,
+                slot: this.bgm_active_object_slot,
+                jobs_before: 0,
+                jobs_after: 0,
+                dispatch_clear_calls: 0,
+                cancelled_jobs: 0,
+                stop_result: void,
+                physical: 'none',
+                player_cleared: 0,
+                known_empty: 1,
+                object_region_base: objectBase
+            ];
+            return this.bgm_active_object_last_result;
+        }
+        var clearCalls = 0;
+        var cancelled = 0;
+        var ids = RScenePresentationBusinessBgmActiveObjectStopEventIds;
+        var i = 0;
+        while (i < ids.count)
+        {
+            var before = 0 + dispatcher.count;
+            var df = host.dispatchClear;
+            if (!RScenePresentationBusinessIsFunction(df))
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_DISPATCH_CLEAR_MISSING');
+            var dcall = df incontextof host;
+            var removed = dcall(dispatcher, ids[i]);
+            var after = 0 + dispatcher.count;
+            if (before > after)
+                cancelled = cancelled + (before - after);
+            else if (RScenePresentationBusinessIsInteger(removed) && (0 + removed) > 0)
+                cancelled = cancelled + (0 + removed);
+            clearCalls = clearCalls + 1;
+            i = i + 1;
+        }
+        var jobsAfter = host.jobCount();
+        var stopResult = this.stopBgmTarget(1);
+        if (RScenePresentationBusinessIsMissing(stopResult)
+            || !RScenePresentationBusinessIsObjectLike(stopResult)
+            || (0 + stopResult.ok) != 1)
+        {
+            var stopCode = RScenePresentationBusinessIsMissing(stopResult)
+                ? 'NO_RESULT' : ('' + stopResult.code);
+            throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_STOP_FAILED:' + stopCode);
+        }
+        if (!RScenePresentationBusinessIsMissing(player))
+        {
+            player.currentPath = '';
+            player.secondPath = '';
+            player.bufferD8 = void;
+            player.bufferDC = void;
+            player.flagE4 = 0;
+        }
+        if (!RScenePresentationBusinessIsMissing(manager))
+            manager.stateFlag20D = 0;
+        this.bgm_path = '';
+        this.bgm_second_path = '';
+        this.bgm_job_is_pending = (jobsAfter > 0) ? 1 : 0;
+        if (this.bgm_job_is_pending == 0)
+            this.bgm_last_job_status = 'cancelled';
+        this.bgm_active_object_stop_count = this.bgm_active_object_stop_count + 1;
+        this.bgm_active_object_dispatch_clear_count =
+            this.bgm_active_object_dispatch_clear_count + clearCalls;
+        this.bgm_active_object_cancelled_count =
+            this.bgm_active_object_cancelled_count + cancelled;
+        this.bgm_active_object_last_result = %[
+            ok: 1,
+            status: 'stopped',
+            state: 'known_empty',
+            handle: handle,
+            slot: this.bgm_active_object_slot,
+            jobs_before: jobsBefore,
+            jobs_after: jobsAfter,
+            dispatch_clear_calls: clearCalls,
+            cancelled_jobs: cancelled,
+            clear_last: dispatcher.last_clear,
+            stop_result: stopResult,
+            physical: 'dispatchClear[0x2710,0x2711,0x2712]/stopBgmTarget/player.clear',
+            player_cleared: 1,
+            known_empty: 1,
+            object_region_base: objectBase
+        ];
+        return this.bgm_active_object_last_result;
+    }
+
+    function publishBgmCachedNumber(number, source)
+    {
+        var n = RScenePresentationBusinessU32(number);
+        this.bgm_cached_number = n;
+        this.ensureBgmGlobalRegion();
+        this.write32(this.bgmGlobalNumberAddress(), n);
+        this.bgm_global_last_sync = n;
+        this.bgm_global_last_source = '' + source;
+        this.bgm_global_sync_count = this.bgm_global_sync_count + 1;
+        return n;
+    }
+
+    function syncBgmGlobalFromBackend(source)
+    {
+        if (RScenePresentationBusinessIsMissing(this.bgm_backend))
+            return -1;
+        var n = RScenePresentationBusinessU32(this.bgm_backend.cachedNumber);
+        var label = 'backend';
+        if (!RScenePresentationBusinessIsMissing(source))
+            label = '' + source;
+        return this.publishBgmCachedNumber(n, label);
+    }
+
+    function readBgmGlobalNumber()
+    {
+        return this.read32(this.bgmGlobalNumberAddress());
+    }
+
+    function readResourceString(value)
+    {
+        if (typeof value == 'String') return '' + value;
+        var address = RScenePresentationBusinessU32(value);
+        var s = '';
+        var i = 0;
+        while (1)
+        {
+            var ch = RSourceTextRecordMemRead8(this.world.memory,
+                (address + i) & 0xffffffff);
+            if (ch == 0) break;
+            s = s + ($ch);
+            i = i + 1;
+        }
+        return s;
+    }
+
+    function resolveAsset(kind, name, ctx)
+    {
+        var req = %[
+            kind: '' + kind,
+            name: '' + name,
+            source_kind: (('' + kind) == 'background') ? 'PIC' : ('' + kind),
+            ctx: ctx,
+            world_id: this.world.id
+        ];
+        var fn = this.resolver.resolve;
+        if (!RScenePresentationBusinessIsFunction(fn))
+            throw new Exception('RPR_BUSINESS_ASSET_RESOLVER_MISSING');
+        var call = fn incontextof this.resolver;
+        var r = call(req);
+        if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r))
+            throw new Exception('RPR_BUSINESS_ASSET_RESOLVER_INVALID:' + name);
+        if (RScenePresentationBusinessIsMissing(r.ok) || (0 + r.ok) != 1)
+            throw new Exception('RPR_BUSINESS_ASSET_RESOLVE_FAILED:' + ('' + r.code) + ':' + name);
+        if (RScenePresentationBusinessIsMissing(r.path) || ('' + r.path) == '')
+            throw new Exception('RPR_BUSINESS_ASSET_PATH_MISSING:' + name);
+        if (RScenePresentationBusinessIsMissing(r.w) || RScenePresentationBusinessIsMissing(r.h))
+            throw new Exception('RPR_BUSINESS_ASSET_SIZE_MISSING:' + name);
+        if ((0 + r.w) <= 0 || (0 + r.h) <= 0)
+            throw new Exception('RPR_BUSINESS_ASSET_SIZE_INVALID:' + name);
+        return r;
+    }
+
+    function visualDescriptor(name, resolved, sourceKind)
+    {
+        var path = '' + resolved.path;
+        var hash = void;
+        if (!RScenePresentationBusinessIsMissing(resolved.content_hash))
+            hash = '' + resolved.content_hash;
+        else if (!RScenePresentationBusinessIsMissing(resolved.hash))
+            hash = '' + resolved.hash;
+        else
+            hash = RScenePresentationBusinessHash64('' + name + '|' + path + '|' + resolved.w + 'x' + resolved.h);
+        var archive = RScenePresentationBusinessIsMissing(resolved.archive)
+            ? 'local' : ('' + resolved.archive);
+        var entry = RScenePresentationBusinessIsMissing(resolved.entry)
+            ? ('' + name) : ('' + resolved.entry);
+        return %[
+            profile: this.profile,
+            archive: archive,
+            entry: entry,
+            original_name: '' + name,
+            content_hash: hash,
+            resolved_path: path,
+            source_kind: '' + sourceKind
+        ];
+    }
+
+    function sendVisual(action, typedArgs, channel, sourceKind, resourceName)
+    {
+        this.visual_seq = this.visual_seq + 1;
+        this.visual_group_seq = this.visual_group_seq + 1;
+        var ev = %[
+            event_id: 'k09v' + this.visual_seq,
+            source_ref: %[
+                profile: this.profile,
+                source_sha: this.source_sha,
+                source_offset: 0,
+                length: 0,
+                kind: '' + sourceKind,
+                resource_name: '' + resourceName
+            ],
+            task_id: 'rpresentation',
+            logical_time: this.logical_time,
+            object_or_channel: '' + channel,
+            action: '' + action,
+            typed_args: typedArgs,
+            commit_group: this.visual_group_seq,
+            generation: 1
+        ];
+        var r = RSceneVisualEventsConsume(this.visual, ev);
+        this.last_visual_result = r;
+        return r;
+    }
+
+    function computeActiveState(ctx)
+    {
+        // B117 known boundary: native helper43E0A0 queries audio object byte
+        // +0x20D, returns 0 when playback ended, -1 on message-pump failure,
+        // and 1 for an actual skip/input interruption.  This coarse timer-only
+        // value is not a claim of that native return semantics; the remaining
+        // 43E0A0 input/natural-play branches stay explicitly pending.
+        var n = 0 + this.timer_active_count;
+        var v = RSceneVisualEventsActivePending(this.visual);
+        if (RScenePresentationBusinessIsInteger(v) && (0 + v) > 0)
+            n = n + (0 + v);
+        return (n > 0) ? 1 : 0;
+    }
+
+    function helper4371C0(ctx, args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 2)
+            throw new Exception('RPR_BUSINESS_4371C0_ARGS');
+        var name = this.readResourceString(args[0]);
+        var bank = ((RScenePresentationBusinessU32(args[1]) & 0xff) != 0) ? 1 : 0;
+        var rr = this.resolveAsset('background', name, ctx);
+        var desc = this.visualDescriptor(name, rr, 'PIC');
+        var vr = this.sendVisual('background', %[asset: desc, w: 0 + rr.w, h: 0 + rr.h],
+            'background', 'PIC', name);
+        if (RScenePresentationBusinessIsMissing(vr) || !RScenePresentationBusinessIsObjectLike(vr)
+            || vr.ok != 1)
+        {
+            var code = RScenePresentationBusinessIsMissing(vr) ? 'NO_RESULT' : ('' + vr.code);
+            throw new Exception('RPR_BUSINESS_BACKGROUND_APPLY_FAILED:' + code);
+        }
+        var metadata = %[
+            profile: desc.profile,
+            archive: desc.archive,
+            entry: desc.entry,
+            original_name: desc.original_name,
+            content_hash: desc.content_hash,
+            source_kind: 'PIC',
+            r_archive_entry_count: -1,
+            selection_subset_entry_count: -1
+        ];
+        if (!RScenePresentationBusinessIsMissing(rr.r_archive_entry_count))
+            metadata.r_archive_entry_count = 0 + rr.r_archive_entry_count;
+        if (!RScenePresentationBusinessIsMissing(rr.selection_subset_entry_count))
+            metadata.selection_subset_entry_count = 0 + rr.selection_subset_entry_count;
+        var job = %[
+            kind: 'background',
+            status: '' + vr.status,
+            event_id: vr.event_id,
+            visual_applied: 1,
+            resolved_path: '' + rr.path,
+            source_kind: 'PIC'
+        ];
+        var state = RScenePresentationBusinessNewBackgroundBank(bank);
+        state.resource_name = name;
+        state.background = desc;
+        state.image = desc;
+        state.metadata = metadata;
+        state.job = job;
+        state.path = '' + rr.path;
+        state.w = 0 + rr.w;
+        state.h = 0 + rr.h;
+        state.source_kind = 'PIC';
+        var key = 'b' + bank;
+        this.bg_banks[key] = state;
+        this.backgrounds[key] = state;
+        this.background_count = this.background_count + 1;
+        return 0;
+    }
+
+    function invokeEffect60(bank, mode, family, params, duration, ctx)
+    {
+        var backend = this.effect_backend;
+        if (RScenePresentationBusinessIsMissing(backend) || !RScenePresentationBusinessIsObjectLike(backend)
+            || RScenePresentationBusinessIsFunction(backend))
+            return %[ok: 0, status: 'unknown', factory_result: 'unknown',
+                code: 'OP60_EFFECT_BACKEND_MISSING'];
+        var methodName = '' + family;
+        var fn = backend[methodName];
+        if (!RScenePresentationBusinessIsFunction(fn))
+            return %[ok: 0, status: 'unknown', factory_result: 'unknown',
+                code: 'OP60_EFFECT_BACKEND_METHOD_MISSING:' + family];
+        var req = %[
+            op: 60,
+            family: family,
+            bank: bank,
+            mode: mode,
+            params: params,
+            parameter_count: params.count,
+            original_parameter_count: 9,
+            duration_ms: duration,
+            ctx: ctx,
+            source: 'rpresent60_native_nine_args',
+            physical_mapping: 'pending'
+        ];
+        var call = fn incontextof backend;
+        var r = call(req);
+        if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r))
+            return %[ok: 0, status: 'unknown', factory_result: 'unknown',
+                code: 'OP60_EFFECT_BACKEND_RESULT_UNSPECIFIED'];
+        if (!RScenePresentationBusinessIsMissing(r.factory_result)
+            && ('' + r.factory_result) == 'miss')
+        {
+            return %[
+                ok: 1,
+                status: 'factory_miss',
+                factory_result: 'miss',
+                factory_profile: RScenePresentationBusinessIsMissing(r.factory_profile)
+                    ? '' : '' + r.factory_profile,
+                runtime_registration: RScenePresentationBusinessIsMissing(r.runtime_registration)
+                    ? 'unverified' : '' + r.runtime_registration,
+                native_helper_return: 1,
+                immediate_completion_code: RScenePresentationBusinessU32(r.immediate_completion_code),
+                effect_applied: 0,
+                code: RScenePresentationBusinessIsMissing(r.code)
+                    ? 'RSPFX_NATIVE_FACTORY_MISS' : '' + r.code,
+                physical_mapping: RScenePresentationBusinessIsMissing(r.physical_mapping)
+                    ? 'unresolved_no_approximation' : '' + r.physical_mapping,
+                result: r
+            ];
+        }
+        if (RScenePresentationBusinessIsMissing(r.ok) || (0 + r.ok) != 1)
+        {
+            var rc = 'OP60_EFFECT_BACKEND_REJECTED';
+            if (!RScenePresentationBusinessIsMissing(r.code)) rc = '' + r.code;
+            var factoryResult = 'unknown';
+            if (!RScenePresentationBusinessIsMissing(r.factory_result))
+                factoryResult = '' + r.factory_result;
+            return %[ok: 0, status: 'unknown', factory_result: factoryResult,
+                factory_profile:RScenePresentationBusinessIsMissing(r.factory_profile)
+                    ? '' : '' + r.factory_profile,
+                runtime_registration:RScenePresentationBusinessIsMissing(r.runtime_registration)
+                    ? 'unverified' : '' + r.runtime_registration,
+                native_helper_return:void,
+                immediate_completion_code:void,
+                effect_applied:0,
+                physical_mapping:RScenePresentationBusinessIsMissing(r.physical_mapping)
+                    ? 'unresolved_no_approximation' : '' + r.physical_mapping,
+                code: rc, result:r];
+        }
+        var applied = 1;
+        if (!RScenePresentationBusinessIsMissing(r.effect_applied))
+            applied = RScenePresentationBusinessBool(r.effect_applied);
+        else if (!RScenePresentationBusinessIsMissing(r.applied))
+            applied = RScenePresentationBusinessBool(r.applied);
+        var factoryResult = 'unclassified_success';
+        if (!RScenePresentationBusinessIsMissing(r.factory_result))
+            factoryResult = '' + r.factory_result;
+        return %[
+            ok: 1,
+            status: RScenePresentationBusinessIsMissing(r.status) ? 'applied' : '' + r.status,
+            factory_result: factoryResult,
+            factory_profile: RScenePresentationBusinessIsMissing(r.factory_profile)
+                ? '' : '' + r.factory_profile,
+            runtime_registration: RScenePresentationBusinessIsMissing(r.runtime_registration)
+                ? 'unverified' : '' + r.runtime_registration,
+            native_helper_return: RScenePresentationBusinessIsMissing(r.native_helper_return)
+                ? 0 : RScenePresentationBusinessU32(r.native_helper_return),
+            immediate_completion_code: RScenePresentationBusinessIsMissing(r.immediate_completion_code)
+                ? void : RScenePresentationBusinessU32(r.immediate_completion_code),
+            effect_applied: applied,
+            physical_mapping: RScenePresentationBusinessIsMissing(r.physical_mapping)
+                ? 'pending' : '' + r.physical_mapping,
+            method_name: methodName,
+            result: r
+        ];
+    }
+
+    function helper433F30(ctx, args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 9)
+            throw new Exception('RPR_BUSINESS_433F30_ARGS');
+        var bank = ((RScenePresentationBusinessU32(args[0]) & 0xff) != 0) ? 1 : 0;
+        var mode = RScenePresentationBusinessU32(args[1]) & 0xff;
+        if (mode > 2) throw new Exception('RPR_BUSINESS_EFFECT_MODE:' + mode);
+        var family = (mode == 0) ? 'bg_rast' : 'bg_haze';
+        var cancelFlag = RScenePresentationBusinessU32(args[5]) != 0;
+        var cancelReason = cancelFlag ? 'helper433F30_replace' : 'helper433F30_reset';
+        var canceled = this.cancelEffectJob(bank, cancelReason, ctx);
+        this.last_effect_cancel_bank = bank;
+        this.last_effect_cancel_count = canceled;
+        var params = [];
+        var i = 0;
+        while (i < 9)
+        {
+            params.push(RScenePresentationBusinessU32(args[i]));
+            i = i + 1;
+        }
+        var duration = RScenePresentationBusinessU32(args[4]);
+        var er = this.invokeEffect60(bank, mode, family, params, duration, ctx);
+        var factoryMiss = ('' + er.factory_result) == 'miss';
+        if (er.ok != 1 && !factoryMiss)
+        {
+            this.effect_pending_count = this.effect_pending_count + 1;
+            this.pending.push(%[
+                code: '' + er.code,
+                bank: bank,
+                mode: mode,
+                family: family,
+                parameter_count: params.count,
+                factory_result: '' + er.factory_result,
+                factory_profile: '' + er.factory_profile
+            ]);
+        }
+        var tokenId = '';
+        var waitActive = 0;
+        var status = '' + er.status;
+        if (factoryMiss)
+            status = 'completed_factory_miss';
+        else if (duration > 0)
+        {
+            var s = this.scheduleTimer(duration, 'op60_' + family, %[
+                kind: 'effect60',
+                bank: bank,
+                mode: mode,
+                family: family,
+                params: params
+            ]);
+            tokenId = '' + s.token.token_id;
+            waitActive = 1;
+            status = (er.ok == 1 && er.effect_applied == 1)
+                ? 'started' : 'pending_wait_unknown_factory';
+        }
+        var key = 'b' + bank;
+        var job = this.effect_banks[key];
+        job.active = (waitActive == 1) ? 1 : 0;
+        job.status = status;
+        job.mode = mode;
+        job.family = family;
+        job.params = params;
+        job.token_id = tokenId;
+        job.wait_active = waitActive;
+        job.effect_applied = (er.effect_applied == 1) ? 1 : 0;
+        job.effect_status = '' + er.status;
+        job.effect_code = RScenePresentationBusinessIsMissing(er.code) ? '' : '' + er.code;
+        job.factory_result = RScenePresentationBusinessIsMissing(er.factory_result)
+            ? 'unknown' : '' + er.factory_result;
+        job.factory_profile = RScenePresentationBusinessIsMissing(er.factory_profile)
+            ? '' : '' + er.factory_profile;
+        job.runtime_registration = RScenePresentationBusinessIsMissing(er.runtime_registration)
+            ? 'unverified' : '' + er.runtime_registration;
+        job.native_helper_return = RScenePresentationBusinessIsMissing(er.native_helper_return)
+            ? (factoryMiss ? 1 : 0) : RScenePresentationBusinessU32(er.native_helper_return);
+        job.immediate_completion_code = RScenePresentationBusinessIsMissing(er.immediate_completion_code)
+            ? void : RScenePresentationBusinessU32(er.immediate_completion_code);
+        job.job.kind = 'effect60';
+        job.job.status = status;
+        job.job.token_id = tokenId;
+        job.job.family = family;
+        job.job.mode = mode;
+        job.job.parameter_count = params.count;
+        job.job.duration_ms = duration;
+        job.job.factory_result = job.factory_result;
+        job.job.native_helper_return = job.native_helper_return;
+        job.job.immediate_completion_code = job.immediate_completion_code;
+        job.job.physical_mapping = RScenePresentationBusinessIsMissing(er.physical_mapping)
+            ? 'pending' : '' + er.physical_mapping;
+        job.metadata.family = family;
+        job.metadata.mode = mode;
+        job.metadata.source_kind = 'PIC';
+        job.metadata.physical_mapping = RScenePresentationBusinessIsMissing(er.physical_mapping)
+            ? 'pending' : '' + er.physical_mapping;
+        this.effect_banks[key] = job;
+        this.effect_count = this.effect_count + 1;
+        return factoryMiss ? 1 : 0;
+    }
+
+    function cancelEffectJob(bank, reason, ctx)
+    {
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation))
+        {
+            var cf = this.presentation.cancelEffect;
+            if (!RScenePresentationBusinessIsFunction(cf))
+                throw new Exception('RPR_BUSINESS_PRESENTATION_CANCEL_EFFECT_MISSING');
+            var cc = cf incontextof this.presentation;
+            RScenePresentationBusinessProviderCheck(
+                cc(bank, '' + reason, ctx, this),
+                'RPR_BUSINESS_PRESENTATION_CANCEL_EFFECT');
+        }
+        var key = 'b' + bank;
+        var job = this.effect_banks[key];
+        if (RScenePresentationBusinessIsMissing(job) || job.active != 1)
+            return 0;
+        if (job.wait_active == 1 && ('' + job.token_id) != '')
+        {
+            var sc = this.scheduler.cancel;
+            var scc = sc incontextof this.scheduler;
+            scc('' + job.token_id);
+            if (this.timer_active_count > 0)
+                this.timer_active_count = this.timer_active_count - 1;
+            job.wait_active = 0;
+        }
+        job.active = 0;
+        job.status = 'cancelled';
+        job.token_id = '';
+        job.effect_applied = 0;
+        job.effect_status = 'cancelled';
+        job.effect_code = '';
+        job.job.status = 'cancelled';
+        job.job.token_id = '';
+        this.effect_banks[key] = job;
+        return 1;
+    }
+
+    function helper433C30(ctx, args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 1)
+            throw new Exception('RPR_BUSINESS_433C30_ARGS');
+        var bank = ((RScenePresentationBusinessU32(args[0]) & 0xff) != 0) ? 1 : 0;
+        var n = this.cancelEffectJob(bank, 'helper433C30', ctx);
+        this.last_effect_cancel_bank = bank;
+        this.last_effect_cancel_count = n;
+        return 0;
+    }
+
+    function helper439070(ctx, args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 2)
+            throw new Exception('RPR_BUSINESS_439070_ARGS');
+        var type = RScenePresentationBusinessU32(args[0]) & 0xff;
+        var value = RScenePresentationBusinessU32(args[1]);
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation))
+        {
+            var rf = this.presentation.resetBank;
+            if (!RScenePresentationBusinessIsFunction(rf))
+                throw new Exception('RPR_BUSINESS_PRESENTATION_RESET_BANK_MISSING');
+            var call = rf incontextof this.presentation;
+            RScenePresentationBusinessProviderCheck(
+                call(type, value, ctx, this),
+                'RPR_BUSINESS_PRESENTATION_RESET_BANK');
+        }
+        var meta = RScenePresentationBusinessNewMetadataBank(type);
+        meta.reset_value = value;
+        meta.logical_time = this.logical_time;
+        this.metadata_banks['t' + type] = meta;
+        this.bank_reset_count = this.bank_reset_count + 1;
+        return 0;
+    }
+
+    function helper435370(ctx, args)
+    {
+        // Source435370 queries the presentation manager, not every unrelated
+        // audio/move timer. A bank effect has an actual owned completion token.
+        var bankWait=RSceneObjectBankMode1Wait(this);
+        if(!RScenePresentationBusinessIsMissing(bankWait)) {
+            if(bankWait.ok!=1)throw new Exception('RPR_BUSINESS_BANK_WAIT_FAILED:'+bankWait.code);
+            // Original435370 blocks/pumps until completion. EAX1 is input
+            // interruption, never an asynchronous "still pending" value.
+            // r10 source-player yields on the real effect before this helper.
+            if(bankWait.active!=0)throw new Exception('OBJECT_BANK_WAIT_REQUIRES_HOST_YIELD');
+            this.external_active=0;this.last_active_state=0;return 0;
+        }
+        var active = this.computeActiveState(ctx);
+        this.external_active = active;
+        this.last_active_state = active;
+        return (active != 0) ? 1 : 0;
+    }
+
+    function helper435430(ctx, args)
+    {
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation))
+        {
+            var cf = this.presentation.cleanupAsync;
+            if (!RScenePresentationBusinessIsFunction(cf))
+                throw new Exception('RPR_BUSINESS_PRESENTATION_CLEANUP_MISSING');
+            var call = cf incontextof this.presentation;
+            RScenePresentationBusinessProviderCheck(
+                call(ctx, this), 'RPR_BUSINESS_PRESENTATION_CLEANUP');
+        }
+        var bankCleanup=RSceneObjectBankMode1Cleanup(this);
+        RScenePresentationBusinessProviderCheck(bankCleanup,'RPR_BUSINESS_OBJECT_BANK_CLEANUP');
+        this.external_active = 0;
+        this.last_active_state = 0;
+        return 0;
+    }
+
+    function helper435520(ctx, args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 1)
+            throw new Exception('RPR_BUSINESS_435520_ARGS');
+        var value = RScenePresentationBusinessU32(args[0]);
+        this.commit_flag = 1;
+        this.commit_value = value;
+        this.commit_count = this.commit_count + 1;
+        var applied = 0;
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation))
+        {
+            var cf = this.presentation.commitPresentation;
+            if (!RScenePresentationBusinessIsFunction(cf))
+                throw new Exception('RPR_BUSINESS_PRESENTATION_COMMIT_MISSING');
+            applied = 1;
+            var call = cf incontextof this.presentation;
+            RScenePresentationBusinessProviderCheck(
+                call(value, ctx, this), 'RPR_BUSINESS_PRESENTATION_COMMIT');
+        }
+        if (applied != 1)
+        {
+            this.pending.push(%[code: 'OP93_PRESENTATION_COMMIT_PENDING', value: value]);
+            this.last_commit_provider_applied = 0;
+            return -1;
+        }
+        this.last_commit_provider_applied = 1;
+        return 0;
+    }
+
+    function helper437530(ctx, args)
+    {
+        // Both the helper-map ABI(ctx,[value,bank]) and the established direct
+        // system-continuation ABI(value,bank) retain their actual arguments.
+        var value=ctx,bank=args,sourceCtx=this.world.ctx;
+        if(typeof args=='Object' && !RScenePresentationBusinessIsMissing(args.count)) {
+            if(args.count<2)throw new Exception('RPR_BUSINESS_437530_ARGS');
+            value=args[0];bank=args[1];sourceCtx=ctx;
+        }
+        bank=((0+bank)&0xff)!=0?1:0;
+        if(RScenePresentationBusinessIsMissing(this.presentation))throw new Exception('RPR_BUSINESS_PRESENTATION_RESET_BANKS_MISSING');
+        var call=this.presentation.resetBanks incontextof this.presentation;
+        RScenePresentationBusinessProviderCheck(call(value,bank,sourceCtx,this),'RPR_BUSINESS_PRESENTATION_RESET_BANKS');
+        this.cancelEffectJob(bank,'437530_selected_background_reset',sourceCtx);
+        var bg=RScenePresentationBusinessNewBackgroundBank(bank);
+        this.backgrounds['b'+bank]=bg;this.bg_banks['b'+bank]=bg;
+        this.effect_banks['b'+bank]=RScenePresentationBusinessNewEffectBank(bank);
+        this.bank_reset_count++;
+        return 0;
+    }
+
+    function scheduleTimer(delay, reason, context)
+    {
+        var ms = RScenePresentationBusinessU32(delay);
+        this.timer_seq = this.timer_seq + 1;
+        var token = %[
+            token_id: 'k09-' + ('' + reason) + '-' + this.timer_seq,
+            task_id: 'rpresentation',
+            reason: '' + reason,
+            completion_or_cancel_condition: 'timer',
+            generation: 1
+        ];
+        var requestContext = context;
+        if (RScenePresentationBusinessIsMissing(requestContext)
+            || !RScenePresentationBusinessIsObjectLike(requestContext))
+            requestContext = %[];
+        requestContext.business = this;
+        var req = %[
+            callback: RScenePresentationBusinessTimerFired,
+            context: requestContext,
+            token: token,
+            delay_ms: ms,
+            event_id: 'k09-' + ('' + reason) + '-' + this.timer_seq,
+            action: '' + reason
+        ];
+        var fn = this.scheduler.schedule;
+        var call = fn incontextof this.scheduler;
+        var r = call(req);
+        if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r)
+            || r.ok != 1)
+        {
+            var code = RScenePresentationBusinessIsMissing(r) ? 'NO_RESULT' : ('' + r.code);
+            throw new Exception('RPR_BUSINESS_SCHEDULE_REJECTED:' + code);
+        }
+        this.timer_active_count = this.timer_active_count + 1;
+        return %[ok: 1, token: token, scheduler_result: r];
+    }
+
+    function bgmCurrentTick()
+    {
+        return RScenePresentationBusinessU32(this.scheduler.session.owner.now);
+    }
+
+    function scheduleBgmSchedulerTimer()
+    {
+        if (this.bgm_scheduler_timer_active == 1) return 0;
+        var scheduled = this.scheduleTimer(50, 'bgm_scheduler', %[kind: 'bgm_scheduler']);
+        this.bgm_scheduler_timer_active = 1;
+        this.bgm_scheduler_token_id = scheduled.token.token_id;
+        this.bgm_job_is_pending = (this.bgm_host.jobCount() > 0) ? 1 : 0;
+        return 0;
+    }
+
+    function bgmSchedulerTimerFired(context, token, completion)
+    {
+        this.bgm_scheduler_timer_active = 0;
+        this.bgm_scheduler_token_id = '';
+        var tick = this.bgmCurrentTick();
+        this.bgm_last_scheduler_tick = tick;
+        var count = this.bgm_host.tickSchedulerQueues(tick);
+        this.bgm_job_is_pending = (count > 0) ? 1 : 0;
+        if (count > 0)
+            this.scheduleBgmSchedulerTimer();
+        else if (this.bgm_job_completed_count > 0)
+            this.bgm_last_job_status = 'completed';
+        return %[ok: 1, kind: 'bgm_scheduler', tick: tick, jobs: count,
+            completed: this.bgm_job_completed_count];
+    }
+
+    function durationCompleted(context)
+    {
+        this.duration_complete_count = this.duration_complete_count + 1;
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation))
+        {
+            var df = this.presentation.durationComplete;
+            if (!RScenePresentationBusinessIsFunction(df))
+                throw new Exception('RPR_BUSINESS_PRESENTATION_DURATION_COMPLETE_MISSING');
+            var call = df incontextof this.presentation;
+            RScenePresentationBusinessProviderCheck(
+                call(context.duration, context.b0, context.b2, context.ctx, this),
+                'RPR_BUSINESS_PRESENTATION_DURATION_COMPLETE');
+        }
+        return %[ok: 1];
+    }
+
+    function timerFired(context, token, completion)
+    {
+        if (this.timer_active_count > 0)
+            this.timer_active_count = this.timer_active_count - 1;
+        var kind = '';
+        if (!RScenePresentationBusinessIsMissing(context)
+            && RScenePresentationBusinessIsObjectLike(context)
+            && !RScenePresentationBusinessIsMissing(context.kind))
+            kind = '' + context.kind;
+        if (kind == 'effect60')
+        {
+            this.effect_complete_count = this.effect_complete_count + 1;
+            var bank = RScenePresentationBusinessU32(context.bank) & 1;
+            var key = 'b' + bank;
+            var job = this.effect_banks[key];
+            job.active = 0;
+            job.wait_active = 0;
+            job.status = (job.effect_applied == 1) ? 'completed' : 'pending_completed';
+            job.job.status = job.status;
+            job.job.token_id = '';
+            this.effect_banks[key] = job;
+            return %[ok: 1, kind: 'effect60', bank: bank];
+        }
+        if (kind == 'bgm_scheduler')
+            return this.bgmSchedulerTimerFired(context, token, completion);
+        return this.durationCompleted(context);
+    }
+
+    function helper432880(ctx, args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 3)
+            throw new Exception('RPR_BUSINESS_432880_ARGS');
+        var duration = RScenePresentationBusinessU32(args[1]);
+        var b0 = RScenePresentationBusinessU32(args[0]) & 1;
+        var b2 = RScenePresentationBusinessU32(args[2]) & 1;
+        this.last_duration_ms = duration;
+        this.last_duration_b0 = b0;
+        this.last_duration_b2 = b2;
+        var hasProvider = 0;
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation))
+        {
+            var df = this.presentation.durationStart;
+            if (!RScenePresentationBusinessIsFunction(df))
+                throw new Exception('RPR_BUSINESS_PRESENTATION_DURATION_START_MISSING');
+            hasProvider = 1;
+            var call = df incontextof this.presentation;
+            RScenePresentationBusinessProviderCheck(
+                call(duration, b0, b2, ctx, this),
+                'RPR_BUSINESS_PRESENTATION_DURATION_START');
+        }
+        if (hasProvider != 1)
+            this.pending.push(%[code: 'OP114_VISUAL_ALPHA_PROVIDER_MISSING',
+                duration: duration, b0: b0, b2: b2]);
+        this.duration_count = this.duration_count + 1;
+        if (duration == 0)
+        {
+            this.durationCompleted(%[duration: 0, b0: b0, b2: b2, ctx: ctx, kind: 'duration']);
+            this.last_duration_token_id = '';
+            this.last_duration_status = (hasProvider == 1) ? 'completed_zero' : 'provider_missing_zero';
+            return (hasProvider == 1) ? 0 : -1;
+        }
+        var s = this.scheduleTimer(duration, 'op114_duration', %[
+            kind: 'duration', duration: duration, b0: b0, b2: b2, ctx: ctx
+        ]);
+        this.duration_jobs['d' + this.timer_seq] = s.token;
+        this.last_duration_token_id = s.token.token_id;
+        this.last_duration_status = (hasProvider == 1) ? 'scheduled' : 'provider_missing_scheduled';
+        return (hasProvider == 1) ? 0 : -1;
+    }
+
+    function helper41D420(args)
+    {
+        if (RScenePresentationBusinessIsMissing(args) || args.count < 3)
+            throw new Exception('RPR_BUSINESS_41D420_ARGS');
+        if (RScenePresentationBusinessIsMissing(this.bgm_backend))
+            throw new Exception('RPR_BUSINESS_BGM_BACKEND_MISSING');
+        var number = RScenePresentationBusinessU32(args[0]);
+        var parameter2 = RScenePresentationBusinessU32(args[1]);
+        var flag = RScenePresentationBusinessU32(args[2]);
+        this.bgm_job_is_pending = 0;
+        var fn = this.bgm_backend.invoke418650Selector0;
+        var call = fn incontextof this.bgm_backend;
+        var r = call(number, parameter2, flag);
+        this.bgm_last_result = r;
+        this.syncBgmGlobalFromBackend('helper41D420');
+        if (!RScenePresentationBusinessIsMissing(this.bgm_host)
+            && !RScenePresentationBusinessIsMissing(this.bgm_host.dispatcher))
+            this.bgm_job_is_pending = (this.bgm_host.jobCount() > 0) ? 1 : 0;
+        return r;
+    }
+
+    function helper43E0A0(ctx, args)
+    {
+        var active = this.computeActiveState(ctx);
+        this.external_active = active;
+        this.last_active_state = active;
+        return (active != 0) ? 1 : 0;
+    }
+
+    function helper4642E0(activeObject, args)
+    {
+        var result = void;
+        if (!RScenePresentationBusinessIsMissing(this.presentation)
+            && RScenePresentationBusinessIsObjectLike(this.presentation)
+            && RScenePresentationBusinessIsFunction(this.presentation.zeroActiveObject))
+        {
+            var call = this.presentation.zeroActiveObject incontextof this.presentation;
+            result = call(activeObject, this);
+            RScenePresentationBusinessProviderCheck(
+                result, 'RPR_BUSINESS_PRESENTATION_ZERO_ACTIVE');
+        }
+        else
+        {
+            result = this.stopActiveBgmObject(activeObject);
+            if (RScenePresentationBusinessIsMissing(result)
+                || !RScenePresentationBusinessIsObjectLike(result)
+                || (0 + result.ok) != 1)
+            {
+                var code = RScenePresentationBusinessIsMissing(result)
+                    ? 'NO_RESULT' : ('' + result.code);
+                throw new Exception('RPR_BUSINESS_BGM_ACTIVE_OBJECT_STOP_FAILED:' + code);
+            }
+        }
+        this.last_zero_active_object = RScenePresentationBusinessU32(activeObject);
+        this.zero_active_count = this.zero_active_count + 1;
+        this.external_active = 0;
+        this.bgm_active_object_last_result = result;
+        return 0;
+    }
+
+    function stopBgmTarget(strict)
+    {
+        if (!RScenePresentationBusinessIsMissing(this.media_state)
+            && RScenePresentationBusinessIsObjectLike(this.media_state))
+        {
+            this.media_seq = this.media_seq + 1;
+            var lt = this.nextMediaTime();
+            var ev = %[
+                event_id: 'k09stop' + this.media_seq,
+                source_ref: %[
+                    profile: this.profile,
+                    source_sha: this.source_sha,
+                    source_offset: 0,
+                    length: 0,
+                    kind: 'bgm_stop'
+                ],
+                task_id: 'k09bgm',
+                logical_time: lt,
+                object_or_channel: %[kind: 'bgm', channel: 'bgm'],
+                action: 'stop',
+                typed_args: %[reason: 'k09_reset'],
+                commit_group: 'k09stop' + this.media_seq
+            ];
+            var r = RSceneMediaEventsHandleEvent(this.media_state, ev);
+            this.last_media_result = r;
+            if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r)
+                || r.ok != 1)
+            {
+                var code = RScenePresentationBusinessIsMissing(r) ? 'NO_RESULT' : ('' + r.code);
+                if (strict == 1)
+                    throw new Exception('RPR_BUSINESS_BGM_STOP_FAILED:' + code);
+                return %[ok: 0, code: code];
+            }
+            this.bgm_path = '';
+            this.bgm_second_path = '';
+            return r;
+        }
+        if (RScenePresentationBusinessIsMissing(this.media_device)
+            || !RScenePresentationBusinessIsObjectLike(this.media_device))
+        {
+            if (strict == 1) throw new Exception('RPR_BUSINESS_MEDIA_DEVICE_MISSING');
+            return %[ok: 0, code: 'MEDIA_DEVICE_MISSING'];
+        }
+        var sf = this.media_device.stop;
+        if (!RScenePresentationBusinessIsFunction(sf))
+        {
+            if (strict == 1) throw new Exception('RPR_BUSINESS_MEDIA_STOP_MISSING');
+            return %[ok: 0, code: 'MEDIA_STOP_MISSING'];
+        }
+        var call = sf incontextof this.media_device;
+        var r2 = call('bgm', 'bgm', '');
+        if (RScenePresentationBusinessIsMissing(r2) || !RScenePresentationBusinessIsObjectLike(r2)
+            || r2.ok != 1)
+        {
+            var code2 = RScenePresentationBusinessIsMissing(r2) ? 'NO_RESULT' : ('' + r2.code);
+            if (strict == 1)
+                throw new Exception('RPR_BUSINESS_BGM_STOP_FAILED:' + code2);
+            return %[ok: 0, code: code2];
+        }
+        this.bgm_path = '';
+        this.bgm_second_path = '';
+        return r2;
+    }
+
+    function resetTargetAudio()
+    {
+        var r = this.stopBgmTarget(0);
+        this.bgm_cached_number = 0;
+        if (RScenePresentationBusinessIsMissing(this.bgm_backend))
+            this.publishBgmCachedNumber(0, 'reset_before_backend');
+        else
+            this.syncBgmGlobalFromBackend('reset');
+        return r;
+    }
+
+    function assetExists(path)
+    {
+        var fn = this.resolver.exists;
+        if (!RScenePresentationBusinessIsFunction(fn))
+            throw new Exception('RPR_BUSINESS_RESOLVER_EXISTS_MISSING');
+        var call = fn incontextof this.resolver;
+        var r = call('' + path);
+        if (RScenePresentationBusinessIsObjectLike(r))
+        {
+            if (!RScenePresentationBusinessIsMissing(r.exists)) r = r.exists;
+            else if (!RScenePresentationBusinessIsMissing(r.ok)) r = r.ok;
+        }
+        if (r == true || r == 1) return 1;
+        if (r == false || r == 0) return 0;
+        return 0;
+    }
+
+    function formatBgmNumber(kind, number)
+    {
+        var fn = this.resolver.formatBgmNumber;
+        if (!RScenePresentationBusinessIsFunction(fn))
+            throw new Exception('RPR_BUSINESS_BGM_FORMATTER_MISSING');
+        var call = fn incontextof this.resolver;
+        var s = '' + call('' + kind, 0 + number);
+        if (s == '') throw new Exception('RPR_BUSINESS_BGM_FORMAT_EMPTY');
+        return s;
+    }
+
+    function resolveBgmInitial(path)
+    {
+        var p = '' + path;
+        if (p == '') throw new Exception('RPR_BUSINESS_BGM_INITIAL_EMPTY');
+        var exists = this.assetExists(p);
+        if (exists != 1) return %[result: 1, outPath: p];
+        return %[result: 0, outPath: p];
+    }
+
+    function bgmJobPending(kind, args)
+    {
+        this.bgm_job_is_pending = (!RScenePresentationBusinessIsMissing(this.bgm_host)
+            && this.bgm_host.jobCount() > 0) ? 1 : 0;
+        return this.bgm_job_is_pending;
+    }
+
+    function playBgmPath(path, secondPath, flag)
+    {
+        if (RScenePresentationBusinessIsMissing(this.media_state))
+            throw new Exception('RPR_BUSINESS_MEDIA_STATE_MISSING');
+        var p = '' + path;
+        var second = RScenePresentationBusinessIsMissing(secondPath) ? '' : ('' + secondPath);
+        var hash = RScenePresentationBusinessHash64(p + '|' + this.profile);
+        this.media_seq = this.media_seq + 1;
+        var lt = this.nextMediaTime();
+        var ev = %[
+            event_id: 'k09b' + this.media_seq,
+            source_ref: %[
+                profile: this.profile,
+                source_sha: this.source_sha,
+                source_offset: 0,
+                length: 0,
+                kind: 'bgm',
+                resource_path: p,
+                resource_hash: hash,
+                second_path: second,
+                audio_semantics: 'out_primary_second_metadata_unresolved',
+                media_business: this
+            ],
+            task_id: 'k09bgm',
+            logical_time: lt,
+            object_or_channel: %[kind: 'bgm', channel: 'bgm'],
+            action: 'bgm',
+            typed_args: %[scope: 'global', second_path: second],
+            commit_group: 'k09bgm' + this.media_seq
+        ];
+        var r = RSceneMediaEventsHandleEvent(this.media_state, ev);
+        this.last_media_result = r;
+        if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r)
+            || r.ok != 1)
+        {
+            var code = RScenePresentationBusinessIsMissing(r) ? 'NO_RESULT' : ('' + r.code);
+            throw new Exception('RPR_BUSINESS_BGM_MEDIA_BLOCKED:' + code);
+        }
+        this.bgm_path = p;
+        this.bgm_second_path = second;
+        this.bgm_dual_intent_count = this.bgm_dual_intent_count + 1;
+        return r;
+    }
+
+    function bgmDirectPlay(outPath, secondPath, flag)
+    {
+        var primary = '' + outPath;
+        var second = RScenePresentationBusinessIsMissing(secondPath) ? '' : ('' + secondPath);
+        if (primary == '') throw new Exception('RPR_BUSINESS_BGM_PRIMARY_EMPTY');
+        this.stopBgmTarget(1);
+        this.bgm_second_path = second;
+        this.bgm_fallback_used = 0;
+        if (this.assetExists(primary) != 1)
+        {
+            if (second != '' && this.assetExists(second) == 1)
+            {
+                this.bgm_fallback_used = 1;
+                primary = second;
+            }
+            else
+                throw new Exception('RPR_BUSINESS_BGM_PRIMARY_MISSING:' + primary);
+        }
+        var played = this.playBgmPath(primary, second, 1);
+        if (RScenePresentationBusinessIsMissing(played)
+            || !RScenePresentationBusinessIsObjectLike(played) || played.ok != 1)
+        {
+            if (second != '' && second != primary && this.assetExists(second) == 1)
+            {
+                this.bgm_fallback_used = 1;
+                played = this.playBgmPath(second, primary, 1);
+                primary = second;
+            }
+            else
+                throw new Exception('RPR_BUSINESS_BGM_PLAY_FAILED');
+        }
+        this.bgm_path = primary;
+        this.bgm_count = this.bgm_count + 1;
+        return 1;
+    }
+
+    function nextMediaTime()
+    {
+        var t = 0 + this.logical_time;
+        var mt = this.media_state.logical_time;
+        if (!RScenePresentationBusinessIsMissing(mt) && (0 + mt) >= 0 && t <= (0 + mt))
+            t = (0 + mt) + 1;
+        this.logical_time = t;
+        return t;
+    }
+}
+
+function RScenePresentationBusinessMediaResolve(req)
+{
+    if (RScenePresentationBusinessIsMissing(req) || !RScenePresentationBusinessIsObjectLike(req))
+        return %[ok: 0, code: 'MEDIA_REQUEST_MISSING'];
+    var sr = req.source_ref;
+    if (RScenePresentationBusinessIsMissing(sr) || !RScenePresentationBusinessIsObjectLike(sr))
+        return %[ok: 0, code: 'MEDIA_SOURCE_REF_MISSING'];
+    var b = sr.media_business;
+    if (RScenePresentationBusinessIsMissing(b) || !RScenePresentationBusinessIsObjectLike(b))
+        return %[ok: 0, code: 'MEDIA_BUSINESS_MISSING'];
+    var path = sr.resource_path;
+    if (RScenePresentationBusinessIsMissing(path) || ('' + path) == '')
+        return %[ok: 0, code: 'MEDIA_RESOURCE_PATH_MISSING'];
+    if (b.assetExists('' + path) != 1)
+        return %[ok: 0, code: 'RESOURCE_MISSING', detail: '' + path];
+    var hash = sr.resource_hash;
+    if (RScenePresentationBusinessIsMissing(hash) || !RScenePresentationBusinessIsHex(hash))
+        hash = RScenePresentationBusinessHash64('' + path);
+    return %[
+        ok: 1,
+        path: '' + path,
+        archive: 'local',
+        entry: RScenePresentationBusinessBasename('' + path),
+        hash: '' + hash,
+        size: -1,
+        source_profile: b.profile,
+        source_sha: b.source_sha
+    ];
+}
+
+function RScenePresentationBusinessTimerFired(context, token, completion)
+{
+    if (RScenePresentationBusinessIsMissing(context)
+        || !RScenePresentationBusinessIsObjectLike(context))
+        return %[ok: 0, code: 'TIMER_CONTEXT_MISSING'];
+    var b = context.business;
+    if (RScenePresentationBusinessIsMissing(b) || !RScenePresentationBusinessIsObjectLike(b))
+        return %[ok: 0, code: 'TIMER_BUSINESS_MISSING'];
+    if (!RScenePresentationBusinessIsMissing(completion)
+        && RScenePresentationBusinessIsObjectLike(completion)
+        && !RScenePresentationBusinessIsMissing(completion.ok)
+        && (0 + completion.ok) != 1)
+        return %[ok: 0, code: 'TIMER_COMPLETION_BLOCKED'];
+    return b.timerFired(context, token, completion);
+}
+
+function RScenePresentationBusinessInstall(options)
+{
+    if (RScenePresentationBusinessIsMissing(options)
+        || !RScenePresentationBusinessIsObjectLike(options))
+        throw new Exception('RPR_BUSINESS_OPTIONS_REQUIRED');
+    var b = new RScenePresentationBusiness(options);
+    b.initialize();
+    var owner = RSourcePresentationRecordMakeOwner(
+        b.world, b.helper_map, b.record_constants, b);
+    b.record_owner = owner;
+    b.backend.rpresent_helper_map = b.helper_map;
+    var register = RScenePresentationBusinessGlobal('RSceneEngineHostRegisterAction');
+    b.descriptors = RSourcePresentationRecordInstall(register, owner);
+    RScenePresentationBusinessCurrent = b;
+    return %[
+        ok: 1,
+        business: b,
+        owner: owner,
+        helper_map: b.helper_map,
+        descriptors: b.descriptors,
+        profile: b.profile,
+        source_sha: b.source_sha,
+        visual_adapter: b.visual,
+        media_state: b.media_state,
+        audio_reset: b.audio_reset_result,
+        record_constants: b.record_constants
+    ];
+}
+
+// Publish one external logical-clock step into the business and media state.
+// The caller must pass the same monotonic `now` used by the scheduler update;
+// media events created afterwards continue from that base.  The media update
+// still rejects a time below its own logical clock, so no regression is hidden.
+function RScenePresentationBusinessTick(business, now)
+{
+    var b = business;
+    if (RScenePresentationBusinessIsMissing(b))
+        b = RScenePresentationBusinessGlobal('RScenePresentationBusinessCurrent');
+    if (RScenePresentationBusinessIsMissing(b) || !RScenePresentationBusinessIsObjectLike(b))
+        throw new Exception('RPR_BUSINESS_TICK_INSTANCE_REQUIRED');
+    if (!RScenePresentationBusinessIsInteger(now) || (0 + now) < 0)
+        throw new Exception('RPR_BUSINESS_TICK_NOW_REQUIRED');
+    var r = RSceneMediaEventsUpdate(b.media_state, 0 + now);
+    if (RScenePresentationBusinessIsMissing(r) || !RScenePresentationBusinessIsObjectLike(r)
+        || r.ok != 1)
+    {
+        var code = RScenePresentationBusinessIsMissing(r) ? 'NO_RESULT' : ('' + r.code);
+        throw new Exception('RPR_BUSINESS_MEDIA_TICK_FAILED:' + code);
+    }
+    b.logical_time = 0 + now;
+    return r;
+}
+
+function RScenePresentationBusinessSummary(business)
+{
+    var b = business;
+    if (RScenePresentationBusinessIsMissing(b))
+        b = RScenePresentationBusinessGlobal('RScenePresentationBusinessCurrent');
+    if (RScenePresentationBusinessIsMissing(b) || !RScenePresentationBusinessIsObjectLike(b))
+        return 'k09 presentation: not installed';
+    return 'k09 presentation ' + RScenePresentationBusinessVersion
+        + ' bg=' + b.background_count
+        + ' effect=' + b.effect_count
+        + ' effect_complete=' + b.effect_complete_count
+        + ' effect_pending=' + b.effect_pending_count
+        + ' bgm=' + b.bgm_count
+        + ' bgm_dual_intent=' + b.bgm_dual_intent_count
+        + ' bgm_jobs=' + b.bgm_job_started_count + '/' + b.bgm_job_completed_count
+        + ' bgm_pending=' + b.bgm_job_is_pending
+        + ' bgm_last=' + b.bgm_last_job_kind + ':' + b.bgm_last_job_status
+        + ' bgm_tick=' + b.bgm_last_scheduler_tick
+        + ' bgm_volume=' + b.bgm_last_volume
+        + ' bgm_global=' + b.bgm_global_last_sync + '#' + b.bgm_global_sync_count
+        + ' bgm_active=' + b.bgm_active_object_handle + '/' + b.bgm_active_object_bound
+        + ' bgm_active_stop=' + b.bgm_active_object_stop_count
+        + ' commit=' + b.commit_count
+        + ' bank_reset=' + b.bank_reset_count
+        + ' zero_active=' + b.zero_active_count
+        + ' duration=' + b.duration_count + '/' + b.duration_complete_count
+        + ' timers=' + b.timer_active_count
+        + ' pending=' + b.pending.count
+        + ' visual=' + (RScenePresentationBusinessIsMissing(b.visual) ? 'missing' : 'attached')
+        + ' media=' + (RScenePresentationBusinessIsMissing(b.media_state) ? 'missing' : 'attached')
+        + ' last_error=' + b.last_error;
+}

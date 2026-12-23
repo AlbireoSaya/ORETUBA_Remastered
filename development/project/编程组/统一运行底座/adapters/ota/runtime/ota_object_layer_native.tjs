@@ -1,0 +1,492 @@
+// ota_object_layer_native.tjs
+// OTA image-object source-rectangle Layer consumer (47th thread, pure code).
+// Version 2 adds the op49/op56 effect-family bridge on top of the frozen v1
+// source-rectangle consumer: the v1 op42 provider, patch Layer, owner hooks and
+// all public function names are preserved.  The effect module reuses
+// OTAObjectLayerEffectSource / OTAObjectLayerEffectHost instead of creating a
+// second object manager or renderer.
+//
+// Native contract (OT_AFTER_CN.EXE SHA-256
+// 92fce0231fcbceeb00d13544dcea6c7ac2a1d66c1819d7a6216edf3cfb3d25f5):
+//
+//   op42 handler 0x4406E0 reads five dwords at param+4/+0xc/+0x14/+0x1c/+0x24
+//   and calls 0x43A720(ctx, left, top, width, height, index_byte).
+//   0x43A720 first calls 0x435B50(ctx, index, 1), then writes:
+//       object+0x50 = 0
+//       object+0x54 = 0
+//       object+0x58 = left
+//       object+0x5c = top
+//       object+0x60 = left + width
+//       object+0x64 = top + height
+//       object+0x68 = 0
+//   and then calls 0x44FC50(screen_layer_surface, 0, 0, 800, 600,
+//   &object+0x58).  The 800x600 values are the destination size; the source
+//   rectangle is stretched onto the screen surface, not copied 1:1.
+//
+//   Draw consumer 0x438050 draws the object layer at +0x50/+0x54 with
+//   0x44FA40, then branches on +0x58:
+//       +0x58 >= 0 -> 0x44FC50(surface, 0, 0, 800, 600, &object+0x58)
+//       +0x58 <  0 -> 0x450040(surface, +0x50, +0x54, +0x6c, alpha)
+//   So +0x58 is the source-rectangle LEFT (not an index); +0x5c/+0x60/+0x64
+//   are top/right/bottom.  A negative left selects the alpha path.
+//
+// Existing G owner surface reused as-is (no new manager/resource/VM/IR/
+// renderer/audio object):
+//   OTAObjectManagerForWorld(world)   -> manager
+//   OTAObjectAcquire(manager, index)  -> object
+//   OTAObjMem32(world, address)       -> dword read
+//   OTAObjMemWrite32(world, address, value)
+//   OTAResHostWindow() / OTAResHostLayer(win)
+// The object's own Layer is created by OTAResourceLoad in
+// ota_resource_native.tjs; this module only adds the source-rect patch layer.
+//
+// Layer API evidence used by the consumer (all from this workspace):
+//   G/OTA ota_resource_native.tjs:
+//     UOTANewLayer(win, host), layer.visible, layer.type = ltAlpha,
+//     layer.loadImages, layer.setSizeToImageSize, layer.imageWidth/Height,
+//     layer.left/top/opacity, layer.parent, copyToBitmapFromMainImage.
+//   G/OTA ota_object_effect_native.tjs:
+//     layer.fillRect, layer.copyRect (1:1 compositor).
+//   UI组/krkr/game/ui_widget.tjs line 247:
+//     layer.operateStretch(dx, dy, dw, dh, src, sx, sy, sw, sh,
+//                          omAlpha, opacity, stNearest)
+//   OTV/otv_inout_act_adapter.tjs lines 468/483:
+//     layer.operateStretch(..., 2, 255, 0)
+//     layer.affineCopy(src, sx, sy, sw, sh, true, a, b, c, d, tx, ty, 0)
+// The stretch call is capability-checked at runtime.  If neither API exists,
+// the consumer falls back to a 1:1 copyRect crop and reports
+// full_presentation=0; it never claims the native stretch in that case.
+//
+// Lifecycle:
+//   op42 -> OTAObjectLayerSetSourceRect -> patch layer (this module)
+//   op39/OTAObjectSetDrawState(+0x58 < 0) -> OTAObjectLayerSync releases it
+//   OTAObjectSetVisible -> sync visibility
+//   OTAObjectSetName / OTAObjectRelease / manager shutdown -> release it
+// The A owner file integration is frozen as integration.patch.  The current G
+// worktree already contains its 9-hunk result (owner/10 applied it before this
+// delivery was frozen); this module does not apply or reapply it.
+//
+// Frozen record coverage: op42 1 record / 1 source, 21_3a.tob@15446,
+// params (400, 300, 2, 2, 1).  No source rescan is performed here.
+
+var OTAObjectLayerVersion = 'ota-object-layer-native/2';
+var OTAObjectLayerScreenW = 800;
+var OTAObjectLayerScreenH = 600;
+var OTAObjectLayerInstalled = 0;
+var OTAObjectLayerBindCount = 0;
+var OTAObjectLayerReleaseCount = 0;
+var OTAObjectLayerFallbackCount = 0;
+var OTAObjectLayerFailCount = 0;
+var OTAObjectLayerLastMode = '';
+var OTAObjectLayerLastRect = '';
+var OTAObjectLayerLastIndex = -1;
+var OTAObjectLayerLastError = '';
+
+function OTAObjectLayerMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAObjectLayerEffectsHookAvailable(name) {
+    var hook = void;
+    try { hook = global[name]; } catch (eLookup) { hook = void; }
+    if (OTAObjectLayerMissing(hook)) return 0;
+    try { if (typeof hook == 'Function') return 1; } catch (eType) {}
+    try { if (hook instanceof 'Function') return 1; } catch (eInstance) {}
+    return 0;
+}
+
+function OTAObjectLayerText(v) {
+    if (OTAObjectLayerMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAObjectLayerErrorText(e) {
+    if (OTAObjectLayerMissing(e)) return 'void';
+    try { if (!OTAObjectLayerMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAObjectLayerLog(line) {
+    try { Debug.message('[OTA][LAYER] ' + line); } catch (eLog) {}
+}
+
+function OTAObjectLayerReadWorld32(world, address) {
+    return OTAObjMem32(world, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAObjectLayerRead32(manager, address) {
+    return OTAObjectLayerReadWorld32(manager.world, address);
+}
+
+function OTAObjectLayerWrite32(manager, address, value) {
+    OTAObjMemWrite32(manager.world, address & 0xffffffff, value & 0xffffffff);
+}
+
+function OTAObjectLayerHost(obj) {
+    var win = void;
+    var host = void;
+    if (!OTAObjectLayerMissing(obj.resource)) {
+        try { win = obj.resource.win; } catch (e0) { win = void; }
+        try { host = obj.resource.host; } catch (e1) { host = void; }
+    }
+    if (OTAObjectLayerMissing(win)) {
+        try { win = OTAResHostWindow(); } catch (e2) { win = void; }
+    }
+    if (OTAObjectLayerMissing(host)) {
+        try { host = OTAResHostLayer(win); } catch (e3) { host = void; }
+    }
+    return %[win: win, host: host];
+}
+
+function OTAObjectLayerEnsurePatch(manager, obj) {
+    if (!OTAObjectLayerMissing(obj.layer_patch)) return obj.layer_patch;
+    var h = OTAObjectLayerHost(obj);
+    if (OTAObjectLayerMissing(h.win) || OTAObjectLayerMissing(h.host))
+        throw new global.Exception('OTA_LAYER_HOST_MISSING');
+    var patch = UOTANewLayer(h.win, h.host);
+    patch.visible = false;
+    try { patch.type = ltAlpha; } catch (eType) {}
+    patch.setImageSize(OTAObjectLayerScreenW, OTAObjectLayerScreenH);
+    patch.setSizeToImageSize();
+    patch.left = 0;
+    patch.top = 0;
+    patch.opacity = 255;
+    obj.layer_patch = patch;
+    obj.layer_patch_mode = '';
+    obj.layer_patch_full = 0;
+    OTAObjectLayerLog('patch_create index=' + (0 + obj.index) +
+        ' screen=' + OTAObjectLayerScreenW + 'x' + OTAObjectLayerScreenH);
+    return patch;
+}
+
+function OTAObjectLayerRelease(manager, index) {
+    if (OTAObjectLayerEffectsHookAvailable('OTAObjectEffectsRelease')) {
+        global.OTAObjectEffectsRelease(manager, index, 0);
+    }
+    var obj = void;
+    try { obj = OTAObjectAcquire(manager, index); } catch (e0) { obj = void; }
+    if (OTAObjectLayerMissing(obj)) return 0;
+    var patch = obj.layer_patch;
+    if (!OTAObjectLayerMissing(patch)) {
+        UOTAReleaseLayer(patch, 'ota_object_layer_native.tjs');
+        obj.layer_patch = void;
+        OTAObjectLayerReleaseCount = OTAObjectLayerReleaseCount + 1;
+        OTAObjectLayerLog('patch_release index=' + (0 + index));
+    }
+    obj.layer_patch_mode = '';
+    obj.layer_patch_full = 0;
+    obj.layer_source_rect_text = '';
+    return 1;
+}
+
+function OTAObjectLayerDrawPatch(manager, obj, left, top, right, bottom) {
+    var w = (0 + right) - (0 + left);
+    var h = (0 + bottom) - (0 + top);
+    if (w <= 0 || h <= 0) {
+        OTAObjectLayerRelease(manager, obj.index);
+        return %[ok: 0, code: 'OTA_LAYER_RECT_EMPTY'];
+    }
+    if (OTAObjectLayerMissing(obj.layer)) {
+        OTAObjectLayerFailCount = OTAObjectLayerFailCount + 1;
+        OTAObjectLayerLastError = 'OTA_LAYER_SOURCE_MISSING';
+        return %[ok: 0, code: 'OTA_LAYER_SOURCE_MISSING'];
+    }
+    var patch = void;
+    try {
+        patch = OTAObjectLayerEnsurePatch(manager, obj);
+    } catch (eMake) {
+        OTAObjectLayerFailCount = OTAObjectLayerFailCount + 1;
+        OTAObjectLayerLastError = OTAObjectLayerErrorText(eMake);
+        return %[ok: 0, code: 'OTA_LAYER_CREATE_FAILED',
+                  detail: OTAObjectLayerLastError];
+    }
+
+    var mode = 'none';
+    var full = 0;
+    var detail = '';
+    try {
+        patch.setImageSize(OTAObjectLayerScreenW, OTAObjectLayerScreenH);
+        patch.setSizeToImageSize();
+    } catch (eSize) {
+        detail = OTAObjectLayerErrorText(eSize);
+    }
+
+    var stretch = void;
+    try { stretch = patch.operateStretch; } catch (e0) { stretch = void; }
+    if (!OTAObjectLayerMissing(stretch) && typeof stretch == 'Function') {
+        try {
+            patch.operateStretch(0, 0, OTAObjectLayerScreenW,
+                OTAObjectLayerScreenH, obj.layer, left, top, w, h, 2, 255, 0);
+            mode = 'operateStretch';
+            full = 1;
+        } catch (eStretch) {
+            detail = OTAObjectLayerErrorText(eStretch);
+        }
+    }
+
+    if (mode == 'none') {
+        var affine = void;
+        try { affine = patch.affineCopy; } catch (e1) { affine = void; }
+        if (!OTAObjectLayerMissing(affine) && typeof affine == 'Function') {
+            try {
+                patch.affineCopy(obj.layer, left, top, w, h, true,
+                    OTAObjectLayerScreenW * 1.0 / w, 0, 0,
+                    OTAObjectLayerScreenH * 1.0 / h, 0, 0, 0);
+                mode = 'affineCopy';
+                full = 1;
+            } catch (eAffine) {
+                detail = OTAObjectLayerErrorText(eAffine);
+            }
+        }
+    }
+
+    if (mode == 'none') {
+        try {
+            patch.setImageSize(w, h);
+            patch.setSizeToImageSize();
+            patch.copyRect(0, 0, obj.layer, left, top, w, h, 255);
+            mode = 'copyRect_1to1';
+            full = 0;
+            OTAObjectLayerFallbackCount = OTAObjectLayerFallbackCount + 1;
+        } catch (eCopy) {
+            OTAObjectLayerFailCount = OTAObjectLayerFailCount + 1;
+            OTAObjectLayerLastError = OTAObjectLayerErrorText(eCopy);
+            return %[ok: 0, code: 'OTA_LAYER_DRAW_FAILED',
+                      detail: OTAObjectLayerLastError];
+        }
+    }
+
+    patch.left = 0;
+    patch.top = 0;
+    patch.opacity = 255;
+    patch.visible = (obj.visible == 1);
+    obj.layer_patch_mode = mode;
+    obj.layer_patch_full = full;
+    obj.layer_source_rect_text = '' + left + ',' + top + ',' + right + ',' + bottom;
+    OTAObjectLayerBindCount = OTAObjectLayerBindCount + 1;
+    OTAObjectLayerLastMode = mode;
+    OTAObjectLayerLastRect = obj.layer_source_rect_text;
+    OTAObjectLayerLastIndex = 0 + obj.index;
+    OTAObjectLayerLastError = detail;
+    return %[
+        ok: 1, index: 0 + obj.index,
+        left: left, top: top, right: right, bottom: bottom,
+        width: w, height: h,
+        layer_bound: 1, mode: mode, full_presentation: full,
+        layer_present: 1, detail: detail
+    ];
+}
+
+// Owner hook contract: reproduce 0x44FC50(surface, 0, 0, 800, 600, &rect) on
+// the object's real Layer.  The owner may call this directly; the extension
+// also uses it from the op42 provider below.
+function OTAObjectLayerBindSourceRect(manager, index, left, top, right, bottom) {
+    var obj = OTAObjectAcquire(manager, index);
+    return OTAObjectLayerDrawPatch(manager, obj, left, top, right, bottom);
+}
+
+function OTAObjectLayerSetSourceRect(manager, index, left, top, width, height) {
+    var obj = OTAObjectAcquire(manager, index);
+    var l = (0 + left) & 0xffffffff;
+    var t = (0 + top) & 0xffffffff;
+    var wd = (0 + width) & 0xffffffff;
+    var ht = (0 + height) & 0xffffffff;
+    var r = (l + wd) & 0xffffffff;
+    var b = (t + ht) & 0xffffffff;
+    OTAObjectLayerWrite32(manager, (obj.base + 0x50) & 0xffffffff, 0);
+    OTAObjectLayerWrite32(manager, (obj.base + 0x54) & 0xffffffff, 0);
+    OTAObjectLayerWrite32(manager, (obj.base + 0x58) & 0xffffffff, l);
+    OTAObjectLayerWrite32(manager, (obj.base + 0x5c) & 0xffffffff, t);
+    OTAObjectLayerWrite32(manager, (obj.base + 0x60) & 0xffffffff, r);
+    OTAObjectLayerWrite32(manager, (obj.base + 0x64) & 0xffffffff, b);
+    OTAObjectLayerWrite32(manager, (obj.base + 0x68) & 0xffffffff, 0);
+    obj.x = 0;
+    obj.y = 0;
+    if (!OTAObjectLayerMissing(obj.layer)) {
+        try { obj.layer.left = 0; } catch (eL) {}
+        try { obj.layer.top = 0; } catch (eT) {}
+    }
+    var layer = OTAObjectLayerDrawPatch(manager, obj, l, t, r, b);
+    var bound = (layer.ok == 1) ? 1 : 0;
+    var full = (layer.full_presentation == 1) ? 1 : 0;
+    OTAObjectLayerLog('op42 index=' + (0 + index) +
+        ' rect=' + l + ',' + t + ',' + r + ',' + b +
+        ' width=' + wd + ' height=' + ht +
+        ' layer_bound=' + bound +
+        ' mode=' + OTAObjectLayerText(layer.mode) +
+        ' full=' + full +
+        ' code=' + OTAObjectLayerText(layer.code));
+    return %[
+        ok: 1, index: 0 + index, base: 0 + obj.base,
+        left: l, top: t, right: r, bottom: b, width: wd, height: ht,
+        x: 0, y: 0, alpha_bits: 0,
+        layer_bound: bound,
+        layer_mode: OTAObjectLayerText(layer.mode),
+        layer_full: full,
+        layer_code: OTAObjectLayerText(layer.code),
+        layer_detail: OTAObjectLayerText(layer.detail),
+        native_layer_call: '0x44fc50(surface,0,0,800,600,&rect)',
+        full_presentation: full
+    ];
+}
+
+// Called by the owner after OTAObjectSetDrawState / OTAObjectSetVisible.
+// It never creates a patch by itself: only op42 creates one.  When +0x58 has
+// become negative (op39 move path) it releases the patch, matching the native
+// draw consumer branch.
+function OTAObjectLayerSync(manager, obj) {
+    if (OTAObjectLayerMissing(manager) || OTAObjectLayerMissing(obj)) return 0;
+    var world = manager.world;
+    if (OTAObjectLayerMissing(world) || OTAObjectLayerMissing(world.memory)) return 0;
+    var result = 0;
+    var left = OTAObjectLayerRead32(manager, (obj.base + 0x58) & 0xffffffff);
+    if (left >= 0x80000000) {
+        if (!OTAObjectLayerMissing(obj.layer_patch) ||
+            !OTAObjectLayerMissing(obj.layer_source_rect_text))
+            OTAObjectLayerRelease(manager, obj.index);
+        result = 0;
+    } else if (!OTAObjectLayerMissing(obj.layer_patch)) {
+        try { obj.layer_patch.visible = (obj.visible == 1); } catch (eVis) {}
+        result = 1;
+    }
+    // The op49 effect owns the visible source pixels while it is active; let it
+    // re-hide the source after the owner's own visibility update.  If the owner
+    // just released the patch, the effect module records source_lost instead of
+    // reading a dangling Layer.
+    if (OTAObjectLayerEffectsHookAvailable('OTAObjectEffectsSync')) {
+        try { global.OTAObjectEffectsSync(manager, obj); } catch (eEff) {}
+    }
+    return result;
+}
+
+function OTAObjectLayerFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTAObjectLayerMissing(frame) &&
+        !OTAObjectLayerMissing(frame.param_base) &&
+        !OTAObjectLayerMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTAObjectLayerMissing(fn))
+        throw new global.Exception('OTA_LAYER_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTAObjectLayerCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTAObjectLayerMissing(cx) && !OTAObjectLayerMissing(cx.frame)) {
+        try {
+            if (!OTAObjectLayerMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_LAYER_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+// op42: five dwords, index is the low byte of param+0x24.  The native handler
+// returns 0; the layer binding result is recorded separately.
+function OTAObjectLayerAction42(a, b, c, d, e) {
+    var cx = OTAObjectLayerFrameContext(a, b, c, d, e);
+    OTAObjectLayerCheckOpcode(cx, 42);
+    var world = cx.world;
+    if (OTAObjectLayerMissing(world) || OTAObjectLayerMissing(world.memory))
+        throw new global.Exception('OTA_LAYER_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var left = OTAObjectLayerReadWorld32(world, (pb + 4) & 0xffffffff);
+    var top = OTAObjectLayerReadWorld32(world, (pb + 0x0c) & 0xffffffff);
+    var width = OTAObjectLayerReadWorld32(world, (pb + 0x14) & 0xffffffff);
+    var height = OTAObjectLayerReadWorld32(world, (pb + 0x1c) & 0xffffffff);
+    var indexRaw = OTAObjectLayerReadWorld32(world, (pb + 0x24) & 0xffffffff);
+    var index = indexRaw & 0xff;
+    var mgr = OTAObjectManagerForWorld(world);
+    if (OTAObjectLayerMissing(mgr) || OTAObjectLayerMissing(mgr.objects))
+        throw new global.Exception('OTA_LAYER_MANAGER_MISSING');
+    var result = OTAObjectLayerSetSourceRect(mgr, index, left, top, width, height);
+    OTAObjectLayerLog('dispatch op42 index_raw=' + indexRaw +
+        ' index=' + index +
+        ' rect=' + result.left + ',' + result.top + ',' +
+        result.right + ',' + result.bottom +
+        ' layer_bound=' + result.layer_bound +
+        ' mode=' + result.layer_mode +
+        ' full=' + result.full_presentation);
+    return 0;
+}
+
+function OTAObjectLayerActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 42) return OTAObjectLayerAction42;
+    return void;
+}
+
+// op49 effect bridge: the effect module must consume the same object Layer that
+// the op42 patch already presents.  Prefer the patch (source-rect stretched to
+// 800x600); otherwise fall back to the object's own resource Layer.  No new
+// manager/resource/renderer is created.
+function OTAObjectLayerEffectObject(manager, index) {
+    if (OTAObjectLayerMissing(manager)) return void;
+    var obj = void;
+    try { obj = OTAObjectAcquire(manager, index); } catch (e0) { obj = void; }
+    return obj;
+}
+
+function OTAObjectLayerEffectSource(manager, index) {
+    var obj = OTAObjectLayerEffectObject(manager, index);
+    if (OTAObjectLayerMissing(obj)) return void;
+    if (!OTAObjectLayerMissing(obj.layer_patch)) return obj.layer_patch;
+    return obj.layer;
+}
+
+function OTAObjectLayerEffectHost(manager, index) {
+    var obj = OTAObjectLayerEffectObject(manager, index);
+    if (OTAObjectLayerMissing(obj)) return %[win: void, host: void];
+    return OTAObjectLayerHost(obj);
+}
+
+function OTAObjectLayerInstall() {
+    if (OTAObjectLayerInstalled == 1) return 1;
+    var names = ['OTAObjectManagerForWorld', 'OTAObjectAcquire',
+                 'OTAObjMem32', 'OTAObjMemWrite32',
+                 'OTAResHostWindow', 'OTAResHostLayer'];
+    for (var i = 0; i < names.count; i = i + 1) {
+        var v = void;
+        try { v = global[names[i]]; } catch (e0) { v = void; }
+        if (OTAObjectLayerMissing(v)) {
+            OTAObjectLayerLastError = 'MISSING:' + names[i];
+            throw new global.Exception('OTA_LAYER_INSTALL_MISSING:' + names[i]);
+        }
+    }
+    OTAObjectLayerInstalled = 1;
+    OTAObjectLayerLog('install=1 version=' + OTAObjectLayerVersion +
+        ' screen=' + OTAObjectLayerScreenW + 'x' + OTAObjectLayerScreenH +
+        ' native=0x44fc50 lifecycle=owner_hooks');
+    return 1;
+}
+
+function OTAObjectLayerDescribe() {
+    return %[
+        schema: 'ota-object-layer/2',
+        version: OTAObjectLayerVersion,
+        installed: OTAObjectLayerInstalled,
+        screen: OTAObjectLayerScreenW + 'x' + OTAObjectLayerScreenH,
+        native_layer_call: '0x44fc50(surface,0,0,800,600,&rect)',
+        geometry: 'source rect stretched to 800x600; fallback copyRect is 1:1 and full_presentation=0',
+        binds: 0 + OTAObjectLayerBindCount,
+        releases: 0 + OTAObjectLayerReleaseCount,
+        fallbacks: 0 + OTAObjectLayerFallbackCount,
+        failures: 0 + OTAObjectLayerFailCount,
+        last_mode: OTAObjectLayerLastMode,
+        last_rect: OTAObjectLayerLastRect,
+        last_index: 0 + OTAObjectLayerLastIndex,
+        last_error: OTAObjectLayerLastError,
+        layer_api: 'operateStretch|affineCopy|copyRect_1to1',
+        effect_source: 'layer_patch_preferred_else_object_layer',
+        effect_hooks: ['OTAObjectEffectsSync', 'OTAObjectEffectsRelease'],
+        lifecycle_hooks: ['OTAObjectSetDrawState', 'OTAObjectSetVisible',
+                          'OTAObjectSetName', 'OTAObjectRelease',
+                          'OTAObjectManagerShutdown'],
+        supersedes: '09780435cc5cbb79dfeae915da040922a1f37f33d3c6e1abb40a51c125d16945',
+        owner_patch: 'integration.patch (A frozen; current G already contains it; not applied by this module)'
+    ];
+}

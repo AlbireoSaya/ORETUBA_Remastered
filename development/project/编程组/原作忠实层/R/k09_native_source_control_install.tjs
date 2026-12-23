@@ -1,0 +1,1486 @@
+// k09_native_source_control_install.tjs
+// -----------------------------------------------------------------------------
+// Native source-control install module for the slot0 handler 0x41B3A0.
+//
+// Real contract (static):
+//   * frame[0] is a pointer to a NUL-terminated control string;
+//   * global 0x5355C0 is written with 2 first;
+//   * KERNEL32.lstrcpyA copies the string to 0x5354BC;
+//   * EAX returns 0.
+// The canonical write sequence is the supplied RVMNControl model:
+//   wr(0x5355c0,2); src=rd(frame); rb(src+i)->wb(0x5354bc+i) until NUL;
+//   at most 260 bytes, otherwise UNTERMINATED_CONTROL_STRING; return 0.
+//
+// v2 runtime fix (this file):
+//   The v1 Bind treated "this world object already has a binding" as "the
+//   world still routes through the source-control provider" and returned
+//   known.last_bind without reading world.init.native_invoke.  In the real
+//   same-world source1 -> source2 run the channel provider (0x426420/0x426520)
+//   re-applied its already existing service to world.init.native_invoke after
+//   the source switch.  That service was created before this module, so its
+//   fallback is keyboard -> flags -> original guard and does not contain the
+//   source-control layer.  0x426520 still returned 0 (channel handled it),
+//   while 0x41B3A0 reached the original sparse guard and reported
+//   BLOCKED_HANDLER_ACTION_UNPROVEN 4305824 with zero REQUEST.
+//
+// v2 therefore binds against the live cell, not against world identity:
+//   * if the cell already contains any source-control provider, reuse/adopt it;
+//   * if the cell is the exact previous_invoke of an existing source-control
+//     service for this world, restore that immutable provider layer;
+//   * otherwise install a fresh immutable layer wrapping the current chain.
+//   Re-wrapping preserves whatever flags/keyboard/channel provider is current;
+//   the new layer owns its previous_invoke and never mutates an older layer.
+//
+// Repair points (the module's allowed install boundary):
+//   * prepare_world, after the previous chain succeeds;
+//   * before and after RScenePlayerStep / RScenePlayerResumeStandalone /
+//     RScenePlayerResumeWait;
+//   * immediately before RSceneCbInvoke dispatches 0x41B3A0 through the active
+//     world's current init.native_invoke cell;
+//   * after every delegated native_invoke return on a non-0x41B3A0 address,
+//     so a channel rewrite that happens inside a handler is repaired before
+//     the next native call of the same standalone/record sequence;
+//   * after a mode=2 system SOB call returns to the same player world.
+//
+// Invariants kept:
+//   * only 0x41B3A0 is handled; every other address is forwarded unchanged, so
+//     the old sparse fallback still exists and still blocks unproven handlers;
+//   * init.native_invoke_original is neither read nor written;
+//   * a request is kept pending, never applied from inside the native callback;
+//   * at a quiescent player boundary, the last pending runtime string is
+//     dispatched through the same-world native system SOB scheduler;
+//   * the system SOB dispatcher links into this world's existing VM and
+//     script arena; no second VM, TOB transition or replacement world is made.
+//
+// Load order: after composition, SOB reader/provider/dispatcher, cross-source,
+// parent, keyboard, channel and channel-seed installers, before K09Boot.  The
+// prepare_world wrapper calls the previous chain first and binds only after it
+// succeeds.  Explicit
+// K09NativeSourceControlInstallComposition() / K09NativeSourceControlBind() are
+// available to tests and do not require K09ProductSession.
+// -----------------------------------------------------------------------------
+
+var K09NativeSourceControlVersion = 'k09-native-source-control-install/2';
+var K09NativeSourceControlHandler = 0x41B3A0;
+var K09SCStateAddr = 0x5355C0;
+var K09SCStringAddr = 0x5354BC;
+var K09SCStringMax = 260; // [0x5354BC, 0x5355C0)
+
+var K09NativeSourceControlInstallOwner = %[
+    kind:'k09-native-source-control-install-owner',
+    version:K09NativeSourceControlVersion,
+    installed:0,
+    composition_wrapped:0,
+    previous_prepare_world:void,
+    native_callback_calls:0,
+    previous_is_channel_wrapper:0,
+    live_session_patched:0,
+    pending_install:0,
+    pending_reason:void,
+    bindings:[],
+    bound:0,
+    world:void,
+    session:void,
+    state:void,
+    service:void,
+    last_bind:void,
+    wrap_seq:0,
+    providers:[],
+    requests:0,
+    rebinds:0,
+    restores:0,
+    last_rebind:void,
+    last_restore:void,
+    last_request:void,
+    ensure_calls:0,
+    ensure_rebinds:0,
+    hooks_installed:0,
+    step_wrapped:0,
+    resume_standalone_wrapped:0,
+    resume_wait_wrapped:0,
+    previous_step:void,
+    previous_resume_standalone:void,
+    previous_resume_wait:void,
+    pending:%[
+        active:0,
+        text:'',
+        length:0,
+        seq:0,
+        applied_seq:0,
+        state:void,
+        world_id:void,
+        requested_tick:0,
+        attempts:0,
+        failed:0,
+        last_error:void,
+        error_code:'',
+        string_pointer:void
+    ],
+    applied:0,
+    last_applied:void,
+    last_error:void
+];
+
+function K09SCMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function K09SCIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function K09SCInt(v, d)
+{
+    if (K09SCIsInteger(v)) return 0 + v;
+    return d;
+}
+
+function K09SCIsFunction(fn)
+{
+    if (K09SCMissing(fn)) return 0;
+    try { return (fn instanceof 'Function') ? 1 : 0; } catch(e) { return 0; }
+}
+
+function K09SCGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function K09SCFail(code)
+{
+    throw new global.Exception('' + code);
+}
+
+function K09SCLog(code, message)
+{
+    try { Debug.message('[K09][SOURCE-CONTROL][' + code + '] ' + message); } catch(e) { }
+}
+
+function K09SCErrorText(e)
+{
+    if (K09SCMissing(e)) return 'void';
+    try { if (!K09SCMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function K09SCTick()
+{
+    try { return 0 + System.getTickCount(); } catch(e) { return 0; }
+}
+
+function K09SCMemRead32(mem, q)
+{
+    var fn = K09SCGlobal('RSceneMemRead32');
+    if (K09SCIsFunction(fn) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_MEMORY_READ32_MISSING');
+    return 0 + fn(mem, q);
+}
+
+function K09SCMemRead8(mem, q)
+{
+    var fn = K09SCGlobal('RSceneMemRead8');
+    if (K09SCIsFunction(fn) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_MEMORY_READ8_MISSING');
+    return 0 + fn(mem, q);
+}
+
+function K09SCMemWrite32(mem, q, v)
+{
+    var fn = K09SCGlobal('RSceneMemWrite32');
+    if (K09SCIsFunction(fn) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_MEMORY_WRITE32_MISSING');
+    fn(mem, q, v);
+}
+
+function K09SCMemWrite8(mem, q, v)
+{
+    var fn = K09SCGlobal('RSceneMemWrite8');
+    if (K09SCIsFunction(fn) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_MEMORY_WRITE8_MISSING');
+    fn(mem, q, v);
+}
+
+function K09SCRegionAt(mem, q)
+{
+    var fn = K09SCGlobal('RScenePlayerRegionAt');
+    if (K09SCIsFunction(fn) == 1)
+    {
+        try { return fn(mem, q); } catch(e) { }
+    }
+    if (K09SCMissing(mem) || K09SCMissing(mem.regions)) return void;
+    var i = 0;
+    while(i < mem.regions.count)
+    {
+        var r = mem.regions[i];
+        if (!K09SCMissing(r) && K09SCIsInteger(r.base) && K09SCIsInteger(r.size)
+            && (0 + q) >= (0 + r.base)
+            && (0 + q) < (0 + r.base) + (0 + r.size)) return r;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SCMemoryConflict(mem, base, size)
+{
+    if (K09SCMissing(mem) || K09SCMissing(mem.regions)) return -1;
+    var b = 0 + base;
+    var e = b + (0 + size);
+    var bad = -1;
+    var i = 0;
+    while(i < mem.regions.count)
+    {
+        var r = mem.regions[i];
+        if (!K09SCMissing(r) && K09SCIsInteger(r.base) && K09SCIsInteger(r.size)
+            && (0 + r.size) > 0)
+        {
+            var rb = 0 + r.base;
+            var re = rb + (0 + r.size);
+            if (b < re && rb < e && re > bad) bad = re;
+        }
+        i = i + 1;
+    }
+    return bad;
+}
+
+function K09SCTargetReadByte(off)
+{
+    var o = this;
+    if (K09SCMissing(o) || K09SCMissing(o.bytes))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_REGION_READER_INVALID');
+    if (!K09SCIsInteger(off) || off < 0 || off >= (0 + o.size))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_REGION_READ_RANGE');
+    var v = o.bytes[off];
+    if (!K09SCIsInteger(v))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_REGION_BYTE_INVALID');
+    return v & 255;
+}
+
+function K09SCInstallRegion(mem, base, values)
+{
+    if (K09SCMissing(mem) || K09SCMissing(mem.regions))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_MEMORY_REGIONS_MISSING');
+    var n = values.count;
+    if (n <= 0) return void;
+    if (K09SCMemoryConflict(mem, base, n) >= 0)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_TARGET_REGION_CONFLICT:' + base);
+    var reg = %[
+        base:(0 + base),
+        size:n,
+        writable:1,
+        bytes:values,
+        kind:'native_source_control_target',
+        source_control_target:1
+    ];
+    var maker = K09SCGlobal('RScenePlayerMakeRegionReader');
+    if (K09SCIsFunction(maker) == 1)
+        reg.read_byte = maker(values, (0 + base), n, 'native_source_control_target');
+    else
+        reg.read_byte = K09SCTargetReadByte incontextof reg;
+    mem.regions.push(reg);
+    return reg;
+}
+
+// Install only the byte runs that are actually written.  The initial region
+// bytes are the exact values that will be written there, never unknown zeros.
+function K09SCEnsureWritableBytes(mem, base, values)
+{
+    if (K09SCMissing(mem) || K09SCMissing(mem.regions))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_MEMORY_REGIONS_MISSING');
+    var n = values.count;
+    var i = 0;
+    while(i < n)
+    {
+        var q = (0 + base) + i;
+        if (!K09SCMissing(K09SCRegionAt(mem, q)))
+        {
+            i = i + 1;
+            continue;
+        }
+        var start = i;
+        while(i < n && K09SCMissing(K09SCRegionAt(mem, (0 + base) + i))) i = i + 1;
+        var run = [];
+        var j = start;
+        while(j < i)
+        {
+            run.push(0 + values[j]);
+            j = j + 1;
+        }
+        K09SCInstallRegion(mem, (0 + base) + start, run);
+    }
+}
+
+function K09SCBytesToText(bytes)
+{
+    var s = '';
+    var i = 0;
+    while(i < bytes.count)
+    {
+        var b = 0 + bytes[i];
+        if (b == 0) break;
+        s = s + ($b);
+        i = i + 1;
+    }
+    return s;
+}
+
+// Mirrors the canonical RVMNControl fixture write order:
+//   0x5355C0 = 2, then frame[0], then 0x5354BC string bytes until NUL.
+// The target install is limited to the exact bytes written; no surrounding
+// global page is materialised and no unknown byte is filled with zero.
+function K09SCExecuteWrite(mem, frame)
+{
+    K09SCEnsureWritableBytes(mem, K09SCStateAddr, [2, 0, 0, 0]);
+    K09SCMemWrite32(mem, K09SCStateAddr, 2);
+
+    var src = K09SCMemRead32(mem, frame);
+    var bytes = [];
+    var i = 0;
+    var b = 0;
+    while(i < K09SCStringMax)
+    {
+        b = K09SCMemRead8(mem, (src + i) & 0xffffffff);
+        bytes.push(b);
+        if (b == 0) break;
+        i = i + 1;
+    }
+    if (bytes.count == 0 || (0 + bytes[bytes.count - 1]) != 0)
+        K09SCFail('UNTERMINATED_CONTROL_STRING');
+
+    K09SCEnsureWritableBytes(mem, K09SCStringAddr, bytes);
+    i = 0;
+    while(i < bytes.count)
+    {
+        b = 0 + bytes[i];
+        K09SCMemWrite8(mem, (K09SCStringAddr + i) & 0xffffffff, b);
+        if (b == 0) break;
+        i = i + 1;
+    }
+    return %[
+        string_pointer:src,
+        text:K09SCBytesToText(bytes),
+        byte_length:(bytes.count - 1)
+    ];
+}
+
+function K09SCPendingSummary(p)
+{
+    if (K09SCMissing(p))
+        return %[
+            active:0, text:'', seq:0, world_id:void, requested_tick:0,
+            attempts:0, failed:0, last_error:void, error_code:'', length:0,
+            string_pointer:void
+        ];
+    return %[
+        active:p.active,
+        text:p.text,
+        seq:p.seq,
+        world_id:p.world_id,
+        requested_tick:p.requested_tick,
+        attempts:p.attempts,
+        failed:(K09SCMissing(p.failed) ? 0 : p.failed),
+        last_error:p.last_error,
+        error_code:p.error_code,
+        length:(K09SCMissing(p.length) ? 0 : p.length),
+        applied_seq:p.applied_seq,
+        string_pointer:p.string_pointer
+    ];
+}
+
+function K09SCSetPendingError(code)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var p = o.pending;
+    if (K09SCMissing(p)) return;
+    var s = '' + code;
+    p.last_error = s;
+    p.failed = 1;
+    var c = s;
+    var pos = c.indexOf(':');
+    if (pos >= 0) c = c.substr(0, pos);
+    p.error_code = c;
+    o.last_error = s;
+    K09SCLog('PENDING', s);
+}
+
+function K09SCBlockSystemSob(state, world, code, message)
+{
+    var block = K09SCGlobal('RScenePlayerNextBlockWorld');
+    if (K09SCIsFunction(block) == 1 && !K09SCMissing(world))
+    {
+        var offset = -1;
+        try { offset = world.cursor - world.source_base; } catch(e0) { }
+        try { block(world, code, message, %[source_offset:offset,system_sob_request:1]); } catch(e1) { }
+    }
+    K09SCSetPendingError(code + ':' + message);
+}
+
+function K09SCPlayerQuiescent(st)
+{
+    if (K09SCMissing(st) || (0 + st.ok) != 1) return 0;
+    if ((0 + st.blocked) != 0) return 0;
+    if ((0 + st.waiting) != 0) return 0;
+    if ((0 + st.standalone_pending) != 0) return 0;
+    if (!K09SCMissing(st.pending_wait)) return 0;
+    if (!K09SCMissing(st.pending_standalone)) return 0;
+    if ((0 + st.exec_depth) != 0) return 0;
+    var terminal = (K09SCMissing(st.terminal) ? '' : ('' + st.terminal));
+    if (terminal == 'blocked' || terminal == 'waiting') return 0;
+    return 1;
+}
+
+// -----------------------------------------------------------------------------
+// Provider identity / live-cell binding helpers.
+// -----------------------------------------------------------------------------
+
+function K09SCGetWorld(state, worldId)
+{
+    if (K09SCMissing(state) || K09SCMissing(state.worlds)) return void;
+    if (K09SCMissing(worldId))
+    {
+        if (!K09SCIsInteger(state.active_world)) return void;
+        var a = 0 + state.active_world;
+        if (a < 0 || a >= state.worlds.count) return void;
+        return state.worlds[a];
+    }
+    var i = 0;
+    while(i < state.worlds.count)
+    {
+        var w = state.worlds[i];
+        if (!K09SCMissing(w) && ('' + w.id) == ('' + worldId)) return w;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SCFindProviderRow(fn)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    if (K09SCMissing(fn) || K09SCMissing(o.providers)) return void;
+    var i = 0;
+    while(i < o.providers.count)
+    {
+        var row = o.providers[i];
+        if (!K09SCMissing(row) && row.provider === fn) return row;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SCIsOwnProviderFn(fn)
+{
+    return K09SCMissing(K09SCFindProviderRow(fn)) ? 0 : 1;
+}
+
+function K09SCServiceIs(init, field, fn)
+{
+    if (K09SCMissing(init) || K09SCMissing(fn)) return 0;
+    try
+    {
+        var s = init[field];
+        if (K09SCMissing(s) || K09SCMissing(s.provider)) return 0;
+        return (s.provider === fn) ? 1 : 0;
+    }
+    catch(e) { return 0; }
+}
+
+// A fresh, immutable layer.  previous_invoke is never rewritten after the
+// layer is created, so an older layer that is still reachable through someone
+// else's fallback can never start forwarding into the new chain (no cycle).
+function K09SCServiceCreate(world, session, previous)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    o.wrap_seq = (0 + o.wrap_seq) + 1;
+    var service = %[
+        kind:'k09-native-source-control-provider',
+        version:K09NativeSourceControlVersion,
+        handler:K09NativeSourceControlHandler,
+        previous_invoke:previous,
+        pending:o.pending,
+        owner:o,
+        world:world,
+        session:session,
+        wrap_seq:o.wrap_seq,
+        request_count:0,
+        last_request:void
+    ];
+    service.provider = K09SCProvider incontextof service;
+    o.providers.push(%[
+        world:world,
+        service:service,
+        provider:service.provider,
+        seq:service.wrap_seq
+    ]);
+    return service;
+}
+
+// Reuse an existing source-control layer only when its immutable
+// previous_invoke is exactly the chain that is on top of the cell right now.
+// This restores the original wrapper instead of stacking duplicates when the
+// channel layer re-applies its pre-source-control service.
+function K09SCFindRestorableService(world, current)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var known = K09SCFindBinding(world);
+    if (!K09SCMissing(known) && !K09SCMissing(known.service)
+        && known.service.previous_invoke === current)
+        return known.service;
+    if (K09SCMissing(o.providers)) return void;
+    var i = 0;
+    while(i < o.providers.count)
+    {
+        var row = o.providers[i];
+        if (!K09SCMissing(row) && row.world === world
+            && !K09SCMissing(row.service)
+            && row.service.previous_invoke === current)
+            return row.service;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SCFindBinding(world)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    if (K09SCMissing(o.bindings)) return void;
+    var i = 0;
+    while(i < o.bindings.count)
+    {
+        var b = o.bindings[i];
+        if (!K09SCMissing(b) && b.world === world) return b;
+        i = i + 1;
+    }
+    return void;
+}
+
+// Bind against the live world.init.native_invoke cell.  World identity alone
+// is not evidence that the source-control layer is still installed: the
+// channel provider re-applies its service on source switches and can put its
+// own pre-source-control provider back on top.
+function K09SCBindCore(session, world, reason)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    if (K09SCMissing(world) || K09SCMissing(world.init))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_WORLD_INIT_MISSING');
+    var init = world.init;
+    var current = init.native_invoke;
+    if (K09SCIsFunction(current) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_NATIVE_INVOKE_MISSING');
+
+    var state = void;
+    if (!K09SCMissing(session) && !K09SCMissing(session.player_state))
+        state = session.player_state;
+    else if (!K09SCMissing(world.owner))
+        state = world.owner;
+
+    var known = K09SCFindBinding(world);
+    var why = K09SCMissing(reason) ? 'bind' : ('' + reason);
+
+    // The cell already contains one of this module's providers (a cloned child
+    // world inherits the provider function).  Adopt it for this world without
+    // stacking a second layer.
+    if (K09SCIsOwnProviderFn(current) == 1)
+    {
+        var row = K09SCFindProviderRow(current);
+        var svc = K09SCMissing(row) ? init.native_source_control_service : row.service;
+        if (K09SCMissing(svc))
+            K09SCFail('K09_NATIVE_SOURCE_CONTROL_PROVIDER_RECORD_MISSING');
+        init.native_source_control_service = svc;
+        if (K09SCMissing(known))
+        {
+            known = %[
+                world:world,
+                session:session,
+                service:svc,
+                previous_invoke:svc.previous_invoke,
+                state:state,
+                wraps:0,
+                adopted:1,
+                last_bind:void
+            ];
+            o.bindings.push(known);
+        }
+        else
+        {
+            known.session = session;
+            known.service = svc;
+            known.previous_invoke = svc.previous_invoke;
+            known.state = state;
+            known.adopted = 1;
+        }
+        var stAdopt = %[
+            ok:1,
+            installed:1,
+            state:'already_installed',
+            handler:K09NativeSourceControlHandler,
+            init_cell:'world.init.native_invoke',
+            world_id:world.id,
+            previous_type:typeof current,
+            previous_is_channel_provider:0,
+            previous_is_keyboard_provider:0,
+            previous_is_flags_provider:0,
+            previous_is_source_control_provider:1,
+            wrap_seq:(K09SCMissing(row) ? 0 : row.seq),
+            request_count:(K09SCMissing(svc) ? 0 : svc.request_count),
+            wraps:K09SCInt(known.wraps, 0),
+            adopted:K09SCInt(known.adopted, 0),
+            reason:why
+        ];
+        known.last_bind = stAdopt;
+        o.bound = 1;
+        o.world = world;
+        o.session = session;
+        o.service = svc;
+        o.state = state;
+        o.last_bind = stAdopt;
+        return stAdopt;
+    }
+
+    var priorChannel = K09SCServiceIs(init, 'native_channel_service', current);
+    var priorKeyboard = K09SCServiceIs(init, 'native_keyboard_service', current);
+    var priorFlags = K09SCServiceIs(init, 'native_flags_service', current);
+
+    // Restore the exact layer that was previously installed on top of this
+    // current chain.  This is the normal channel re-apply case: the channel
+    // service object still in init.native_channel_service is the one created
+    // before this module, and its fallback is keyboard -> flags -> guard.
+    var reusable = K09SCFindRestorableService(world, current);
+    if (!K09SCMissing(reusable))
+    {
+        init.native_invoke = reusable.provider;
+        init.native_source_control_service = reusable;
+        if (K09SCMissing(known))
+        {
+            known = %[
+                world:world,
+                session:session,
+                service:reusable,
+                previous_invoke:current,
+                state:state,
+                wraps:1,
+                adopted:0,
+                last_bind:void
+            ];
+            o.bindings.push(known);
+        }
+        else
+        {
+            known.session = session;
+            known.service = reusable;
+            known.previous_invoke = current;
+            known.state = state;
+            known.adopted = 0;
+        }
+        var stRestore = %[
+            ok:1,
+            installed:1,
+            state:'restored',
+            handler:K09NativeSourceControlHandler,
+            init_cell:'world.init.native_invoke',
+            world_id:world.id,
+            previous_type:typeof current,
+            previous_is_channel_provider:priorChannel,
+            previous_is_keyboard_provider:priorKeyboard,
+            previous_is_flags_provider:priorFlags,
+            previous_is_source_control_provider:0,
+            wrap_seq:reusable.wrap_seq,
+            request_count:reusable.request_count,
+            wraps:K09SCInt(known.wraps, 1),
+            adopted:0,
+            reason:why
+        ];
+        known.last_bind = stRestore;
+        o.bound = 1;
+        o.world = world;
+        o.session = session;
+        o.service = reusable;
+        o.state = state;
+        o.last_bind = stRestore;
+        o.restores = (0 + o.restores) + 1;
+        o.last_restore = stRestore;
+        K09SCLog('RESTORE', 'world=' + world.id
+            + ' wrap_seq=' + reusable.wrap_seq
+            + ' previous_is_channel=' + priorChannel
+            + ' previous_is_keyboard=' + priorKeyboard
+            + ' previous_is_flags=' + priorFlags
+            + ' reason=' + why);
+        return stRestore;
+    }
+
+    // The current chain is new (a channel service that already wraps an older
+    // source-control layer, or any other re-wrap).  Put a fresh immutable
+    // layer on top and keep the whole current chain as its fallback.
+    var rebind = K09SCMissing(known) ? 0 : 1;
+    var wraps = (K09SCMissing(known) ? 0 : K09SCInt(known.wraps, 0)) + 1;
+    var service = K09SCServiceCreate(world, session, current);
+    init.native_invoke = service.provider;
+    init.native_source_control_service = service;
+
+    var st = %[
+        ok:1,
+        installed:1,
+        state:(rebind == 1 ? 'rebound' : 'installed'),
+        handler:K09NativeSourceControlHandler,
+        init_cell:'world.init.native_invoke',
+        world_id:world.id,
+        previous_type:typeof current,
+        previous_is_channel_provider:priorChannel,
+        previous_is_keyboard_provider:priorKeyboard,
+        previous_is_flags_provider:priorFlags,
+        previous_is_source_control_provider:0,
+        wrap_seq:service.wrap_seq,
+        request_count:0,
+        wraps:wraps,
+        adopted:0,
+        reason:why
+    ];
+
+    if (K09SCMissing(known))
+    {
+        known = %[
+            world:world,
+            session:session,
+            service:service,
+            previous_invoke:current,
+            state:state,
+            wraps:wraps,
+            adopted:0,
+            last_bind:st
+        ];
+        o.bindings.push(known);
+    }
+    else
+    {
+        known.session = session;
+        known.service = service;
+        known.previous_invoke = current;
+        known.state = state;
+        known.wraps = wraps;
+        known.adopted = 0;
+        known.last_bind = st;
+        o.rebinds = (0 + o.rebinds) + 1;
+        o.last_rebind = st;
+    }
+
+    o.bound = 1;
+    o.world = world;
+    o.session = session;
+    o.service = service;
+    o.state = state;
+    o.last_bind = st;
+
+    if (rebind == 1)
+        K09SCLog('REBIND', 'world=' + world.id + ' wraps=' + wraps
+            + ' previous_is_channel=' + priorChannel
+            + ' previous_is_keyboard=' + priorKeyboard
+            + ' previous_is_flags=' + priorFlags
+            + ' reason=' + why);
+    else
+        K09SCLog('BIND', 'world=' + world.id + ' state=installed wraps=1'
+            + ' previous_is_channel=' + priorChannel
+            + ' previous_is_keyboard=' + priorKeyboard
+            + ' previous_is_flags=' + priorFlags
+            + ' reason=' + why);
+    return st;
+}
+
+// Non-throwing repair entry used by player boundaries and delegation.  It must
+// never change the native result: it only restores the source-control layer
+// on top of whatever chain is currently in the cell.
+function K09SCEnsureWorld(world, reason)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    if (K09SCMissing(world) || K09SCMissing(world.init)) return 0;
+    var cur = world.init.native_invoke;
+    if (K09SCIsFunction(cur) != 1) return 0;
+    o.ensure_calls = (0 + o.ensure_calls) + 1;
+    if (K09SCIsOwnProviderFn(cur) == 1)
+    {
+        if (K09SCMissing(K09SCFindBinding(world)))
+        {
+            try { K09SCBindCore(o.session, world, reason); }
+            catch(e0)
+            {
+                K09SCLog('ENSURE_FAIL', K09SCErrorText(e0));
+                return 0;
+            }
+        }
+        return 1;
+    }
+    try
+    {
+        K09SCBindCore(o.session, world, reason);
+        o.ensure_rebinds = (0 + o.ensure_rebinds) + 1;
+        return 1;
+    }
+    catch(e)
+    {
+        K09SCLog('ENSURE_FAIL', (K09SCMissing(reason) ? 'ensure' : ('' + reason))
+            + ':' + K09SCErrorText(e));
+        return 0;
+    }
+}
+
+function K09SCEnsureFromState(state, worldId, reason)
+{
+    var w = K09SCGetWorld(state, worldId);
+    if (K09SCMissing(w)) return 0;
+    return K09SCEnsureWorld(w, reason);
+}
+
+// Called by RSceneCbInvoke with the exact lexical world it will dispatch
+// through.  Source switching clones init.native_invoke by value, so repair
+// this consumer-owned cell immediately before the native call.
+function K09NativeSourceControlBeforeNativeInvoke(world, addr)
+{
+    var a = K09SCIsInteger(addr) ? (0 + addr) : -1;
+    if (a != K09NativeSourceControlHandler) return 0;
+    var o = K09NativeSourceControlInstallOwner;
+    var ensured = K09SCEnsureWorld(world, 'native_callback_41b3a0');
+    o.native_callback_calls = (0 + o.native_callback_calls) + 1;
+    K09SCLog('CALLBACK', 'handler=' + a + ' world=' + world.id
+        + ' ensure=' + ensured
+        + ' active_top=' + K09SCIsOwnProviderFn(world.init.native_invoke));
+    return ensured;
+}
+
+// Called after a delegated (non-0x41B3A0) native call.  A channel handle may
+// re-apply its pre-source-control service to world.init.native_invoke while it
+// runs; the repair happens before control returns to the VM, so the next
+// native call in the same standalone sequence cannot fall into the old guard.
+function K09SCProviderRepair(service, payload)
+{
+    if (K09SCMissing(payload) || K09SCMissing(payload.world)) return;
+    var w = payload.world;
+    if (K09SCMissing(w.init)) return;
+    if (K09SCIsOwnProviderFn(w.init.native_invoke) == 1)
+    {
+        if (K09SCMissing(K09SCFindBinding(w)))
+        {
+            var session0 = K09SCMissing(service) ? void : service.session;
+            try { K09SCBindCore(session0, w, 'adopt'); } catch(e0) { }
+        }
+        return;
+    }
+    var session = void;
+    if (!K09SCMissing(service)) session = service.session;
+    if (K09SCMissing(session)) session = K09NativeSourceControlInstallOwner.session;
+    try { K09SCBindCore(session, w, 'post_delegate'); }
+    catch(e) { K09SCLog('ENSURE_FAIL', 'post_delegate:' + K09SCErrorText(e)); }
+}
+
+// Claim the original mode=2 request for the same world.  A claim only removes
+// this request from the pending slot; the dispatcher runs the named system SOB
+// synchronously or retains its VM frame until the system script returns.
+function K09NativeSourceControlTakePendingSystemSob(state, world)
+{
+    var p = K09NativeSourceControlInstallOwner.pending;
+    if (K09SCMissing(p) || (0 + p.active) != 1) return void;
+    if (K09SCMissing(state) || K09SCMissing(world) || K09SCMissing(world.id)) return void;
+    if (!K09SCMissing(p.state) && p.state !== state) return void;
+    if (!K09SCMissing(p.world_id) && ('' + p.world_id) != ('' + world.id)) return void;
+    if (K09SCMissing(p.text) || typeof p.text != 'String' || p.text == '') return void;
+
+    var request = %[
+        source_id: '' + p.text,
+        seq: 0 + p.seq,
+        state: state,
+        world_id: '' + world.id,
+        length: K09SCInt(p.length, 0),
+        string_pointer: p.string_pointer,
+        attempts: (0 + p.attempts) + 1
+    ];
+    p.attempts = request.attempts;
+    p.active = 0;
+    p.failed = 0;
+    p.last_error = void;
+    p.error_code = '';
+    return request;
+}
+
+function K09NativeSourceControlCompleteSystemSob(request, frame)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var p = o.pending;
+    if (K09SCMissing(request) || K09SCMissing(request.seq) || K09SCMissing(request.source_id)) return 0;
+    o.applied = (0 + o.applied) + 1;
+    if (K09SCMissing(p.applied_seq) || (0 + request.seq) > (0 + p.applied_seq))
+        p.applied_seq = 0 + request.seq;
+    if ((0 + p.seq) == (0 + request.seq) && (0 + p.active) != 1)
+    {
+        p.failed = 0;
+        p.last_error = void;
+        p.error_code = '';
+        o.last_error = void;
+    }
+    o.last_applied = %[
+        source_id: '' + request.source_id,
+        target: 'system_sob',
+        kind: 'system_call',
+        same_world: 1,
+        world_id: '' + request.world_id,
+        seq: 0 + request.seq,
+        attempts: request.attempts,
+        return_code: 0,
+        body_bytes: (K09SCMissing(frame) ? -1 : K09SCInt(frame.body_bytes, -1)),
+        relocations: (K09SCMissing(frame) ? -1 : K09SCInt(frame.relocations, -1)),
+        steps: (K09SCMissing(frame) ? -1 : K09SCInt(frame.steps, -1))
+    ];
+    K09SCLog('APPLY', 'source=' + request.source_id + ' world=' + request.world_id
+        + ' target=system_sob same_world=1 return=0 seq=' + request.seq);
+    return 1;
+}
+
+// Applies the pending mode=2 request as a same-world system SOB call.
+function K09SCApplyPending(state)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var p = o.pending;
+    if (K09SCMissing(p) || (0 + p.active) != 1) return 0;
+    var getWorld = K09SCGlobal('RScenePlayerGetWorld');
+    if (K09SCIsFunction(getWorld) != 1)
+    {
+        K09SCBlockSystemSob(state, void, 'SYSTEM_SOB_PLAYER_WORLD_LOOKUP_MISSING', 'RScenePlayerGetWorld is unavailable');
+        return 0;
+    }
+    var world = getWorld(state, p.world_id);
+    if (K09SCMissing(world) || (!K09SCMissing(p.state) && p.state !== state)
+        || (!K09SCMissing(p.world_id) && ('' + p.world_id) != ('' + world.id)))
+    {
+        K09SCBlockSystemSob(state, world, 'K09_NATIVE_SOURCE_CONTROL_PENDING_WORLD_MISMATCH', 'request is not attached to the active same world');
+        return 0;
+    }
+    var request = K09NativeSourceControlTakePendingSystemSob(state, world);
+    if (K09SCMissing(request))
+    {
+        K09SCBlockSystemSob(state, world, 'SYSTEM_SOB_REQUEST_CLAIM_FAILED', 'mode=2 request could not be claimed');
+        return 0;
+    }
+    var dispatch = K09SCGlobal('RSceneSystemSobDispatch');
+    if (K09SCIsFunction(dispatch) != 1)
+    {
+        K09SCBlockSystemSob(state, world, 'SYSTEM_SOB_DISPATCH_MISSING', 'RSceneSystemSobDispatch is unavailable');
+        p.failed = 1;
+        return 0;
+    }
+    var out = void;
+    try { out = dispatch(state, world, request); }
+    catch(e)
+    {
+        K09SCBlockSystemSob(state, world, 'SYSTEM_SOB_DISPATCH_EXCEPTION', K09SCErrorText(e));
+        p.failed = 1;
+        return 0;
+    }
+    if (K09SCMissing(out) || K09SCMissing(out.handled) || (0 + out.handled) != 1)
+    {
+        var code = 'SYSTEM_SOB_DISPATCH_NOT_HANDLED';
+        if (!K09SCMissing(out) && !K09SCMissing(out.error))
+            code = code + ':' + ('' + out.error);
+        K09SCBlockSystemSob(state, world, code, 'dispatcher did not accept the same-world request');
+        p.failed = 1;
+        return 0;
+    }
+    if (!K09SCMissing(out.completed) && (0 + out.completed) == 1)
+    {
+        // The module frame records completion when its original zero sentinel
+        // returns; do not count the same request a second time here.
+    }
+    else if (!K09SCMissing(out.blocked) && (0 + out.blocked) == 1)
+    {
+        p.failed = 1;
+        K09SCSetPendingError('SYSTEM_SOB_BLOCKED:' + (K09SCMissing(out.error) ? 'execution stopped' : ('' + out.error)));
+        return 0;
+    }
+    else K09SCLog('SYSTEM_SOB_PENDING', 'source=' + request.source_id
+        + ' world=' + world.id + ' seq=' + request.seq
+        + ' reason=' + (K09SCMissing(out.reason) ? 'child_active' : ('' + out.reason)));
+    K09SCEnsureFromState(state, void, 'system_sob');
+    return 1;
+}
+
+function K09SCAfterBoundary(state, result, boundary, returnsStatus)
+{
+    // Repair first, even when no request is pending: this is where a channel
+    // re-apply that happened while the player was inside its own call is seen.
+    K09SCEnsureFromState(state, void, boundary);
+
+    var o = K09NativeSourceControlInstallOwner;
+    if (K09SCMissing(o.pending) || (0 + o.pending.active) != 1) return result;
+
+    var statusFn = K09SCGlobal('RScenePlayerStatus');
+    if (K09SCIsFunction(statusFn) != 1) return result;
+    var st = void;
+    try { st = statusFn(state, void); } catch(e) { return result; }
+    if (K09SCMissing(st) || (0 + st.ok) != 1) return result;
+    if (K09SCPlayerQuiescent(st) != 1) return result;
+    if (!K09SCMissing(o.pending.world_id) && !K09SCMissing(st.world_id)
+        && ('' + o.pending.world_id) != ('' + st.world_id))
+    {
+        K09SCSetPendingError('K09_NATIVE_SOURCE_CONTROL_ACTIVE_WORLD_CHANGED');
+        return result;
+    }
+
+    if (K09SCApplyPending(state) != 1)
+    {
+        if ((0 + returnsStatus) != 1) return result;
+        var failedStatus = void;
+        try { failedStatus = statusFn(state, void); } catch(eFailStatus) { failedStatus = void; }
+        if (!K09SCMissing(failedStatus) && (0 + failedStatus.ok) == 1)
+        {
+            failedStatus.source_control_error = o.pending.last_error;
+            failedStatus.source_control_pending = K09SCPendingSummary(o.pending);
+            return failedStatus;
+        }
+        return result;
+    }
+    if ((0 + returnsStatus) != 1) return result;
+
+    var fresh = void;
+    try { fresh = statusFn(state, void); } catch(e2) { fresh = void; }
+    if (K09SCMissing(fresh) || (0 + fresh.ok) != 1) return result;
+    if (!K09SCMissing(result) && typeof result == 'Object')
+    {
+        var keys = ['standalone_result', 'standalone_resume', 'standalone_ok',
+                    'standalone_code', 'standalone_vm_yield'];
+        var i = 0;
+        while(i < keys.length)
+        {
+            var k = keys[i];
+            if (!K09SCMissing(result[k])) fresh[k] = result[k];
+            i = i + 1;
+        }
+    }
+    fresh.source_control_boundary = boundary;
+    fresh.source_control_applied = o.last_applied;
+    return fresh;
+}
+
+function K09SCStepBoundary(state, worldId)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var previous = o.previous_step;
+    if (K09SCIsFunction(previous) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PREVIOUS_STEP_MISSING');
+    K09SCEnsureFromState(state, worldId, 'step_enter');
+    var resumeSystem = K09SCGlobal('RSceneSystemSobResumePending');
+    if (K09SCIsFunction(resumeSystem) == 1)
+    {
+        var resumed = void;
+        try { resumed = resumeSystem(state, worldId); } catch(eResumeSystem) { resumed = void; }
+        if (!K09SCMissing(resumed) && (0 + resumed.handled) == 1
+            && ((K09SCMissing(resumed.completed) || (0 + resumed.completed) != 1)
+                || (!K09SCMissing(resumed.blocked) && (0 + resumed.blocked) == 1)))
+        {
+            var statusFn = K09SCGlobal('RScenePlayerStatus');
+            if (K09SCIsFunction(statusFn) == 1)
+            {
+                try { return statusFn(state, worldId); } catch(eResumeStatus) { }
+            }
+        }
+    }
+    var result = previous(state, worldId);
+    return K09SCAfterBoundary(state, result, 'step', 1);
+}
+
+function K09SCResumeStandaloneBoundary(state, worldId, token, controlOk)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var previous = o.previous_resume_standalone;
+    if (K09SCIsFunction(previous) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PREVIOUS_RESUME_STANDALONE_MISSING');
+    K09SCEnsureFromState(state, worldId, 'resume_standalone_enter');
+    var result = previous(state, worldId, token, controlOk);
+    return K09SCAfterBoundary(state, result, 'resume_standalone', 1);
+}
+
+function K09NativeSourceControlAfterStandaloneYield(state, world, playerResult, vmResult)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var request = o.pending;
+    if (K09SCMissing(request) || (0 + request.active) != 1) return playerResult;
+    if (K09SCMissing(state) || K09SCMissing(world) || K09SCMissing(world.id))
+        return playerResult;
+    if (K09SCMissing(request.state) || request.state !== state
+        || K09SCMissing(request.world_id) || ('' + request.world_id) != ('' + world.id))
+        return playerResult;
+    if (K09SCMissing(vmResult) || K09SCMissing(vmResult.vm_yield)
+        || (0 + vmResult.vm_yield) != 1)
+        return playerResult;
+    if (K09SCMissing(playerResult) || K09SCMissing(playerResult.pending_standalone)
+        || (0 + playerResult.standalone_pending) != 1
+        || ('' + playerResult.terminal) != 'waiting'
+        || (0 + playerResult.waiting) != 1
+        || !K09SCMissing(playerResult.pending_wait)
+        || K09SCMissing(playerResult.exec_depth) || (0 + playerResult.exec_depth) != 0)
+        return playerResult;
+
+    var pending = playerResult.pending_standalone;
+    if (K09SCMissing(pending.token) || K09SCMissing(pending.stage)
+        || ('' + pending.stage) != 'vm_yield'
+        || K09SCMissing(pending.control) || ('' + pending.control) != 'yield'
+        || K09SCMissing(pending.control_code) || (0 + pending.control_code) != 1
+        || K09SCMissing(pending.resumable) || (0 + pending.resumable) != 1
+        || K09SCMissing(pending.return_code) || (0 + pending.return_code) != 1)
+        return playerResult;
+    if (K09SCIsFunction(o.previous_resume_standalone) != 1)
+        return playerResult;
+
+    K09SCLog('VM_YIELD', 'seq=' + request.seq + ' world=' + world.id
+        + ' stage=vm_yield control=yield resumable=1 exec_depth=0');
+    var resumed = K09SCResumeStandaloneBoundary(state, world.id, pending.token, 1);
+    var terminal = (K09SCMissing(resumed) || K09SCMissing(resumed.terminal))
+        ? 'void' : ('' + resumed.terminal);
+    var waiting = (K09SCMissing(resumed) || K09SCMissing(resumed.waiting))
+        ? -1 : (0 + resumed.waiting);
+    var standalonePending = (K09SCMissing(resumed) || K09SCMissing(resumed.standalone_pending))
+        ? -1 : (0 + resumed.standalone_pending);
+    var blocked = (K09SCMissing(resumed) || K09SCMissing(resumed.blocked))
+        ? -1 : (0 + resumed.blocked);
+    K09SCLog('VM_RESUME', 'seq=' + request.seq + ' world=' + world.id
+        + ' token=' + pending.token + ' control_ok=1 terminal=' + terminal
+        + ' waiting=' + waiting + ' standalone_pending=' + standalonePending
+        + ' blocked=' + blocked + ' source_pending=' + o.pending.active);
+    return resumed;
+}
+
+function K09SCResumeWaitBoundary(state, worldId, token, ok)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var previous = o.previous_resume_wait;
+    if (K09SCIsFunction(previous) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PREVIOUS_RESUME_WAIT_MISSING');
+    K09SCEnsureFromState(state, worldId, 'resume_wait_enter');
+    var result = previous(state, worldId, token, ok);
+    var resumeSystem = K09SCGlobal('RSceneSystemSobResumePending');
+    if (K09SCIsFunction(resumeSystem) == 1)
+    {
+        var resumed = void;
+        try { resumed = resumeSystem(state, worldId); } catch(eResumeSystem) { resumed = void; }
+        if (!K09SCMissing(resumed) && (0 + resumed.handled) == 1)
+        {
+            var statusFn = K09SCGlobal('RScenePlayerStatus');
+            if (K09SCIsFunction(statusFn) == 1)
+            {
+                try { return statusFn(state, worldId); } catch(eResumeStatus) { }
+            }
+        }
+    }
+    return K09SCAfterBoundary(state, result, 'resume_wait', 0);
+}
+
+// Only 0x41B3A0 is handled.  Everything else is forwarded to the captured
+// current init.native_invoke.  The callback never touches the player cursor,
+// world or source identity; it only performs the canonical global write and
+// records the runtime string as pending.
+function K09SCProvider(addr, ctx, args, payload)
+{
+    var service = this;
+    if (K09SCMissing(service))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PROVIDER_CONTEXT_MISSING');
+
+    var world = void;
+    if (!K09SCMissing(payload) && !K09SCMissing(payload.world)) world = payload.world;
+
+    var a = K09SCIsInteger(addr) ? (0 + addr) : -1;
+    if (a != service.handler)
+    {
+        var previous = service.previous_invoke;
+        if (K09SCIsFunction(previous) != 1)
+            K09SCFail('K09_NATIVE_SOURCE_CONTROL_PREVIOUS_INVOKE_MISSING');
+        var r = void;
+        try { r = previous(addr, ctx, args, payload); }
+        catch(e)
+        {
+            K09SCProviderRepair(service, payload);
+            throw e;
+        }
+        K09SCProviderRepair(service, payload);
+        return r;
+    }
+
+    if (K09SCMissing(payload) || K09SCMissing(payload.world)
+        || K09SCMissing(payload.world.memory))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_WORLD_MEMORY_MISSING');
+    if (K09SCMissing(args) || K09SCMissing(args.count) || (0 + args.count) < 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_FRAME_REQUIRED');
+    var frame = args[0];
+    if (K09SCIsInteger(frame) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_FRAME_INVALID');
+
+    var o = service.owner;
+    var w = payload.world;
+    var result = K09SCExecuteWrite(w.memory, frame);
+
+    var pending = service.pending;
+    if (K09SCMissing(pending)) pending = o.pending;
+    if (K09SCMissing(pending))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PENDING_STATE_MISSING');
+
+    pending.seq = (0 + pending.seq) + 1;
+    pending.text = result.text;
+    pending.length = result.byte_length;
+    pending.string_pointer = result.string_pointer;
+    pending.state = payload.state;
+    pending.world_id = w.id;
+    pending.requested_tick = K09SCTick();
+    pending.last_error = void;
+    pending.error_code = '';
+    pending.failed = 0;
+    pending.active = 1;
+
+    service.request_count = (0 + service.request_count) + 1;
+    service.last_request = %[
+        text:result.text,
+        seq:pending.seq,
+        world_id:w.id
+    ];
+    o.requests = (0 + o.requests) + 1;
+    o.last_request = service.last_request;
+    K09SCLog('REQUEST', 'seq=' + pending.seq + ' source=' + result.text
+        + ' bytes=' + result.byte_length + ' world=' + w.id);
+    return 0;
+}
+
+function K09NativeSourceControlBind(session, world, options)
+{
+    return K09SCBindCore(session, world, 'bind');
+}
+
+// Call the previous prepare_world chain first; only after it succeeds is the
+// current native_invoke cell wrapped.  BindCore re-reads the cell, so a cell
+// replaced after an earlier bind is repaired here instead of being reported as
+// known.last_bind from world identity alone.
+function K09NativeSourceControlPrepareWorld(session, world)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var previous = o.previous_prepare_world;
+    if (K09SCIsFunction(previous) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PREPARE_WORLD_MISSING');
+    var result = previous(session, world);
+    if (result === false) return result;
+    if (!K09SCMissing(result) && typeof result == 'Object'
+        && !K09SCMissing(result.ok) && (0 + result.ok) != 1) return result;
+    K09NativeSourceControlBind(session, world);
+    return result;
+}
+
+function K09NativeSourceControlInstallPlayerHooks()
+{
+    var o = K09NativeSourceControlInstallOwner;
+    if ((0 + o.hooks_installed) == 1)
+        return %[
+            ok:1, state:'already_installed', step:1,
+            resume_standalone:(0 + o.resume_standalone_wrapped),
+            resume_wait:(0 + o.resume_wait_wrapped)
+        ];
+
+    var step = K09SCGlobal('RScenePlayerStep');
+    if (K09SCIsFunction(step) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PLAYER_STEP_MISSING');
+    if ((0 + o.step_wrapped) != 1)
+    {
+        o.previous_step = step;
+        global.RScenePlayerStep = K09SCStepBoundary;
+        o.step_wrapped = 1;
+    }
+
+    var rs = K09SCGlobal('RScenePlayerResumeStandalone');
+    if (K09SCIsFunction(rs) == 1 && (0 + o.resume_standalone_wrapped) != 1)
+    {
+        o.previous_resume_standalone = rs;
+        global.RScenePlayerResumeStandalone = K09SCResumeStandaloneBoundary;
+        o.resume_standalone_wrapped = 1;
+    }
+
+    var rw = K09SCGlobal('RScenePlayerResumeWait');
+    if (K09SCIsFunction(rw) == 1 && (0 + o.resume_wait_wrapped) != 1)
+    {
+        o.previous_resume_wait = rw;
+        global.RScenePlayerResumeWait = K09SCResumeWaitBoundary;
+        o.resume_wait_wrapped = 1;
+    }
+
+    o.hooks_installed = 1;
+    return %[
+        ok:1, state:'installed', step:1,
+        resume_standalone:(0 + o.resume_standalone_wrapped),
+        resume_wait:(0 + o.resume_wait_wrapped)
+    ];
+}
+
+function K09NativeSourceControlInstallComposition(options)
+{
+    var o = K09NativeSourceControlInstallOwner;
+    if ((0 + o.installed) == 1)
+        return %[
+            ok:1, installed:1, state:'already_installed',
+            hooks_installed:o.hooks_installed,
+            binding_count:(K09SCMissing(o.bindings) ? 0 : o.bindings.count),
+            rebinds:o.rebinds, restores:o.restores
+        ];
+
+    var composition = K09SCGlobal('K09CompositionOwner');
+    if (K09SCMissing(composition) || K09SCMissing(composition.prepare_world))
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_COMPOSITION_OWNER_MISSING');
+    if (K09SCIsFunction(composition.prepare_world) != 1)
+        K09SCFail('K09_NATIVE_SOURCE_CONTROL_PREPARE_WORLD_NOT_FUNCTION');
+
+    if ((0 + o.composition_wrapped) != 1)
+    {
+        var previous = composition.prepare_world;
+        var channelWrapper = K09SCGlobal('K09NativeChannelPrepareWorld');
+        var previousIsChannel = 0;
+        if (K09SCIsFunction(channelWrapper) == 1 && previous === channelWrapper)
+            previousIsChannel = 1;
+        o.previous_prepare_world = previous;
+        o.previous_is_channel_wrapper = previousIsChannel;
+        composition.prepare_world = K09NativeSourceControlPrepareWorld;
+
+        var live = K09SCGlobal('K09ProductSession');
+        var patched = 0;
+        if (!K09SCMissing(live) && !K09SCMissing(live.services)
+            && live.services.prepare_world === previous)
+        {
+            live.services.prepare_world = K09NativeSourceControlPrepareWorld;
+            patched = 1;
+        }
+        o.live_session_patched = patched;
+        o.composition_wrapped = 1;
+        K09SCLog('INSTALL', 'wrapped prepare_world; previous_is_channel='
+            + previousIsChannel + ' live_patched=' + patched);
+    }
+
+    var hooks = K09NativeSourceControlInstallPlayerHooks();
+    o.installed = 1;
+    o.pending_install = 0;
+    o.pending_reason = void;
+    return %[
+        ok:1, installed:1, state:'installed',
+        previous_is_channel_wrapper:o.previous_is_channel_wrapper,
+        live_session_patched:o.live_session_patched,
+        hooks:hooks
+    ];
+}
+
+function K09NativeSourceControlRetry()
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var p = o.pending;
+    if (K09SCMissing(p) || (0 + p.active) != 1)
+        return %[ok:0, code:'NO_PENDING_REQUEST', pending:K09SCPendingSummary(p)];
+    var state = o.state;
+    if (K09SCMissing(state)) state = p.state;
+    if (K09SCMissing(state))
+        return %[ok:0, code:'PLAYER_STATE_MISSING', pending:K09SCPendingSummary(p)];
+    var statusFn = K09SCGlobal('RScenePlayerStatus');
+    if (K09SCIsFunction(statusFn) != 1)
+        return %[ok:0, code:'PLAYER_STATUS_MISSING', pending:K09SCPendingSummary(p)];
+    var st = void;
+    try { st = statusFn(state, void); } catch(e) { st = void; }
+    if (K09SCMissing(st) || (0 + st.ok) != 1)
+        return %[ok:0, code:'PLAYER_STATUS_UNAVAILABLE', pending:K09SCPendingSummary(p)];
+    if (K09SCPlayerQuiescent(st) != 1)
+        return %[ok:0, code:'PLAYER_NOT_QUIESCENT', status:st, pending:K09SCPendingSummary(p)];
+    var applied = K09SCApplyPending(state);
+    return %[
+        ok:applied, applied:applied, last_applied:o.last_applied,
+        pending:K09SCPendingSummary(p), last_error:o.last_error, status:st
+    ];
+}
+
+function K09NativeSourceControlStatus()
+{
+    var o = K09NativeSourceControlInstallOwner;
+    var bindings = [];
+    if (!K09SCMissing(o.bindings))
+    {
+        var i = 0;
+        while(i < o.bindings.count)
+        {
+            var b = o.bindings[i];
+            if (!K09SCMissing(b))
+            {
+                bindings.push(%[
+                    world_id:(K09SCMissing(b.world) ? '' : b.world.id),
+                    wraps:K09SCInt(b.wraps, 0),
+                    adopted:K09SCInt(b.adopted, 0),
+                    previous_is_function:(K09SCIsFunction(b.previous_invoke) ? 1 : 0),
+                    request_count:(K09SCMissing(b.service) ? 0 : b.service.request_count),
+                    last_bind:b.last_bind
+                ]);
+            }
+            i = i + 1;
+        }
+    }
+    var transition = 0;
+    if (!K09SCMissing(o.state) && !K09SCMissing(o.state.cross_source)) transition = 1;
+    var active = K09SCGetWorld(o.state, void);
+    var activeId = '';
+    var activeTop = 0;
+    if (!K09SCMissing(active))
+    {
+        activeId = '' + active.id;
+        if (!K09SCMissing(active.init))
+            activeTop = K09SCIsOwnProviderFn(active.init.native_invoke);
+    }
+    return %[
+        ok:1,
+        kind:'k09-native-source-control-install-status',
+        version:K09NativeSourceControlVersion,
+        handler:K09NativeSourceControlHandler,
+        installed:o.installed,
+        pending_install:o.pending_install,
+        pending_reason:o.pending_reason,
+        native_callback_calls:o.native_callback_calls,
+        bound:o.bound,
+        binding_count:(K09SCMissing(o.bindings) ? 0 : o.bindings.count),
+        bindings:bindings,
+        wrap_layers:(K09SCMissing(o.providers) ? 0 : o.providers.count),
+        requests:o.requests,
+        rebinds:o.rebinds,
+        restores:o.restores,
+        last_rebind:o.last_rebind,
+        last_restore:o.last_restore,
+        last_request:o.last_request,
+        ensure_calls:o.ensure_calls,
+        ensure_rebinds:o.ensure_rebinds,
+        previous_prepare_world_is_function:(K09SCIsFunction(o.previous_prepare_world) ? 1 : 0),
+        hooks_installed:o.hooks_installed,
+        step_wrapped:o.step_wrapped,
+        resume_standalone_wrapped:o.resume_standalone_wrapped,
+        resume_wait_wrapped:o.resume_wait_wrapped,
+        transition_attached:transition,
+        active_world_id:activeId,
+        active_top_is_source_control:activeTop,
+        pending_request:K09SCPendingSummary(o.pending),
+        applied:o.applied,
+        last_applied:o.last_applied,
+        last_error:o.last_error
+    ];
+}
+
+// Top-level: wrap only when the real previous chain (composition + channel)
+// already exists.  Otherwise stay pending; explicit entry points above remain
+// available for tests and for a real load site that installs in stages.
+var K09NSCLoadComposition = K09SCGlobal('K09CompositionOwner');
+var K09NSCLoadChannel = K09SCGlobal('K09NativeChannelInstallOwner');
+var K09NSCLoadReady = 0;
+if (!K09SCMissing(K09NSCLoadComposition)
+    && !K09SCMissing(K09NSCLoadComposition.prepare_world)
+    && !K09SCMissing(K09NSCLoadChannel)
+    && !K09SCMissing(K09NSCLoadChannel.installed)
+    && (0 + K09NSCLoadChannel.installed) == 1)
+    K09NSCLoadReady = 1;
+
+if (K09NSCLoadReady == 1)
+{
+    K09NativeSourceControlInstallComposition();
+}
+else
+{
+    K09NativeSourceControlInstallOwner.pending_install = 1;
+    K09NativeSourceControlInstallOwner.pending_reason = 'composition_or_native_channel_absent_at_load';
+    K09SCLog('PENDING', 'no real composition/channel chain at load; call K09NativeSourceControlInstallComposition() from the real load site');
+}

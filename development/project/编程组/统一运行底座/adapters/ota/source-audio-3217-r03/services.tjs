@@ -1,0 +1,309 @@
+// OTA original record ports. Player/session ownership belongs to the existing OTA parent.
+var OTA3217ActionBase=void, OTA3217PagePollBase=void;
+var OTA3217SePlay=[void,void,void,void], OTA3217SeFade=[void,void,void,void], OTA3217RoundRobin=0;
+var OTA3217DialogFade=void;
+var OTA3217Bgm=void, OTA3217BgmRetiring=void, OTA3217SelectedBgm=0;
+
+function OTA3217Now(){return System.getTickCount()&0xffffffff;}
+function OTA3217Elapsed(now,then){return (now-then)&0xffffffff;}
+function OTA3217Signed(v){return v>=0x80000000?v-0x100000000:v;}
+function OTA3217Read(cx, slot){
+    return OTA3217Signed(RSceneMemRead32(cx.world.memory,cx.param_base+8*slot+4)&0xffffffff);
+}
+function OTA3217SourceOffset(cx){return cx.world.cursor-cx.world.source_base;}
+function OTA3217Log(kind, detail){UOTALog('3217_'+kind,'tick='+OTA3217Now()+' '+detail);}
+function OTA3217Asset(group,name){
+    var rel=group+'/ota_'+name;
+    var storage=UOTAHost.services.resolve('ota_3217_original_media',rel);
+    if(!Storages.isExistentStorage(storage))return '';
+    return storage;
+}
+function OTA3217Gain(buffer,vol){buffer.volume=vol;}
+
+function OTA3217BgmAsset(id){
+    var num=(id<10?'0':'')+id, prefix='bgm'+num;
+    var single=OTA3217Asset('bgm',prefix+'.ogg');
+    if(single!='')return %[first:single,second:'',label:prefix+'.ogg'];
+    var a=OTA3217Asset('bgm',prefix+'a.ogg'),b=OTA3217Asset('bgm',prefix+'b.ogg');
+    if(a!=''&&b!='')return %[first:a,second:b,label:prefix+'a.ogg'];
+    if(a==''&&b!='')return %[first:b,second:'',label:prefix+'b.ogg'];
+    throw new Exception('OTA3217_BGM_SOURCE_ASSET_MISSING:'+id);
+}
+function OTA3217BgmOpen(track,storage,loop,gain){
+    var buffer=track.buffer;
+    buffer.stop();
+    buffer.open(storage);
+    buffer.looping=loop;
+    buffer.volume=gain;
+    buffer.play();
+    if(buffer.status!='play')throw new Exception('OTA3217_BGM_START_REJECTED:'+track.id);
+}
+function OTA3217BgmStop(track,reason){
+    var before=track.buffer.status;
+    track.buffer.stop();
+    OTA3217Log('BGM_STOP','id='+track.id+' before='+before+' after='+track.buffer.status+' reason='+reason);
+}
+function OTA3217Action115(a,b,c,d,e){
+    var cx=OTAExtAudioFrameContext(a,b,c,d,e);
+    var id=OTA3217Read(cx,0), duration=OTA3217Read(cx,1), flag=OTA3217Read(cx,2);
+    var now=OTA3217Now(), old=OTA3217Bgm;
+    if(cx.world!==OTANormalRequire().world)throw new Exception('OTA3217_BGM_OWNER_MISMATCH');
+    OTA3217Log('BGM_DISPATCH','offset='+OTA3217SourceOffset(cx)+' id='+id+' duration='+duration+
+        ' loop='+(flag!=0?1:0)+' previous='+OTA3217SelectedBgm+' wait='+cx.world.waiting);
+    if(id<0||duration<0)throw new Exception('OTA3217_BGM_OPERAND:'+id+'/'+duration);
+    OTAAudioSourceSeen=1;
+    if(id==OTA3217SelectedBgm && id!=0)return 0;
+    var sameZero=id==0&&OTA3217SelectedBgm==0;
+    if(!UOTAMissing(OTA3217BgmRetiring)){
+        OTA3217BgmStop(OTA3217BgmRetiring,'superseded');
+        OTA3217BgmRetiring=void;
+    }
+    if(!UOTAMissing(old)){
+        if(duration>0&&!sameZero&&old.buffer.status=='play'){
+            old.retire_tick=now;old.retire_ms=duration;old.retire_gain=old.buffer.volume;
+            OTA3217BgmRetiring=old;
+        }else OTA3217BgmStop(old,'immediate');
+    }
+    OTA3217SelectedBgm=id;OTA3217Bgm=void;
+    OTAAudioCurrentId=id;OTAAudioCurrentPath='';UIAudioBgmCur='';
+    if(id==0)return 0;
+    var resource=OTA3217BgmAsset(id), gain=OTAAudioTargetVolume();
+    var buffer=UIAudioBgm;
+    if(!UOTAMissing(OTA3217BgmRetiring)&&OTA3217BgmRetiring.buffer===buffer)
+        buffer=uiAudioBgmSecondEnsure();
+    if(UOTAMissing(buffer))throw new Exception('OTA3217_BGM_NO_OWNED_BUFFER');
+    var track=%[id:id,buffer:buffer,resource:resource,loop:(flag!=0),phase:'first',
+                in_tick:now,in_ms:duration,gain:gain,status:'play'];
+    OTA3217BgmOpen(track,resource.first,track.loop&&resource.second=='',duration>0?0:gain);
+    OTA3217Bgm=track;
+    OTAAudioCurrentPath=resource.first; UIAudioBgmCur=resource.first; OTAAudioBgmCount++;
+    OTA3217Log('BGM_PLAY','id='+id+' path='+resource.label+' paired='+(resource.second!=''?1:0)+
+        ' status='+buffer.status+' gain='+buffer.volume);
+    return 0;
+}
+function OTA3217TickBgm(now){
+    var old=OTA3217BgmRetiring;
+    if(!UOTAMissing(old)){
+        var t=OTA3217Elapsed(now,old.retire_tick),vol=old.retire_gain-Math.floor(old.retire_gain*Math.min(t,old.retire_ms)/old.retire_ms);
+        if(old.buffer.status!='play'||t>=old.retire_ms){
+            OTA3217BgmStop(old,old.buffer.status=='play'?'fade-complete':'natural-eof-during-fade');
+            OTA3217BgmRetiring=void;
+        }else{
+            OTA3217Gain(old.buffer,vol);
+            OTA3217Log('BGM_FADE','id='+old.id+' elapsed='+t+' gain='+old.buffer.volume+' status='+old.buffer.status);
+        }
+    }
+    var track=OTA3217Bgm;
+    if(UOTAMissing(track))return;
+    var elapsed=OTA3217Elapsed(now,track.in_tick);
+    if(track.in_ms>0){
+        OTA3217Gain(track.buffer,Math.floor(track.gain*Math.min(elapsed,track.in_ms)/track.in_ms));
+        if(elapsed>=track.in_ms)track.in_ms=0;
+    }
+    if(track.status!='play'||track.buffer.status=='play')return;
+    OTA3217Log('BGM_EOF','id='+track.id+' phase='+track.phase+' status='+track.buffer.status);
+    if(track.phase=='first'&&track.resource.second!=''){
+        track.phase='second';
+        OTA3217BgmOpen(track,track.resource.second,track.loop,track.buffer.volume);
+        OTA3217Log('BGM_SEGMENT','id='+track.id+' phase=second status='+track.buffer.status);
+    }else track.status='stop';
+}
+function OTA3217CurrentBgm(){
+    if(!UOTAMissing(OTA3217Bgm))return OTA3217Bgm;
+    return OTA3217BgmRetiring;
+}
+
+function OTA3217SeName(cx){
+    var ptr=OTA3217Read(cx,0), source=OTAExtAudioReadString(cx.world,ptr,0x80).toLowerCase();
+    if(source.indexOf('se\\')!=0||source.indexOf('\\',3)>=0)
+        throw new Exception('OTA3217_SE_DOMAIN_UNBOUND:'+source);
+    var filename=source.substring(3), storage=OTA3217Asset('se',filename);
+    if(storage=='')throw new Exception('OTA3217_SE_SOURCE_ASSET_MISSING:'+filename);
+    return %[name:filename,storage:storage];
+}
+function OTA3217Lane(value, isPlay){
+    if(isPlay&&value==-1){
+        var lane=OTA3217RoundRobin;
+        OTA3217RoundRobin=(OTA3217RoundRobin+1)%4;
+        return lane;
+    }
+    if(value>=0&&value<=3)return value;
+    // Stop/fade use abs(negative), so -1 is native slot 1 outside this SE array.
+    throw new Exception('OTA3217_SE_NATIVE_SLOT_UNBOUND:'+(value<0?-value:(value+7)));
+}
+function OTA3217SeStart(cx,lane,duration,loop){
+    var file=OTA3217SeName(cx),buffer=uiAudioSeEnsure(lane);
+    if(UOTAMissing(buffer))throw new Exception('OTA3217_SE_NO_OWNED_BUFFER:'+lane);
+    if(!UOTAMissing(OTA3217SeFade[lane])) buffer.volume=OTA3217SeFade[lane].restore;
+    OTA3217SeFade[lane]=void;
+    var gain=buffer.volume;
+    buffer.stop(); buffer.open(file.storage); buffer.looping=loop;
+    buffer.volume=duration>0?0:gain;
+    buffer.play();
+    if(buffer.status!='play')throw new Exception('OTA3217_SE_START_REJECTED:'+lane);
+    OTA3217SePlay[lane]=%[buffer:buffer,name:file.name,alive:true];
+    UIAudioSeCur[lane]=file.storage; UIAudioSeLast=file.storage; UIAudioSeCount++;
+    if(duration>0)OTA3217SeFade[lane]=%[buffer:buffer,begin:OTA3217Now(),duration:duration,
+        from:0,to:gain,restore:gain,stop:false];
+    OTA3217Log('SE_PLAY','offset='+OTA3217SourceOffset(cx)+' lane='+lane+
+        ' native_slot='+(lane+7)+' path='+file.name+' duration='+duration+' loop='+(loop?1:0)+
+        ' status='+buffer.status+' gain='+buffer.volume+' wait='+cx.world.waiting);
+    return 0;
+}
+function OTA3217Action118(a,b,c,d,e){
+    var cx=OTAExtAudioFrameContext(a,b,c,d,e);
+    if(OTA3217Read(cx,2)!=0)throw new Exception('OTA3217_SE_STREAMED_VARIANT_UNPROVEN');
+    return OTA3217SeStart(cx,OTA3217Lane(OTA3217Read(cx,1),true),0,OTA3217Read(cx,3)!=0);
+}
+function OTA3217Action119(a,b,c,d,e){
+    var cx=OTAExtAudioFrameContext(a,b,c,d,e), ms=OTA3217Read(cx,1);
+    if(ms<=0||OTA3217Read(cx,3)!=0)throw new Exception('OTA3217_SE_FADE_IN_SHAPE_UNPROVEN');
+    return OTA3217SeStart(cx,OTA3217Lane(OTA3217Read(cx,2),true),ms,true);
+}
+function OTA3217Action120(a,b,c,d,e){
+    var cx=OTAExtAudioFrameContext(a,b,c,d,e),lane=OTA3217Lane(OTA3217Read(cx,1),false);
+    var ms=OTA3217Read(cx,0),buffer=UIAudioSe[lane],last=OTA3217SeFade[lane];
+    if(ms<0)throw new Exception('OTA3217_SE_FADE_DURATION:'+ms);
+    if(ms==0)ms=1000;
+    var status=UOTAMissing(buffer)?'empty':buffer.status;
+    if(status=='play'){
+        var gain=buffer.volume;
+        OTA3217SeFade[lane]=%[buffer:buffer,begin:OTA3217Now(),duration:ms,from:gain,to:0,
+            restore:UOTAMissing(last)?gain:last.restore,stop:true];
+    }
+    OTA3217Log('SE_FADE_REQUEST','offset='+OTA3217SourceOffset(cx)+' lane='+lane+
+        ' duration='+ms+' status='+status+' wait='+cx.world.waiting);
+    return 0;
+}
+function OTA3217Action121(a,b,c,d,e){
+    var cx=OTAExtAudioFrameContext(a,b,c,d,e),lane=OTA3217Lane(OTA3217Read(cx,0),false);
+    var buffer=UIAudioSe[lane], fade=OTA3217SeFade[lane], before=UOTAMissing(buffer)?'empty':buffer.status;
+    OTA3217SeFade[lane]=void;
+    if(!UOTAMissing(OTA3217SePlay[lane]))OTA3217SePlay[lane].alive=false;
+    uiAudioStopSe(lane);
+    if(!UOTAMissing(fade))buffer.volume=fade.restore;
+    var peers='';
+    for(var i=0;i<4;i++)
+        if(i!=lane&&!UOTAMissing(UIAudioSe[i]))peers+=i+':'+UIAudioSe[i].status+',';
+    OTA3217Log('SE_STOP','offset='+OTA3217SourceOffset(cx)+' lane='+lane+' before='+before+
+        ' after='+(UOTAMissing(buffer)?'empty':buffer.status)+' peers='+peers+' reason=direct wait='+cx.world.waiting);
+    return 0;
+}
+function OTA3217TickSe(now){
+    for(var lane=0;lane<4;lane++){
+        var sound=OTA3217SePlay[lane], f=OTA3217SeFade[lane];
+        if(!UOTAMissing(sound)&&sound.alive&&sound.buffer.status!='play'){
+            sound.alive=false;
+            OTA3217Log('SE_EOF','lane='+lane+' path='+sound.name+' status='+sound.buffer.status);
+        }
+        if(UOTAMissing(f))continue;
+        var ms=OTA3217Elapsed(now,f.begin);
+        if(f.buffer.status!='play'||ms>=f.duration){
+            var reason=f.buffer.status!='play'?'natural-eof':'time';
+            if(f.stop&&f.buffer.status=='play'){
+                uiAudioStopSe(lane);
+                if(!UOTAMissing(sound))sound.alive=false;
+            }
+            f.buffer.volume=f.restore;
+            OTA3217SeFade[lane]=void;
+            OTA3217Log('SE_FADE_DONE','lane='+lane+' elapsed='+ms+' status='+f.buffer.status+
+                ' reason='+reason+' stop='+(f.stop?1:0));
+        }else{
+            f.buffer.volume=f.from+Math.floor((f.to-f.from)*ms/f.duration);
+            OTA3217Log('SE_FADE','lane='+lane+' elapsed='+ms+' gain='+f.buffer.volume+' status='+f.buffer.status);
+        }
+    }
+}
+
+// The existing source MS_FRAME owns the ten controls. This port fades these
+// genuine Layers. The message texture and bar are separate, pending their owner.
+function OTA3217Action113(a,b,c,d,e){
+    var cx=OTACompletionFrameContext(a,b,c,d,e), owner=OTANormalRequire(), w=cx.world;
+    if(w!==owner.world||!UOTAMissing(w.pending_wait)||!UOTAMissing(OTA3217DialogFade))
+        throw new Exception('OTA3217_DIALOG_WAIT_OWNER_MISMATCH');
+    if(OTA3217Read(cx,0)!=0)throw new Exception('OTA3217_DIALOG_FADE_IN_UNPROVEN');
+    var offset=OTA3217SourceOffset(cx),next=-1;
+    for(var i=0;i<w.bundle.records.count;i++){
+        var rec=w.bundle.records[i];
+        if(rec.start==offset){next=rec.next_cursor;break;}
+    }
+    if(next<=offset||w.source_base+next>w.source_end)throw new Exception('OTA3217_DIALOG_SUCCESSOR_INVALID');
+    var duration=RSceneMemRead32(w.memory,cx.param_base+8)==0?300:OTA3217Read(cx,1);
+    if(duration<1)duration=1;
+    var slots=w.ota_ui_slots, snapshots=[], visible=0;
+    for(var j=0;j<slots.rows.count;j++){
+        var layer=slots.rows[j].layer;
+        if(layer.visible){ snapshots.push(%[layer:layer,opacity:layer.opacity]);visible++; }
+    }
+    var token=RScenePlayerRequestWait(w.owner,w.id,0,'ota3217_dialog_opacity');
+    if(UOTAMissing(token))throw new Exception('OTA3217_DIALOG_TOKEN_MISSING');
+    OTA3217DialogFade=%[owner:owner,offset:offset,next:next,token:token,tick:OTA3217Now(),
+        duration:duration,allow_skip:OTA3217Read(cx,2)!=0,rows:snapshots,visible:visible,logged:-1];
+    OTA3217Log('DIALOG_FADE_REQUEST','offset='+offset+' duration='+duration+' token='+token+
+        ' allow_skip='+(OTA3217DialogFade.allow_skip?1:0)+' visible_slots='+visible);
+    return 0;
+}
+function OTA3217PagePoll(w,now){
+    var f=OTA3217DialogFade;
+    if(!UOTAMissing(f)){
+        var owner=OTANormalRequire(),pw=w.pending_wait;
+        if(owner!==f.owner||w!==owner.world||w.cursor-w.source_base!=f.offset||
+            UOTAMissing(pw)||pw.token!==f.token)throw new Exception('OTA3217_DIALOG_WAIT_STALE');
+        var elapsed=OTA3217Elapsed(now,f.tick);
+        // Original early finish tests 434D40(3) while the Run pump is active.
+        // Reuse the already mapped Enter bucket only when that source guard is set.
+        var skip=f.allow_skip&&RSceneMemRead8(w.memory,w.ctx+0x4f4)!=0&&
+            OTAAppStateGet4180D0(0xf45,1)!=0&&OTASystemBucket4ReadEnterState(w).edge!=0;
+        var opacity=255-Math.floor(255*Math.min(elapsed,f.duration)/f.duration);
+        if(skip)opacity=0;
+        for(var i=0;i<f.rows.count;i++)
+            f.rows[i].layer.opacity=Math.floor(f.rows[i].opacity*opacity/255);
+        var bgm=OTA3217CurrentBgm(), s=UOTAMissing(bgm)?'empty':bgm.buffer.status;
+        OTA3217Log('DIALOG_FADE','offset='+f.offset+' elapsed='+elapsed+' opacity='+opacity+
+            ' slots='+f.visible+' wait='+w.waiting+' music='+s+' music_gain='+
+            (UOTAMissing(bgm)?-1:bgm.buffer.volume)+' music_pos='+(UOTAMissing(bgm)?-1:bgm.buffer.position));
+        if(opacity==0){
+            for(var j=0;j<f.rows.count;j++){
+                f.rows[j].layer.visible=false;
+                f.rows[j].layer.opacity=f.rows[j].opacity;
+            }
+            RSceneMemWrite8(w.memory,w.ctx+0x8506,0);
+            var session=owner.session;
+            if(RSceneProductSessionSetNow(session,now)!=1||
+               RSceneProductSessionEnsureWaitRegistered(session)!==f.token)
+                throw new Exception('OTA3217_DIALOG_WAIT_REGISTRATION');
+            var t=session.scheduler.token_index[f.token];
+            if(UOTAMissing(t)||t.status!='active'||t.generation!==session.generation)
+                throw new Exception('OTA3217_DIALOG_WAIT_IDENTITY');
+            // This record always advances linearly. Decode the next original
+            // boundary from the active bundle, correcting a legacy target alias.
+            pw.resume_cursor=w.source_base+f.next;
+            var count=session.resume_count;
+            var raw=K05EventSchedulerClockRead(session.scheduler,void),tick=K05EventSchedulerEffectiveAt(session.scheduler,raw);
+            var outcome=K05EventSchedulerResolveToken(session.scheduler,t,'complete','ota-dialog-fade',void,tick);
+            if(outcome.resolved!=1||outcome.status!='done'||w.cursor-w.source_base!=f.next||
+                !UOTAMissing(w.pending_wait)||session.resume_count!=count+1)
+                throw new Exception('OTA3217_DIALOG_RESUME_FAILED');
+            RSceneProductSessionRefreshDerived(session,0); OTA3217DialogFade=void;
+            OTA3217Log('DIALOG_RESUME','offset='+f.offset+' next='+f.next+' elapsed='+elapsed+
+                ' reason='+(skip?'source-enter':'time')+' token='+f.token+' music='+s);
+            return %[handled:1,completed:1];
+        }
+        return %[handled:1,completed:0];
+    }
+    return OTA3217PagePollBase(w,now);
+}
+function OTA3217ActionFor(op){
+    if(op==113)return OTA3217Action113;
+    if(op==115)return OTA3217Action115;
+    if(op==118)return OTA3217Action118;
+    if(op==119)return OTA3217Action119;
+    if(op==120)return OTA3217Action120;
+    if(op==121)return OTA3217Action121;
+    return OTA3217ActionBase(op);
+}
+function OTA3217InstallServices(){
+    if(!UOTAMissing(OTA3217ActionBase))throw new Exception('OTA3217_ALREADY_INSTALLED');
+    OTA3217ActionBase=global.OTAActionForOpcode; global.OTAActionForOpcode=OTA3217ActionFor;
+    OTA3217PagePollBase=global.OTANormalPagePoll; global.OTANormalPagePoll=OTA3217PagePoll;
+}

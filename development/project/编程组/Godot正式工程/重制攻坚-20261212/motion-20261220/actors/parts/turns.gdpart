@@ -1,0 +1,268 @@
+
+# Isolated, post-route only. No API changes or authorizing calls in the game.
+const People := preload("res://motion/actors.gd")
+const Pages := preload("res://motion/actors/pages.gd")
+const Modes := preload("res://motion/actors/poses.gd")
+const Prelude := preload("res://candidate_stage_02.gd")
+const VitaActors := preload("res://formal/otv_character_stage.gd")
+const VitaSave := preload("res://formal/otv_route_saved_stage.gd")
+const Drawing := preload("res://motion/actors/drawing.gd")
+
+class Clock extends Node:
+	var _row := {"source":"Prelude","scene":"02_02a.sob","step":"test","epoch":2,"visit_id":"after-home"}
+	var actors: Node
+	var active := false
+
+	func _stock_context() -> Dictionary:
+		return _row.duplicate()
+
+	func _story_live() -> bool:
+		return active
+
+	func _request(key: String) -> Variant:
+		return actors if active and key == "actors" else null
+
+
+func _ten(pc: String) -> Dictionary:
+	var fixture: Dictionary = TEN[pc]
+	var sha: String = fixture.sha256
+	var path := Paths.root().path_join("image-library/objects/"+sha.left(2)+"/"+sha+".png")
+	if not FileAccess.file_exists(path) or FileAccess.get_sha256(path) != sha:
+		return {}
+	var image := Image.new()
+	if image.load_png_from_buffer(FileAccess.get_file_as_bytes(path)) != OK:
+		return {}
+	if image.get_size() != Vector2i(fixture.size[0],fixture.size[1]):
+		return {}
+	var extent: Array = fixture.geometry.native_size
+	var point: Array = fixture.geometry.native_origin
+	return {"source_bookmark_picture":{"request":fixture.request},"asset_key":fixture.request.asset_key,
+		"origin":Vector2(point[0],point[1]),"size":Vector2(extent[0],extent[1]),"texture":ImageTexture.create_from_image(image)}
+
+
+func _sha_here(board: SubViewport) -> String:
+	var value: Image = board.get_texture().get_image()
+	var hash := HashingContext.new()
+	hash.start(HashingContext.HASH_SHA256)
+	hash.update(value.get_data())
+	return hash.finish().hex_encode()
+
+
+func _prelude_test(host: Node, board: SubViewport, gate: Clock, a: Dictionary, b: Dictionary,
+		active: bool, duration: int) -> Dictionary:
+	var stage := Prelude.new()
+	stage.size = Vector2(800,600)
+	gate.active = active
+	gate.add_child(stage)
+	stage.set_process(false)
+	stage._actor(0,0,a)
+	stage._copy()
+	stage._actor(1-stage.front,0,b)
+	stage._start_transition(duration,"cross")
+	gate.actors.set_process(false)
+	var current: TextureRect = stage._portrait_rows(stage.front)["0"].node
+	var former: TextureRect = stage._portrait_rows(1-stage.front)["0"].node
+	var delay: Variant = current.get_node_or_null(Pages.HOLD)
+	var slot: Variant = current.get_node_or_null(Hooks.CHILD)
+	var label := ("active" if active else "stock") + str(duration)
+	_check((active and slot != null and delay == null) or (not active and slot == null and delay != null),label+"/one-owner")
+	_check(former.has_node(Pages.ECHO) and not former.has_node(Hooks.CHILD) and not former.has_meta(Hooks.META),label+"/former-quiet")
+	if delay != null:
+		delay.set_process(false)
+		delay.born = -1
+	var data := {}
+	var last := 0
+	for ms: int in [0,9,10,99,100,149,150,225,300,500]:
+		if ms > maxi(duration,225):
+			continue
+		var step := float(ms-last)*0.001
+		last = ms
+		if slot != null:
+			slot.advance(step,0.4,0.95)
+			_check(slot.label()==("portrait:ten01a" if ms<150 else "portrait:ten01b"),label+"/label/"+str(ms))
+		elif is_instance_valid(delay) and delay.is_inside_tree():
+			delay._process(step)
+		stage.clock_ms = float(ms)
+		stage._update_transition()
+		await _stable(host)
+		var old_hash := _sha_here(stage.viewports[1-stage.front])
+		var new_hash := _sha_here(stage.viewports[stage.front])
+		var final_hash := _sha_here(board)
+		var actor_count: int = gate.actors.active_count()
+		_check(actor_count==int(active and ms>0) and gate.actors._actors.size()==int(active),label+"/visible/"+str(ms))
+		var alpha: float = stage.displays[stage.front].modulate.a
+		_check(is_equal_approx(alpha,minf(1.0,float(ms)/duration)),label+"/alpha/"+str(ms))
+		if ms<duration:
+			_check(old_hash==new_hash,label+"/two-pages/"+str(ms))
+		else:
+			_check(not former.has_node(Pages.ECHO),label+"/finished/"+str(ms))
+		if not active and ms>0:
+			var key := "0" if ms<150 else "150"
+			if data.has(key):
+				_check(data[key].new_hash==new_hash,label+"/endpoint/"+str(ms))
+		data[str(ms)] = {"old_hash":old_hash,"new_hash":new_hash,"composite":final_hash,"alpha":alpha,"actors":actor_count}
+	_check(data["149"].new_hash != data["150"].new_hash,label+"/changed")
+	gate.actors.reset("turn")
+	stage.queue_free()
+	await host.get_tree().process_frame
+	await host.get_tree().process_frame
+	return data
+
+
+func _scene_checks() -> Dictionary:
+	var rows := {}
+	for key: String in SITES:
+		var s: Dictionary = SITES[key]
+		var size := Vector2i(s.size[0],s.size[1])
+		var q: Dictionary = s.q
+		var context := {"source":q.source,"scene":q.scene,"step":"qa"}
+		var entry := Modes.resolve(context,q,size)
+		_check(not entry.is_empty(),key+"/real")
+		_check(Modes.resolve(context.merged({"scene":"other"},true),q,size).is_empty(),key+"/scene")
+		_check(Modes.resolve(context,q,size+Vector2i(1,0)).is_empty(),key+"/raster")
+		if key=="pc":
+			var malformed := {"scoped_pc_portrait":{"request":q,"recipe":"missing"}}
+			_check(Modes.resolve(context,malformed,size).is_empty(),"pc/invalid")
+		rows[key]=entry
+	var first: Dictionary = rows["717823"]
+	var next: Dictionary = rows["717827"]
+	_check(first.id==next.id and first.transform!=next.transform,"np-different-view")
+	var scratch := Drawing.new()
+	scratch.source = _images.asu02
+	scratch.source_size = scratch.source.get_size()
+	scratch.factor = Vector2(first.transform[0],first.transform[1])
+	scratch.offset = Vector2(first.transform[2],first.transform[3])
+	_check(scratch.same_view(first,scratch.source) and not scratch.same_view(next,scratch.source) \
+		and not scratch.same_view(first,_images.asu02j),"np-same-id-dedupe")
+	scratch.free()
+	var silent := {}
+	var face := FaceCheck.new()
+	var sprite := Sprite2D.new()
+	for id: String in ["asu09","hiy08","kur04","ten03"]:
+		var sent := _bind_status(face,sprite,id)
+		_check(sent.get("mouth",-1)==0 and not sent.get("live_lip",true),id+"/occlusion")
+		silent[id]=sent.get("mouth",-1)
+	face.clear()
+	sprite.free()
+	return {"silent":silent,"first":first.transform,"next":next.transform,"reused_id":first.id}
+
+
+func _voices(gate: Clock, asset: Dictionary) -> Array:
+	gate.active = true
+	var pair := []
+	var evidence := []
+	for i: int in 2:
+		var node := TextureRect.new()
+		node.texture = asset.texture
+		node.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		node.size = asset.size
+		gate.add_child(node)
+		Hooks.offer(gate,node,asset,str(i),"prelude")
+		pair.append(node)
+	gate.actors.set_process(false)
+	for n: int in 3:
+		if n==1:
+			pair[1].hide()
+		var line := {"active":true,"character_id":"ten" if n!=2 else "asu","mouth":1.0,"speech":1.0}
+		gate.actors._advance_visible(0.02,gate._row,line)
+		var opened := []
+		for i: int in 2:
+			var live: Variant = pair[i].get_node_or_null(Hooks.CHILD)
+			if live and live.snapshot().mouth > 0:
+				opened.append(i)
+		_check(opened==[[1],[0],[]][n],"one-speaker/"+str(n))
+		evidence.append(opened)
+	for node: TextureRect in pair:
+		Hooks.drop(node,false)
+		node.free()
+	_check(gate.actors.active_count()==0 and gate.actors._holding.is_empty(),"speech-release")
+	gate.actors.reset("voices")
+	return evidence
+
+
+func _otv_capture(gate: Clock, player: Variant) -> Dictionary:
+	if not player._presentation or not player._presentation._catalog:
+		_errors.append("vita/catalog-unavailable")
+		return {}
+	gate.active=false
+	var people := VitaActors.new()
+	gate.add_child(people)
+	people.set_process(false)
+	people._catalog=player._presentation._catalog
+	var pin := {"scene":"M01_02","row":VITA}
+	people._pins[VITA.id]=pin
+	var child: Dictionary = VITA.children[0]
+	var slot := str(int(child.actor_instance))
+	var texture := people._texture(child.pose_binding,VITA,pin.scene)
+	if texture==null:
+		_errors.append("vita/origin-unavailable")
+		people.free()
+		return {}
+	var roots := []
+	for i in 4:
+		var node := Node2D.new()
+		gate.add_child(node)
+		roots.append(node)
+	var sample := {}
+	_check(people._open(sample,roots[0],child,texture,false,VITA.source_fields),"vita/open")
+	sample[slot].saved_origin={"scene":pin.scene,"id":VITA.id,"use_id":child.pose_binding.use_id,
+		"fingerprint":people.saved_texture_fingerprint}
+	var saved := VitaSave._actors(sample)
+	var host := {"actors":people}
+	var results := {}
+	var capture := {}
+	var items := [people._actors,people._staged,capture]
+	for i: int in 3:
+		var ok := VitaSave._put_actors(host,saved,items[i],roots[i+1],i==1)
+		_check(ok,"vita/recover/"+str(i))
+		if not ok:continue
+		var layer: Sprite2D = items[i][slot].node
+		var bound := layer.has_meta(Hooks.META)
+		_check(bound==(i==0) and layer.is_in_group(Hooks.GROUP)==bound and not layer.has_node(Hooks.CHILD) \
+			and layer.self_modulate==Color.WHITE,"vita/class/"+str(i))
+		results[["front","spare","captured"][i]]=bound
+	var duplicate := Hooks.still(people._actors[slot].node) as Sprite2D
+	_check(not duplicate.has_meta(Hooks.META) and not duplicate.is_in_group(Hooks.GROUP),"vita/first-capture")
+	duplicate.free()
+	var retired := people.adopt_staged_logical()
+	_check(people._actors[slot].node.has_meta(Hooks.META) and not retired[slot].node.has_meta(Hooks.META) \
+		and not capture[slot].node.has_meta(Hooks.META),"vita/adoption")
+	results["after_adoption"]=people._actors[slot].node.has_meta(Hooks.META)
+	people.free()
+	for node: Node in roots:node.free()
+	return results
+
+
+func _turns(host: Node, player: Variant) -> Dictionary:
+	var result := {"scenes":_scene_checks()}
+	var a := _ten("5400")
+	var b := _ten("5744")
+	if a.is_empty() or b.is_empty():
+		_errors.append("ten/original")
+		return result
+	var board := SubViewport.new()
+	board.disable_3d=true
+	board.size=Vector2i(800,600)
+	board.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+	host.add_child(board)
+	var gate := Clock.new()
+	board.add_child(gate)
+	gate.set_meta(&"_wingless_motion_owner",gate)
+	gate.actors=People.new()
+	gate.add_child(gate.actors)
+	gate.actors.setup(gate)
+	gate.actors.configure({"actors":true,"mode":"standard"})
+	_check(Modes.pair(gate._row,a,Vector2i(a.texture.get_size()),b,Vector2i(b.texture.get_size()))=="pose","ten/identity")
+	result.vita=_otv_capture(gate,player)
+	result.speakers=_voices(gate,a)
+	var pages := {}
+	for active in [false,true]:
+		for duration: int in [300,10,100,500]:
+			var key := ("dynamic" if active else "stock")+str(duration)
+			pages[key]=await _prelude_test(host,board,gate,a,b,active,duration)
+	result.pages=pages
+	gate.remove_meta(&"_wingless_motion_owner")
+	board.queue_free()
+	await host.get_tree().process_frame
+	await host.get_tree().process_frame
+	return result

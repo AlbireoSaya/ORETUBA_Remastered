@@ -1,0 +1,390 @@
+// ota_audio_completion_native.tjs
+// OTA op113 BGM fade-out/stop with source-player completion wait.
+//
+// Derived contract (local targeted disassembly; provenance only):
+//   op113 handler reads (param0 bool, param1 duration default 300,
+//   param2 bool).  Frozen records are all [0, 750, 1]: fade out over 750 ms,
+//   stop at the end, and arg2=1 blocks the source until the fade completes.
+//
+// Reuse: the existing 39F audio fade/stop service
+//   OTAAudioStartFade(from, to, duration, stopEnd=1)
+// and the existing source-player wait/resume interface
+//   RScenePlayerRequestWait(state, worldId, 0, tag)
+//   RScenePlayerResumeWait(state, worldId, token, 1)
+// No wait engine, VM, player, manager or renderer is created.  A small
+// completion observer Timer polls the existing fade state and resumes the
+// exact pending token once; failure resumes with ok=0 (real block).
+
+var OTACompletionVersion = 'ota-audio-completion-native/1';
+var OTACompletionInstalled = 0;
+var OTACompletionDispatchCount = 0;
+var OTACompletionResumeCount = 0;
+var OTACompletionLastError = '';
+var OTACompletionOriginalActionFor = void;
+var OTACompletionTimer = void;
+var OTACompletionPending = 0;
+var OTACompletionState = void;
+var OTACompletionWorld = void;
+var OTACompletionToken = '';
+var OTACompletionStartTick = 0;
+var OTACompletionDuration = 0;
+var OTACompletionSourceOffset = -1;
+var OTACompletionWaitLogged = 0;
+var OTACompletionPostLogged = 0;
+var OTACompletionResumeAbs = -1;
+var OTACompletionResumeRel = -1;
+
+function OTACompletionMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTACompletionText(v) {
+    if (OTACompletionMissing(v)) return '';
+    return '' + v;
+}
+
+function OTACompletionErrorText(e) {
+    if (OTACompletionMissing(e)) return 'void';
+    try { if (!OTACompletionMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTACompletionLog(line) {
+    try { Debug.message('[OTA][AUDIO][113] ' + line); } catch (eLog) {}
+}
+
+function OTACompletionRead8(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead8; } catch (e0) { fn = void; }
+    if (OTACompletionMissing(fn)) throw new global.Exception('OTA_EXT_COMPLETION_READ8_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTACompletionRead32(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTACompletionMissing(fn)) throw new global.Exception('OTA_EXT_COMPLETION_READ32_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTACompletionFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTACompletionMissing(frame) && !OTACompletionMissing(frame.param_base) &&
+        !OTACompletionMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTACompletionMissing(fn))
+        throw new global.Exception('OTA_EXT_COMPLETION_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTACompletionCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTACompletionMissing(cx) && !OTACompletionMissing(cx.frame)) {
+        try {
+            if (!OTACompletionMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_EXT_COMPLETION_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTACompletionBgmState() {
+    var path = '';
+    var status = '';
+    var volume = -1;
+    try { path = '' + OTAAudioCurrentPath; } catch (e0) { path = ''; }
+    try { path = '' + UIAudioBgmCur; } catch (e1) { path = path; }
+    try { status = OTACompletionText(UIAudioBgm.status); } catch (e2) { status = ''; }
+    try { volume = 0 + UIAudioBgm.volume; } catch (e3) { volume = -1; }
+    return %[path: path, status: status, volume: volume];
+}
+
+function OTACompletionPlayerSummary() {
+    var s = void;
+    try { s = RScenePlayerStatus(OTACompletionState, OTACompletionWorld.id); }
+    catch (e0) { s = void; }
+    if (OTACompletionMissing(s))
+        return %[ok:0, waiting:-1, cursor_rel:-1, resume_rel:-1, pending:0];
+    var cursorRel = -1;
+    var resumeRel = -1;
+    var pending = 0;
+    var base = -1;
+    try {
+        cursorRel = 0 + s.source_offset;
+        base = (0 + s.cursor) - cursorRel;
+    } catch (e1) { cursorRel = -1; base = -1; }
+    if (!OTACompletionMissing(s.pending_wait)) {
+        pending = 1;
+        if (!OTACompletionMissing(s.pending_wait.resume_cursor) && base >= 0)
+            resumeRel = (0 + s.pending_wait.resume_cursor) - base;
+    }
+    return %[ok:1, waiting:0 + s.waiting, cursor_rel:cursorRel,
+             resume_rel:resumeRel, pending:pending];
+}
+
+function OTACompletionTick() {
+    if (OTACompletionPending != 1) return;
+    var now = 0;
+    try { now = 0 + System.getTickCount(); } catch (e0) { now = 0; }
+    var elapsed = now - OTACompletionStartTick;
+    if (elapsed < 0) elapsed = 0;
+    var fadeActive = 0;
+    try { fadeActive = OTACompletionMissing(OTAAudioFadeState) ? 0 : 1; }
+    catch (e1) { fadeActive = 0; }
+    var s = OTACompletionPlayerSummary();
+    var bgm = OTACompletionBgmState();
+    if (OTACompletionWaitLogged == 0 && elapsed >= 50) {
+        OTACompletionWaitLogged = 1;
+        OTACompletionLog('[WAIT] elapsed=' + elapsed + ' duration=' +
+            OTACompletionDuration + ' source_offset=' + OTACompletionSourceOffset +
+            ' cursor=' + s.cursor_rel + ' waiting=' + s.waiting +
+            ' resume_cursor=' + s.resume_rel + ' pending=' + s.pending +
+            ' fade_active=' + fadeActive + ' bgm=' + bgm.path +
+            ' bgm_status=' + bgm.status + ' bgm_volume=' + bgm.volume +
+            ' resume_target=' + OTACompletionResumeRel + ' token=' + OTACompletionToken);
+    }
+    if (s.pending == 0 || s.waiting != 1) {
+        OTACompletionLog('[WAIT][ERR] pending/waiting lost cursor=' + s.cursor_rel +
+            ' waiting=' + s.waiting + ' pending=' + s.pending);
+        OTACompletionPending = 0;
+        try { if (!OTACompletionMissing(OTACompletionTimer)) OTACompletionTimer.enabled = false; } catch (e2) {}
+        return;
+    }
+    var done = (elapsed >= OTACompletionDuration && fadeActive == 0);
+    var timedOut = (elapsed > OTACompletionDuration + 2000);
+    if (!done && !timedOut) return;
+    var ok = done ? 1 : 0;
+    if (OTACompletionResumeAbs >= 0) {
+        try {
+            var pw = OTACompletionWorld.pending_wait;
+            if (!OTACompletionMissing(pw)) {
+                var old = OTACompletionMissing(pw.resume_cursor) ? -1 : (0 + pw.resume_cursor);
+                if (old != OTACompletionResumeAbs) {
+                    pw.resume_cursor = OTACompletionResumeAbs;
+                    OTACompletionLog('[TARGET] player_target=' + s.resume_rel +
+                        ' source_target=' + OTACompletionResumeRel +
+                        ' corrected=1');
+                }
+            }
+        } catch (eTgt) {
+            OTACompletionLog('[TARGET][ERR] ' + OTACompletionErrorText(eTgt));
+        }
+    }
+    var resumed = 0;
+    try {
+        resumed = RScenePlayerResumeWait(OTACompletionState,
+            OTACompletionWorld.id, OTACompletionToken, ok);
+    } catch (e3) {
+        resumed = 0;
+        OTACompletionLastError = 'RESUME:' + OTACompletionErrorText(e3);
+    }
+    var after = OTACompletionPlayerSummary();
+    OTACompletionLog('[RESUME] elapsed=' + elapsed + ' ok=' + ok +
+        ' resumed=' + resumed + ' cursor=' + after.cursor_rel +
+        ' waiting=' + after.waiting + ' pending=' + after.pending +
+        ' fade_active=' + fadeActive + ' bgm=' + bgm.path +
+        ' bgm_status=' + bgm.status);
+    if (resumed != 1) {
+        OTACompletionLog('[RESUME][ERR] source player rejected completion');
+        OTACompletionPending = 0;
+        try { if (!OTACompletionMissing(OTACompletionTimer)) OTACompletionTimer.enabled = false; } catch (e4) {}
+        return;
+    }
+    OTACompletionResumeCount = OTACompletionResumeCount + 1;
+    OTACompletionPending = 2;
+    try {
+        if (Storages.isExistentStorage('audiomute.txt')) {
+            var stopTimer = void;
+            try { stopTimer = global.K09StopTimer; } catch (eK0) { stopTimer = void; }
+            if (!OTACompletionMissing(stopTimer)) {
+                stopTimer();
+                OTACompletionLog('[TEST][HOLD] auto_timer_stopped=1');
+            }
+        }
+    } catch (eK1) {}
+}
+
+function OTACompletionPostTick() {
+    var s = OTACompletionPlayerSummary();
+    OTACompletionLog('[POST] cursor=' + s.cursor_rel + ' waiting=' + s.waiting +
+        ' resume_cursor=' + s.resume_rel + ' pending=' + s.pending +
+        ' resume_count=' + OTACompletionResumeCount);
+    OTACompletionPending = 0;
+    try { if (!OTACompletionMissing(OTACompletionTimer)) OTACompletionTimer.enabled = false; } catch (e0) {}
+}
+
+function OTACompletionTimerTick() {
+    if (OTACompletionPending == 2) {
+        if (OTACompletionPostLogged == 0) {
+            OTACompletionPostLogged = 1;
+            OTACompletionPostTick();
+        }
+        return;
+    }
+    OTACompletionTick();
+}
+
+function OTACompletionEnsureTimer() {
+    if (!OTACompletionMissing(OTACompletionTimer)) return 1;
+    try {
+        OTACompletionTimer = new Timer(OTACompletionTimerTick, '');
+        OTACompletionTimer.interval = 50;
+        OTACompletionTimer.enabled = true;
+        return 1;
+    } catch (e0) {
+        OTACompletionLastError = 'TIMER:' + OTACompletionErrorText(e0);
+        return 0;
+    }
+}
+
+function OTACompletionAction113(a, b, c, d, e) {
+    var cx = OTACompletionFrameContext(a, b, c, d, e);
+    OTACompletionCheckOpcode(cx, 113);
+    var world = cx.world;
+    if (OTACompletionMissing(world) || OTACompletionMissing(world.memory))
+        throw new global.Exception('OTA_EXT_COMPLETION_WORLD_MEMORY_MISSING');
+    var state = void;
+    try { state = world.owner; } catch (e0) { state = void; }
+    if (OTACompletionMissing(state))
+        throw new global.Exception('OTA_EXT_COMPLETION_STATE_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var p0 = OTACompletionRead32(world, (pb + 4) & 0xffffffff);
+    var duration = OTACompletionRead32(world, (pb + 0xc) & 0xffffffff);
+    var p2 = OTACompletionRead32(world, (pb + 0x14) & 0xffffffff);
+    if (p0 != 0)
+        throw new global.Exception('OTA_EXT_COMPLETION_FLAGS_UNPROVEN:p0=' + p0);
+    if (p2 != 1)
+        throw new global.Exception('OTA_EXT_COMPLETION_FLAGS_UNPROVEN:p2=' + p2);
+    if (duration == 0) duration = 300;
+    if (duration < 0)
+        throw new global.Exception('OTA_EXT_COMPLETION_DURATION_INVALID:' + duration);
+    var fade = void;
+    try { fade = global.OTAAudioStartFade; } catch (e1) { fade = void; }
+    if (OTACompletionMissing(fade))
+        throw new global.Exception('OTA_EXT_COMPLETION_AUDIO_FADE_MISSING');
+    var request = void;
+    try { request = global.RScenePlayerRequestWait; } catch (e2) { request = void; }
+    if (OTACompletionMissing(request))
+        throw new global.Exception('OTA_EXT_COMPLETION_PLAYER_WAIT_MISSING');
+    var resume = void;
+    try { resume = global.RScenePlayerResumeWait; } catch (e2b) { resume = void; }
+    if (OTACompletionMissing(resume))
+        throw new global.Exception('OTA_EXT_COMPLETION_PLAYER_RESUME_MISSING');
+    var statusFn = void;
+    try { statusFn = global.RScenePlayerStatus; } catch (e2c) { statusFn = void; }
+    if (OTACompletionMissing(statusFn))
+        throw new global.Exception('OTA_EXT_COMPLETION_PLAYER_STATUS_MISSING');
+    var target = 0;
+    try { target = 0 + global.OTAAudioTargetVolume(); } catch (e3) { target = 0; }
+    var before = OTACompletionBgmState();
+    var sourceOffset = -1;
+    try {
+        var preStatus = RScenePlayerStatus(state, world.id);
+        if (!OTACompletionMissing(preStatus) && !OTACompletionMissing(preStatus.source_offset))
+            sourceOffset = 0 + preStatus.source_offset;
+    } catch (e4a) { sourceOffset = -1; }
+    if (sourceOffset < 0) {
+        try { sourceOffset = (0 + world.cursor) - (0 + world.source_base); }
+        catch (e4b) { sourceOffset = -1; }
+    }
+    OTACompletionLog('[ACTION] p0=' + p0 + ' p1=' + duration + ' p2=' + p2 +
+        ' source_offset=' + sourceOffset + ' target=' + target +
+        ' bgm_before=' + before.path + ' bgm_status=' + before.status +
+        ' bgm_volume=' + before.volume);
+    var nextRel = -1;
+    var resumeAbs = -1;
+    try {
+        var rows = world.bundle.records;
+        for (var ri = 0; ri < rows.count; ri = ri + 1) {
+            if ((0 + rows[ri].start) == sourceOffset) {
+                if (!OTACompletionMissing(rows[ri].next_cursor))
+                    nextRel = 0 + rows[ri].next_cursor;
+                break;
+            }
+        }
+    } catch (eNext) { nextRel = -1; }
+    if (nextRel >= 0) {
+        try { resumeAbs = ((0 + world.source_base) + nextRel) & 0xffffffff; }
+        catch (eAbs) { resumeAbs = -1; }
+    }
+    OTACompletionResumeRel = nextRel;
+    OTACompletionResumeAbs = resumeAbs;
+    OTACompletionLog('[QUEUE] source_offset=' + sourceOffset +
+        ' source_next=' + nextRel);
+    try { fade(target, 0, duration, 1); }
+    catch (e5) {
+        OTACompletionLastError = 'FADE:' + OTACompletionErrorText(e5);
+        throw new global.Exception('OTA_EXT_COMPLETION_FADE_FAILED:' +
+            OTACompletionErrorText(e5));
+    }
+    var token = '';
+    try { token = '' + request(state, world.id, 0, 'op113_fade'); }
+    catch (e6) {
+        OTACompletionLastError = 'WAIT:' + OTACompletionErrorText(e6);
+        throw new global.Exception('OTA_EXT_COMPLETION_WAIT_FAILED:' +
+            OTACompletionErrorText(e6));
+    }
+    if (token == '')
+        throw new global.Exception('OTA_EXT_COMPLETION_WAIT_TOKEN_EMPTY');
+    OTACompletionState = state;
+    OTACompletionWorld = world;
+    OTACompletionToken = token;
+    OTACompletionStartTick = 0;
+    try { OTACompletionStartTick = 0 + System.getTickCount(); } catch (e7) { OTACompletionStartTick = 0; }
+    OTACompletionDuration = 0 + duration;
+    OTACompletionSourceOffset = sourceOffset;
+    OTACompletionWaitLogged = 0;
+    OTACompletionPostLogged = 0;
+    OTACompletionPending = 1;
+    if (OTACompletionEnsureTimer() != 1)
+        throw new global.Exception('OTA_EXT_COMPLETION_TIMER_FAILED');
+    OTACompletionDispatchCount = OTACompletionDispatchCount + 1;
+    OTACompletionLog('[QUEUE] token=' + token + ' duration=' + duration +
+        ' source_offset=' + sourceOffset + ' dispatch=' +
+        OTACompletionDispatchCount);
+    return 0;
+}
+
+function OTACompletionActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 113) return OTACompletionAction113;
+    return void;
+}
+
+function OTACompletionActionWrapper(op) {
+    var fn = OTACompletionActionForOpcode(op);
+    if (!OTACompletionMissing(fn)) return fn;
+    if (OTACompletionMissing(OTACompletionOriginalActionFor))
+        throw new global.Exception('OTA_EXT_COMPLETION_ACTION_FALLBACK_MISSING');
+    return OTACompletionOriginalActionFor(0 + op);
+}
+
+function OTACompletionInstall() {
+    if (OTACompletionInstalled == 1) return 1;
+    if (OTACompletionMissing(global.OTAActionForOpcode))
+        throw new global.Exception('OTA_EXT_COMPLETION_ACTION_MAP_MISSING');
+    if (OTACompletionMissing(OTACompletionOriginalActionFor)) {
+        OTACompletionOriginalActionFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTACompletionActionWrapper;
+    }
+    OTACompletionInstalled = 1;
+    OTACompletionLog('[INSTALL] action=113 installed=1');
+    return 1;
+}
+
+function OTACompletionDescribe() {
+    return %[
+        schema: 'ota-audio-completion-native/1',
+        version: OTACompletionVersion,
+        installed: OTACompletionInstalled,
+        actions: [113],
+        dispatch_count: OTACompletionDispatchCount,
+        resume_count: OTACompletionResumeCount,
+        pending: OTACompletionPending,
+        last_error: OTACompletionLastError
+    ];
+}

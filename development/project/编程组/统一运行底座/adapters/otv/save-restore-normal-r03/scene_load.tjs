@@ -1,0 +1,177 @@
+/* Scene-read and audio interop for the fixed M01 ordinary player slot scope. */
+
+function OtvMenuDecision(branch, tag)
+{
+    if((branch != "automatic" && branch != "no_jump") || tag != "NoJump") return null;
+    return %[scene:"M01_01", task_name:"Task100", branch:branch, tag:tag];
+}
+
+function OtvMenuLiveDecision()
+{
+    if(OtvSlotState.decision !== null) return OtvSlotState.decision;
+    var event = OtvSceneJumpLatestEvent();
+    if(event === null || event.scene != "M01_01" || event.task_name != "Task100"
+        || event.task != 3 || event.line != 37) return null;
+    var automatic = event.outcome == "automatic" && event.branch == "automatic" && event.choice == -1;
+    var accepted = event.outcome == "user_confirm" && event.branch == "no_jump" && event.choice == 0;
+    return automatic || accepted ? OtvMenuDecision(event.branch,event.tag) : null;
+}
+
+function OtvMenuReadDecision(row)
+{
+    var fields = row.split(":");
+    if(fields.count != 3 || fields[0] != "branch") return null;
+    return OtvMenuDecision(fields[1],fields[2]);
+}
+
+function OtvMenuValidDecision(d)
+{
+    return d !== null && d !== void && d.scene == "M01_01" && d.task_name == "Task100"
+        && OtvMenuDecision(d.branch,d.tag) !== null;
+}
+
+function OtvMenuMessageOrder(task)
+{
+    if(task == 170) return [];
+    if(task == 240) return [170,190,200,210,220,230];
+    return null;
+}
+
+function OtvMenuValidate(slotData)
+{
+    if(slotData === null || !OtvMenuValidDecision(slotData.decision)) return false;
+    var expected = OtvMenuMessageOrder(slotData.task);
+    if(expected === null) return false;
+    var index = 0, sawReveal = false, previousAge = 0;
+    for(var i = 0; i < slotData.steps.count; i++)
+    {
+        var row = slotData.steps[i], atTarget = index == expected.count;
+        var id = atTarget ? slotData.task : expected[index];
+        if(row.task != id || row.kind != "message" || row.age < previousAge) return false;
+        if(row.action == "advance")
+        {
+            if(atTarget) return false;
+            index++;
+            sawReveal = false;
+            previousAge = 0;
+        }
+        else
+        {
+            if(row.action != "reveal" || sawReveal) return false;
+            if(atTarget && row.age > slotData.age) return false;
+            sawReveal = true;
+            previousAge = row.age;
+        }
+    }
+    return index == expected.count;
+}
+
+function OtvMenuCanSave()
+{
+    return OtvSlotState !== null && OtvSlotInScope() && OTV_STATE == "waiting"
+        && OTV_WAIT !== null && OTV_WAIT.kind == "message" && OTV_MSG !== null && OTV_MSG.done == true
+        && OtvMenuValidate(%[task:OtvSlotSourceTask(), steps:OtvSlotState.rows,
+            age:OTV_TICK-OtvSlotState.since, decision:OtvMenuLiveDecision()]);
+}
+
+var OTV_MENU_PREFIX_TYPES = ["Tag","SpriteBG","SpriteBS","EffectStart","InOut",
+    "SceneJumpDialogEnd","Message","BgmPlay","Message","Message","Message","Message","Message","Message"];
+
+function OtvMenuAllowTask(t)
+{
+    var replay = OtvMenuReplay;
+    if(replay === null) return true;
+    if(OtvMenu.host.stage.visible || OTV_SCENE.id != OtvMenuScope.scene
+        || OTV_SCENE.source.sha256 != OtvMenuScope.sourceSha) return false;
+    var node = t.id, index = node-4;
+    if(index < 0 || index >= OTV_MENU_PREFIX_TYPES.count) return false;
+    var task = 110+10*index;
+    return t.name == "Task"+task && task <= replay.target && t.task_type == OTV_MENU_PREFIX_TYPES[index];
+}
+
+function OtvMenuReplayMessage(w, action)
+{
+    if(w === null || w !== OTV_WAIT || w.kind != "message" || OTV_MSG === null
+        || OTV_MSG.task_id != w.id || (action != "reveal" && action != "advance"))
+        throw new Exception("OTV_PLAYER_LOAD_MESSAGE_PORT");
+    // Same text consumer as normal input, with the wait type and identity
+    // already checked. No key/choice event is dispatched to the host.
+    otvHandleClick(0,0);
+}
+
+function OtvMenuHoldLog(task, kind)
+{
+    OtvMenu.host.services.log("OTV_LOAD_PREFIX_AUDIO_HELD",
+        "task="+task+" kind="+kind+" opened=0 scene_visible="+OtvMenu.host.stage.visible);
+}
+
+function OtvMenuDeferVoice(t, path)
+{
+    var replay = OtvMenuReplay;
+    if(replay === null) return false;
+    var id = t.name == "Task170" && t.id == 10 && t.voice_id == 16862 ? 170 :
+             (t.name == "Task240" && t.id == 17 && t.voice_id == 16863 ? 240 : -1);
+    if(id < 0 || path == "" || OtvMenu.host.stage.visible)
+        throw new Exception("OTV_PLAYER_LOAD_UNSUPPORTED_VOICE");
+    if(id == replay.target) replay.voice = path;
+    OtvMenuHoldLog(id,"voice");
+    return true;
+}
+
+function OtvMenuDeferBgm(t)
+{
+    var replay = OtvMenuReplay;
+    if(replay === null) return false;
+    if(OtvMenu.host.stage.visible || replay.target != 240 || replay.bgmTicket !== null
+        || t.name != "Task180" || t.id != 11 || t.task_type != "BgmPlay" || t.bgm_id != 13)
+        throw new Exception("OTV_PLAYER_LOAD_UNSUPPORTED_BGM");
+    var ticket = OtvR05BgmRestoreTicket(t);
+    if(ticket === null) throw new Exception("OTV_PLAYER_LOAD_UNBOUND_BGM");
+    replay.bgmTicket = ticket;
+    OtvMenuHoldLog(180,"bgm");
+    return true;
+}
+
+function OtvMenuPlayRestored()
+{
+    var replay = OtvMenuReplay, host = OtvMenu.host;
+    if(host.stage.visible || OtvSlotSourceTask() != replay.target || OTV_MSG === null || !OTV_MSG.done
+        || OtvSceneJumpLatestEvent() !== null || OTV_SJ_CHOICE != -1)
+        throw new Exception("OTV_PLAYER_LOAD_BOUNDARY");
+    if(replay.voice == "" || (replay.target == 240) != (replay.bgmTicket !== null))
+        throw new Exception("OTV_PLAYER_LOAD_UNBOUND_AUDIO");
+    otvRender();
+    if(replay.bgmTicket !== null && OtvR05CommitBgmRestore(replay.bgmTicket) != true)
+        throw new Exception("OTV_PLAYER_LOAD_BGM");
+    if(uiAudioPlayVoice(replay.voice) != true)
+    {
+        OtvBgmNativeCancel();
+        throw new Exception("OTV_PLAYER_LOAD_VOICE");
+    }
+    host.services.log("OTV_LOAD_AUDIO_COMMIT",
+        "task="+replay.target+" voice="+replay.voice+" bgm="+UIAudioBgmCur);
+    OtvMenuReplay = null;
+    OtvMenu.mode = "playing";
+    OtvMenu.layer.visible = false;
+    host.stage.visible = true;
+    host.services.log("OTV_LOAD_PRESENTED","task="+OtvSlotSourceTask()+" slot="+OtvMenu.lastSlot);
+}
+
+function OtvMenuRestoreBranch(selected)
+{
+    if(OtvSceneJumpRestoreM01Decision(selected.decision) != 1)
+        throw new Exception("OTV_PLAYER_LOAD_BRANCH");
+    OtvSlotState.decision = selected.decision;
+    OtvMenu.host.services.log("OTV_LOAD_SOURCE_BRANCH", "branch="+selected.decision.branch
+        +" tag="+selected.decision.tag+" format="+selected.format+" live_event=0");
+}
+
+function OtvMenuBindServices(request)
+{
+    var globalHistory = request.sceneJump;
+    if(globalHistory === void || globalHistory === null || globalHistory.readScenes === void)
+        throw new Exception("OTV_PLAYER_GLOBAL_SCENE_HISTORY");
+    // Bind the caller's live global object once. Slot loads do not write it.
+    OtvSceneJumpConfigure(globalHistory.enabled,globalHistory.readScenes);
+    OtvR05SetBgmTaskDeferral(OtvMenuDeferBgm);
+}

@@ -1,0 +1,197 @@
+# Final template, story and one isolated storage fixture. No production code in this extension.
+const _OriginStore=preload("res://formal/player_storage.gd")
+const _OriginAsset=preload("res://motion/asset_io.gd")
+const _BAN_FILE:String="res://media/68/683051b6851d9bb9710ee52c3b844821477f4c0f8b6bdb497772a20ee05f363a.ogg"
+var _measuring:Dictionary={}
+
+func _cf_begin(op:String)->void:
+	_measuring={"op":op,"start":Time.get_ticks_usec(),"frame":Engine.get_process_frames(),"states":[],"draws":[]}
+	data.timeline.append(_measuring)
+
+func _cf_state(state:Dictionary)->void:
+	if not _measuring.is_empty():
+		_measuring.states.append([Time.get_ticks_usec(),Engine.get_process_frames(),state.get("kind"),_step()])
+
+func _cf_draw()->void:
+	if not _measuring.is_empty() and _measuring.draws.size()<240:
+		_measuring.draws.append([Time.get_ticks_usec(),Engine.get_process_frames(),_step(),game._ui.reader.pages.cursor()])
+
+func _cf_end()->void:
+	_measuring["end"]=Time.get_ticks_usec()
+	_measuring={}
+
+func _cf_fresh()->bool:
+	var ui=game._ui
+	var pages=ui.reader.pages
+	await press(ui.artwork.get_node("Menu/Button1"))
+	var cutoff:int=Time.get_ticks_msec()+25000
+	while not _line() and Time.get_ticks_msec()<cutoff:
+		if game._presentation.movie_active():
+			await wait_s(.55)
+			if game._presentation.movie_active():await click(Vector2(640,421),MOUSE_BUTTON_RIGHT)
+		elif game._h12_chapter.visible:await click(Vector2(640,421))
+		await wait_s(.25)
+	await wait_s(.43)
+	if not _line() or _location()!=["OT","s01_01a.sob","line-13"]:return false
+	if not await mark("intro"):return false
+	for i in 14:
+		if _line() and _step()=="line-17" and pages.more():break
+		_cf_begin("line-"+str(i))
+		await click(Vector2(640,425))
+		await wait_s(.23)
+		_cf_end()
+		if _scene()!="OT:s01_01a.sob" or not _allowed(game._presentation._stage.snapshot()):return false
+	if not _line() or not pages.more() or _step()!="line-17":return false
+	if not await mark("page-1"):return false
+	_cf_begin("page")
+	await click(Vector2(640,421))
+	await wait_s(.2)
+	_cf_end()
+	if not await mark("page-2"):return false
+	game._show_title()
+	if not await wait_until(func()->bool:return not game._playing and game._title.visible,8500):return false
+	await wait_s(.52)
+	return game._ui.artwork.is_visible_in_tree() and game._overlay==null and not game._confirm.visible
+
+func _cf_card(tag:String)->bool:
+	if not await mark(tag):return false
+	var state:Dictionary=game._presentation._stage._sprite_nodes
+	var card:Dictionary=data.cards.back()
+	card["on_canvas"]={}
+	for key:String in card.order:
+		var n:Variant=state.get(key)
+		if not is_instance_valid(n) or n.texture==null:return false
+		var layer:Variant=n.get_node_or_null("MotionPortrait")
+		card.on_canvas[key]={"visible":n.is_visible_in_tree(),"raw":n.self_modulate.a,
+			"gain":n.modulate.a,"size":str(n.texture.get_size()),"index":n.get_index(),
+			"mesh":is_instance_valid(layer) and layer.is_visible_in_tree() and layer.modulate.a>0.0}
+	return true
+
+func _cf_restore(key:String,tag:String,line:String)->bool:
+	_cf_begin(tag)
+	var rows:Dictionary=game._read_slot(key)
+	var b:Dictionary=rows.get("payload",{}).get("bookmark",{})
+	var ref:Dictionary=b.get("runtime",{}).get("reference",{})
+	var loc:Array=["OT","s03_03e.sob",line]
+	if [ref.get("source"),ref.get("scene"),ref.get("step")]!=loc or not _allowed(b.get("presentation",{}).get("stage",{})):return false
+	if not game._restore_slot(key,rows):return false
+	_measuring["accepted"]=Time.get_ticks_usec()
+	if not await wait_until(func()->bool:return _line() and _location()==loc,12000):return false
+	await wait_s(.75)
+	_cf_end()
+	return await _cf_card(tag)
+
+func final_story()->void:
+	data.timeline=[]
+	game.state_changed.connect(_cf_state)
+	RenderingServer.frame_post_draw.connect(_cf_draw)
+	if run_mode=="live" and not check(await _cf_fresh(),"first-page"):return
+	if not check(await _cf_restore("slot-02","anchor","line-415"),"read-old"):return
+	data.initialized_asset=_OriginAsset.available()
+	if not check(not _OriginStore.has_revision("slot-31") and game.all_ages_enabled() and game._navigation._history.progress_mode=="cleared","fresh-slot"):return
+	var wrote:Dictionary=game._write_slot("slot-31",game._bookmark())
+	if not check(wrote.get("status")=="saved" and wrote.get("slot_written",false),"manual"):return
+	_cf_begin("advance-ban")
+	var landed:bool=await _advance_to("OT:s03_03e.sob","line-424",.72)
+	_cf_end()
+	if not check(landed and _audio().get("voice")==_BAN_FILE and voice_state().get("playing",false),"live-voice"):return
+	if not await _cf_card("spoken"):return
+	if not check(await _cf_restore("slot-31","readback","line-415"),"read-new"):return
+	game.state_changed.disconnect(_cf_state)
+	RenderingServer.frame_post_draw.disconnect(_cf_draw)
+	await home()
+
+# A separate hub receives simulated eligibility ticks only after the real player has returned to the title.
+# Use the unmodified cleared-domain Storage and lease. Ban movement of actual gameplay or history here.
+class SaveChecks extends Node:
+	const Store=preload("res://formal/player_storage.gd")
+	const Domain=preload("res://formal/progress_domain.gd")
+	const Hub=preload("res://system/hub.gd")
+	var values:Dictionary={"auto_save":"章节和选择前","show_tips":false,"quick_count":4}
+	var _state:Dictionary={}
+	var _overlay:Variant=null
+	var _restoring:bool=false
+	var _storage_busy:bool=false
+	var _prelude_restore_pending:bool=false
+	var _gallery_recall:Variant
+	var _navigation:Variant
+	var _history:Variant
+	var feedback:Control
+	var sidebar:Control
+	var driver:Variant
+	var saved_payload:Dictionary
+	var writes:Array=[]
+	var notes:Array=[]
+	func active()->bool:return false
+	func _prelude_active()->bool:return false
+	func _reference(state:Dictionary)->Dictionary:return state
+	func _node_id(ref:Dictionary)->String:return str(ref.scene)
+	func chapter_title(scene:String)->String:return scene
+	func can_save()->bool:return true
+	func _slot_access_allowed(_mode:String)->bool:return not _storage_busy and _state.kind in ["line","choice"]
+	func storage_feedback(msg:String)->void:notes.append(msg.sha256_text())
+	func _bookmark()->Dictionary:return {"checkpoint":_state.step}
+	func _write_slot(key:String,bm:Dictionary)->Dictionary:
+		var ok:bool=Store.write(key,saved_payload,{"saved_msec":81001+writes.size()},"cleared")
+		writes.append([key,bm.checkpoint,ok])
+		return {"status":"saved" if ok else "failed","slot_written":ok,"message":"isolated"}
+	func dispatch(scene:String,step:String,kind:String)->void:
+		_state={"source":"OT","scene":scene,"visit_id":"8","step":step,"kind":kind}
+		driver._auto_state(_state)
+		await RenderingServer.frame_post_draw
+		await get_tree().process_frame
+		await get_tree().process_frame
+	func protect()->Dictionary:
+		var out:Dictionary={"ok":false,"writes":writes,"feedback":notes}
+		if Store.active_mode()!="cleared" or Store.save_root()!="user://formal-saves-cleared":return out
+		var previous:Dictionary=Store.read_slot("slot-31",{},"cleared")
+		saved_payload=previous.get("payload",{})
+		if saved_payload.get("history",{}).get("schema")!="formal-navigation-history/4":return out
+		var broken:Dictionary=saved_payload.duplicate(true)
+		broken.history.parts={"schema":"incomplete"}
+		# The only target is this instance's new slot. It was written and restored by this test.
+		var path:String="user://formal-saves-cleared/slot-31.a.save"
+		var sha_before:String=FileAccess.get_sha256(path)
+		var illegal:bool=Store.write("slot-31",broken,{"saved_msec":81000},"cleared")
+		var empty:bool=Store.write("slot-31",{},{},"cleared")
+		var remaining:Dictionary=Store.read_slot("slot-31",{},"cleared")
+		out["bad_over_good"]=[illegal,remaining.get("generation",{}).get("sequence",0),remaining.get("backup_recovered",false),Store.ranking_headers("slot-31").size()]
+		out["empty"]=empty
+		out["preserved"]=sha_before.length()==64 and FileAccess.get_sha256(path)==sha_before and remaining.get("payload",{}).get("bookmark",{}).get("runtime",{}).get("reference",{}).get("step")=="line-415"
+		out["slot_sha"]=sha_before
+		_gallery_recall=self
+		_navigation=self
+		_history=self
+		feedback=Control.new()
+		feedback.visible=false
+		add_child(feedback)
+		sidebar=feedback
+		driver=Hub.new()
+		driver.ui=self
+		driver.host=self
+		driver.process_mode=Node.PROCESS_MODE_DISABLED
+		add_child(driver)
+		for kind:String in ["line","choice"]:
+			var point:String="blocked" if kind=="line" else "choice"
+			var lease:Dictionary=Domain.acquire_write_lease(Store.save_root())
+			if lease.is_empty():return out
+			await dispatch("isolated",point,kind)
+			Domain.release_write_lease(lease)
+			out[kind+"_after_denial"]=driver._auto_scene if kind=="line" else driver._auto_choice
+			await dispatch("isolated","ready" if kind=="line" else point,kind)
+			await dispatch("isolated","later" if kind=="line" else point,kind)
+		out["ok"]=out.preserved and not empty and not illegal and out.bad_over_good[1]==1 and not out.bad_over_good[2] and out.bad_over_good[3]==1 \
+			and out.line_after_denial=="" and out.choice_after_denial=="" and writes.size()==4 \
+			and not writes[0][2] and writes[1][2] and not writes[2][2] and writes[3][2] \
+			and writes[0][0]==writes[1][0] and writes[2][0]==writes[3][0] and writes[0][0]!=writes[2][0] \
+			and notes.size()==2 and driver._auto_choice!="" and driver._auto_scene!="" and driver._failed_auto==""
+		return out
+
+func _storage_tail()->bool:
+	if not data.checks.get("home",false) or game._playing or not game._title.visible or not game.all_ages_enabled() or game._navigation._history.progress_mode!="cleared":return false
+	var tested:SaveChecks=SaveChecks.new()
+	add_child(tested)
+	var result:Dictionary=await tested.protect()
+	tested.queue_free()
+	data["protected"]=result
+	return result.get("ok",false) and not game._playing and game.all_ages_enabled()

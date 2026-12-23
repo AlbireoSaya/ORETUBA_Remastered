@@ -1,0 +1,104 @@
+func _verify_reads(store:RefCounted,list:Array,pairs:Dictionary,files:Dictionary)->void:
+	var checks=load("res://fast/checks.gd")
+	var ordered:=[]
+	for row:Dictionary in list:ordered.append([ordered.size(),str(ordered.size()),row])
+	var n:=0
+	var hits:=0
+	var peak:=0
+	var mutations:=0
+	var rollbacks:=0
+	for seq:Array in [list,list.duplicate(),list,list.duplicate()]:
+		if n%2:seq.reverse()
+		var verified:={}
+		var owner=checks.new()
+		owner.begin(store._root,ordered,verified,2)
+		for row:Dictionary in seq:
+			var path:String=store._root.path_join(row.rendition.parts[0].path)
+			if not _check(store.preflight_ot_selection(row,verified,null,owner) and verified.get(path)==row.key,"accept"):owner.close();return
+			peak=maxi(peak,owner._queued.size())
+		hits+=owner.hits
+		owner.close()
+		_check(verified.size()==14 and owner._queued.is_empty() and owner._done.is_empty() and owner._scope.is_empty(),"local scope")
+		n+=1
+	for row:Dictionary in list:
+		var key:String=row.key
+		for file:String in pairs[key]:
+			var prior:={}
+			var batch=checks.new()
+			batch.begin(store._root,ordered,prior,2)
+			# Wait for all pending reads before changing a file. Do not
+			# allow even a successful read to qualify a different scope.
+			for path:String in batch._queued.keys():batch._take(path)
+			var raw:PackedByteArray=files[file].duplicate()
+			raw[raw.size()-5]^=2
+			_scratch_bytes(file,raw)
+			var foreign:bool=store.preflight_ot_selection(row,{},null,batch)
+			batch.close()
+			var valid:={}
+			batch=checks.new()
+			batch.begin(store._root,ordered,valid,2)
+			var changed:bool=store.preflight_ot_selection(row,valid,null,batch)
+			batch.close()
+			_scratch_bytes(file,files[file])
+			if not _check(not foreign and not changed and valid.is_empty(),"reject changed part "+file):return
+			if not _check(store.preflight_ot_selection(row,{}),"restored "+file):return
+			mutations+=1
+	for offset:int in 14:
+		var verified:={}
+		var batch=checks.new()
+		batch.begin(store._root,ordered,verified,2)
+		for i in offset:store.preflight_ot_selection(list[i],verified,null,batch)
+		batch.close()
+		batch.close()
+		if not _check(batch._queued.is_empty() and batch._done.is_empty(),"drain"):return
+		rollbacks+=1
+	_check(hits>=28 and peak in [2,3,4,5] and mutations==21,"read scope")
+	result.fresh={"hits":hits,"attempts":n*list.size(),"mutations":mutations,"rollback":rollbacks,"max":peak}
+	var requests:=[["native",{},{}]]
+	for row:Dictionary in list:requests.append(["entry",row,row.key])
+	var reused:=0
+	var rejected:=0
+	var traces:=0
+	for row:Dictionary in list:
+		for file:String in pairs[row.key]:
+			store._verified_files.clear()
+			art.release()
+			var raw:PackedByteArray=files[file].duplicate()
+			raw[int(raw.size()/2)]^=64
+			_scratch_bytes(file,raw)
+			var broken=store.begin_part_checks(requests)
+			var valid:bool=store.selection_files_available(row,broken)
+			broken.close()
+			_scratch_bytes(file,files[file])
+			if not _check(not valid and store._verified_files.is_empty(),"fresh altered role "+row.key):return
+			rejected+=1
+		for key:String in ["bytes","path","raster_size","sha256"]:
+			var invalid:Dictionary=row.duplicate(true)
+			var part:Dictionary=invalid.rendition.parts[0]
+			match key:
+				"bytes":part.bytes+=1
+				"path":part.path="../"+part.path
+				"raster_size":part.raster_size[1]+=1
+				"sha256":part.sha256="e".repeat(64)
+			art.release()
+			store._verified_files.clear()
+			var batch=store.begin_part_checks(requests)
+			var good:bool=store.selection_files_available(invalid,batch)
+			batch.close()
+			if not _check(not good and store._verified_files.is_empty(),"selection identity "+key):return
+			traces+=1
+	for i in 4:
+		if i%2==0:
+			store._verified_files.clear()
+			art.release()
+		requests.reverse()
+		var valid=store.begin_part_checks(requests)
+		var accepted:=0
+		for q:Array in requests:
+			if not q[1].is_empty() and store.selection_files_available(q[1],valid):accepted+=1
+		valid.close()
+		if not _check(accepted==14 and store._verified_files.size()==14,"admitted"):return
+		if i%2==1:_check(valid.started==0 and valid.hits==0,"retained checks")
+		reused+=valid.hits
+	_check(reused==28 and rejected==21 and traces==56,"selection queue")
+	result.selection_jobs={"jobs":reused,"refused":rejected,"identity":traces}

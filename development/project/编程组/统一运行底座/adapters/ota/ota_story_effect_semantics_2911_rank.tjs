@@ -1,0 +1,158 @@
+// S2909-r02 target implementation of OTA op78/op79.
+// Install after the existing action chain, before product sessions start.
+// Reuses the source-owned foreground manager, render handles and Layer parents.
+// Does not release resources, create a game entry or replace the common clock.
+var OTA2911RankVersion='ota-story-rank-2911/2';
+var OTA2911RankInstalled=0,OTA2911RankOriginalFor=void,OTA2911RankOriginalNewEntry=void;
+var OTA2911RankCalls=0,OTA2911RankCancelCount=0,OTA2911RankRekeys=0;
+function OTA2911Missing(v) { var t=typeof v; return v===null || t=='void' || t=='undefined' || t=='Undefined'; }
+function OTA2911Get(o,k,d) { if(OTA2911Missing(o)) return d; var v=o[k];return OTA2911Missing(v)?d:v; }
+function OTA2911RankNewEntry(slot,bank) {
+    var row=OTA2911RankOriginalNewEntry(slot,bank);
+    // The native constructor resets the rank base at the start of bank1.
+    row.order=20000+slot*100;
+    row.rank_task=void;row.rank_action_state=0;row.rank_physical_key=row.order;
+    return row;
+}
+function OTA2911RankBindTask(row,task) {
+    if(OTA2911Missing(task) || OTA2911Missing(task.cancel))
+        throw new Exception('OTA2911_TASK_CANCEL_REQUIRED');
+    if(!OTA2911Missing(OTA2911Get(row,'rank_task',void)))
+        throw new Exception('OTA2911_TASK_OWNER_OCCUPIED');
+    row.rank_task=task;task.owner=row;return task;
+}
+function OTA2911RankCancel(row) {
+    var task=OTA2911Get(row,'rank_task',void);
+    if(!OTA2911Missing(task)) {
+        task.cancel();
+        // Re-read after cancel: it may itself detach the owner slot.
+        var current=OTA2911Get(row,'rank_task',void);
+        if(!OTA2911Missing(current)) { current.owner=void;row.rank_task=void; }
+        OTA2911RankCancelCount++;
+    }
+    row.rank_action_state=0;
+}
+function OTA2911RankLayer(row) {
+    var handle=OTA2911Get(row,'render_handle',void);
+    return OTA2911Missing(handle)?void:OTA2911Get(handle,'layer',void);
+}
+function OTA2911RankRows(manager,bank) {
+    var out=[];
+    for(var i=0;i<manager.slot_count;i++) out.push(manager.rows[i].banks[bank]);
+    return out;
+}
+function OTA2911RankPhysicalKey(row) {
+    if(OTA2911Missing(OTA2911Get(row,'rank_physical_key',void))) row.rank_physical_key=row.order;
+    return row.rank_physical_key;
+}
+function OTA2911RankRekey(manager,bank,row,key) {
+    var layer=OTA2911RankLayer(row);
+    if(OTA2911Missing(layer)) return 0;
+    var parents=[manager.hosts[bank]];
+    var fallback=OTA2911Get(manager,'rank_fallback_hosts',void);
+    if(!OTA2911Missing(fallback) && !OTA2911Missing(fallback[bank])) parents.push(fallback[bank]);
+    var host=void;
+    for(var h=0;h<parents.count;h++) if(layer.parent===parents[h]) { host=parents[h];break; }
+    if(OTA2911Missing(host)) return 0;
+    if(OTA2911RankPhysicalKey(row)==key) return 1;
+    var rows=OTA2911RankRows(manager,bank),ordered=[],positions=[];
+    // Read physical sibling order, not logical row order. Foreign siblings
+    // keep their slots; only this native rank family's identities are reordered.
+    for(var i=0;i<rows.count;i++) {
+        var candidate=OTA2911RankLayer(rows[i]);
+        if(OTA2911Missing(candidate) || candidate.parent!==host) continue;
+        var index=0;
+        while(index<ordered.count && OTA2911RankLayer(ordered[index]).order<candidate.order) index++;
+        ordered.insert(index,rows[i]);
+    }
+    for(var j=0;j<ordered.count;j++) positions.push(OTA2911RankLayer(ordered[j]).order);
+    var selected=-1;
+    for(var k=0;k<ordered.count;k++) if(ordered[k]===row) selected=k;
+    if(selected<0) return 0;
+    ordered.erase(selected);row.rank_physical_key=key;
+    var at=0;
+    while(at<ordered.count && OTA2911RankPhysicalKey(ordered[at])<key) at++;
+    ordered.insert(at,row);
+    // Native 44F3B0 reinserts before equal key. Move from the beginning so
+    // existing layers remain valid; no detach/invalidate/reload is performed.
+    for(var p=0;p<ordered.count;p++) OTA2911RankLayer(ordered[p]).order=positions[p];
+    layer.visible=true;OTA2911RankRekeys++;
+    return 1;
+}
+function OTA2911RankPreflight(world) {
+    var pending=RSceneMemRead8(world.memory,(world.ctx+0x6725)&0xffffffff)&0xff;
+    if(!pending) return;
+    var finish=OTA2911Get(world,'ota_rank_finish_pending',void);
+    if(OTA2911Missing(finish)) throw new Exception('OTA2911_PENDING_HOST_FINISH_REQUIRED');
+    finish();
+    RSceneMemWrite8(world.memory,(world.ctx+0x6725)&0xffffffff,0);
+    RSceneMemWrite32(world.memory,(world.ctx+0x490)&0xffffffff,0);
+}
+function OTA2911RankExecute(manager,world,opcode,slot,bankValue,selector,cancel) {
+    OTA2911RankPreflight(world);
+    if(selector==1 || selector==2) throw new Exception('OTA2911_THREE_ROW_PRODUCER_NOT_BOUND');
+    slot=slot&0xffffffff;
+    if(slot>=0x80000000 || slot>=manager.slot_count) return 1;
+    var bank=((bankValue&0xff)!=0)?1:0;
+    var rows=OTA2911RankRows(manager,bank),row=rows[slot];
+    if(OTA2911Missing(OTA2911RankLayer(row))) return 2;
+    for(var i=0;i<rows.count;i++) OTA2911RankPhysicalKey(rows[i]);
+    if(cancel&0xff) OTA2911RankCancel(row);
+    var target=20000+((opcode==78)?0:(manager.slot_count-1)*100);
+    var old=(0+row.order)&0xffffffff;
+    if(old==target) return 0;
+    for(var j=0;j<rows.count;j++) {
+        var entry=rows[j],rank=(0+entry.order)&0xffffffff;
+        if(!((opcode==78)?rank<old:rank>old)) continue;
+        entry.order=(rank+((opcode==78)?100:-100))&0xffffffff;
+        var layer=OTA2911RankLayer(entry);
+        if(!OTA2911Missing(layer)) {
+            var visible=layer.visible;
+            OTA2911RankRekey(manager,bank,entry,entry.order);
+            if(!visible) layer.visible=false;
+        }
+    }
+    row.order=target;
+    if(cancel&0xff) OTA2911RankRekey(manager,bank,row,target);
+    row.phase='ordered';row.last_error='';
+    manager.last_action='op'+opcode;manager.last_result=%[slot:slot,bank:bank,order:target,effect_status:'not_an_effect'];
+    return 0;
+}
+function OTA2911RankAction(opcode,a,b,c,d,e) {
+    var cx=a;
+    if(OTA2911Missing(cx) || OTA2911Missing(OTA2911Get(cx,'world',void)) || OTA2911Missing(OTA2911Get(cx,'param_base',void)))
+        cx=RSourceTextRecordCallContext(a,b,c,d,e);
+    var world=cx.world,p=cx.param_base;
+    var slot=RSceneMemRead32(world.memory,(p+4)&0xffffffff)&0xffffffff;
+    var bank=RSceneMemRead32(world.memory,(p+0xc)&0xffffffff)&0xff;
+    var selector=RSceneMemRead32(world.memory,(p+0x14)&0xffffffff)&0xffffffff;
+    var manager=OTA2911Get(world,'ota_rank_manager',void);
+    if(OTA2911Missing(manager)) {
+        if(OTAFLAdapterOwnerHostPairReady(world)!=1) throw new Exception('OTA2911_HOST_PAIR_NOT_BOUND');
+        manager=OTAForegroundListForWorld(world);
+    }
+    var status=OTA2911RankExecute(manager,world,opcode,slot,bank,selector,1);
+    OTA2911RankCalls++;
+    Debug.message('[OTA][RANK2911] op='+opcode+' slot='+slot+' bank='+bank+' helper='+status+' handler=0');
+    return 0;
+}
+function OTA2911RankAction78(a,b,c,d,e) { return OTA2911RankAction(78,a,b,c,d,e); }
+function OTA2911RankAction79(a,b,c,d,e) { return OTA2911RankAction(79,a,b,c,d,e); }
+function OTA2911RankForOpcode(opcode) {
+    if(opcode==78) return OTA2911RankAction78;
+    if(opcode==79) return OTA2911RankAction79;
+    return OTA2911RankOriginalFor(opcode);
+}
+function OTA2911RankInstall() {
+    if(OTA2911RankInstalled) return 1;
+    if(!OTA2911Missing(global.OTAForegroundListCurrent))
+        throw new Exception('OTA2911_INSTALL_REQUIRES_PRE_SESSION');
+    OTA2911RankOriginalFor=global.OTAActionForOpcode;
+    OTA2911RankOriginalNewEntry=global.OTAFLNewEntry;
+    if(OTA2911Missing(OTA2911RankOriginalFor) || OTA2911Missing(OTA2911RankOriginalNewEntry))
+        throw new Exception('OTA2911_EXISTING_FOREGROUND_PROVIDER_REQUIRED');
+    global.OTAActionForOpcode=OTA2911RankForOpcode;
+    global.OTAFLNewEntry=OTA2911RankNewEntry;
+    OTA2911RankInstalled=1;
+    return 1;
+}

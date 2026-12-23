@@ -1,0 +1,65 @@
+## Capture-only. The plugin consumes already queued frames *before* asking
+## its decoder for more. Queue and display PTS 0 while the writing clock is
+## still on this tick. Do not start ticking the player again until that draw.
+var _capture_film:=false
+var _film_spacing:=0
+var _film_tick:=0
+var _film_first:=-1
+var _film_drawn:=-1
+var _film_times:=PackedInt32Array()
+
+
+func _prime_capture(path:String)->void:
+	_capture_film=true
+	_film_first=-1
+	_film_drawn=-1
+	_film_times.clear()
+	_film_spacing=8400 if path.get_file()=="6116e060552d3ac2077b03db2b24b5c577546c0784f539d7528447d2abada4e2.mp4" else 4700
+	_video.set_process_internal(false)
+	# Godot advances by zero on the initial process notification. Keep
+	# subsequent polling at the same PTS, two microseconds inside the
+	# frame to avoid rounding either way at an exact 30/60 Hz boundary.
+	# The smallest off-grid PTS in this library is 33.33 us from a tick.
+	_video.notification(NOTIFICATION_INTERNAL_PROCESS)
+	_video.speed_scale=0.00012
+	var deadline:=Time.get_ticks_usec()+1250000
+	while _frame_submissions==0 and Time.get_ticks_usec()<deadline and _video.is_playing():
+		_video.notification(NOTIFICATION_INTERNAL_PROCESS)
+		_video.speed_scale=0.0
+		if _frame_submissions==0:OS.delay_usec(1000)
+	if _frame_submissions==1:
+		# Give the asynchronous decoder an initial queue for the second
+		# picture. No engine / writer tick or PCM block elapses here.
+		OS.delay_msec(34)
+		_video.notification(NOTIFICATION_INTERNAL_PROCESS)
+	_video.speed_scale=1.0
+	_film_tick=Time.get_ticks_usec()
+	RenderingServer.frame_post_draw.connect(_activate_capture.bind(_operation),CONNECT_ONE_SHOT)
+
+
+func _activate_capture(operation:int)->void:
+	if _capture_film and operation==_operation and active() and not _paused and not _video_skip_requested and _video.is_playing():
+		_video.set_process_internal(true)
+
+
+func _pace_capture()->void:
+	# Very fast preroll may outrun the separate codec thread. The wall
+	# floor never changes delta or retimes video, a cue, or a mix sample.
+	var delay:=_film_tick+_film_spacing-Time.get_ticks_usec()
+	if delay>0:OS.delay_usec(delay)
+	_film_tick=Time.get_ticks_usec()
+
+
+func _mark_capture_frame()->void:
+	var draw:=Engine.get_frames_drawn()
+	if _film_first<0:
+		_film_first=Engine.get_process_frames()
+		_film_drawn=draw
+	_film_times.append(draw-_film_drawn)
+
+
+func _capture_report()->Dictionary:
+	var value:={"first":_film_first,"draw":_film_drawn,"ticks":Marshalls.raw_to_base64(_film_times.to_byte_array())}
+	_capture_film=false
+	_film_times.clear()
+	return value

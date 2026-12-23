@@ -1,0 +1,100 @@
+// ===========================================================================
+// r_lpk_storage_invoke.tjs — ISSUE-20261011-02 / LPK 归档路由适配层（A 模块）
+//
+// 本文件只做路由与 ABI 参数落槽：不复制既有 SDK 实现，不自建递归，不改旧签名。
+// 两个精确新函数：
+//   RLPKStorageInvoke         LPK 六入口 -> 既有 SDK 模块
+//   RProviderLPKStorageInvoke LPK 六入口 -> RLPKStorageInvoke
+//                             其它目标   -> 既有 RProviderStorageInvoke
+//
+// 依赖（宿主持有并显式同载；本文件不加载、不重定义、不修改）：
+//   RLPKTrie / RLPKOpenByName        r_lpk_entry.tjs
+//   RLPKSeekEntry / RLPKOpenByIndex  r_lpk_record.tjs
+//   RLPKRead                         r_lpk_reader.tjs
+//   RLPKDecode                       r_lpk_codec.tjs
+//   RProviderStorageInvoke           r_provider_storage_invoke.tjs
+//
+// 上下文约束（硬，调用者负责）：
+//   * 单一上下文不得并发 / 重入；每条活动 LPK 链提供独立上下文。
+//   * 串行复用须每次写全参数；未初始化局部保持既有内存语义，不预置整块栈。
+//   * name_scratch 至少 260 字节；read_frame 向下至少 0xd440（decoder 位于 frame-0xd440；环窗从其 +4 向上 4113 字节），向上至 frame+0x1c 已映射；可额外保留冗余但非最小必需。
+//   * name_scratch 与 read_frame 互不重叠，也不与对象 / 索引 / 输出 / 外部分配重叠。
+//   * rh 是真正的 WORD 读取回调，不得用两次 rb 代替。
+//   * nested 由宿主闭包持有并再次路由组合入口；本文件不得把它换成本文件递归。
+//
+// ABI 准备写：0x491430 分支进 RLPKRead 前写 read_frame+8/+c/+10/+14/+18 共 5 个
+// DWORD，属显式 ABI 参数落槽（差分流可排除这 5 个写）；不得据此排除 LPK 真实
+// 业务读写 / seek / read 调用。未知目标一律透明回落到 nested，不猜、不吞。
+// ===========================================================================
+
+function RLPKStorageInvoke(rd, wr, rh, rb, wb, target, obj, args, lpkFrames, foreign, nested)
+{
+    var U = 0xffffffff;
+    var t = target & U;
+
+    if (t == 0x491360) {
+        // 按名打开：args = name, allocCB, outSlots, progressCB, progressCtx
+        var nameScratch = lpkFrames.name_scratch & U;
+        return RLPKOpenByName(rd, rh, rb, obj & U,
+            args[0] & U, args[1] & U, args[2] & U, args[3] & U, args[4] & U,
+            nameScratch, foreign, nested) & U;
+    }
+
+    if (t == 0x4913f0) {
+        // 按索引打开：args = index, allocCB, outSlots, progressCB, progressCtx
+        return RLPKOpenByIndex(rd, obj & U,
+            args[0] & U, args[1] & U, args[2] & U, args[3] & U, args[4] & U,
+            nested) & U;
+    }
+
+    if (t == 0x4912a0) {
+        // 记录寻址：args = index, flagOut, storedOut, sizeOut, offsetOut
+        return RLPKSeekEntry(rd, rb, wr, wb, obj & U,
+            args[0] & U, args[1] & U, args[2] & U, args[3] & U, args[4] & U,
+            foreign) & U;
+    }
+
+    if (t == 0x491430) {
+        // 读取器：先落 5 个 ABI 参数槽，再以 read_frame 为 frame 进 RLPKRead
+        var readFrame = lpkFrames.read_frame & U;
+        wr((readFrame + 8) & U, args[0] & U);
+        wr((readFrame + 0xc) & U, args[1] & U);
+        wr((readFrame + 0x10) & U, args[2] & U);
+        wr((readFrame + 0x14) & U, args[3] & U);
+        wr((readFrame + 0x18) & U, args[4] & U);
+        return RLPKRead(rd, rb, wr, wb, obj & U, readFrame, foreign, nested) & U;
+    }
+
+    if (t == 0x4b0c80) {
+        // 解码：obj 即 this(decoder)，args = source, outSlot, outLen, allocFlag
+        return RLPKDecode(rd, rb, wr, wb, obj & U,
+            args[0] & U, args[1] & U, args[2] & U, args[3] & U, nested) & U;
+    }
+
+    if (t == 0x4f9a20) {
+        // trie 匹配：args = trie, mode, name, caseFlag；scratch 槽固定 name_scratch
+        var nameScratch = lpkFrames.name_scratch & U;
+        return RLPKTrie(rd, rh, rb,
+            args[0] & U, args[1] & U, args[2] & U, args[3] & U,
+            nameScratch, foreign) & U;
+    }
+
+    // 未知目标一律透明回落，不猜、不吞
+    return nested(t, obj, args);
+}
+
+function RProviderLPKStorageInvoke(rd, wr, rh, rb, wb, target, obj, args, providerFrames, lpkFrames, foreign, nested, signal, classify)
+{
+    var U = 0xffffffff;
+    var t = target & U;
+
+    if (t == 0x491360) { return RLPKStorageInvoke(rd, wr, rh, rb, wb, t, obj, args, lpkFrames, foreign, nested) & U; }
+    if (t == 0x4913f0) { return RLPKStorageInvoke(rd, wr, rh, rb, wb, t, obj, args, lpkFrames, foreign, nested) & U; }
+    if (t == 0x4912a0) { return RLPKStorageInvoke(rd, wr, rh, rb, wb, t, obj, args, lpkFrames, foreign, nested) & U; }
+    if (t == 0x491430) { return RLPKStorageInvoke(rd, wr, rh, rb, wb, t, obj, args, lpkFrames, foreign, nested) & U; }
+    if (t == 0x4b0c80) { return RLPKStorageInvoke(rd, wr, rh, rb, wb, t, obj, args, lpkFrames, foreign, nested) & U; }
+    if (t == 0x4f9a20) { return RLPKStorageInvoke(rd, wr, rh, rb, wb, t, obj, args, lpkFrames, foreign, nested) & U; }
+
+    // 非 LPK 目标：交既有提供商层，不重复实现，不改其签名
+    return RProviderStorageInvoke(rd, wr, rb, wb, t, obj, args, providerFrames, foreign, nested, signal, classify);
+}

@@ -1,0 +1,178 @@
+// r_sob_copy_relocate.tjs
+// SOB 链接步骤：把只读源区间里的 body 逐字节复制到调用方新分配的目标，再按表 0..4 顺序写入重定位值。
+// 纯注入式回调：不注册真实原生、不调用外部宿主 API、不执行原始 EXE、不释放/不覆写源区。
+//
+// desc（与 E01 RSobContainerRead 共享的同一份描述）：
+//   %["magic"=>u32, "sourceBase"=>u32, "sourceSize"=>bytes, "header"=>bodyoffset,
+//     "ss"=>代码字节数, "se"=>body字节数,
+//     "maps"=>Array(6)，每组是 Array，元素是 [site u32, value u32]]
+// 源区间 [sourceBase+header, sourceBase+header+se) 只读，本函数永远不会写它。
+// 目标区间 [destBase, destBase+se) 必须是调用方新分配内存：拒绝与源文件区间重叠、拒绝 2^32 回绕。
+// 组 0/1/2: new = vectors[ti][value]（value 是索引；vector 可稀疏，只需提供本 SOB 实际引用的索引；值为绝对槽/原生函数/命名单元地址，不再乘 12）；
+// 组 3:    new = (funcBase + value) & 0xffffffff；
+// 组 4:    new = (destBase + value) & 0xffffffff。
+// 不读取旧盘字、不要求 diskword == 重定位值（旧值来自另一次加载）、vector 组不重复加基址。
+// 代码区 site(<ss) 必须 4 字节对齐；数据区 site >= ss 允许非对齐 dword 写（与 RMemory 回调一致）。
+// 同一 site 不允许组内/跨组重复；table5 必须为空；不设固定 4096 项上限。
+// 全部校验与重定位计划在第一次 wb/wr 之前完成，非法候选不会造成部分写入。
+
+function RSobCopyRelocate(rd, wr, rb, wb, desc, destBase, funcBase, vectors)
+{
+	// rd 暂不参与本链接步骤，仅保留签名齐平；写入只走 wb(复制) 与 wr(重定位)。
+	if (typeof rd == "void" || rd == null
+		|| typeof wr == "void" || wr == null
+		|| typeof rb == "void" || rb == null
+		|| typeof wb == "void" || wb == null)
+		throw new Exception("RSOB_RELOCATE_BAD_CALLBACK: rd/wr/rb/wb must be callable");
+
+	if (typeof desc != "Object" || desc == null)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: descriptor must be a Dictionary");
+
+	var magic = desc.magic;
+	var sourceBase = desc.sourceBase;
+	var sourceSize = desc.sourceSize;
+	var header = desc.header;
+	var codeBytes = desc.ss;
+	var bodyBytes = desc.se;
+	var maps = desc.maps;
+
+	if (typeof magic != "Integer" || magic < 0 || magic > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: magic must be u32");
+	if (magic != 0x30424f53 && magic != 0x32424f53)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: magic must be SOB0 or SOB2");
+	if (typeof sourceBase != "Integer" || sourceBase < 0 || sourceBase > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: sourceBase must be u32");
+	if (typeof sourceSize != "Integer" || sourceSize < 0 || sourceSize > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: sourceSize must be u32");
+	if (typeof header != "Integer" || header < 0 || header > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: header must be u32");
+	if (typeof codeBytes != "Integer" || codeBytes < 0 || codeBytes > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: ss must be a u32 integer");
+	if (typeof bodyBytes != "Integer" || bodyBytes < 0 || bodyBytes > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: se must be a u32 integer");
+	if ((codeBytes % 4) != 0)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: ss must be 4-byte aligned");
+	if (codeBytes > bodyBytes)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: ss must not exceed se");
+	if (header + bodyBytes != sourceSize)
+		throw new Exception("RSOB_RELOCATE_BAD_DESC: header+se must equal sourceSize");
+	if (sourceBase + sourceSize > 4294967296)
+		throw new Exception("RSOB_RELOCATE_SOURCE_WRAP: sourceBase+sourceSize exceeds 2^32");
+
+	if (typeof destBase != "Integer" || destBase < 0 || destBase > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_DEST_BASE: destBase must be u32");
+	if (typeof funcBase != "Integer" || funcBase < 0 || funcBase > 4294967295)
+		throw new Exception("RSOB_RELOCATE_BAD_FUNC_BASE: funcBase must be u32");
+	if (destBase + bodyBytes > 4294967296)
+		throw new Exception("RSOB_RELOCATE_DEST_WRAP: destBase + se exceeds 2^32");
+
+	if (bodyBytes > 0 && sourceSize > 0
+		&& destBase < sourceBase + sourceSize
+		&& sourceBase < destBase + bodyBytes)
+		throw new Exception("RSOB_RELOCATE_OVERLAP: destination overlaps the readonly source file range");
+
+	if (!(vectors instanceof "Array") || vectors.count != 3)
+		throw new Exception("RSOB_RELOCATE_BAD_VECTORS: need exactly 3 vector arrays");
+	for (var vi = 0; vi < 3; vi++)
+	{
+		var vec = vectors[vi];
+		if (!(vec instanceof "Array"))
+			throw new Exception("RSOB_RELOCATE_BAD_VECTORS: vectors[" + vi + "] must be an Array");
+	}
+
+	if (!(maps instanceof "Array") || maps.count != 6)
+		throw new Exception("RSOB_RELOCATE_BAD_TABLES: maps must hold exactly 6 tables");
+	for (var mt = 0; mt < 6; mt++)
+	{
+		if (!(maps[mt] instanceof "Array"))
+			throw new Exception("RSOB_RELOCATE_BAD_TABLES: table " + mt + " must be an Array of [site, value] pairs");
+	}
+	if (maps[5].count != 0)
+		throw new Exception("RSOB_RELOCATE_TABLE5_NONEMPTY: table5 must be empty");
+
+	// ---- 只构建重定位计划，不做任何写入 ----
+	var seen = %[];
+	var planSites = new Array();
+	var planValues = new Array();
+	var groupCounts = new Array();
+	var relocationCount = 0;
+
+	for (var ti = 0; ti < 5; ti++)
+	{
+		var table = maps[ti];
+		var groupCount = 0;
+		for (var ri = 0; ri < table.count; ri++)
+		{
+			var pair = table[ri];
+			if (!(pair instanceof "Array") || pair.count < 2)
+				throw new Exception("RSOB_RELOCATE_BAD_TABLE_ENTRY: table " + ti + " entry " + ri + " is not a [site, value] pair");
+			var site = pair[0];
+			var value = pair[1];
+			if (typeof site != "Integer" || site < 0 || site > 4294967295)
+				throw new Exception("RSOB_RELOCATE_BAD_SITE: table " + ti + " entry " + ri + " site must be u32");
+			if (typeof value != "Integer" || value < 0 || value > 4294967295)
+				throw new Exception("RSOB_RELOCATE_BAD_VALUE: table " + ti + " entry " + ri + " value must be u32");
+			if (site + 4 > bodyBytes)
+				throw new Exception("RSOB_RELOCATE_SITE_OUT_OF_BODY: table " + ti + " site " + site + " + 4 > se");
+			if (site < codeBytes && (site % 4) != 0)
+				throw new Exception("RSOB_RELOCATE_MISALIGNED_CODE_SITE: table " + ti + " code site " + site + " is not 4-byte aligned");
+			var siteKey = "site:" + site;
+			if (seen[siteKey] == 1)
+				throw new Exception("RSOB_RELOCATE_DUPLICATE_SITE: site " + site + " appears more than once (table " + ti + ")");
+			seen[siteKey] = 1;
+
+			var newValue;
+			if (ti < 3)
+			{
+				if (value >= vectors[ti].count)
+					throw new Exception("RSOB_RELOCATE_VECTOR_INDEX: table " + ti + " index " + value + " out of range " + vectors[ti].count);
+				newValue = vectors[ti][value];
+				if (typeof newValue != "Integer" || newValue < 0 || newValue > 4294967295)
+					throw new Exception("RSOB_RELOCATE_VECTOR_VALUE: table " + ti + " index " + value + " has no u32 value");
+			}
+			else if (ti == 3)
+			{
+				newValue = (funcBase + value) & 0xffffffff;
+				if (newValue < 0)
+					newValue += 4294967296;
+			}
+			else
+			{
+				newValue = (destBase + value) & 0xffffffff;
+				if (newValue < 0)
+					newValue += 4294967296;
+			}
+			if (typeof newValue != "Integer" || newValue < 0 || newValue > 4294967295)
+				throw new Exception("RSOB_RELOCATE_BAD_NEW_VALUE: computed value for site " + site + " is not u32");
+
+			planSites.add(site);
+			planValues.add(newValue);
+			groupCount++;
+		}
+		groupCounts.add(groupCount);
+		relocationCount += groupCount;
+	}
+
+	// ---- 复制 body：逐字节 rb -> wb，保留奇数尾字节 ----
+	var sourceBody = sourceBase + header;
+	for (var ci = 0; ci < bodyBytes; ci++)
+	{
+		wb(destBase + ci, rb(sourceBody + ci));
+	}
+
+	// ---- 按组顺序落写（数据区 site >= ss 允许非对齐 dword 写） ----
+	for (var pi = 0; pi < planSites.count; pi++)
+	{
+		wr(destBase + planSites[pi], planValues[pi]);
+	}
+
+	return %[
+		"codeBase" => destBase,
+		"codeBytes" => codeBytes,
+		"bodyBytes" => bodyBytes,
+		"relocationCount" => relocationCount,
+		"groupCounts" => groupCounts,
+		"sourceBase" => sourceBase,
+		"sourceHeader" => header
+	];
+}

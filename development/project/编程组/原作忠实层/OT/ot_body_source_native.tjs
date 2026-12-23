@@ -1,0 +1,2426 @@
+// ot_body_source_native.tjs
+// Type-0x6E body-object provider for the current OT host.
+//
+// Derived from the frozen A-family provider
+// (dispatch-20261101-node6-ot-body-consumer-family/ot_story_object_native.tjs,
+// sha256 c4e55694...).  The six story-object functions are kept verbatim; the
+// body family is extended with source-field consumption and host-compatible
+// fallbacks.  It never edits G, the 40 host, maps, voice, audio or the VM.
+//
+// Same-build PE anchors (re-derived by prepare_body_probe.py --static):
+//   ctor 0x4098A0: vtable 0x4ED950, +0x298 manager, +0x29C host/font object,
+//                  +0x2A0 text record, +0x2A4 layout, +0x2A8 enabled,
+//                  +0x2BC layout param, +0x2C0 parent, +0x2C4 owner.
+//   factory 0x408EC0 caller 0x420700: +0x298=[0x503258] manager,
+//                  +0x29C=[0x503214] host/font object (not zero).
+//   record 0x409060 (0x34 bytes, vtable 0x4ED924): +0x20 owner, +0x24 status,
+//                  +0x25 kind, +0x26 first-line flag, +0x30 pending advance.
+//   set 0x409B30 / reset 0x409CC0 / advance 0x409D50 / commit 0x4093A0.
+//   draw 0x409970 (vtable slot 33): parent +0x2C0 slot 33, color 0x45A150,
+//                  layout draw 0x457950 with +0x240.  The PE draw does NOT
+//                  read +0x40..+0x4C directly; the provider's rect use is a
+//                  consumer approximation and is tagged as such.
+//   rect 0x45A200 (vtable slot 34): writes +0x40/+0x44/+0x48/+0x4C (ret 0x14);
+//                  no direct caller in the image, values are runtime-only.
+//   color 0x45A150 (vtable slot 44): writes +0x38/+0x3C/+0x3D (ret 0x10).
+//   layout init 0x4576D0: arg1 is the font object; requires font+0x94 HFONT,
+//                  sets layout+0x20=font and layout+0x38=font cell height.
+//   layout draw 0x457950: font+0x98/+0x9C/+0xA4 and layout+0x38, font+0x94.
+//   status writers: 0x4091CE -> 2, 0x409218/0x409366 -> 3,
+//                  0x409587 -> 4, 0x4093DF -> 1.
+//   h462 0x431EA0: frame[0] -> text ptr, global 0x503258 -> manager 0x455A40.
+//
+// Source classes are explicit: original_native, target_host,
+// target_proxy_scratch, fixture.  The 40E 608/608 status=2 objects at
+// 0x600C0000 are target_proxy_scratch, never source initialization proof.
+// The default status profile is pe_parser (2 at set-text, 3/4 on advance,
+// 1 on commit), not observed_2.
+//
+// Scratch ranges are moved away from the old consumer:
+//   body object 0x600C2000 + slot*0x400 (8 slots, inside 0x600C0000+0x4000)
+//   record      0x600F0000 + slot*0x100 (8 slots, inside 0x600F0000+0x1000)
+//   layout      0x600F0800 + slot*0x60
+//   manager     0x600F0B80
+// The old consumer uses 0x600C0000+slot*0x400 and 0x600D0000+slot*0x100;
+// there is no overlap.
+
+var OTK10StoryObjects = %[];
+var OTK10StoryResMap = %[];
+var OTK10StoryOrder = [];
+var OTK10StoryWindow = void;
+var OTK10StoryBase = void;
+var OTK10StoryTextBase = void;
+var OTK10StoryCreated = 0;
+var OTK10StoryBound = 0;
+var OTK10StoryRebinds = 0;
+var OTK10StoryUpdates = 0;
+var OTK10StoryReleased = 0;
+var OTK10StoryH233Touches = 0;
+var OTK10StoryUnknown = 0;
+var OTK10StoryCurrentDisplay = "";
+var OTK10StoryCurrentName = "";
+var OTK10StoryCurrentPtr = 0;
+var OTK10StoryTextCaptured = 0;
+var OTK10StoryTextDrawn = 0;
+var OTK10StoryTextCleared = 0;
+var OTK10StoryTextColorApplied = 0;
+var OTK10StoryTextLayoutSentinel = 0;
+var OTK10StoryTextLayoutUnproven = 0;
+var OTK10StoryTextDrawSentinel = 0;
+var OTK10StoryTextDrawUnproven = 0;
+var OTK10StoryOrigH462 = void;
+var OTK10StoryTextHook = 0;
+
+// ---------------------------------------------------------------------------
+// type-0x6E body object state (constructor / record / manager / draw)
+// ---------------------------------------------------------------------------
+var OTK10BodyObjects = %[];
+var OTK10BodyOrder = [];
+var OTK10BodySlotNext = 0;
+var OTK10BodyCreated = 0;
+var OTK10BodyAttached = 0;
+var OTK10BodySetCount = 0;
+var OTK10BodyResetCount = 0;
+var OTK10BodyAdvanceCount = 0;
+var OTK10BodyDrawCount = 0;
+var OTK10BodyDrawSkippedNoRect = 0;
+var OTK10BodyDrawSkippedNoFont = 0;
+var OTK10BodyNoRectLogged = 0;
+var OTK10BodyLayoutEmulated = 0;
+var OTK10BodyGuestWrites = 0;
+var OTK10BodyGuestWriteFail = 0;
+var OTK10BodyTakeOver = 1;
+var OTK10BodyEnable = 1;
+// Presentation-chain counters are read-only evidence for the host/AV probes.
+// They never change draw/takeover decisions.
+var OTK10BodyMessageTotal = 0;
+var OTK10BodyMessageDeferred = 0;
+var OTK10BodyEmbeddedChildLogged = 0;
+var OTK10BodyEmbeddedChildConstructed = 0;
+// The PE set-text path allocates a layout only when +0x2BC != 0.  Do not
+// fabricate a guest layout by default; the host font supplies line height.
+var OTK10BodyForceLayout = 0;
+// Default profile is PE-derived: 2 at set-text (0x4091CE), 3 at paragraph end
+// (0x409218/0x409366), 4 at parser2 end (0x409587), 1 at commit (0x4093DF).
+// "observed_2" is retained only as an explicit target-proxy compatibility
+// mode and is never the default or source proof.
+var OTK10BodyStatusProfile = "pe_parser";
+var OTK10BodyStatusSource = "pe_parser_2_3_4_1";
+var OTK10BodyManager = %[];
+var OTK10BodyManagerPtr = 0x600F0B80;
+var OTK10BodyRealManagerPtr = 0x503258;
+var OTK10BodyStaticHostObject = 0x503214;
+var OTK10BodyHostObject = 0;
+var OTK10BodyHostObjectSource = "none";
+// H690 creates one type-0x6E body and binds the three exact SYS message-frame
+// resources.  The source PE receiver at 0x503280 is not reconstructed here;
+// the existing OTK10BodyObjects map is the product-side identity map for KRKR
+// handles and their message-frame resources.
+var OTK10BodyH690CurrentObj = 0;
+var OTK10BodyH690Calls = 0;
+var OTK10BodyH690Created = 0;
+var OTK10BodyH690FrameLoads = 0;
+var OTK10BodyH690FrameLoadFailures = 0;
+var OTK10BodyH690Ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+var OTK10BodyObjBase = 0x600C2000;
+var OTK10BodyObjStride = 0x400;
+var OTK10BodyObjSlots = 8;
+var OTK10BodyRecBase = 0x600F0000;
+var OTK10BodyRecStride = 0x100;
+var OTK10BodyLayoutBase = 0x600F0800;
+var OTK10BodyLayoutStride = 0x60;
+var OTK10BodyVtable = 0x4ED950;
+var OTK10BodyRecordVtable = 0x4ED924;
+var OTK10BodyLayoutVtable = 0x4EE688;
+var OTK10BodyCurrent = 0;
+var OTK10BodyLastTag = "";
+var OTK10BodySourceFields = void;
+var OTK10BodySourceRectValid = 0;
+var OTK10BodySourceRectL = 0;
+var OTK10BodySourceRectT = 0;
+var OTK10BodySourceRectR = 0;
+var OTK10BodySourceRectB = 0;
+var OTK10BodySourceColorValid = 0;
+var OTK10BodySourceColorRgb = 0xffffff;
+var OTK10BodySourceColorAlpha = 255;
+var OTK10BodySourceColorMode = 0;
+var OTK10BodySourceFontValid = 0;
+var OTK10BodySourceFontFace = "";
+var OTK10BodySourceFontSize = 0;
+var OTK10BodySourceFontHeight = 0;
+var OTK10BodySourceFontWeight = 0;
+var OTK10BodySourceFontCharset = 0;
+var OTK10BodySourceLineHeight = 0;
+var OTK10BodySourceStatusFirst = -1;
+var OTK10BodySourceStatusEnd = -1;
+var OTK10BodySourceManagerPtr = 0;
+var OTK10BodySourceObjectPtr = 0;
+var OTK10BodySourceClass = "unknown";
+
+function OTK10StoryMissing(value)
+{
+    var kind = typeof value;
+    return (kind == "void" || kind == "undefined" || kind == "Undefined" || value === null);
+}
+
+function OTK10StoryLog(tag, message)
+{
+    try { OTK10Log(tag, message); }
+    catch (eLog) { Debug.message("[OTK10] " + tag + " " + message); }
+}
+
+function OTK10StoryObjectInit(window, base, textBase)
+{
+    OTK10StoryWindow = window;
+    OTK10StoryBase = base;
+    OTK10StoryTextBase = textBase;
+    return 1;
+}
+
+function OTK10StoryTryHost()
+{
+    if (!OTK10StoryMissing(OTK10StoryWindow) && !OTK10StoryMissing(OTK10StoryBase))
+        return 1;
+    try
+    {
+        if (OTK10Missing(OTK10Win) || OTK10Missing(OTK10WinLayer) ||
+            OTK10Missing(OTK10WinText))
+            return 0;
+        OTK10StoryObjectInit(OTK10Win, OTK10WinLayer, OTK10WinText);
+        OTK10StoryLog("STORY_SOURCE_HOST_READY", "lazy_host_init=1");
+        return 1;
+    }
+    catch (eHost)
+    {
+        return 0;
+    }
+}
+
+function OTK10StoryCaptureText(ptr)
+{
+    try
+    {
+        // Current G59 normal host: scene 0 uses the source-mapped scene text
+        // table installed by ot_text_voice_map_loader.tjs.  The old
+        // OTK10TextMap path is kept as the scene 1/2/3 fallback.
+        var text = void;
+        var sourceKind = "legacy_map";
+        if (OTK10ActiveScene == 0)
+        {
+            try
+            {
+                text = OTK10SourceSceneTextMap["" + ptr];
+                if (!OTK10StoryMissing(text)) sourceKind = "source_scene_map";
+            }
+            catch (eSourceMap) { text = void; }
+        }
+        if (OTK10StoryMissing(text))
+        {
+            var map = OTK10TextMap;
+            if (OTK10ActiveScene == 2) map = OTK10TextMap2;
+            else if (OTK10ActiveScene == 3) map = OTK10TextMap3;
+            try { text = map["" + ptr]; } catch (eLegacyMap) { text = void; }
+        }
+        if (OTK10StoryMissing(text)) return 0;
+        var display = OTK10DisplayTextOf(text);
+        var name = OTK10NameTagOf(text);
+        OTK10StoryCurrentPtr = ptr;
+        OTK10StoryCurrentDisplay = display;
+        OTK10StoryCurrentName = name;
+        OTK10StoryTextCaptured = OTK10StoryTextCaptured + 1;
+        OTK10StoryLog("STORY_TEXT_CAPTURE", "ptr=" + ptr + " chars=" + display.length +
+                      " name_len=" + name.length + " source_kind=" + sourceKind);
+        try { OTK10BodyOnMessage(ptr); }
+        catch (eBodyMsg) { OTK10BodyLog("BODY_MESSAGE_FAIL", "ptr=" + ptr +
+                                        " err=" + eBodyMsg.message); }
+        return 1;
+    }
+    catch (eCapture)
+    {
+        OTK10StoryLog("STORY_TEXT_CAPTURE_FAIL", "ptr=" + ptr + " err=" + eCapture.message);
+        return 0;
+    }
+}
+
+function OTK10StoryH462(framePtr)
+{
+    var ptr = OTK10Read32(framePtr);
+    var ret = OTK10StoryOrigH462(framePtr);
+    OTK10StoryCaptureText(ptr);
+    return ret;
+}
+
+function OTK10StoryInstallTextHook()
+{
+    try
+    {
+        if (typeof OTK10NativeHandlers == "void") return 0;
+        var original = OTK10NativeHandlers["" + 4398752];
+        if (!OTK10IsFunction(original)) return 0;
+        OTK10StoryOrigH462 = original;
+        OTK10NativeHandlers["" + 4398752] = OTK10StoryH462;
+        OTK10StoryTextHook = 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_HOOK", "h462_wrapped=1");
+        return 1;
+    }
+    catch (eHook)
+    {
+        OTK10StoryLog("STORY_SOURCE_TEXT_HOOK_FAIL", "err=" + eHook.message);
+        return 0;
+    }
+}
+
+// Fixture-only seeding: real integration uses the 40E h228 OTK10ResObjects rows.
+function OTK10StorySeedResource(obj, hash, path, w, h)
+{
+    OTK10StoryResMap["" + obj] = %[hash: hash, path: path, w: w, h: h, obj: obj];
+    return 1;
+}
+
+function OTK10StoryResolve(obj)
+{
+    var row = void;
+    try
+    {
+        row = OTK10ResObjects["" + obj];
+        if (OTK10StoryMissing(row)) row = void;
+    }
+    catch (eRes)
+    {
+        row = void;
+    }
+    if (OTK10StoryMissing(row)) row = OTK10StoryResMap["" + obj];
+    if (OTK10StoryMissing(row)) return void;
+    if (OTK10StoryMissing(row.path) || row.path == "") return void;
+    return row;
+}
+
+function OTK10StoryEnsureTextLayer(rec)
+{
+    if (!OTK10StoryMissing(rec.text_layer)) return rec.text_layer;
+    if (OTK10StoryMissing(OTK10StoryWindow) || OTK10StoryMissing(OTK10StoryTextBase))
+        return void;
+    var layer = new Layer(OTK10StoryWindow, OTK10StoryTextBase);
+    layer.setImageSize(800, 1200);
+    layer.setSizeToImageSize();
+    layer.visible = true;
+    rec.text_layer = layer;
+    return layer;
+}
+
+function OTK10StoryFullRect(rec)
+{
+    var w = 800;
+    var h = 1200;
+    if (!OTK10StoryMissing(rec) && !OTK10StoryMissing(rec.text_layer))
+    {
+        try { if (rec.text_layer.imageWidth > 0) w = rec.text_layer.imageWidth; } catch (ew) { }
+        try { if (rec.text_layer.imageHeight > 0) h = rec.text_layer.imageHeight; } catch (eh) { }
+    }
+    return %[left: 0, top: 0, right: w, bottom: h, width: w, height: h, mode: "default_full"];
+}
+
+function OTK10StoryBind(obj, tag)
+{
+    var row = OTK10StoryResolve(obj);
+    if (OTK10StoryMissing(row))
+    {
+        OTK10StoryUnknown = OTK10StoryUnknown + 1;
+        return void;
+    }
+    var rec = OTK10StoryObjects["" + obj];
+    if (OTK10StoryMissing(rec))
+    {
+        rec = %[
+            obj: obj, status: "new", hash: 0, path: "", w: 0, h: 0,
+            created: 1, bound: 0, released: 0, updates: 0, h233: 0,
+            color: 0, color_rgb: 0, color_coeff: [], color_applied: 0,
+            color_derived: 0, color_exact: 0, color_invalid: 0,
+            text_a4: 0, text_a8: 0, text_a12: 0,
+            text_layout_mode: "default_full", text_layout_unproven: 0,
+            text_layout_raw: [], clip_rect: void,
+            text_draw_mode: "default_full", text_draw_unproven: 0,
+            text_draw_raw: [],
+            tx: 0, ty: 0, layout_source: "none",
+            text_value: "", text_chars: 0, text_set: 0, text_drawn: 0,
+            text_lines: 0, text_clipped: 0, text_source: "",
+            text_color_exact: 0,
+            ops: 0, last: "new", layer: void, text_layer: void
+        ];
+        rec.clip_rect = %[left: 0, top: 0, right: 800, bottom: 1200,
+                          width: 800, height: 1200, mode: "default_full"];
+        OTK10StoryObjects["" + obj] = rec;
+        OTK10StoryOrder.push(obj);
+        OTK10StoryCreated = OTK10StoryCreated + 1;
+    }
+    if (rec.released == 1) return rec;
+    var changed = (rec.hash != row.hash || rec.path != row.path);
+    var old_hash = rec.hash;
+    if (OTK10StoryMissing(rec.layer))
+    {
+        if (OTK10StoryMissing(OTK10StoryWindow) || OTK10StoryMissing(OTK10StoryBase))
+        {
+            if (OTK10StoryTryHost() == 0)
+            {
+                OTK10StoryUnknown = OTK10StoryUnknown + 1;
+                rec.status = "host_missing";
+                return rec;
+            }
+        }
+        try
+        {
+            var layer = new Layer(OTK10StoryWindow, OTK10StoryBase);
+            layer.loadImages(row.path);
+            layer.setSizeToImageSize();
+            layer.visible = true;
+            rec.layer = layer;
+        }
+        catch (eCreate)
+        {
+            rec.status = "host_load_failed";
+            OTK10StoryUnknown = OTK10StoryUnknown + 1;
+            return rec;
+        }
+    }
+    else if (changed)
+    {
+        try
+        {
+            rec.layer.loadImages(row.path);
+            rec.layer.setSizeToImageSize();
+            rec.layer.visible = true;
+        }
+        catch (eReload)
+        {
+            rec.status = "host_reload_failed";
+            OTK10StoryUnknown = OTK10StoryUnknown + 1;
+            return rec;
+        }
+    }
+    if (changed && rec.bound == 1)
+    {
+        OTK10StoryRebinds = OTK10StoryRebinds + 1;
+        OTK10StoryLog("STORY_SOURCE_REBIND", "obj=" + obj + " old_hash=" + old_hash +
+                      " new_hash=" + row.hash + " w=" + rec.layer.imageWidth +
+                      " h=" + rec.layer.imageHeight + " tag=" + tag);
+    }
+    rec.hash = row.hash;
+    rec.path = row.path;
+    rec.w = rec.layer.imageWidth;
+    rec.h = rec.layer.imageHeight;
+    rec.status = "bound";
+    rec.last = tag;
+    rec.ops = rec.ops + 1;
+    if (rec.bound == 0)
+    {
+        rec.bound = 1;
+        OTK10StoryBound = OTK10StoryBound + 1;
+        OTK10StoryLog("STORY_SOURCE_BIND", "obj=" + obj + " hash=" + rec.hash +
+                      " w=" + rec.w + " h=" + rec.h + " path_len=" + rec.path.length +
+                      " tag=" + tag);
+    }
+    return rec;
+}
+
+function OTK10StoryTouch(obj, tag)
+{
+    var rec = OTK10StoryBind(obj, tag);
+    if (OTK10StoryMissing(rec)) return 0;
+    if (rec.released == 1) return 0;
+    rec.h233 = rec.h233 + 1;
+    rec.manager_touches = rec.h233;
+    OTK10StoryH233Touches = OTK10StoryH233Touches + 1;
+    OTK10StoryLog("STORY_SOURCE_H233", "obj=" + obj + " hash=" + rec.hash +
+                  " vtable_expected=5169808 flag_semantics=not_claimed");
+    return 1;
+}
+
+function OTK10StoryUpdate(obj, a4, tag)
+{
+    var rec = OTK10StoryBind(obj, tag);
+    if (OTK10StoryMissing(rec)) return 0;
+    if (rec.released == 1) return 0;
+    rec.updates = rec.updates + 1;
+    rec.last_update = a4;
+    if (!OTK10StoryMissing(rec.layer)) rec.layer.visible = true;
+    OTK10StoryUpdates = OTK10StoryUpdates + 1;
+    return 0;
+}
+
+function OTK10StoryU16(value)
+{
+    return value & 0xffff;
+}
+
+function OTK10StoryS16(value)
+{
+    var v = value & 0xffff;
+    if (v >= 0x8000) v = v - 0x10000;
+    return v;
+}
+
+function OTK10StoryClampByte(value)
+{
+    if (value < 0) return 0;
+    if (value > 255) return 255;
+    return value;
+}
+
+// Same-build PE: 0x4B9060 forwards six words to 0x466F50, which uses
+// (mul0,mul1,mul2) as RGB multipliers and (add0,add1,add2) as RGB adds
+// (pmullw + psrlw 7 + paddsw).  The derivation below is exact only for a
+// white source glyph; it is marked derived, not an exact source RGB.
+function OTK10StoryColorFromCoeff(c0, c1, c2, c3, c4, c5)
+{
+    var r = OTK10StoryClampByte(((c0 * 255) >> 7) + c3);
+    var g = OTK10StoryClampByte(((c1 * 255) >> 7) + c4);
+    var b = OTK10StoryClampByte(((c2 * 255) >> 7) + c5);
+    return (r << 16) | (g << 8) | b;
+}
+
+function OTK10StoryColorValid(c0, c1, c2, c3, c4, c5)
+{
+    if (c0 < 0 || c0 > 0x100) return 0;
+    if (c1 < 0 || c1 > 0x100) return 0;
+    if (c2 < 0 || c2 > 0x100) return 0;
+    if (c3 < -255 || c3 > 255) return 0;
+    if (c4 < -255 || c4 > 255) return 0;
+    if (c5 < -255 || c5 > 255) return 0;
+    return 1;
+}
+
+function OTK10StoryTextColor(obj, c0, c1, c2, c3, c4, c5, c6)
+{
+    var rec = OTK10StoryBind(obj, "h374");
+    if (OTK10StoryMissing(rec)) return 0;
+    var a0 = OTK10StoryU16(c0);
+    var a1 = OTK10StoryU16(c1);
+    var a2 = OTK10StoryU16(c2);
+    var s3 = OTK10StoryS16(c3);
+    var s4 = OTK10StoryS16(c4);
+    var s5 = OTK10StoryS16(c5);
+    rec.color_coeff = [a0, a1, a2, s3, s4, s5];
+    rec.color_tail = OTK10StoryU16(c6);
+    rec.color_derived = 1;
+    rec.color_exact = 0;
+    rec.color_invalid = 0;
+    if (OTK10StoryColorValid(a0, a1, a2, s3, s4, s5) == 1)
+    {
+        rec.color_rgb = OTK10StoryColorFromCoeff(a0, a1, a2, s3, s4, s5);
+        rec.color = rec.color_rgb;
+        rec.color_applied = 1;
+        OTK10StoryTextColorApplied = OTK10StoryTextColorApplied + 1;
+        if (!OTK10StoryMissing(rec.text_layer))
+        {
+            try { rec.text_layer.font.color = rec.color_rgb; } catch (eColor) { }
+        }
+        OTK10StoryLog("STORY_SOURCE_TEXT_COLOR", "obj=" + obj +
+                      " coeff=" + a0 + "," + a1 + "," + a2 + "," + s3 + "," + s4 + "," + s5 +
+                      " derived=1 exact=0 rgb=" + rec.color_rgb + " sentinel=not_rgb");
+    }
+    else
+    {
+        rec.color_applied = 0;
+        rec.color_invalid = 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_COLOR_INVALID", "obj=" + obj +
+                      " coeff_invalid=1 applied=0");
+    }
+    if (rec.text_set == 1) OTK10StoryRedraw(rec);
+    return 0;
+}
+
+function OTK10StoryDrawRect(obj, a4, a8, a12)
+{
+    var rec = OTK10StoryBind(obj, "h373");
+    if (OTK10StoryMissing(rec)) return 0;
+    rec.text_draw_a4 = a4;
+    rec.text_draw_a8 = a8;
+    rec.text_draw_a12 = a12;
+    if (OTK10StoryU16(a4) == 0xffff)
+    {
+        rec.text_draw_mode = "sentinel_default";
+        rec.text_draw_unproven = 0;
+        rec.text_draw_raw = [];
+        OTK10StoryTextDrawSentinel = OTK10StoryTextDrawSentinel + 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_DRAW_RECT", "obj=" + obj +
+                      " a4=" + a4 + " sentinel=1 mode=default_full applied=0");
+    }
+    else
+    {
+        rec.text_draw_mode = "raw_only";
+        rec.text_draw_unproven = 1;
+        rec.text_draw_raw = [a4, a8, a12];
+        OTK10StoryTextDrawUnproven = OTK10StoryTextDrawUnproven + 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_DRAW_RECT_RAW", "obj=" + obj +
+                      " a4=" + a4 + " sentinel=0 stored=1 applied=0");
+    }
+    if (rec.text_set == 1) OTK10StoryRedraw(rec);
+    return 0;
+}
+
+function OTK10StoryUiText(obj, a4, a8, a12)
+{
+    var rec = OTK10StoryBind(obj, "h397");
+    if (OTK10StoryMissing(rec)) return 0;
+    rec.text_a4 = a4;
+    rec.text_a8 = a8;
+    rec.text_a12 = a12;
+    if (OTK10StoryU16(a4) == 0xffff)
+    {
+        rec.text_layout_mode = "sentinel_default";
+        rec.text_layout_unproven = 0;
+        rec.text_layout_raw = [];
+        rec.clip_rect = OTK10StoryFullRect(rec);
+        OTK10StoryTextLayoutSentinel = OTK10StoryTextLayoutSentinel + 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_LAYOUT", "obj=" + obj +
+                      " a4=" + a4 + " sentinel=1 clip=default_full applied=0");
+    }
+    else
+    {
+        rec.text_layout_mode = "raw_only";
+        rec.text_layout_unproven = 1;
+        rec.text_layout_raw = [a4, a8, a12];
+        OTK10StoryTextLayoutUnproven = OTK10StoryTextLayoutUnproven + 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_LAYOUT_RAW", "obj=" + obj +
+                      " a4=" + a4 + " sentinel=0 stored=1 applied=0");
+    }
+    if (rec.text_set == 1) OTK10StoryRedraw(rec);
+    return 0;
+}
+
+function OTK10StoryRedraw(rec)
+{
+    if (OTK10StoryMissing(rec) || rec.released == 1 || rec.text_set != 1) return 0;
+    var layer = OTK10StoryEnsureTextLayer(rec);
+    if (OTK10StoryMissing(layer)) return 0;
+    var rect = rec.clip_rect;
+    if (OTK10StoryMissing(rect) || rec.text_layout_unproven == 1)
+        rect = OTK10StoryFullRect(rec);
+    var width = rect.width;
+    if (OTK10StoryMissing(width) || width <= 0) width = 800;
+    var originX = rect.left;
+    var originY = rect.top;
+    if (OTK10StoryMissing(originX)) originX = 0;
+    if (OTK10StoryMissing(originY)) originY = 0;
+    var color = 0xffffff;
+    if (rec.color_applied == 1) color = rec.color_rgb;
+    try
+    {
+        layer.font.face = "MS Gothic";
+        layer.font.size = 22;
+        layer.font.color = color;
+        layer.fillRect(0, 0, 800, 1200, 0x00000000);
+        var lines = OTK10TextWrap(layer.font, rec.text_value, width);
+        var limit = lines.count;
+        var y = originY;
+        var drawn = 0;
+        var clipped = 0;
+        for (var i = 0; i < limit; i++)
+        {
+            if (y + 32 > rect.bottom)
+            {
+                clipped = limit - i;
+                break;
+            }
+            layer.drawText(originX, y, lines[i], color, 255, true,
+                           0, 0, 0, 0, 0);
+            y = y + 32;
+            drawn = drawn + 1;
+        }
+        layer.left = 0;
+        layer.top = 0;
+        layer.visible = true;
+        rec.text_drawn = 1;
+        rec.text_lines = drawn;
+        rec.text_clipped = clipped;
+        rec.text_chars = rec.text_value.length;
+        rec.tx = originX;
+        rec.ty = originY;
+        rec.layout_source = "clip_rect:" + rect.mode;
+        OTK10StoryTextDrawn = OTK10StoryTextDrawn + 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_DRAW", "obj=" + rec.obj +
+                      " chars=" + rec.text_chars + " lines=" + drawn +
+                      " clipped=" + clipped + " x=" + originX + " y=" + originY +
+                      " width=" + width + " color_applied=" + rec.color_applied +
+                      " color_exact=" + rec.color_exact +
+                      " layout=" + rec.text_layout_mode + " draw=" + rec.text_draw_mode +
+                      " source=" + rec.text_source);
+    }
+    catch (eDraw)
+    {
+        rec.text_drawn = 0;
+        OTK10StoryLog("STORY_SOURCE_TEXT_DRAW_FAIL", "obj=" + rec.obj +
+                      " err=" + eDraw.message);
+        return 0;
+    }
+    return 1;
+}
+
+// Mature object consumer interface for the 40-owned text/voice mapping.
+// 40 supplies its own display text; this provider never substitutes raw bytes
+// from TextMap and never owns the loader/bridge.
+function OTK10StorySetObjectText(obj, text, tag)
+{
+    var rec = OTK10StoryBind(obj, "set_text");
+    if (OTK10StoryMissing(rec)) return 0;
+    if (rec.released == 1) return 0;
+    if (OTK10StoryMissing(text)) rec.text_value = "";
+    else rec.text_value = "" + text;
+    rec.text_chars = rec.text_value.length;
+    rec.text_set = (rec.text_chars > 0) ? 1 : 0;
+    rec.text_source = OTK10StoryMissing(tag) ? "consumer" : "" + tag;
+    if (rec.text_set == 0)
+    {
+        rec.text_drawn = 0;
+        rec.text_lines = 0;
+        rec.text_clipped = 0;
+        if (!OTK10StoryMissing(rec.text_layer)) rec.text_layer.visible = false;
+        OTK10StoryTextCleared = OTK10StoryTextCleared + 1;
+        OTK10StoryLog("STORY_SOURCE_TEXT_CLEAR", "obj=" + obj + " source=" + rec.text_source);
+        return 0;
+    }
+    return OTK10StoryRedraw(rec);
+}
+
+function OTK10StoryClearObjectText(obj)
+{
+    return OTK10StorySetObjectText(obj, "", "clear");
+}
+
+function OTK10StoryQuery(obj)
+{
+    var rec = OTK10StoryObjects["" + obj];
+    if (OTK10StoryMissing(rec)) return %[obj: obj, status: "unknown"];
+    return rec;
+}
+
+function OTK10StoryRelease(obj)
+{
+    var rec = OTK10StoryObjects["" + obj];
+    if (OTK10StoryMissing(rec) || rec.released == 1) return 0;
+    rec.released = 1;
+    rec.status = "released";
+    if (!OTK10StoryMissing(rec.layer)) rec.layer.visible = false;
+    if (!OTK10StoryMissing(rec.text_layer)) rec.text_layer.visible = false;
+    OTK10StoryReleased = OTK10StoryReleased + 1;
+    OTK10StoryLog("STORY_SOURCE_RELEASE", "obj=" + obj + " hash=" + rec.hash +
+                  " released=" + OTK10StoryReleased);
+    return 1;
+}
+
+function OTK10StoryStats()
+{
+    return %[
+        created: OTK10StoryCreated, bound: OTK10StoryBound,
+        rebinds: OTK10StoryRebinds, updates: OTK10StoryUpdates,
+        released: OTK10StoryReleased, h233: OTK10StoryH233Touches,
+        unknown: OTK10StoryUnknown, objects: OTK10StoryOrder.count,
+        captured: OTK10StoryTextCaptured, drawn: OTK10StoryTextDrawn,
+        cleared: OTK10StoryTextCleared, color_applied: OTK10StoryTextColorApplied,
+        layout_sentinel: OTK10StoryTextLayoutSentinel,
+        layout_unproven: OTK10StoryTextLayoutUnproven,
+        draw_sentinel: OTK10StoryTextDrawSentinel,
+        draw_unproven: OTK10StoryTextDrawUnproven,
+        host_bound: OTK10StoryMissing(OTK10StoryWindow) ? 0 : 1
+    ];
+}
+
+function OTK10StoryDumpStats(tag)
+{
+    var st = OTK10StoryStats();
+    OTK10StoryLog("STORY_SOURCE_STATS", "tag=" + tag + " created=" + st.created +
+                  " bound=" + st.bound + " rebinds=" + st.rebinds +
+                  " updates=" + st.updates + " h233=" + st.h233 +
+                  " released=" + st.released + " unknown=" + st.unknown +
+                  " objects=" + st.objects + " captured=" + st.captured +
+                  " drawn=" + st.drawn + " color=" + st.color_applied +
+                  " layout_sentinel=" + st.layout_sentinel +
+                  " layout_unproven=" + st.layout_unproven);
+    return st;
+}
+// ===========================================================================
+// type-0x6E body object family
+// ---------------------------------------------------------------------------
+// The body object is constructed here with the same-build ctor field set
+// (0x4098A0) inside the emulator's existing 0x600C0000/0x600D0000 segments.
+// The text record, manager state, layout and lifecycle follow 0x409060 /
+// 0x409B30 / 0x409CC0 / 0x409D50 / 0x4093A0 / 0x409970.  No new VM, IR or
+// renderer is created: drawing uses the existing Layer text component.
+// ===========================================================================
+
+function OTK10BodyMissing(value)
+{
+    var kind = typeof value;
+    return (kind == "void" || kind == "undefined" || kind == "Undefined" || value === null);
+}
+
+function OTK10BodyLog(tag, message)
+{
+    try { OTK10Log("BODY_" + tag, message); }
+    catch (eLog) { Debug.message("[OTK10] BODY_" + tag + " " + message); }
+}
+
+function OTK10BodySourceValidRect(l, t, r, b)
+{
+    if (OTK10BodyMissing(l) || OTK10BodyMissing(t) || OTK10BodyMissing(r) || OTK10BodyMissing(b)) return 0;
+    return (l >= 0 && t >= 0 && r > l && b > t && r <= 16384 && b <= 16384) ? 1 : 0;
+}
+
+// Consume a fields object produced by prepare_body_probe.py --apply.  Only
+// numeric fields and font metadata are used; no script text is accepted.
+function OTK10BodySourceApplyFields(fields)
+{
+    if (OTK10BodyMissing(fields)) return 0;
+    OTK10BodySourceFields = fields;
+    if (!OTK10BodyMissing(fields.status_profile) && "" + fields.status_profile != "")
+    {
+        OTK10BodyStatusProfile = "" + fields.status_profile;
+        OTK10BodyStatusSource = "source_probe";
+    }
+    if (!OTK10BodyMissing(fields.status_first))
+    {
+        OTK10BodySourceStatusFirst = fields.status_first & 0xff;
+        OTK10BodyStatusSource = "source_probe_status_first";
+    }
+    if (!OTK10BodyMissing(fields.status_end))
+        OTK10BodySourceStatusEnd = fields.status_end & 0xff;
+    if (OTK10BodySourceValidRect(fields.rect_l, fields.rect_t, fields.rect_r, fields.rect_b) == 1)
+    {
+        OTK10BodySourceRectValid = 1;
+        OTK10BodySourceRectL = fields.rect_l;
+        OTK10BodySourceRectT = fields.rect_t;
+        OTK10BodySourceRectR = fields.rect_r;
+        OTK10BodySourceRectB = fields.rect_b;
+    }
+    if (!OTK10BodyMissing(fields.color_rgb))
+    {
+        var rgb = fields.color_rgb & 0xffffff;
+        if (rgb >= 0)
+        {
+            OTK10BodySourceColorValid = 1;
+            OTK10BodySourceColorRgb = rgb;
+            if (!OTK10BodyMissing(fields.color_alpha)) OTK10BodySourceColorAlpha = fields.color_alpha & 0xff;
+            if (!OTK10BodyMissing(fields.color_mode)) OTK10BodySourceColorMode = fields.color_mode & 0xff;
+        }
+    }
+    if (!OTK10BodyMissing(fields.font_face) && "" + fields.font_face != "")
+    {
+        OTK10BodySourceFontValid = 1;
+        OTK10BodySourceFontFace = "" + fields.font_face;
+        if (!OTK10BodyMissing(fields.font_size)) OTK10BodySourceFontSize = fields.font_size;
+        if (!OTK10BodyMissing(fields.font_height)) OTK10BodySourceFontHeight = fields.font_height;
+        if (!OTK10BodyMissing(fields.font_weight)) OTK10BodySourceFontWeight = fields.font_weight;
+        if (!OTK10BodyMissing(fields.font_charset)) OTK10BodySourceFontCharset = fields.font_charset;
+    }
+    if (!OTK10BodyMissing(fields.line_height) && fields.line_height >= 4 && fields.line_height <= 200)
+        OTK10BodySourceLineHeight = fields.line_height;
+    if (!OTK10BodyMissing(fields.manager_ptr)) OTK10BodySourceManagerPtr = fields.manager_ptr;
+    if (!OTK10BodyMissing(fields.object_ptr)) OTK10BodySourceObjectPtr = fields.object_ptr;
+    if (!OTK10BodyMissing(fields.source_class)) OTK10BodySourceClass = "" + fields.source_class;
+    // The original host/font object pointer (0x503214) is evidence only; it is
+    // not a valid pointer in the TVP target and is never written to +0x29C.
+    OTK10BodyLog("SOURCE_FIELDS", "source_class=" + OTK10BodySourceClass +
+                 " status_profile=" + OTK10BodyStatusProfile +
+                 " status_first=" + OTK10BodySourceStatusFirst +
+                 " rect_valid=" + OTK10BodySourceRectValid +
+                 " rect=" + OTK10BodySourceRectL + "," + OTK10BodySourceRectT + "," +
+                 OTK10BodySourceRectR + "," + OTK10BodySourceRectB +
+                 " font_valid=" + OTK10BodySourceFontValid +
+                 " font_face_len=" + OTK10BodySourceFontFace.length +
+                 " font_size=" + OTK10BodySourceFontSize +
+                 " line_height=" + OTK10BodySourceLineHeight +
+                 " static_host_object=" + OTK10BodyStaticHostObject);
+    return 1;
+}
+
+function OTK10BodySetHostObject(ptr, source)
+{
+    if (OTK10BodyMissing(ptr) || ptr <= 0) return 0;
+    OTK10BodyHostObject = ptr;
+    OTK10BodyHostObjectSource = "" + source;
+    OTK10BodyLog("HOST_OBJECT", "ptr=" + ptr + " source=" + OTK10BodyHostObjectSource);
+    return 1;
+}
+
+function OTK10BodySourceClassOf(obj)
+{
+    if (OTK10BodyMissing(obj) || obj <= 0) return "none";
+    if (obj >= OTK10BodyObjBase && obj < OTK10BodyObjBase + OTK10BodyObjSlots * OTK10BodyObjStride)
+        return "body_provider";
+    if (obj >= 0x600C0000 && obj < 0x600C0C00)
+        return "target_proxy_scratch";
+    return "guest_original_or_host";
+}
+
+function OTK10BodyReadRealManager()
+{
+    var result = %[ok: 0, ptr: 0, type: 0, markup: 0, voice: 0, active: 0,
+                   set_flag: 0, cursor: 0, name_ptr: 0, tag_ptr: 0, body_ptr: 0];
+    var mgr = OTK10BodyRead32(OTK10BodyRealManagerPtr);
+    if (mgr <= 0) return result;
+    result.ok = 1;
+    result.ptr = mgr;
+    result.type = OTK10BodyRead8(mgr + 0x1C) & 0xff;
+    result.markup = OTK10BodyRead8(mgr + 0x1D) & 0xff;
+    result.voice = OTK10BodyRead32(mgr + 0x1E) & 0xffff;
+    result.active = OTK10BodyRead8(mgr + 0x20) & 0xff;
+    result.set_flag = OTK10BodyRead8(mgr + 0x38) & 0xff;
+    result.cursor = OTK10BodyRead32(mgr + 0x58);
+    result.name_ptr = OTK10BodyRead32(mgr + 0x5C);
+    result.tag_ptr = OTK10BodyRead32(mgr + 0x60);
+    result.body_ptr = OTK10BodyRead32(mgr + 0x64);
+    return result;
+}
+
+function OTK10BodyEnsureSegments()
+{
+    try
+    {
+        if (OTK10BodyMissing(OTK10SegmentAt(OTK10BodyObjBase, 4)))
+            OTK10AddSegment(OTK10BodyObjBase, OTK10BodyObjSlots * OTK10BodyObjStride);
+    }
+    catch (eObjSeg) { OTK10BodyLog("SEGMENT_OBJ_FAIL", "err=" + eObjSeg.message); }
+    try
+    {
+        if (OTK10BodyMissing(OTK10SegmentAt(OTK10BodyRecBase, 4)))
+            OTK10AddSegment(OTK10BodyRecBase, 0x1000);
+    }
+    catch (eRecSeg) { OTK10BodyLog("SEGMENT_REC_FAIL", "err=" + eRecSeg.message); }
+    return 1;
+}
+
+function OTK10BodyRead8(address)
+{
+    try { return OTK10Read8(address); } catch (eR8) { return -1; }
+}
+
+function OTK10BodyRead32(address)
+{
+    try { return OTK10Read32(address); } catch (eR32) { return -1; }
+}
+
+function OTK10BodyWrite8(address, value)
+{
+    try { OTK10Write8(address, value); return 1; }
+    catch (eW8) { OTK10BodyGuestWriteFail = OTK10BodyGuestWriteFail + 1; return 0; }
+}
+
+function OTK10BodyWrite32(address, value)
+{
+    try { OTK10Write32(address, value); OTK10BodyGuestWrites = OTK10BodyGuestWrites + 1; return 1; }
+    catch (eW32) { OTK10BodyGuestWriteFail = OTK10BodyGuestWriteFail + 1; return 0; }
+}
+
+function OTK10BodyZero(address, size)
+{
+    var i = 0;
+    while (i < size)
+    {
+        if (OTK10BodyWrite32(address + i, 0) == 0) return 0;
+        i = i + 4;
+    }
+    return 1;
+}
+
+function OTK10BodyIsBody(obj)
+{
+    if (OTK10BodyMissing(obj) || obj == 0) return 0;
+    if (typeof obj != "Integer") return 0;
+    return (OTK10BodyRead32(obj) == OTK10BodyVtable) ? 1 : 0;
+}
+
+function OTK10BodyManagerReset()
+{
+    OTK10BodyManager = %[
+        active: 0, type: 0, header_byte: 0, header_word: 0, set_flag: 0,
+        entry_count: 0, entry_current: 0, cursor: 0,
+        name: "", tag: "", body: "", last_char: 0, source_ptr: 0
+    ];
+}
+
+function OTK10BodyManagerMirror()
+{
+    var mgr = OTK10BodyManager;
+    if (OTK10BodyMissing(mgr)) return 0;
+    OTK10BodyWrite8(OTK10BodyManagerPtr + 0x1D, mgr.header_byte & 0xff);
+    OTK10BodyWrite32(OTK10BodyManagerPtr + 0x1E, mgr.header_word & 0xffff);
+    OTK10BodyWrite8(OTK10BodyManagerPtr + 0x20, mgr.active & 1);
+    OTK10BodyWrite8(OTK10BodyManagerPtr + 0x38, mgr.set_flag & 1);
+    OTK10BodyWrite32(OTK10BodyManagerPtr + 0x58, mgr.cursor);
+    OTK10BodyWrite32(OTK10BodyManagerPtr + 0x5C, 0);
+    OTK10BodyWrite32(OTK10BodyManagerPtr + 0x60, 0);
+    OTK10BodyWrite32(OTK10BodyManagerPtr + 0x64, 0);
+    return 1;
+}
+
+function OTK10BodyTextInfoOf(ptr)
+{
+    var info = void;
+    try
+    {
+        if (OTK10ActiveScene == 2) info = OTK10TextInfo2["" + ptr];
+        else if (OTK10ActiveScene == 3) info = OTK10TextInfo3["" + ptr];
+        else info = OTK10TextInfo["" + ptr];
+    }
+    catch (eInfo) { info = void; }
+    return info;
+}
+
+// Manager set-text entry, mirroring h462 0x431EA0 -> 0x455A40:
+// text[0] -> +0x1D, text[1..2] -> +0x1E, cursor -> +0x58, set flag -> +0x38.
+function OTK10BodyManagerBind(ptr, display, name, tag)
+{
+    if (OTK10BodyMissing(display)) display = "";
+    if (OTK10BodyMissing(name)) name = "";
+    if (OTK10Missing(tag)) tag = "";
+    var markup = 0;
+    var voice = 0;
+    var info = OTK10BodyTextInfoOf(ptr);
+    if (!OTK10BodyMissing(info))
+    {
+        try { voice = info[2] & 0xffff; } catch (eV) { voice = 0; }
+        try { markup = info[3] & 0xff; } catch (eM) { markup = 0; }
+    }
+    // "real" is a TJS2 type keyword and cannot name a variable.
+    var realMgr = OTK10BodyReadRealManager();
+    OTK10BodyManager = %[
+        active: 1, type: 0x6e, header_byte: markup, header_word: voice,
+        set_flag: 1, entry_count: 0, entry_current: 0, cursor: 0,
+        name: name, tag: tag, body: display, last_char: 0, source_ptr: ptr,
+        real_ok: realMgr.ok, real_ptr: realMgr.ptr, real_type: realMgr.type,
+        real_markup: realMgr.markup, real_voice: realMgr.voice,
+        real_active: realMgr.active, real_set_flag: realMgr.set_flag,
+        real_cursor: realMgr.cursor, real_name_ptr: realMgr.name_ptr,
+        real_tag_ptr: realMgr.tag_ptr, real_body_ptr: realMgr.body_ptr
+    ];
+    OTK10BodyManagerMirror();
+    OTK10BodyLog("MANAGER_BIND", "ptr=" + ptr + " chars=" + display.length +
+                 " name_len=" + name.length + " markup=" + markup +
+                 " voice=" + voice + " real_ok=" + realMgr.ok +
+                 " real_ptr=" + realMgr.ptr + " real_type=" + realMgr.type +
+                 " real_markup=" + realMgr.markup + " real_voice=" + realMgr.voice +
+                 " real_cursor=" + realMgr.cursor + " real_name_ptr=" + realMgr.name_ptr +
+                 " real_tag_ptr=" + realMgr.tag_ptr + " real_body_ptr=" + realMgr.body_ptr);
+    return 1;
+}
+
+function OTK10BodySlotOf(obj)
+{
+    if (obj < OTK10BodyObjBase) return -1;
+    var off = obj - OTK10BodyObjBase;
+    if ((off % OTK10BodyObjStride) != 0) return -1;
+    // Integer shift keeps the guest address an Integer in TJS; "/" would
+    // produce a real and break OTK10Write32's Integer address contract.
+    var slot = off >> 10;
+    if (slot < 0 || slot >= OTK10BodyObjSlots) return -1;
+    return slot;
+}
+
+function OTK10BodyAttach(obj)
+{
+    if (OTK10BodyIsBody(obj) == 0) return void;
+    var key = "" + obj;
+    var rec = OTK10BodyObjects[key];
+    if (!OTK10BodyMissing(rec)) return rec;
+    var slot = OTK10BodySlotOf(obj);
+    if (slot < 0) slot = 0;
+    rec = %[
+        obj: obj, slot: slot, vtable: OTK10BodyVtable, guest: 1,
+        source_class: OTK10BodySourceClassOf(obj),
+        manager: OTK10BodyRead32(obj + 0x298),
+        host_object: OTK10BodyRead32(obj + 0x29C),
+        record_ptr: OTK10BodyRead32(obj + 0x2A0),
+        layout_ptr: OTK10BodyRead32(obj + 0x2A4),
+        record_vtable: 0, layout_vtable: 0,
+        font_ptr: 0, hfont: 0, font_metric_98: 0, font_metric_9c: 0,
+        font_metric_a4: 0, font_metric_a8: 0,
+        enabled: OTK10BodyRead8(obj + 0x2A8),
+        parent: OTK10BodyRead32(obj + 0x2C0),
+        owner: OTK10BodyRead32(obj + 0x2C4),
+        parent_slot: OTK10BodyRead8(obj + 0x2C8),
+        layout_dirty: OTK10BodyRead8(obj + 0x2C9),
+        parent_flag: OTK10BodyRead8(obj + 0x2CA),
+        layout_param: OTK10BodyRead32(obj + 0x2BC),
+        status: 0, status_source: "none", kind: 0, first_line: 0, flag: 0, consumed: 0, pending: 0,
+        text: "", text_ptr: 0, name: "", tag: "", lines: [], line_count: 0,
+        rect_ok: 0, rect_l: 0, rect_t: 0, rect_r: 0, rect_b: 0,
+        rect_source: "none", rect_explicit: 0, rect_fallback: 0,
+        rect_offset_unproven: 0,
+        color_rgb: -1, color_alpha: -1, color_mode: -1, color_source: "none",
+        line_height: 0, line_height_source: "none",
+        parse_tags: 0, parse_quotes: 0, parse_escapes: 0, parse_vars: 0,
+        wrap_source: "none", wrap_width: 0,
+        layer: void, drawn: 0, created: 0, set_count: 0, reset_count: 0,
+        advance_count: 0, draw_count: 0, released: 0, last: "attach",
+        draw_ok: 0, canvas_w: 800, canvas_h: 600
+    ];
+    var rp = rec.record_ptr;
+    if (rp > 0)
+    {
+        rec.record_vtable = OTK10BodyRead32(rp);
+        rec.status = OTK10BodyRead8(rp + 0x24);
+        rec.kind = OTK10BodyRead8(rp + 0x25);
+        rec.first_line = OTK10BodyRead8(rp + 0x26);
+        rec.flag = OTK10BodyRead8(rp + 0x28);
+        rec.consumed = OTK10BodyRead32(rp + 0x2C);
+        rec.pending = OTK10BodyRead32(rp + 0x30);
+        if (rec.status < 0) rec.status = 0;
+        if (rec.kind < 0) rec.kind = 0;
+        if (rec.consumed < 0) rec.consumed = 0;
+        if (rec.pending < 0) rec.pending = 0;
+    }
+    var lp = rec.layout_ptr;
+    if (lp > 0)
+    {
+        rec.layout_vtable = OTK10BodyRead32(lp);
+        rec.font_ptr = OTK10BodyRead32(lp + 0x20);
+        if (rec.font_ptr > 0)
+        {
+            rec.hfont = OTK10BodyRead32(rec.font_ptr + 0x94);
+            rec.font_metric_98 = OTK10BodyRead32(rec.font_ptr + 0x98);
+            rec.font_metric_9c = OTK10BodyRead32(rec.font_ptr + 0x9C);
+            rec.font_metric_a4 = OTK10BodyRead32(rec.font_ptr + 0xA4);
+            rec.font_metric_a8 = OTK10BodyRead32(rec.font_ptr + 0xA8);
+        }
+    }
+    OTK10BodyObjects[key] = rec;
+    OTK10BodyOrder.push(obj);
+    rec.last = "attach";
+    OTK10BodyAttached = OTK10BodyAttached + 1;
+    OTK10BodyLog("ATTACH", "obj=" + obj + " slot=" + slot +
+                 " source_class=" + rec.source_class + " rec=" + rec.record_ptr +
+                 " rec_vt=" + rec.record_vtable + " layout=" + rec.layout_ptr +
+                 " layout_vt=" + rec.layout_vtable + " font=" + rec.font_ptr +
+                 " hfont=" + rec.hfont + " manager=" + rec.manager +
+                 " host_object=" + rec.host_object +
+                 " status=" + rec.status + " enabled=" + rec.enabled);
+    return rec;
+}
+
+// Constructor mirror of 0x4098A0.  The PE ctor takes (manager, host/font) and
+// leaves +0x2A0/+0x2A4 zero until set/reset allocates them.  The original
+// factory passes [0x503214] as the host/font object; the TVP target has no
+// equivalent guest pointer, so the caller may pass a valid target guest object
+// or 0.  A zero is recorded as zero_unproven, never silently replaced.
+function OTK10BodyCreate(manager, hostObject)
+{
+    if (OTK10BodyMissing(hostObject)) hostObject = OTK10BodyHostObject;
+    if (OTK10BodyMissing(hostObject)) hostObject = 0;
+    var slot = OTK10BodySlotNext;
+    OTK10BodySlotNext = (OTK10BodySlotNext + 1) % OTK10BodyObjSlots;
+    var obj = OTK10BodyObjBase + slot * OTK10BodyObjStride;
+    var existing = OTK10BodyObjects["" + obj];
+    if (!OTK10BodyMissing(existing))
+    {
+        if (!OTK10BodyMissing(existing.message_frame_resources))
+            OTK10BodyReleaseMessageFrames(existing);
+        try { if (!OTK10Missing(existing.layer)) existing.layer.visible = false; } catch (eHide) { }
+        existing.released = 1;
+        existing.last = "slot_reuse";
+        OTK10BodyObjects["" + obj] = void;
+    }
+    OTK10BodyZero(obj, OTK10BodyObjStride);
+    var guest_ok = OTK10BodyWrite32(obj, OTK10BodyVtable);
+    guest_ok = OTK10BodyWrite32(obj + 0x298, manager) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x29C, hostObject) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x2A0, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x2A4, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x2A8, 1) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x2A9, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x2BC, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x2C0, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x2C4, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x2C8, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x2C9, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x2CA, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x240, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite32(obj + 0x38, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x3C, 0) & guest_ok;
+    guest_ok = OTK10BodyWrite8(obj + 0x3D, 0) & guest_ok;
+    var k = 0;
+    while (k < 4)
+    {
+        guest_ok = OTK10BodyWrite32(obj + 0x40 + k * 4, 0) & guest_ok;
+        k = k + 1;
+    }
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 0;
+    rec.created = 1;
+    rec.guest = guest_ok;
+    rec.manager = manager;
+    rec.host_object = hostObject;
+    rec.last = "create";
+    OTK10BodyCreated = OTK10BodyCreated + 1;
+    if (OTK10BodyEmbeddedChildLogged == 0)
+    {
+        OTK10BodyEmbeddedChildLogged = 1;
+        // 0x458CD0 constructs an embedded child at +0x180 through 0x4465A0
+        // (vtable 0x4EE2F0).  The body vtable forwards +0x08/+0x0C/+0x20 to
+        // it, but 0x409970 (draw) and 0x409B30 (set text) never read +0x180.
+        // This scratch object leaves it zeroed; record that as an
+        // unconstructed embedded object, never as a source NULL.
+        OTK10BodyLog("EMBEDDED_CHILD_UNCONSTRUCTED", "offset=0x180" +
+                     " constructed=0 vtable_field=0" +
+                     " body_vtable=0x4ed950 child_vtable=0x4ee2f0" +
+                     " draw_reads_180=0 set_text_reads_180=0" +
+                     " source_class=" + rec.source_class +
+                     " note=unconstructed_embedded_composition_not_source_null");
+    }
+    OTK10BodyCurrent = obj;
+    try { OTK10CurrentTextObject = obj; } catch (eCur) { }
+    OTK10BodyLog("CREATE", "obj=" + obj + " slot=" + slot + " manager=" + manager +
+                 " host_object=" + hostObject +
+                 " host_source=" + ((hostObject > 0) ? "provided" : "zero_unproven") +
+                 " guest=" + guest_ok + " ctor_fields=0x298,0x29c,0x2a0,0x2a4,0x2a8,0x2bc,0x2c0,0x2c4");
+    return rec;
+}
+
+function OTK10BodyEnsureRecord(rec)
+{
+    if (OTK10BodyMissing(rec)) return 0;
+    if (rec.record_ptr > 0) return 1;
+    if (rec.slot < 0) return 0;
+    var addr = OTK10BodyRecBase + rec.slot * OTK10BodyRecStride;
+    OTK10BodyZero(addr, OTK10BodyRecStride);
+    var ok = OTK10BodyWrite32(addr, OTK10BodyRecordVtable);
+    ok = OTK10BodyWrite8(addr + 0x14, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x18, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x20, rec.obj) & ok;
+    ok = OTK10BodyWrite8(addr + 0x24, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x25, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x26, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x28, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x30, 0) & ok;
+    ok = OTK10BodyWrite32(rec.obj + 0x2A0, addr) & ok;
+    rec.record_ptr = addr;
+    rec.guest = rec.guest & ok;
+    rec.status = 0;
+    rec.kind = 0;
+    rec.first_line = 0;
+    rec.flag = 0;
+    rec.consumed = 0;
+    rec.pending = 0;
+    OTK10BodyLog("RECORD_CREATE", "obj=" + rec.obj + " rec=" + addr +
+                 " vt=0x4ed924 size=0x34 guest=" + ok);
+    return 1;
+}
+
+function OTK10BodyEnsureLayout(rec)
+{
+    if (OTK10BodyMissing(rec)) return 0;
+    if (rec.layout_ptr > 0) return 1;
+    if (rec.slot < 0) return 0;
+    if (rec.layout_param == 0 && OTK10BodyForceLayout == 0) return 0;
+    var addr = OTK10BodyLayoutBase + rec.slot * OTK10BodyLayoutStride;
+    OTK10BodyZero(addr, OTK10BodyLayoutStride);
+    var height = rec.line_height;
+    if (height < 0) height = 0;
+    var ok = OTK10BodyWrite32(addr, OTK10BodyLayoutVtable);
+    ok = OTK10BodyWrite32(addr + 0x14, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x18, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x20, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x24, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x28, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x2C, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x30, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x34, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x38, height) & ok;
+    ok = OTK10BodyWrite32(addr + 0x3C, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x40, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x48, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x49, 0) & ok;
+    ok = OTK10BodyWrite8(addr + 0x4A, 0) & ok;
+    ok = OTK10BodyWrite32(addr + 0x4C, 0) & ok;
+    ok = OTK10BodyWrite32(rec.obj + 0x2A4, addr) & ok;
+    rec.layout_ptr = addr;
+    rec.guest = rec.guest & ok;
+    OTK10BodyLog("LAYOUT_CREATE", "obj=" + rec.obj + " layout=" + addr +
+                 " param=" + rec.layout_param + " line_height=" + height +
+                 " guest=" + ok);
+    return 1;
+}
+
+function OTK10BodyHostFont()
+{
+    try
+    {
+        var layer = OTK10WinText;
+        if (!OTK10Missing(layer))
+        {
+            var font = layer.font;
+            if (!OTK10Missing(font)) return font;
+        }
+    }
+    catch (eFont) { }
+    return void;
+}
+
+function OTK10BodyEnsureLayer(rec)
+{
+    if (!OTK10BodyMissing(rec.layer)) return rec.layer;
+    var win = OTK10StoryWindow;
+    var base = OTK10StoryBase;
+    if (OTK10Missing(win) || OTK10Missing(base))
+    {
+        try
+        {
+            if (OTK10Missing(OTK10Win) || OTK10Missing(OTK10WinLayer)) return void;
+            win = OTK10Win;
+            base = OTK10WinLayer;
+        }
+        catch (eHost) { return void; }
+    }
+    try
+    {
+        var layer = new Layer(win, base);
+        var w = 800;
+        var h = 600;
+        try { if (base.imageWidth > 0) w = base.imageWidth; } catch (eW) { }
+        try { if (base.imageHeight > 0) h = base.imageHeight; } catch (eH) { }
+        layer.setImageSize(w, h);
+        layer.setSizeToImageSize();
+        layer.type = ltAlpha;
+        layer.visible = true;
+        rec.layer = layer;
+        rec.canvas_w = w;
+        rec.canvas_h = h;
+        return layer;
+    }
+    catch (eLayer)
+    {
+        OTK10BodyLog("LAYER_FAIL", "obj=" + rec.obj + " err=" + eLayer.message);
+        return void;
+    }
+}
+
+function OTK10BodyRect(rec)
+{
+    rec.rect_ok = 0;
+    rec.rect_source = "none";
+    if (rec.rect_explicit == 1)
+    {
+        rec.rect_ok = 1;
+        rec.rect_source = "explicit";
+        return rec;
+    }
+    if (OTK10BodySourceRectValid == 1)
+    {
+        rec.rect_l = OTK10BodySourceRectL;
+        rec.rect_t = OTK10BodySourceRectT;
+        rec.rect_r = OTK10BodySourceRectR;
+        rec.rect_b = OTK10BodySourceRectB;
+        rec.rect_ok = 1;
+        rec.rect_source = "source_probe_rect";
+        rec.rect_offset_unproven = 1;
+        return rec;
+    }
+    var l = OTK10BodyRead32(rec.obj + 0x40);
+    var t = OTK10BodyRead32(rec.obj + 0x44);
+    var r = OTK10BodyRead32(rec.obj + 0x48);
+    var b = OTK10BodyRead32(rec.obj + 0x4C);
+    if (l >= 0 && t >= 0 && r > l && b > t && r <= 16384 && b <= 16384)
+    {
+        rec.rect_l = l;
+        rec.rect_t = t;
+        rec.rect_r = r;
+        rec.rect_b = b;
+        rec.rect_ok = 1;
+        rec.rect_source = "guest_40_4c";
+        return rec;
+    }
+    if (rec.parent != 0 && rec.parent != -1)
+    {
+        var pl = OTK10BodyRead32(rec.parent + 0x40);
+        var pt = OTK10BodyRead32(rec.parent + 0x44);
+        var pr = OTK10BodyRead32(rec.parent + 0x48);
+        var pb = OTK10BodyRead32(rec.parent + 0x4C);
+        if (pl >= 0 && pt >= 0 && pr > pl && pb > pt && pr <= 16384 && pb <= 16384)
+        {
+            rec.rect_l = pl;
+            rec.rect_t = pt;
+            rec.rect_r = pr;
+            rec.rect_b = pb;
+            rec.rect_ok = 1;
+            rec.rect_source = "parent_40_4c";
+            rec.rect_offset_unproven = 1;
+            return rec;
+        }
+    }
+    if (rec.rect_fallback == 1)
+    {
+        rec.rect_ok = 1;
+        rec.rect_source = "consumer_fallback";
+        return rec;
+    }
+    return rec;
+}
+
+function OTK10BodyColor(rec)
+{
+    if (OTK10BodySourceColorValid == 1)
+    {
+        rec.color_rgb = OTK10BodySourceColorRgb;
+        rec.color_alpha = OTK10BodySourceColorAlpha;
+        rec.color_mode = OTK10BodySourceColorMode;
+        rec.color_source = "source_probe_38";
+        return rec.color_rgb;
+    }
+    var rgb = OTK10BodyRead32(rec.obj + 0x38) & 0xffffff;
+    if (rgb > 0)
+    {
+        rec.color_rgb = rgb;
+        rec.color_source = "guest_38";
+    }
+    else
+    {
+        rec.color_rgb = 0xffffff;
+        rec.color_source = "default_white";
+    }
+    var a = OTK10BodyRead8(rec.obj + 0x3C);
+    if (a < 1 || a > 255) a = 255;
+    rec.color_alpha = a;
+    rec.color_mode = OTK10BodyRead8(rec.obj + 0x3D);
+    return rec.color_rgb;
+}
+
+function OTK10BodyLineHeight(rec)
+{
+    var h = 0;
+    if (OTK10BodySourceLineHeight >= 4 && OTK10BodySourceLineHeight <= 200)
+    {
+        rec.line_height = OTK10BodySourceLineHeight;
+        rec.line_height_source = "source_probe_layout_38";
+        return rec.line_height;
+    }
+    if (rec.layout_ptr > 0)
+    {
+        h = OTK10BodyRead32(rec.layout_ptr + 0x38);
+        if (h >= 4 && h <= 200)
+        {
+            rec.line_height = h;
+            rec.line_height_source = "layout_38";
+            return h;
+        }
+    }
+    var font = OTK10BodyHostFont();
+    if (!OTK10BodyMissing(font))
+    {
+        try { h = font.height; } catch (eH) { h = 0; }
+        if (h <= 0)
+        {
+            try { h = font.size; } catch (eS) { h = 0; }
+        }
+        if (h > 0)
+        {
+            rec.line_height = h;
+            rec.line_height_source = "host_font_height";
+            return h;
+        }
+    }
+    rec.line_height = 0;
+    rec.line_height_source = "none";
+    return 0;
+}
+
+// Conservative rich-text tokenizer for the OT message payload.  The source
+// message is "#name\token$body"; escapes and <...>/"..." markup are skipped,
+// never rendered as glyphs.  The manager cursor is advanced per character,
+// which is the unit 0x4090C0 consumes per token.
+function OTK10BodyParse(rec, text)
+{
+    var lines = [];
+    var current = "";
+    var tags = 0;
+    var quotes = 0;
+    var escapes = 0;
+    var vars = 0;
+    var index = 0;
+    while (index < text.length)
+    {
+        var ch = text.substr(index, 1);
+        if (ch == "\\")
+        {
+            var next = text.substr(index + 1, 1);
+            if (next == "n" || next == "N") { lines.push(current); current = ""; }
+            else if (next == "\\") current = current + "\\";
+            else if (next != "") current = current + next;
+            index = index + 2;
+            escapes = escapes + 1;
+            continue;
+        }
+        if (ch == "<")
+        {
+            var close = text.indexOf(">", index + 1);
+            if (close < 0) { index = text.length; }
+            else { index = close + 1; }
+            tags = tags + 1;
+            continue;
+        }
+        if (ch == "\"")
+        {
+            var q = text.indexOf("\"", index + 1);
+            if (q < 0) { index = text.length; }
+            else { index = q + 1; }
+            quotes = quotes + 1;
+            continue;
+        }
+        if (ch == "%")
+        {
+            index = index + 2;
+            vars = vars + 1;
+            continue;
+        }
+        if (ch == "&")
+        {
+            index = index + 1;
+            continue;
+        }
+        if (ch == "\r") { index = index + 1; continue; }
+        if (ch == "\n") { lines.push(current); current = ""; index = index + 1; continue; }
+        current = current + ch;
+        index = index + 1;
+    }
+    if (current.length > 0) lines.push(current);
+    if (lines.count == 0) lines.push("");
+
+    var width = 0;
+    if (rec.rect_ok == 1 && rec.rect_r > rec.rect_l) width = rec.rect_r - rec.rect_l;
+    var font = OTK10BodyHostFont();
+    var wrapFn = void;
+    try { wrapFn = OTK10TextWrap; } catch (eWrapFn) { wrapFn = void; }
+    var wrapped = [];
+    var i = 0;
+    while (i < lines.count)
+    {
+        if (width > 0 && !OTK10BodyMissing(font) && !OTK10BodyMissing(wrapFn))
+        {
+            var part = wrapFn(font, lines[i], width);
+            var j = 0;
+            while (j < part.count) { wrapped.push(part[j]); j = j + 1; }
+        }
+        else
+        {
+            wrapped.push(lines[i]);
+        }
+        i = i + 1;
+    }
+    rec.lines = wrapped;
+    rec.line_count = wrapped.count;
+    rec.text = text;
+    rec.parse_tags = tags;
+    rec.parse_quotes = quotes;
+    rec.parse_escapes = escapes;
+    rec.parse_vars = vars;
+    rec.wrap_source = (width > 0 && !OTK10BodyMissing(font)) ? "host_font_width" : "none";
+    rec.wrap_width = width;
+    OTK10BodyLayoutEmulated = OTK10BodyLayoutEmulated + 1;
+    return wrapped.count;
+}
+
+function OTK10BodyWriteRecord(rec)
+{
+    if (rec.record_ptr <= 0) return 0;
+    OTK10BodyWrite8(rec.record_ptr + 0x24, rec.status & 0xff);
+    OTK10BodyWrite8(rec.record_ptr + 0x25, rec.kind & 0xff);
+    OTK10BodyWrite8(rec.record_ptr + 0x26, rec.first_line & 1);
+    OTK10BodyWrite8(rec.record_ptr + 0x28, rec.flag & 0xff);
+    OTK10BodyWrite32(rec.record_ptr + 0x2C, rec.consumed & 0xffffffff);
+    OTK10BodyWrite32(rec.record_ptr + 0x30, rec.pending & 0xffffffff);
+    return 1;
+}
+
+// 0x409B30: ensure record, allocate layout when +0x2BC != 0, apply text.
+// PE status writers: 0x4091CE -> 2, 0x409218 -> 3, 0x409587 -> 4,
+// 0x4093DF -> 1.  The default pe_parser profile follows those writers.
+function OTK10BodySetText(obj, mode, tag)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return -1;
+    if (rec.released == 1) return -1;
+    if (OTK10BodyMissing(OTK10BodyManager) || OTK10BodyManager.active != 1) return 1;
+    if (OTK10BodyEnsureRecord(rec) == 0) return 2;
+    rec.layout_param = OTK10BodyRead32(rec.obj + 0x2BC);
+    if (rec.layout_param < 0) rec.layout_param = 0;
+    rec.line_height = 0;
+    OTK10BodyLineHeight(rec);
+    if (rec.layout_param != 0 || OTK10BodyForceLayout == 1)
+    {
+        if (OTK10BodyEnsureLayout(rec) == 0) return 3;
+    }
+    var mgr = OTK10BodyManager;
+    rec.text = mgr.body;
+    rec.text_ptr = mgr.source_ptr;
+    rec.name = mgr.name;
+    rec.tag = mgr.tag;
+    rec.consumed = 0;
+    rec.pending = 0;
+    rec.first_line = 1;
+    var status = 2;
+    var statusSource = "pe_parser_2";
+    if (OTK10BodyStatusProfile == "source" && OTK10BodySourceStatusFirst >= 0)
+    {
+        status = OTK10BodySourceStatusFirst;
+        statusSource = "source_probe_status_first";
+    }
+    else if (OTK10BodyStatusProfile == "target_proxy_observed_2")
+    {
+        status = 2;
+        statusSource = "target_proxy_observed_2";
+    }
+    else if (rec.text.length == 0)
+    {
+        status = 3;
+        statusSource = "pe_parser_empty_3";
+    }
+    rec.status = status;
+    rec.status_source = statusSource;
+    rec.kind = (status == 3) ? 5 : 1;
+    var count = OTK10BodyParse(rec, rec.text);
+    rec.set_count = rec.set_count + 1;
+    rec.last = (OTK10BodyMissing(tag) ? "set_text" : "" + tag);
+    OTK10BodySetCount = OTK10BodySetCount + 1;
+    OTK10BodyWriteRecord(rec);
+    OTK10BodyLog("SET_TEXT", "obj=" + obj + " mode=" + mode + " chars=" + rec.text.length +
+                 " lines=" + count + " status=" + rec.status +
+                 " status_source=" + rec.status_source +
+                 " status_profile=" + OTK10BodyStatusProfile +
+                 " layout_param=" + rec.layout_param + " layout=" + rec.layout_ptr +
+                 " host_object=" + rec.host_object + " source_class=" + rec.source_class +
+                 " wrap=" + rec.wrap_source);
+    rec.draw_ok = OTK10BodyDraw(rec);
+    return 1;
+}
+
+// 0x409CC0: ensure record, reset layout/advance state (0x4095A0(1,1)).
+function OTK10BodyReset(obj)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return -1;
+    if (OTK10BodyEnsureRecord(rec) == 0) return 2;
+    rec.status = 0;
+    rec.kind = 0;
+    rec.first_line = 0;
+    rec.consumed = 0;
+    rec.pending = 0;
+    rec.text = "";
+    rec.lines = [];
+    rec.line_count = 0;
+    rec.reset_count = rec.reset_count + 1;
+    rec.last = "reset";
+    OTK10BodyResetCount = OTK10BodyResetCount + 1;
+    rec.layout_ptr = 0;
+    OTK10BodyWrite32(rec.obj + 0x2A4, 0);
+    OTK10BodyWriteRecord(rec);
+    if (!OTK10BodyMissing(rec.layer)) { try { rec.layer.visible = false; } catch (eHide) { } }
+    OTK10BodyLog("RESET", "obj=" + obj + " status=0 layout=" + rec.layout_ptr);
+    return 1;
+}
+
+// 0x409D50 advance modes:
+//   0 -> 0x4090C0(1) one token; 1 -> loop until record+0x25 > 1;
+//   2 -> 0x409270 page token; 3 -> 0x4093A0 commit when status == 2.
+function OTK10BodyAdvance(obj, mode)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return -1;
+    if (rec.record_ptr <= 0) return 1;
+    if (mode < 0 || mode > 3) return 2;
+    rec.advance_count = rec.advance_count + 1;
+    rec.last = "advance";
+    if (mode == 3)
+    {
+        if (rec.status == 2)
+        {
+            rec.status = 1;
+            rec.status_source = "pe_parser_commit_1";
+            rec.pending = 0;
+            OTK10BodyWrite8(rec.obj + 0x2C9, 0);
+            OTK10BodyLog("COMMIT", "obj=" + obj + " status=1 status_source=" + rec.status_source);
+        }
+        OTK10BodyWriteRecord(rec);
+        OTK10BodyAdvanceCount = OTK10BodyAdvanceCount + 1;
+        return 0;
+    }
+    var step = 0;
+    var limit = (mode == 1) ? 4096 : 1;
+    while (step < limit)
+    {
+        if (rec.consumed >= rec.text.length)
+        {
+            rec.status = 3;
+            rec.status_source = "pe_parser_end_3";
+            rec.kind = 5;
+            break;
+        }
+        var ch = rec.text.substr(rec.consumed, 1);
+        rec.consumed = rec.consumed + 1;
+        if (ch == "\n" || ch == "\\")
+        {
+            rec.status = 2;
+            rec.status_source = "pe_parser_line_2";
+            rec.kind = 3;
+            break;
+        }
+        if (mode != 1) break;
+        step = step + 1;
+    }
+    if (rec.consumed >= rec.text.length)
+    {
+        rec.status = (mode == 2) ? 4 : 3;
+        rec.status_source = (mode == 2) ? "pe_parser2_end_4" : "pe_parser_end_3";
+        rec.kind = 5;
+    }
+    if (OTK10BodyStatusProfile == "source" && OTK10BodySourceStatusEnd >= 0 &&
+        rec.consumed >= rec.text.length)
+    {
+        rec.status = OTK10BodySourceStatusEnd;
+        rec.status_source = "source_probe_status_end";
+    }
+    OTK10BodyWriteRecord(rec);
+    OTK10BodyAdvanceCount = OTK10BodyAdvanceCount + 1;
+    OTK10BodyLog("ADVANCE", "obj=" + obj + " mode=" + mode + " consumed=" +
+                 rec.consumed + " status=" + rec.status +
+                 " status_source=" + rec.status_source + " kind=" + rec.kind);
+    return 0;
+}
+
+// 0x409AF0: clear +0x2A4 and set +0x2BC (layout parameter).
+function OTK10BodySetLayoutParam(obj, value)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 0;
+    rec.layout_param = value & 0xffffffff;
+    rec.layout_ptr = 0;
+    rec.lines = [];
+    rec.line_count = 0;
+    OTK10BodyWrite32(rec.obj + 0x2BC, rec.layout_param);
+    OTK10BodyWrite32(rec.obj + 0x2A4, 0);
+    OTK10BodyWrite8(rec.obj + 0x2C9, 0);
+    rec.last = "layout_param";
+    OTK10BodyLog("LAYOUT_PARAM", "obj=" + obj + " value=" + rec.layout_param);
+    return 1;
+}
+
+// 0x421CD0: parent is stored at +0x2C0, slot byte at +0x2C8, flag at +0x2CA.
+function OTK10BodyBindParent(obj, parent, slot)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 1;
+    if (parent == 0) return 2;
+    rec.parent = parent;
+    rec.parent_slot = slot & 0xff;
+    rec.parent_flag = 0;
+    OTK10BodyWrite32(rec.obj + 0x2C0, parent);
+    OTK10BodyWrite8(rec.obj + 0x2C8, rec.parent_slot);
+    OTK10BodyWrite8(rec.obj + 0x2CA, 0);
+    rec.last = "bind_parent";
+    OTK10BodyLog("BIND_PARENT", "obj=" + obj + " parent=" + parent + " slot=" + rec.parent_slot);
+    return 0;
+}
+
+// 0x421D30: owner is stored at +0x2C4.
+function OTK10BodyBindOwner(obj, owner)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 1;
+    if (owner == 0) return 2;
+    rec.owner = owner;
+    OTK10BodyWrite32(rec.obj + 0x2C4, owner);
+    rec.last = "bind_owner";
+    OTK10BodyLog("BIND_OWNER", "obj=" + obj + " owner=" + owner);
+    return 0;
+}
+
+// 0x421BA0: +0x2A8 = (arg != 0).
+function OTK10BodySetEnabled(obj, value)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 0;
+    rec.enabled = (value != 0) ? 1 : 0;
+    OTK10BodyWrite8(rec.obj + 0x2A8, rec.enabled);
+    rec.last = "enabled";
+    OTK10BodyLog("ENABLED", "obj=" + obj + " enabled=" + rec.enabled);
+    return 1;
+}
+
+function OTK10BodyStatusOf(obj)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 0;
+    if (rec.record_ptr > 0) rec.status = OTK10BodyRead8(rec.record_ptr + 0x24);
+    return rec.status & 0xff;
+}
+
+function OTK10BodyFlagOf(obj)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 0;
+    if (rec.record_ptr > 0) rec.flag = OTK10BodyRead8(rec.record_ptr + 0x28);
+    return rec.flag & 0xff;
+}
+
+function OTK10BodyCompareName(obj, namePtr)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec) || rec.record_ptr <= 0) return 0;
+    if (namePtr == 0 || namePtr == -1) return 0;
+    var i = 0;
+    while (i < 256)
+    {
+        var a = OTK10BodyRead8(rec.obj + 0x2A9 + i);
+        var b = OTK10BodyRead8(namePtr + i);
+        if (a != b) return 0;
+        if (a == 0) break;
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Draw mirror of 0x409970: parent delegate (when set), color 0x45A150 and
+// layout draw 0x457950.  The Layer text component replaces 0x441E20; the
+// body's own rect/color/line-height fields are read from the live object.
+function OTK10BodyDraw(rec)
+{
+    if (OTK10BodyMissing(rec) || rec.released == 1) return 0;
+    if (rec.enabled == 0) return 0;
+    OTK10BodyRect(rec);
+    if (rec.rect_ok != 1)
+    {
+        OTK10BodyDrawSkippedNoRect = OTK10BodyDrawSkippedNoRect + 1;
+        if (OTK10BodyNoRectLogged == 0)
+        {
+            OTK10BodyNoRectLogged = 1;
+            rec.last = "draw_no_rect";
+            OTK10BodyLog("DRAW_NO_RECT", "obj=" + rec.obj +
+                         " source_class=" + rec.source_class +
+                         " guest_40_4c=0 parent=" + rec.parent +
+                         " explicit=0 fallback=0 source_probe=0 skipped=1");
+        }
+        return 0;
+    }
+    var font = OTK10BodyHostFont();
+    if (OTK10BodyMissing(font))
+    {
+        OTK10BodyDrawSkippedNoFont = OTK10BodyDrawSkippedNoFont + 1;
+        OTK10BodyLog("DRAW_NO_FONT", "obj=" + rec.obj + " skipped=1");
+        return 0;
+    }
+    var fontSource = "host_font";
+    if (OTK10BodySourceFontValid == 1)
+    {
+        try
+        {
+            if (OTK10BodySourceFontFace != "") font.face = OTK10BodySourceFontFace;
+            if (OTK10BodySourceFontSize > 0) font.size = OTK10BodySourceFontSize;
+            fontSource = "source_probe_font";
+        }
+        catch (eSourceFont) { fontSource = "source_probe_font_fail"; }
+    }
+    var layer = OTK10BodyEnsureLayer(rec);
+    if (OTK10BodyMissing(layer)) return 0;
+    var color = OTK10BodyColor(rec);
+    var step = OTK10BodyLineHeight(rec);
+    if (step <= 0)
+    {
+        OTK10BodyLog("DRAW_NO_LINE_HEIGHT", "obj=" + rec.obj +
+                     " layout=" + rec.layout_ptr + " skipped=1");
+        return 0;
+    }
+    var clip = rec.rect_b;
+    try
+    {
+        layer.font.color = color;
+        layer.fillRect(0, 0, rec.canvas_w, rec.canvas_h, 0x00000000);
+        var y = rec.rect_t;
+        var drawn = 0;
+        var clipped = 0;
+        var i = 0;
+        while (i < rec.line_count)
+        {
+            if (y + step > clip && rec.rect_b > rec.rect_t)
+            {
+                clipped = rec.line_count - i;
+                break;
+            }
+            layer.drawText(rec.rect_l, y, rec.lines[i], color, rec.color_alpha,
+                           true, 0, 0, 0, 0, 0);
+            y = y + step;
+            drawn = drawn + 1;
+            i = i + 1;
+        }
+        layer.visible = true;
+        rec.draw_count = rec.draw_count + 1;
+        rec.drawn = 1;
+        rec.last = "draw";
+        OTK10BodyDrawCount = OTK10BodyDrawCount + 1;
+        OTK10BodyLog("DRAW", "obj=" + rec.obj + " x=" + rec.rect_l + " y=" + rec.rect_t +
+                     " w=" + (rec.rect_r - rec.rect_l) + " h=" + (rec.rect_b - rec.rect_t) +
+                     " lines=" + drawn + " clipped=" + clipped + " step=" + step +
+                     " color=" + color + " color_source=" + rec.color_source +
+                     " rect_source=" + rec.rect_source +
+                     " line_height_source=" + rec.line_height_source +
+                     " font_source=" + fontSource +
+                     " status=" + rec.status + " status_source=" + rec.status_source +
+                     " source_class=" + rec.source_class +
+                     " wrap=" + rec.wrap_source + " layout=" + rec.layout_ptr);
+    }
+    catch (eDraw)
+    {
+        OTK10BodyLog("DRAW_FAIL", "obj=" + rec.obj + " err=" + eDraw.message);
+        return 0;
+    }
+    try { if (OTK10IsFunction(OTK10BodyProbeAfterDraw)) OTK10BodyProbeAfterDraw(rec); }
+    catch (eProbeDraw) { OTK10BodyLog("PROBE_DRAW_FAIL", "err=" + eProbeDraw.message); }
+    return 1;
+}
+
+function OTK10BodyDrawAll()
+{
+    var i = 0;
+    var n = 0;
+    while (i < OTK10BodyOrder.count)
+    {
+        var rec = OTK10BodyObjects["" + OTK10BodyOrder[i]];
+        if (!OTK10BodyMissing(rec)) n = n + OTK10BodyDraw(rec);
+        i = i + 1;
+    }
+    return n;
+}
+
+// h462 side: bind the 40-owned message to the manager, construct one body
+// object with the PE ctor shape, set its text and draw it.  No text content is
+// logged; only lengths and field values.
+function OTK10BodyOnMessage(ptr)
+{
+    if (OTK10BodyEnable != 1) return 0;
+    if (OTK10StoryCurrentDisplay.length <= 0) return 0;
+    OTK10BodyMessageTotal = OTK10BodyMessageTotal + 1;
+    OTK10BodyManagerBind(ptr, OTK10StoryCurrentDisplay, OTK10StoryCurrentName, "");
+    var rec = OTK10BodyH690CurrentRecord();
+    var reusedH690 = !OTK10BodyMissing(rec);
+    if (!reusedH690) rec = OTK10BodyCreate(OTK10BodyManagerPtr, OTK10BodyHostObject);
+    if (OTK10BodyMissing(rec)) return 0;
+    if (reusedH690)
+        OTK10BodyLog("MESSAGE_REUSE_H690", "obj=" + rec.obj +
+                     " frame_resources=" + rec.message_frame_count +
+                     " frame_selection=" + rec.message_frame_selection);
+    var status = OTK10BodySetText(rec.obj, 0, "h462");
+    if (status != 1)
+    {
+        OTK10BodyLog("MESSAGE_SET_STATUS", "obj=" + rec.obj + " status=" + status);
+        return 0;
+    }
+    try { if (OTK10IsFunction(OTK10BodyProbeAfterMessage)) OTK10BodyProbeAfterMessage(rec); }
+    catch (eProbeMsg) { OTK10BodyLog("PROBE_MESSAGE_FAIL", "err=" + eProbeMsg.message); }
+    if (OTK10BodyTakeOver == 1 && rec.draw_ok == 1)
+    {
+        try { if (!OTK10Missing(OTK10WinText)) OTK10WinText.visible = false; }
+        catch (eTake) { }
+    }
+    else if (rec.draw_ok != 1)
+    {
+        OTK10BodyMessageDeferred = OTK10BodyMessageDeferred + 1;
+        var hostTextLines = -1;
+        try { hostTextLines = OTK10TextLines; } catch (eHostTextLines) { hostTextLines = -1; }
+        OTK10BodyLog("MESSAGE_DRAW_DEFERRED", "obj=" + rec.obj +
+                     " rect_source=" + rec.rect_source +
+                     " source_class=" + rec.source_class +
+                     " status=" + rec.status + " status_source=" + rec.status_source +
+                     " takeover=0 old_layer_kept=1" +
+                     " host_text_lines=" + hostTextLines +
+                     " host_text_chars=" + OTK10StoryCurrentDisplay.length +
+                     " visible_fallback=host_text_layer");
+    }
+    return 1;
+}
+
+// Consumer API (40 owner): explicit message bind without h462, and explicit
+// rect/fallback for hosts that own the geometry.
+function OTK10BodyBindMessage(ptr, display, name, tag)
+{
+    OTK10BodyManagerBind(ptr, display, name, tag);
+    return 1;
+}
+
+function OTK10BodySetTextWithMessage(obj, tag)
+{
+    return OTK10BodySetText(obj, 0, tag);
+}
+
+function OTK10BodySetRect(obj, left, top, right, bottom)
+{
+    var rec = OTK10BodyAttach(obj);
+    if (OTK10BodyMissing(rec)) return 0;
+    rec.rect_l = left;
+    rec.rect_t = top;
+    rec.rect_r = right;
+    rec.rect_b = bottom;
+    rec.rect_explicit = 1;
+    rec.rect_ok = 1;
+    rec.rect_source = "explicit";
+    rec.last = "rect";
+    OTK10BodyLog("SET_RECT", "obj=" + obj + " l=" + left + " t=" + top +
+                 " r=" + right + " b=" + bottom + " source=explicit");
+    return 1;
+}
+
+function OTK10BodySetFallbackRect(left, top, right, bottom)
+{
+    var i = 0;
+    while (i < OTK10BodyOrder.count)
+    {
+        var rec = OTK10BodyObjects["" + OTK10BodyOrder[i]];
+        if (!OTK10BodyMissing(rec) && rec.rect_explicit != 1)
+        {
+            rec.rect_l = left;
+            rec.rect_t = top;
+            rec.rect_r = right;
+            rec.rect_b = bottom;
+            rec.rect_fallback = 1;
+        }
+        i = i + 1;
+    }
+    OTK10BodyLog("SET_FALLBACK_RECT", "l=" + left + " t=" + top + " r=" + right +
+                 " b=" + bottom + " source=consumer_fallback unproven=1");
+    return 1;
+}
+
+function OTK10BodyRelease(obj)
+{
+    var rec = OTK10BodyObjects["" + obj];
+    if (OTK10BodyMissing(rec) || rec.released == 1) return 0;
+    OTK10BodyReleaseMessageFrames(rec);
+    rec.released = 1;
+    if (!OTK10BodyMissing(rec.layer)) { try { rec.layer.visible = false; } catch (eHide) { } }
+    OTK10BodyLog("RELEASE", "obj=" + obj + " set=" + rec.set_count +
+                 " draw=" + rec.draw_count);
+    return 1;
+}
+
+// Read-only presentation-chain audit for thread 190 / 153 evidence consumers.
+// It returns the real host Window/Layer objects' live properties plus the
+// type-0x6E shadow draw state.  It never draws, mutates the guest, creates a
+// layer, captures a bitmap or changes takeover.  A zero +0x180 is reported as
+// an unconstructed embedded object, not as a source NULL.
+function OTK10BodyPresentationState()
+{
+    var st = %[
+        schema: "ot-body-presentation-state/1",
+        source_command: "h462:0x431EA0",
+        source_chain: "OTK10H462SourceMapped->OTK10StoryH462->OTK10H462Real",
+        host_text_layer: "OTK10Win.textLayer",
+        host_text_visible: -1,
+        host_text_width: 0, host_text_height: 0,
+        host_text_left: 0, host_text_top: 0, host_text_opacity: 0,
+        host_text_font_face: "", host_text_font_size: 0, host_text_font_color: 0,
+        host_window_caption: "", host_window_inner_width: 0, host_window_inner_height: 0,
+        host_text_draw_count: -1,
+        body_message_total: OTK10BodyMessageTotal,
+        body_message_deferred: OTK10BodyMessageDeferred,
+        body_draw_count: OTK10BodyDrawCount,
+        body_takeover: OTK10BodyTakeOver,
+        body_last_obj: OTK10BodyCurrent,
+        body_last_rect_source: "",
+        body_last_rect_l: 0, body_last_rect_t: 0,
+        body_last_rect_r: 0, body_last_rect_b: 0,
+        body_last_chars: 0, body_last_lines: 0, body_last_layer_visible: -1,
+        embedded_child_offset: "0x180",
+        embedded_child_constructed: OTK10BodyEmbeddedChildConstructed,
+        embedded_child_vtable: "0x4ee2f0",
+        draw_reads_180: 0, set_text_reads_180: 0
+    ];
+    try
+    {
+        if (!OTK10BodyMissing(OTK10WinText))
+        {
+            var layer = OTK10WinText;
+            st.host_text_visible = (layer.visible == true) ? 1 : 0;
+            try { st.host_text_width = layer.imageWidth; } catch (eW) { }
+            try { st.host_text_height = layer.imageHeight; } catch (eH) { }
+            try { st.host_text_left = layer.left; } catch (eL) { }
+            try { st.host_text_top = layer.top; } catch (eT) { }
+            try { st.host_text_opacity = layer.opacity; } catch (eO) { }
+            try
+            {
+                var font = layer.font;
+                st.host_text_font_face = "" + font.face;
+                st.host_text_font_size = font.size;
+                st.host_text_font_color = font.color;
+            }
+            catch (eFont) { }
+        }
+    }
+    catch (eTextLayer) { }
+    try
+    {
+        if (!OTK10BodyMissing(OTK10Win))
+        {
+            st.host_window_caption = "" + OTK10Win.caption;
+            st.host_window_inner_width = OTK10Win.innerWidth;
+            st.host_window_inner_height = OTK10Win.innerHeight;
+        }
+    }
+    catch (eWin) { }
+    try { st.host_text_draw_count = OTK10TextLines; } catch (eLines) { }
+    var rec = OTK10BodyObjects["" + OTK10BodyCurrent];
+    if (!OTK10BodyMissing(rec))
+    {
+        st.body_last_rect_source = rec.rect_source;
+        st.body_last_rect_l = rec.rect_l;
+        st.body_last_rect_t = rec.rect_t;
+        st.body_last_rect_r = rec.rect_r;
+        st.body_last_rect_b = rec.rect_b;
+        st.body_last_chars = rec.text.length;
+        st.body_last_lines = rec.line_count;
+        if (!OTK10BodyMissing(rec.layer))
+        {
+            try { st.body_last_layer_visible = (rec.layer.visible == true) ? 1 : 0; }
+            catch (eVis) { }
+        }
+    }
+    return st;
+}
+
+function OTK10BodyStats()
+{
+    return %[
+        attached: OTK10BodyAttached, created: OTK10BodyCreated,
+        objects: OTK10BodyOrder.count, set: OTK10BodySetCount,
+        reset: OTK10BodyResetCount, advance: OTK10BodyAdvanceCount,
+        drawn: OTK10BodyDrawCount, no_rect: OTK10BodyDrawSkippedNoRect,
+        no_font: OTK10BodyDrawSkippedNoFont, layout_emulated: OTK10BodyLayoutEmulated,
+        guest_writes: OTK10BodyGuestWrites, guest_write_fail: OTK10BodyGuestWriteFail,
+        current: OTK10BodyCurrent,
+        manager_ptr: OTK10BodyManagerPtr,
+        real_manager_ptr: OTK10BodyRealManagerPtr,
+        host_object: OTK10BodyHostObject,
+        host_object_source: OTK10BodyHostObjectSource,
+        take_over: OTK10BodyTakeOver, status_profile: OTK10BodyStatusProfile,
+        status_source: OTK10BodyStatusSource,
+        source_rect_valid: OTK10BodySourceRectValid,
+        source_font_valid: OTK10BodySourceFontValid,
+        source_line_height: OTK10BodySourceLineHeight,
+        source_class: OTK10BodySourceClass,
+        message_total: OTK10BodyMessageTotal,
+        message_deferred: OTK10BodyMessageDeferred,
+        h690_calls: OTK10BodyH690Calls,
+        h690_created: OTK10BodyH690Created,
+        h690_frame_loads: OTK10BodyH690FrameLoads,
+        h690_frame_load_failures: OTK10BodyH690FrameLoadFailures,
+        h690_current_obj: OTK10BodyH690CurrentObj,
+        embedded_child_offset: "0x180",
+        embedded_child_constructed: OTK10BodyEmbeddedChildConstructed
+    ];
+}
+
+function OTK10BodyDumpStats(tag)
+{
+    var st = OTK10BodyStats();
+    OTK10BodyLog("STATS", "tag=" + tag + " attached=" + st.attached +
+                 " created=" + st.created + " objects=" + st.objects +
+                 " set=" + st.set + " reset=" + st.reset +
+                 " advance=" + st.advance + " drawn=" + st.drawn +
+                 " no_rect=" + st.no_rect + " no_font=" + st.no_font +
+                 " guest_writes=" + st.guest_writes +
+                 " guest_write_fail=" + st.guest_write_fail +
+                 " status_profile=" + st.status_profile +
+                 " status_source=" + st.status_source +
+                 " source_rect_valid=" + st.source_rect_valid +
+                 " source_font_valid=" + st.source_font_valid +
+                 " source_line_height=" + st.source_line_height +
+                 " host_object=" + st.host_object);
+    return st;
+}
+
+OTK10BodyManagerReset();
+
+// Exact H690 source call contract (same-build ORE_TUBA.EXE): the handler
+// forwards frame[0..4] and the optional frame[5..9] tuple to helper 0x408EC0,
+// substituting five zero words when frame[5] == -1.  Natural step 904 carries
+// SYS/MS_FRM_B.ELG, SYS/MS_FRM_A.ELG, SYS/MS_FRM_G.ELG and raw word 1500.
+// Product input is resolved only through the three pinned decoded SYS.LPK
+// assets below; native provider registration and source helper side effects
+// remain separately unproven.
+function OTK10BodyH690FrameRead32(ptr)
+{
+    if (typeof OTK10Read32 == "void") throw new Exception("OTK10_BODY_H690_READ32_MISSING");
+    return OTK10Read32(ptr);
+}
+
+function OTK10BodyH690ReadFrame(framePtr)
+{
+    if (framePtr <= 0) throw new Exception("OTK10_BODY_H690_NULL_FRAME");
+    var args = [];
+    for (var i = 0; i < 5; i++) args.push(OTK10BodyH690FrameRead32(framePtr + i * 4));
+    var optionalSelector = OTK10BodyH690FrameRead32(framePtr + 0x14);
+    if (optionalSelector == -1)
+    {
+        // The source handler does not read frame[6..9] on this branch.  It
+        // passes five zeros to the helper, so keep the caller's tail unread.
+        args.push(0); args.push(0); args.push(0); args.push(0); args.push(0);
+        return %[args: args, source_optional_selector: optionalSelector,
+                 optional_mode: "source_minus1_zero_tuple", paths: []];
+    }
+    args.push(optionalSelector);
+    for (var j = 6; j < 10; j++) args.push(OTK10BodyH690FrameRead32(framePtr + j * 4));
+    var paths = [];
+    for (var k = 6; k <= 8; k++)
+    {
+        var sourcePtr = args[k];
+        if (sourcePtr == 0) continue;
+        if (sourcePtr < 0)
+            throw new Exception("OTK10_BODY_H690_INVALID_RESOURCE_POINTER:" + k);
+        paths.push(%[source_index: k - 6,
+                      source_path: OTK10BodyH690ReadCString(sourcePtr, 4096)]);
+    }
+    return %[args: args, source_optional_selector: optionalSelector,
+             optional_mode: "source_optional_tuple", paths: paths];
+}
+
+function OTK10BodyH690ReadCString(ptr, maxBytes)
+{
+    if (typeof OTK10Read8 == "void") throw new Exception("OTK10_BODY_H690_READ8_MISSING");
+    if (ptr <= 0) throw new Exception("OTK10_BODY_H690_NULL_RESOURCE_POINTER");
+    var value = "";
+    for (var i = 0; i < maxBytes; i++)
+    {
+        var byteValue = OTK10Read8(ptr + i);
+        if (byteValue < 0 || byteValue > 255)
+            throw new Exception("OTK10_BODY_H690_RESOURCE_READ_FAILED:" + ptr + ":" + i);
+        if (byteValue == 0) return value;
+        if (byteValue < 0x20 || byteValue > 0x7e)
+            throw new Exception("OTK10_BODY_H690_RESOURCE_NAME_NOT_ASCII:" + ptr + ":" + i);
+        value = value + OTK10BodyH690Ascii.substr(byteValue - 0x20, 1);
+    }
+    throw new Exception("OTK10_BODY_H690_RESOURCE_NAME_NOT_NUL_TERMINATED:" + ptr + ":" + maxBytes);
+}
+
+function OTK10BodyH690NormalizePath(sourcePath)
+{
+    // TJS2 does not expose JavaScript String.replace(); normalize this
+    // source-owned ASCII path with the already-supported substr primitive.
+    var raw = "" + sourcePath;
+    var upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    var lower = "abcdefghijklmnopqrstuvwxyz";
+    var key = "";
+    for (var i = 0; i < raw.length; i++)
+    {
+        var ch = raw.substr(i, 1);
+        if (ch == "/") ch = "\\";
+        else
+        {
+            for (var j = 0; j < 26; j++)
+            {
+                if (ch == upper.substr(j, 1))
+                {
+                    ch = lower.substr(j, 1);
+                    break;
+                }
+            }
+        }
+        key = key + ch;
+    }
+    return key;
+}
+
+function OTK10BodyH690BindingOf(sourcePath)
+{
+    var key = OTK10BodyH690NormalizePath(sourcePath);
+    if (key == "sys\\ms_frm_g.elg")
+        return %[name: "MS_FRM_G", source_path: "SYS/MS_FRM_G.ELG",
+                 archive_entry: "ms_frm_g.elg", source_bytes: 24026,
+                 source_sha256: "d400d16d8b8e884d6f199946368f02ce4cbfe0ae3d028d4b4de5c1b6f96cb59e",
+                 asset_path: "revisions/host-story-bootstrap-r01/ms_frm_g.png", png_bytes: 17115,
+                 png_sha256: "b72daccab89484de461d7a9830bd6af4dcc971ae8059d0738e6eb2b957d8b0fb",
+                 width: 792, height: 129, elg_mode: "P"];
+    if (key == "sys\\ms_frm_a.elg")
+        return %[name: "MS_FRM_A", source_path: "SYS/MS_FRM_A.ELG",
+                 archive_entry: "ms_frm_a.elg", source_bytes: 31883,
+                 source_sha256: "4a599fba30c2c61b69fc87fc180ac5a8c9f6eb20e1a5541377a08e6e31db7c11",
+                 asset_path: "revisions/host-story-bootstrap-r01/ms_frm_a.png", png_bytes: 23002,
+                 png_sha256: "b017d2dfcdd41118896b48350ddd5bfd39307af0c74061b3eb204e2fbf2dd241",
+                 width: 792, height: 129, elg_mode: "P"];
+    if (key == "sys\\ms_frm_b.elg")
+        return %[name: "MS_FRM_B", source_path: "SYS/MS_FRM_B.ELG",
+                 archive_entry: "ms_frm_b.elg", source_bytes: 27668,
+                 source_sha256: "429cfb7582bdeae775f9f23a4cbd91990fa83df62a6c9b4639b63a9688d6f599",
+                 asset_path: "revisions/host-story-bootstrap-r01/ms_frm_b.png", png_bytes: 26919,
+                 png_sha256: "c1042f0f3747b320eb7e544e49e6cb24c7346a15c8bb6c78736617d96e1a96fd",
+                 width: 792, height: 129, elg_mode: "RGBA"];
+    throw new Exception("OTK10_BODY_H690_RESOURCE_UNSUPPORTED:" + sourcePath);
+}
+
+function OTK10BodyH690LoadFrame(sourcePath, index)
+{
+    var binding = OTK10BodyH690BindingOf(sourcePath);
+    var present = 0;
+    try { present = Storages.isExistentStorage(binding.asset_path) ? 1 : 0; }
+    catch (eStorage) { throw new Exception("OTK10_BODY_H690_ASSET_PROBE_FAILED:" + binding.asset_path + ":" + eStorage.message); }
+    if (present != 1)
+        throw new Exception("OTK10_BODY_H690_ASSET_MISSING:" + binding.asset_path + ":" + binding.png_sha256);
+    if (OTK10StoryTryHost() != 1 || OTK10BodyMissing(OTK10StoryWindow) || OTK10BodyMissing(OTK10StoryBase))
+        throw new Exception("OTK10_BODY_H690_HOST_UNAVAILABLE:" + binding.name);
+    var layer = new Layer(OTK10StoryWindow, OTK10StoryBase);
+    layer.type = ltAlpha;
+    layer.loadImages(binding.asset_path);
+    layer.setSizeToImageSize();
+    var width = layer.imageWidth;
+    var height = layer.imageHeight;
+    if (width != binding.width || height != binding.height)
+        throw new Exception("OTK10_BODY_H690_ASSET_DIMENSION_MISMATCH:" + binding.name +
+                            ":" + width + "x" + height + ":" + binding.width + "x" + binding.height);
+    layer.visible = false;
+    OTK10BodyH690FrameLoads = OTK10BodyH690FrameLoads + 1;
+    OTK10BodyLog("H690_FRAME_BOUND", "name=" + binding.name +
+                 " source=" + binding.source_path + " archive=" + binding.archive_entry +
+                 " bytes=" + binding.source_bytes + " source_sha256=" + binding.source_sha256 +
+                 " asset=" + binding.asset_path + " png_sha256=" + binding.png_sha256 +
+                 " w=" + width + " h=" + height + " index=" + index +
+                 " handle=krkr_layer visible=0 selection=unproven");
+    return %[index: index, name: binding.name, source_path: binding.source_path,
+             archive_entry: binding.archive_entry, source_bytes: binding.source_bytes,
+             source_sha256: binding.source_sha256, asset_path: binding.asset_path,
+             png_bytes: binding.png_bytes, png_sha256: binding.png_sha256,
+             width: width, height: height, status: "loaded_hidden_selection_unproven",
+             handle: layer];
+}
+
+function OTK10BodyH690CurrentRecord()
+{
+    if (OTK10BodyH690CurrentObj <= 0) return void;
+    var rec = OTK10BodyObjects["" + OTK10BodyH690CurrentObj];
+    if (OTK10BodyMissing(rec) || rec.released == 1) return void;
+    return rec;
+}
+
+function OTK10BodyH690Dispatch(framePtr)
+{
+    OTK10BodyH690Calls = OTK10BodyH690Calls + 1;
+    var frame = OTK10BodyH690ReadFrame(framePtr);
+    var resources = [];
+    if (frame.optional_mode == "source_optional_tuple")
+    {
+        for (var i = 0; i < frame.paths.count; i++)
+        {
+            // Preserve source argument order and null slots: B, A, G in the
+            // natural frame. A zero pointer remains an absent resource slot.
+            var pathItem = frame.paths[i];
+            resources.push(%[source_index: pathItem.source_index,
+                             binding: OTK10BodyH690BindingOf(pathItem.source_path)]);
+        }
+    }
+    var rec = OTK10BodyCreate(OTK10BodyManagerPtr, OTK10BodyHostObject);
+    if (OTK10BodyMissing(rec))
+        throw new Exception("OTK10_BODY_H690_OBJECT_CREATE_FAILED:guest=" +
+                            "missing");
+    if (rec.guest != 1)
+    {
+        try { OTK10BodyRelease(rec.obj); }
+        catch (eCreateCleanup) { OTK10BodyLog("H690_OBJECT_CREATE_CLEANUP_FAIL", "obj=" + rec.obj + " err=" + eCreateCleanup.message); }
+        throw new Exception("OTK10_BODY_H690_OBJECT_CREATE_FAILED:guest=" + rec.guest);
+    }
+    rec.h690_source_frame_ptr = framePtr;
+    rec.h690_forwarded_args = frame.args;
+    rec.h690_optional_mode = frame.optional_mode;
+    rec.h690_source_optional_selector = frame.source_optional_selector;
+    rec.h690_raw_resource_pointers = (frame.optional_mode == "source_optional_tuple") ?
+                                     [frame.args[6], frame.args[7], frame.args[8]] : [0, 0, 0];
+    rec.h690_resource_param_raw = frame.args[9];
+    rec.message_frame_resources = [];
+    rec.message_frame_count = 0;
+    rec.message_frame_selection = "unproven";
+    rec.message_frame_state = (resources.count == 0) ? "source_optional_tuple_empty" : "loading";
+    try
+    {
+        for (var j = 0; j < resources.count; j++)
+        {
+            var loaded = OTK10BodyH690LoadFrame(resources[j].binding.source_path,
+                                                resources[j].source_index);
+            rec.message_frame_resources.push(loaded);
+        }
+        rec.message_frame_count = rec.message_frame_resources.count;
+        rec.message_frame_state = (rec.message_frame_count == 0) ?
+                                  "source_optional_tuple_empty" : "loaded_hidden_selection_unproven";
+    }
+    catch (eFrameLoad)
+    {
+        OTK10BodyH690FrameLoadFailures = OTK10BodyH690FrameLoadFailures + 1;
+        try { OTK10BodyReleaseMessageFrames(rec); }
+        catch (eFrameCleanup) { OTK10BodyLog("H690_FRAME_CLEANUP_FAIL", "obj=" + rec.obj + " err=" + eFrameCleanup.message); }
+        try { OTK10BodyRelease(rec.obj); }
+        catch (eObjectCleanup) { OTK10BodyLog("H690_OBJECT_CLEANUP_FAIL", "obj=" + rec.obj + " err=" + eObjectCleanup.message); }
+        throw new Exception("OTK10_BODY_H690_RESOURCE_BIND_FAILED:" + eFrameLoad.message);
+    }
+    OTK10BodyH690CurrentObj = rec.obj;
+    OTK10BodyH690Created = OTK10BodyH690Created + 1;
+    OTK10BodyLog("H690_PRODUCT_CREATE", "source_frame=" + framePtr +
+                 " obj=" + rec.obj + " manager=" + OTK10BodyManagerPtr +
+                 " host_object=" + rec.host_object +
+                 " optional_mode=" + rec.h690_optional_mode +
+                 " frame_resources=" + rec.message_frame_count +
+                 " frame_state=" + rec.message_frame_state +
+                 " raw_param_0=" + frame.args[0] + " raw_param_1=" + frame.args[1] +
+                 " raw_param_2=" + frame.args[2] + " raw_param_3=" + frame.args[3] +
+                 " raw_param_4=" + frame.args[4] +
+                 " source_optional_selector=" + rec.h690_source_optional_selector +
+                 " forwarded_optional_selector=" + frame.args[5] +
+                 " forwarded_resource_param=" + rec.h690_resource_param_raw +
+                 " receiver=krkr_registry source_receiver_503280=unproven");
+    // Same-build source H690 ends with `mov eax,[esp+4]; ret`, so its outward
+    // result is the original frame pointer.  The helper's object output is an
+    // internal registration detail and does not replace that return value.
+    return framePtr;
+}
+
+function OTK10BodyReleaseMessageFrames(rec)
+{
+    if (OTK10BodyMissing(rec) || OTK10BodyMissing(rec.message_frame_resources)) return 1;
+    var firstError = "";
+    for (var i = 0; i < rec.message_frame_resources.count; i++)
+    {
+        var item = rec.message_frame_resources[i];
+        if (OTK10BodyMissing(item) || OTK10BodyMissing(item.handle)) continue;
+        try
+        {
+            item.handle.visible = false;
+            item.status = "released_hidden";
+        }
+        catch (eHide)
+        {
+            item.status = "release_failed";
+            if (firstError == "") firstError = item.name + ":" + eHide.message;
+        }
+    }
+    if (firstError != "") throw new Exception("OTK10_BODY_H690_FRAME_RELEASE_FAILED:" + firstError);
+    rec.message_frame_state = "released_hidden";
+    return 1;
+}
+
+function OTK10BodyH690Snapshot()
+{
+    var rec = OTK10BodyH690CurrentRecord();
+    var rows = [];
+    if (!OTK10BodyMissing(rec) && !OTK10BodyMissing(rec.message_frame_resources))
+    {
+        for (var i = 0; i < rec.message_frame_resources.count; i++)
+        {
+            var item = rec.message_frame_resources[i];
+            rows.push(%[name: item.name, source_path: item.source_path,
+                        asset_path: item.asset_path, status: item.status,
+                        width: item.width, height: item.height,
+                        source_sha256: item.source_sha256, png_sha256: item.png_sha256]);
+        }
+    }
+    return %[schema: "ot-body-h690-product-state/1", calls: OTK10BodyH690Calls,
+             created: OTK10BodyH690Created, frame_loads: OTK10BodyH690FrameLoads,
+             frame_load_failures: OTK10BodyH690FrameLoadFailures,
+             current_object: OTK10BodyH690CurrentObj,
+             source_frame_ptr: OTK10BodyMissing(rec) ? 0 : rec.h690_source_frame_ptr,
+             source_optional_selector: OTK10BodyMissing(rec) ? 0 : rec.h690_source_optional_selector,
+             outward_return: "input_frame_pointer",
+             resource_state: OTK10BodyMissing(rec) ? "no_active_object" : rec.message_frame_state,
+             frame_selection: OTK10BodyMissing(rec) ? "unproven" : rec.message_frame_selection,
+             source_receiver_503280: "unproven_target_registry_used",
+             resources: rows];
+}
+

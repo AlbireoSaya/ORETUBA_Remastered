@@ -1,0 +1,149 @@
+
+const NativePage := preload("res://formal/ota_original_stage.gd")
+const NP := preload("res://formal/np_r10_presentation.gd")
+const NP_PATH := "res://formal/np_r10_data/a03_a0.json"
+
+
+func _np_records() -> Dictionary:
+	if FileAccess.get_sha256(NP_PATH)!="1a5681bfb1eacdd9ad854e5b518a978c308a615a74e04d8411f0702861d7449b":
+		return {}
+	var raw: Variant=JSON.parse_string(FileAccess.get_file_as_string(NP_PATH))
+	var chosen := {}
+	for step: Dictionary in raw.steps:
+		var pc := str(int(step.origin.site.CODE))
+		if pc in ["14980","46548","47264","47400"]:
+			chosen[pc]=step.np_node.semantics
+	return chosen
+
+
+func _np_command(np: Variant, row: Dictionary, result: Dictionary) -> void:
+	var rows: Array[Dictionary]=[]
+	for index: Variant in row.asset_uses:
+		var material: Dictionary=np._media.material(int(index))
+		if material.is_empty():
+			result["error"]="missing-"+str(index)
+			return
+		rows.append(material)
+	var answer: Dictionary
+	if row.rule=="draw_bustshot":
+		answer=await np._actor_call({},row.rule,row.source_push_order,rows,{})
+	else:
+		answer=await np._draw_scene({},row.rule,row.source_push_order,rows,{})
+	result["done"]=answer.get("ok",false)
+	result["status"]=answer.get("status","")
+
+
+func _np_frame(host: Node, np: Variant, gate: Clock, now: int) -> void:
+	np._clock_ms=now
+	await host.get_tree().process_frame
+	gate.actors.set_process(false)
+	await RenderingServer.frame_post_draw
+
+
+func _cross_admission(gate: Clock, pair: Array) -> Dictionary:
+	var old := {"0":pair[0]}
+	var live := {"1":pair[1]}
+	var context := gate._row
+	var extra := {"2":pair[0]}
+	# Filter eligibility only. These nodes retain their original source;
+	# no foreign texture is submitted to the OTA renderer.
+	var host := Control.new()
+	var page := NativePage.new(host)
+	var row := {"asset":pair[0].asset,"rect":[0,0,1280,720]}
+	page._actor_nodes.append({"0":pair[0].node})
+	page._pages.append({"rows":{"0":row}})
+	var accepted: bool=page._portrait_rows(0).has("0")
+	row["actor_tone"]={"grayscale":1.0}
+	var gray: bool=page._portrait_rows(0).is_empty()
+	row.erase("actor_tone")
+	row["actor_blur_radius"]=2.0
+	var blur: bool=page._portrait_rows(0).is_empty()
+	host.free()
+	var foreign := context.merged({"scene":"another"},true)
+	var checks := {"gray_guard":accepted and gray and blur,"crossed":Hooks.scene_pairs(context,old,live,true).has("1"),
+		"reverse":Hooks.scene_pairs(context,live,old,true).has("0"),
+		"moved":Hooks.scene_pairs(context,old,extra,true).is_empty(),
+		"same_slot":Hooks.scene_pairs(context,old,live,false).is_empty(),
+		"stale":Hooks.scene_pairs(foreign,old,live,true).is_empty(),
+		"duplicate_old":Hooks.scene_pairs(context,old.merged(extra),live,true).is_empty(),
+		"duplicate_new":Hooks.scene_pairs(context,live,old.merged(extra),true).is_empty(),
+		"missing":Hooks.scene_pairs(context,{"0":{"node":null}},live,true).is_empty()}
+	_check(not checks.values().has(false),"scene/identified")
+	return checks
+
+
+func _np_cross(host: Node, board: SubViewport, gate: Clock, catalog: Variant, setting: String) -> Dictionary:
+	var rows := _np_records()
+	var label := "np/"+setting
+	if rows.size()!=4:
+		_errors.append(label+"/records")
+		return {}
+	var backup := int(Art._header_state)
+	if setting=="missing":
+		Art._header_state=-1
+	gate.active=setting!="static"
+	gate._row={"source":"NP","scene":"np-v101-bgi1539:data01100.arc:a03_a0","step":"a03_a0/CODE/47264",
+		"epoch":"np-test","visit_id":"after-home"}
+	var dynamic := setting=="dynamic"
+	var np := NP.new()
+	np.size=Vector2(1280,720)
+	gate.add_child(np)
+	np._media.configure(catalog)
+	np.show()
+	np.set_process(false)
+	var reading := {}
+	_np_command(np,rows["14980"],reading)
+	_check(reading.get("done",false) and np._pending.has("5") and np._actor_nodes.is_empty(),label+"/pending")
+	var visible := {}
+	_np_command(np,rows["46548"],visible)
+	await _np_frame(host,np,gate,300)
+	_check(visible.get("done",false) and np._actor_nodes.has("5") and np._pending.has("5"),label+"/old")
+	var report := {"mode":setting,"deferred":reading,"before":visible,"frames":{}}
+	var passage := {}
+	_np_command(np,rows["47264"],passage)
+	gate.actors.set_process(false)
+	report["pair"]=np._scene_pairs.has("5")
+	_check(report.pair and np._scene_pairs.size()==1 and np._pending.is_empty(),label+"/pair")
+	if report.pair:
+		var pair: Array=np._scene_pairs["5"]
+		report["selection"]=_cross_admission(gate,pair)
+		_check(int(pair[0].asset.use_id)==717515 and int(pair[1].asset.use_id)==717321,label+"/sources")
+		var initial := [pair[0].node.position,pair[1].node.position,pair[0].node.z_index,pair[1].node.z_index]
+		_check(initial==[Vector2(250,0),Vector2(50,0),0,10] and np._retired_layers.z_index==1136,label+"/layout")
+		for ms: int in [0,374,375,376,749]:
+			await _np_frame(host,np,gate,300+ms)
+			var after := ms>=375
+			var current: TextureRect=pair[1 if after else 0].node
+			var shadow: TextureRect=pair[0 if after else 1].node
+			var one := _match_owner(current,shadow,dynamic)
+			var alpha: float=np._retired_layers.modulate.a
+			_check(np._scene_changed==after and one and is_equal_approx(alpha,1.0-float(ms)/750.0),label+"/real/"+str(ms))
+			_check(initial==[pair[0].node.position,pair[1].node.position,pair[0].node.z_index,pair[1].node.z_index],label+"/unchanged")
+			var entries := 0
+			if dynamic:
+				gate.actors._advance_visible(0.016,gate._row,{"active":true,"character_id":"asu","mouth":0.76,"speech":1.0})
+				for entry: Dictionary in gate.actors._actors.values():
+					if entry.driven:
+						entries+=1
+				_check(entries==1 and gate.actors.active_count()==1,label+"/speaker/"+str(ms))
+			report.frames[str(ms)]={"use":int(pair[1 if after else 0].asset.use_id),"alpha":alpha,
+				"one_source":one,"drivers":entries,"viewport":_sha_here(board)}
+	await _np_frame(host,np,gate,1050)
+	report["complete"]=passage
+	_check(passage.get("done",false) and np._scene_pairs.is_empty() and np._retired_layers.get_child_count()==0 \
+			and np._actor_nodes.has("5") and not np._actor_nodes["5"].has_node(Pages.HOLD),label+"/completed")
+	if np._actor_nodes.has("5"):
+		var slot: Variant=np._actor_nodes["5"].get_node_or_null(Hooks.CHILD)
+		_check((slot!=null and not slot.pending()) if dynamic else slot==null,label+"/settled")
+	var next := {}
+	_np_command(np,rows["47400"],next)
+	await _np_frame(host,np,gate,1800)
+	_check(next.get("done",false) and np._actor_nodes.is_empty() and np._retired_layers.get_child_count()==0,label+"/next")
+	report["next"]=next
+	np.reset()
+	np.free()
+	gate.actors.reset(label)
+	gate.active=false
+	Art._header_state=backup
+	_check(gate._stock_nodes.is_empty() and gate.actors._actors.is_empty(),label+"/released")
+	return report

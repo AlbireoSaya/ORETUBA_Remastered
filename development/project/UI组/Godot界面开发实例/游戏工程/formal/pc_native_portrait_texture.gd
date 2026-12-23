@@ -1,0 +1,121 @@
+extends Texture2D
+## A source-native rectangle whose normal draw samples existing art directly.
+## CPU consumers keep the original bitmap. Sprite state still owns transforms.
+
+var _original_texture: Texture2D
+var _native_size: Vector2i
+var _original_loader: Callable
+var _original_requested := false
+var _derive_source := false
+var _master: Texture2D
+var _affine: Rect2
+var _fragments: Array[Dictionary]
+const OtaBan := preload("res://formal/ota_ban_native_policy.gd")
+var _pieces: Array[Dictionary] = []
+
+func _init(native_size: Vector2i, master: Texture2D, native_to_hd: Rect2, fragments: Array[Dictionary],
+		original_loader: Callable, derive_source := false) -> void:
+	_native_size = native_size
+	_original_loader = original_loader
+	_derive_source = derive_source
+	if _derive_source:
+		_master = master
+		_affine = native_to_hd
+		_fragments = fragments
+	var extent := Rect2(Vector2.ZERO, Vector2(_native_size))
+	var ratio := native_to_hd.size / extent.size
+	var master_extent := Rect2(-native_to_hd.position / ratio, master.get_size() / ratio).intersection(extent)
+	var tiles: Array[Rect2] = []
+	if master_extent.has_area():
+		tiles.append(master_extent)
+	for patch: Dictionary in fragments:
+		var cut: Rect2 = patch.rect
+		var rest: Array[Rect2] = []
+		for tile: Rect2 in tiles:
+			_split(tile, cut, rest)
+		tiles = rest
+	for tile: Rect2 in tiles:
+		_pieces.append({"logical": tile, "sampler": master, "sample": Rect2(
+			native_to_hd.position + tile.position * ratio, tile.size * ratio)})
+	for patch: Dictionary in fragments:
+		_pieces.append({"logical": patch.rect, "sampler": patch.texture, "sample": Rect2(Vector2.ZERO, patch.texture.get_size())})
+
+
+static func _split(tile: Rect2, cut: Rect2, rest: Array[Rect2]) -> void:
+	var shared := tile.intersection(cut)
+	if not shared.has_area():
+		rest.append(tile)
+		return
+	var parts: Array[Rect2] = [
+		Rect2(tile.position, Vector2(tile.size.x, shared.position.y - tile.position.y)),
+		Rect2(Vector2(tile.position.x, shared.end.y), Vector2(tile.size.x, tile.end.y - shared.end.y)),
+		Rect2(Vector2(tile.position.x, shared.position.y), Vector2(shared.position.x - tile.position.x, shared.size.y)),
+		Rect2(Vector2(shared.end.x, shared.position.y), Vector2(tile.end.x - shared.end.x, shared.size.y)),
+	]
+	for part: Rect2 in parts:
+		if part.has_area():
+			rest.append(part)
+
+
+func _original() -> Texture2D:
+	if not _original_requested:
+		_original_requested = true
+		if _derive_source:
+			_original_texture = OtaBan.synthesize(_master, _native_size, _affine, _fragments)
+			_master = null
+			_fragments = []
+		else:
+			_original_texture = _original_loader.call() if _original_loader.is_valid() else null
+		_original_loader = Callable()
+	return _original_texture
+
+
+func _get_width() -> int:
+	return _native_size.x
+
+
+func _get_height() -> int:
+	return _native_size.y
+
+
+func _has_alpha() -> bool:
+	return true
+
+
+func _get_rid() -> RID:
+	var native := _original()
+	return native.get_rid() if native != null else RID()
+
+
+func _draw(canvas_item: RID, pos: Vector2, modulate: Color, transpose: bool) -> void:
+	_draw_rect(canvas_item, Rect2(pos, Vector2(_native_size)), false, modulate, transpose)
+
+
+func _draw_rect(canvas_item: RID, rect: Rect2, tile: bool, modulate: Color, transpose: bool) -> void:
+	if tile or transpose or rect.size.x < 0 or rect.size.y < 0:
+		var native := _original()
+		if native != null:
+			native.draw_rect(canvas_item, rect, tile, modulate, transpose)
+		return
+	_draw_rect_region(canvas_item, rect, Rect2(Vector2.ZERO, Vector2(_native_size)), modulate, transpose, true)
+
+
+func _draw_rect_region(canvas_item: RID, target: Rect2, source: Rect2, modulate: Color,
+		transpose: bool, clip_uv: bool) -> void:
+	if transpose or target.size.x < 0 or target.size.y < 0 or source.size.x <= 0 or source.size.y <= 0:
+		var native := _original()
+		if native != null:
+			native.draw_rect_region(canvas_item, target, source, modulate, transpose, clip_uv)
+		return
+	var draw_ratio := target.size / source.size
+	for piece: Dictionary in _pieces:
+		var logical: Rect2 = piece.logical
+		var visible := source.intersection(logical)
+		if not visible.has_area():
+			continue
+		var sampler: Texture2D = piece.sampler
+		var declared: Rect2 = piece.sample
+		var ratio := declared.size / logical.size
+		var sample := Rect2(declared.position + (visible.position - logical.position) * ratio, visible.size * ratio)
+		var output := Rect2(target.position + (visible.position - source.position) * draw_ratio, visible.size * draw_ratio)
+		RenderingServer.canvas_item_add_texture_rect_region(canvas_item, output, sampler.get_rid(), sample, modulate, false, false)

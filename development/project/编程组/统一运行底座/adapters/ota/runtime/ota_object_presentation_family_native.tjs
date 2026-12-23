@@ -1,0 +1,762 @@
+// ota_object_presentation_family_native.tjs
+// OTA op63 / op64 / op108 object-presentation family, one shared implementation.
+//
+// Native anchors (OT_AFTER_CN.EXE SHA-256
+// 92fce0231fcbceeb00d13544dcea6c7ac2a1d66c1819d7a6216edf3cfb3d25f5, image base
+// 0x400000; local targeted disassembly, read-only):
+//
+//   op63  0x440D50: three param rows, reads byte[param+4], byte[param+0xc],
+//         dword[param+0x14] and calls the shared helper 0x436780(ctx, b0, b1,
+//         dword).  The helper ignores its third argument in this build and
+//         returns 0; 0x440D50 returns 0.
+//   op64  0x440D70: two param rows, selector = byte[param+4], flag =
+//         byte[param+0xc].  slot = ctx+0x6A84[selector?1:0].
+//         If slot+0x7C != 0 it calls 0x436780(selector, 1, 0) and returns 0.
+//         Otherwise it calls 0x435A80(slot+0x154, flag) and returns 0 when the
+//         result is >= 0, else -1.  0x435A80 returns 0 for an absent effect,
+//         -1 while the effect is still running, and >= 0 when it is done.
+//   op108 0x4415D0: nine param rows.  It passes ten arguments to the shared
+//         helper 0x4368D0: slot byte[param+0x44], dword[param+0x14],
+//         dword[param+4], dword[param+0xc], dword[param+0x1c],
+//         dword[param+0x24], bool[param+0x2c], bool[param+0x34],
+//         bool[param+0x3c], and a constant 0.
+//
+//   Shared 0x436780 (effect-state reset, ret 0xc):
+//       old = slot+0x7C; slot+0x7C = 0
+//       if (mode != 0):
+//           release slot+0x158 when old == 3, else release slot+0x154
+//       else if (old > 3):
+//           query the renderer-side effect at slot+0x154; absent -> return 1,
+//           otherwise release it (vtable+0x40) and return its result
+//       else:
+//           release slot+0x158 when old == 3, else slot+0x154; return 0
+//
+//   Shared 0x4368D0 (ret 0x28, ten arguments):
+//       call 0x438330 (finish the previous transition)
+//       slot = ctx+0x6A84[arg1?1:0]
+//       if (arg5 != 0) release slot+0x158 and skip the state write
+//       else call 0x436780(arg1, 1, 0)
+//       when the host effect-enable byte is set, create the named "quake"
+//       effect through the registry with args 2..9; a create failure returns 1
+//       if (arg5 == 0) write slot+0x7C = 3, +0x80 = arg2, +0x84 = arg3,
+//           +0x88 = arg4, +0x8C = arg7, +0x90 = arg8, +0x94 = arg9
+//       return 0
+//
+// Frozen records (decoded from the original TOB0 bodies; see
+// evidence/ota_object_presentation_records.json):
+//   op63  39 records / 18 files: (selector, mode, unused) is always
+//         (1,1,empty), (0,1,empty) or (empty,1,empty) - mode is always 1.
+//   op64   1 record  / 1 file:  (empty, 1) -> selector 0, flag 1.
+//   op108  5 records / 4 files: all nine params are empty or integer.  The
+//         first parameter is 50/-50, the fourth is 200/300/500 (non-zero), the
+//         last row is empty (slot 0); the three boolean rows are (0,1,1).
+//
+// Host mapping (existing object model and presentation services only):
+//   * slots are manager.objects[selector] from OTAObjectManagerForWorld /
+//     OTAObjectAcquire (ctx+0x6A84 already projected by the object manager);
+//   * +0x7C and +0x80..+0x94 are guest dwords written through OTAObjMemWrite32;
+//   * +0x154 / +0x158 are host effect handles owned by this module.  The op49
+//     bg_blur module keeps its own Layer state; this module never reads or
+//     rewrites that state;
+//   * op108's "quake" is a real Layer offset animation on the object's own
+//     Layer (left/top), driven by one shared Timer and restored at completion.
+//     It is an explicit target-equivalent presentation of the named native
+//     effect, not a claim of native pixel/timing equality.
+//
+// Public API:
+//   OTAObjPresInstall()                          -> 1
+//   OTAObjPresReset(manager, selector, mode, x)  -> result dictionary (0x436780)
+//   OTAObjPresQuake(manager, slot, p)            -> result dictionary (0x4368D0)
+//   OTAObjPresAction63/64/108(a,b,c,d,e)         -> native return value
+//   OTAObjPresActionForOpcode(op)                -> handler / void
+//   OTAObjPresRelease(manager, index, releasing) -> 1/0
+//   OTAObjPresSync(manager, obj)                 -> 1/0
+//   OTAObjPresBindEffect154(manager, slot, h)    -> 1
+//   OTAObjPresCompleteEffect154(manager, slot)   -> 1
+//   OTAObjPresSetEffectEnabled(v)                -> v
+//   OTAObjPresDescribe()                         -> dictionary
+
+var OTAObjPresVersion = 'ota-object-presentation-family-native/1';
+var OTAObjPresScreenW = 800;
+var OTAObjPresScreenH = 600;
+var OTAObjPresFrameMs = 25;
+var OTAObjPresDefaultDurationMs = 300;
+var OTAObjPresDefaultPeriodMs = 40;
+var OTAObjPresInstalled = 0;
+var OTAObjPresEffectEnabled = 1;
+var OTAObjPresStates = [];
+var OTAObjPresTimer = void;
+var OTAObjPresCount63 = 0;
+var OTAObjPresCount64 = 0;
+var OTAObjPresCount108 = 0;
+var OTAObjPresResetCount = 0;
+var OTAObjPresQuakeCount = 0;
+var OTAObjPresQuakeDoneCount = 0;
+var OTAObjPresFailCount = 0;
+var OTAObjPresLastCode = 'none';
+var OTAObjPresLastError = '';
+var OTAObjPresLastSlot = -1;
+
+var OTAObjPresOffState7c = 0x7C;
+var OTAObjPresOffArg80 = 0x80;
+var OTAObjPresOffArg84 = 0x84;
+var OTAObjPresOffArg88 = 0x88;
+var OTAObjPresOffArg8c = 0x8C;
+var OTAObjPresOffArg90 = 0x90;
+var OTAObjPresOffArg94 = 0x94;
+var OTAObjPresOffEffect154 = 0x154;
+var OTAObjPresOffEffect158 = 0x158;
+
+function OTAObjPresMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAObjPresText(v) {
+    if (OTAObjPresMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAObjPresErrorText(e) {
+    if (OTAObjPresMissing(e)) return 'void';
+    try { if (!OTAObjPresMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAObjPresLog(line) {
+    try { Debug.message('[OTA][OBJ_PRES] ' + line); } catch (eLog) {}
+}
+
+function OTAObjPresRead32(world, address) {
+    return global.RSceneMemRead32(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAObjPresWrite32(world, address, value) {
+    global.RSceneMemWrite32(world.memory, address & 0xffffffff,
+                            value & 0xffffffff);
+}
+
+function OTAObjPresSigned32(v) {
+    var n = 0 + v;
+    if (n >= 0x80000000) n = n - 0x100000000;
+    return n;
+}
+
+function OTAObjPresRound(v) {
+    var n = 0 + v;
+    if (n >= 0) return Math.floor(n + 0.5);
+    return -Math.floor(-n + 0.5);
+}
+
+function OTAObjPresStateNew(manager, slot) {
+    return %[
+        manager: manager,
+        slot: 0 + slot,
+        effect154: void,
+        effect154_complete: 0,
+        quake: void,
+        effect158: void,
+        reset_count: 0,
+        quake_count: 0,
+        query_count: 0,
+        last_code: 'none',
+        last_error: ''
+    ];
+}
+
+function OTAObjPresStateFor(manager, slot) {
+    var s = 0 + slot;
+    for (var i = 0; i < OTAObjPresStates.count; i = i + 1) {
+        var row = OTAObjPresStates[i];
+        if (row.manager == manager && row.slot == s) return row;
+    }
+    var st = OTAObjPresStateNew(manager, s);
+    OTAObjPresStates.push(st);
+    return st;
+}
+
+function OTAObjPresStateFind(manager, slot) {
+    var s = 0 + slot;
+    for (var i = 0; i < OTAObjPresStates.count; i = i + 1) {
+        var row = OTAObjPresStates[i];
+        if (row.manager == manager && row.slot == s) return row;
+    }
+    return void;
+}
+
+function OTAObjPresObject(manager, selector) {
+    var slot = (selector != 0) ? 1 : 0;
+    return OTAObjectAcquire(manager, slot);
+}
+
+function OTAObjPresSlotObject(manager, slot) {
+    return OTAObjectAcquire(manager, 0 + slot);
+}
+
+function OTAObjPresLayerOf(obj) {
+    if (OTAObjPresMissing(obj)) return void;
+    return obj.layer;
+}
+
+// ---------------------------------------------------------------------------
+// Effect handles.  The native +0x154 and +0x158 slots are engine effect
+// objects; in this host they are explicit handles so that op63/op64 can query
+// and release them without inventing a second renderer.
+// ---------------------------------------------------------------------------
+
+function OTAObjPresEffect154Active(st) {
+    if (OTAObjPresMissing(st)) return 0;
+    return OTAObjPresMissing(st.effect154) ? 0 : 1;
+}
+
+function OTAObjPresRelease154(st, reason) {
+    if (OTAObjPresMissing(st)) return 0;
+    var had = OTAObjPresMissing(st.effect154) ? 0 : 1;
+    st.effect154 = void;
+    st.effect154_complete = 0;
+    if (had == 1)
+        OTAObjPresLog('release154 slot=' + (0 + st.slot) +
+            ' reason=' + OTAObjPresText(reason));
+    return had;
+}
+
+function OTAObjPresBindEffect154(manager, slot, handle) {
+    var st = OTAObjPresStateFor(manager, slot);
+    st.effect154 = handle;
+    st.effect154_complete = 0;
+    return 1;
+}
+
+function OTAObjPresCompleteEffect154(manager, slot) {
+    var st = OTAObjPresStateFor(manager, slot);
+    st.effect154 = void;
+    st.effect154_complete = 1;
+    return 1;
+}
+
+function OTAObjPresStopQuake(st, reason) {
+    if (OTAObjPresMissing(st) || OTAObjPresMissing(st.quake)) return 0;
+    var q = st.quake;
+    if (!OTAObjPresMissing(q.layer)) {
+        try { q.layer.left = q.base_left; } catch (eL) {}
+        try { q.layer.top = q.base_top; } catch (eT) {}
+    }
+    st.quake = void;
+    st.effect158 = void;
+    OTAObjPresLog('quake_release slot=' + (0 + st.slot) +
+        ' reason=' + OTAObjPresText(reason) +
+        ' samples=' + (0 + q.sample_count));
+    return 1;
+}
+
+function OTAObjPresRelease158(st, reason) {
+    if (OTAObjPresMissing(st)) return 0;
+    var had = (OTAObjPresMissing(st.quake) && OTAObjPresMissing(st.effect158)) ? 0 : 1;
+    OTAObjPresStopQuake(st, reason);
+    st.effect158 = void;
+    if (had == 1)
+        OTAObjPresLog('release158 slot=' + (0 + st.slot) +
+            ' reason=' + OTAObjPresText(reason));
+    return had;
+}
+
+// ---------------------------------------------------------------------------
+// Timer: one shared timer for every quake in this process.
+// ---------------------------------------------------------------------------
+
+function OTAObjPresAnyQuake() {
+    for (var i = 0; i < OTAObjPresStates.count; i = i + 1) {
+        if (!OTAObjPresMissing(OTAObjPresStates[i].quake)) return 1;
+    }
+    return 0;
+}
+
+function OTAObjPresStopTimerIfIdle() {
+    if (OTAObjPresAnyQuake() == 0 && !OTAObjPresMissing(OTAObjPresTimer)) {
+        try { OTAObjPresTimer.enabled = false; } catch (e) {}
+        OTAObjPresLog('timer stop idle');
+    }
+}
+
+function OTAObjPresEnsureTimer() {
+    if (!OTAObjPresMissing(OTAObjPresTimer)) {
+        try { OTAObjPresTimer.enabled = true; } catch (eRe) {}
+        return 1;
+    }
+    try {
+        OTAObjPresTimer = UOTANewTimer(OTAObjPresTimerTick, '');
+        OTAObjPresTimer.interval = OTAObjPresFrameMs;
+        OTAObjPresTimer.enabled = true;
+        OTAObjPresLog('timer start interval=' + OTAObjPresFrameMs);
+        return 1;
+    } catch (e) {
+        OTAObjPresTimer = void;
+        throw new global.Exception('OTA_OBJ_PRES_TIMER_FAILED:' +
+            OTAObjPresErrorText(e));
+    }
+}
+
+function OTAObjPresNow() {
+    try { return 0 + System.getTickCount(); } catch (e) { return 0; }
+}
+
+function OTAObjPresTick(now) {
+    var t = OTAObjPresMissing(now) ? OTAObjPresNow() : (0 + now);
+    for (var i = 0; i < OTAObjPresStates.count; i = i + 1) {
+        var st = OTAObjPresStates[i];
+        var q = st.quake;
+        if (OTAObjPresMissing(q)) continue;
+        var elapsed = t - q.start_ms;
+        if (elapsed < 0) elapsed = 0;
+        if (elapsed >= q.duration_ms) {
+            OTAObjPresStopQuake(st, 'duration');
+            OTAObjPresQuakeDoneCount = OTAObjPresQuakeDoneCount + 1;
+            continue;
+        }
+        var decay = 1.0 - (elapsed * 1.0 / q.duration_ms);
+        var phase = elapsed * 6.283185307179586 / q.period_ms;
+        var dx = 0;
+        var dy = 0;
+        if (q.axis_x == 1) {
+            try { dx = OTAObjPresRound(q.amplitude * decay * Math.sin(phase)); }
+            catch (eSin) { dx = 0; }
+        }
+        if (q.axis_y == 1) {
+            try { dy = OTAObjPresRound(q.amplitude * decay * Math.cos(phase * 1.37)); }
+            catch (eCos) { dy = 0; }
+        }
+        if (!OTAObjPresMissing(q.layer)) {
+            try { q.layer.left = q.base_left + dx; } catch (eL) {}
+            try { q.layer.top = q.base_top + dy; } catch (eT) {}
+        }
+        q.sample_count = q.sample_count + 1;
+        q.last_dx = dx;
+        q.last_dy = dy;
+    }
+    OTAObjPresStopTimerIfIdle();
+    return 1;
+}
+
+function OTAObjPresTimerTick() {
+    try { OTAObjPresTick(OTAObjPresNow()); }
+    catch (e) {
+        OTAObjPresLastError = OTAObjPresErrorText(e);
+        OTAObjPresLog('timer_tick_fail detail=' + OTAObjPresLastError);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helper 0x436780: effect-state reset on one object slot.
+// ---------------------------------------------------------------------------
+
+function OTAObjPresReset(manager, selector, mode, third) {
+    var slot = (selector != 0) ? 1 : 0;
+    var obj = OTAObjPresSlotObject(manager, slot);
+    var world = manager.world;
+    var old = OTAObjPresRead32(world,
+        (obj.base + OTAObjPresOffState7c) & 0xffffffff);
+    OTAObjPresWrite32(world, (obj.base + OTAObjPresOffState7c) & 0xffffffff, 0);
+    var st = OTAObjPresStateFor(manager, slot);
+    var result = 0;
+    var code = 'ok';
+    var m = 0 + mode;
+    if (m != 0) {
+        if (old == 3) OTAObjPresRelease158(st, 'reset_mode');
+        else OTAObjPresRelease154(st, 'reset_mode');
+        code = 'reset_mode';
+    } else if (old > 3) {
+        if (OTAObjPresEffect154Active(st) == 0) {
+            result = 1;
+            code = 'effect_absent';
+        } else {
+            OTAObjPresRelease154(st, 'reset_renderer');
+            result = 0;
+            code = 'effect_released';
+        }
+    } else {
+        if (old == 3) OTAObjPresRelease158(st, 'reset_state');
+        else OTAObjPresRelease154(st, 'reset_state');
+        code = 'reset_state';
+    }
+    st.reset_count = st.reset_count + 1;
+    st.last_code = code;
+    OTAObjPresResetCount = OTAObjPresResetCount + 1;
+    OTAObjPresLastCode = code;
+    OTAObjPresLastSlot = slot;
+    OTAObjPresLog('reset slot=' + slot + ' selector=' + (0 + selector) +
+        ' mode=' + m + ' third=' + (0 + third) +
+        ' old_state=' + old + ' result=' + result + ' code=' + code);
+    return %[
+        ok: 1, slot: slot, selector: 0 + selector, mode: m,
+        third: 0 + third, old_state: old, result: result,
+        field7c: 0, code: code
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// Shared helper 0x4368D0: quake effect start / update.
+// p keys are the ten native arguments after the ctx:
+//   arg1 slot selector, arg2..arg4 dwords, arg5 duration/flag, arg6 dword,
+//   arg7..arg9 booleans, arg10 constant 0.
+// ---------------------------------------------------------------------------
+
+function OTAObjPresStartQuake(manager, slot, obj, p) {
+    var st = OTAObjPresStateFor(manager, slot);
+    var layer = OTAObjPresLayerOf(obj);
+    if (OTAObjPresMissing(layer)) {
+        st.last_code = 'layer_missing';
+        st.last_error = 'OTA_OBJ_PRES_LAYER_MISSING';
+        OTAObjPresFailCount = OTAObjPresFailCount + 1;
+        return %[ok: 0, code: 'OTA_OBJ_PRES_LAYER_MISSING'];
+    }
+    OTAObjPresStopQuake(st, 'replace');
+    var base_left = 0;
+    var base_top = 0;
+    try { base_left = 0 + layer.left; } catch (eL) { base_left = 0 + obj.x; }
+    try { base_top = 0 + layer.top; } catch (eT) { base_top = 0 + obj.y; }
+    var dur = (0 + p.arg5 > 0) ? (0 + p.arg5) : OTAObjPresDefaultDurationMs;
+    var amp = OTAObjPresSigned32(p.arg3);
+    if (amp < 0) amp = -amp;
+    var period = OTAObjPresDefaultPeriodMs;
+    var q = %[
+        layer: layer,
+        base_left: base_left,
+        base_top: base_top,
+        start_ms: OTAObjPresNow(),
+        duration_ms: dur,
+        amplitude: amp,
+        period_ms: period,
+        axis_x: (p.arg8 == 1) ? 1 : 0,
+        axis_y: (p.arg9 == 1) ? 1 : 0,
+        arg2: 0 + p.arg2,
+        arg4: 0 + p.arg4,
+        arg6: 0 + p.arg6,
+        arg7: 0 + p.arg7,
+        sample_count: 0,
+        last_dx: 0,
+        last_dy: 0
+    ];
+    st.quake = q;
+    st.effect158 = q;
+    try { OTAObjPresEnsureTimer(); }
+    catch (eTimer) {
+        OTAObjPresStopQuake(st, 'timer_failed');
+        st.last_code = 'timer_failed';
+        st.last_error = OTAObjPresErrorText(eTimer);
+        OTAObjPresFailCount = OTAObjPresFailCount + 1;
+        return %[ok: 0, code: 'OTA_OBJ_PRES_TIMER_FAILED',
+                  detail: st.last_error];
+    }
+    OTAObjPresLog('quake_start slot=' + slot +
+        ' amplitude=' + amp + ' duration_ms=' + dur +
+        ' axis=' + q.axis_x + '/' + q.axis_y +
+        ' base=' + base_left + ',' + base_top +
+        ' arg2=' + (0 + p.arg2) + ' arg4=' + (0 + p.arg4) +
+        ' arg6=' + (0 + p.arg6) + ' arg7=' + (0 + p.arg7));
+    return %[ok: 1, code: 'ok', amplitude: amp, duration_ms: dur,
+              base_left: base_left, base_top: base_top];
+}
+
+function OTAObjPresQuake(manager, slot, p) {
+    var s = (slot != 0) ? 1 : 0;
+    var obj = OTAObjPresSlotObject(manager, s);
+    var st = OTAObjPresStateFor(manager, s);
+    if (p.arg5 != 0) {
+        // Native: release +0x158 and skip the numeric state write.
+        OTAObjPresRelease158(st, 'arg5');
+    } else {
+        OTAObjPresReset(manager, s, 1, 0);
+    }
+    // Native 0x4368D0 calls 0x438330 (finish the previous transition) before
+    // the effect work.  The G transition consumer is owned by the existing
+    // renderer-transition chain; this module records the boundary instead of
+    // inventing a second transition service.
+    OTAObjPresLog('transition_finish native=0x438330 host=existing_chain');
+    var made = %[ok: 1, code: 'disabled', amplitude: 0, duration_ms: 0];
+    if (OTAObjPresEffectEnabled == 1) {
+        made = OTAObjPresStartQuake(manager, s, obj, p);
+        if (made.ok != 1) {
+            st.last_code = OTAObjPresText(made.code);
+            st.last_error = OTAObjPresText(made.detail);
+            return %[ok: 0, slot: s, code: st.last_code,
+                      detail: st.last_error];
+        }
+    }
+    var world = manager.world;
+    if (p.arg5 == 0) {
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffArg80) & 0xffffffff,
+                          p.arg2 & 0xffffffff);
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffArg84) & 0xffffffff,
+                          p.arg3 & 0xffffffff);
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffArg88) & 0xffffffff,
+                          p.arg4 & 0xffffffff);
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffArg8c) & 0xffffffff,
+                          p.arg7 & 0xffffffff);
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffArg90) & 0xffffffff,
+                          p.arg8 & 0xffffffff);
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffArg94) & 0xffffffff,
+                          p.arg9 & 0xffffffff);
+        OTAObjPresWrite32(world, (obj.base + OTAObjPresOffState7c) & 0xffffffff, 3);
+    }
+    st.quake_count = st.quake_count + 1;
+    st.last_code = 'ok';
+    st.last_error = '';
+    OTAObjPresQuakeCount = OTAObjPresQuakeCount + 1;
+    OTAObjPresLastCode = 'ok';
+    OTAObjPresLastSlot = s;
+    return %[ok: 1, slot: s, code: 'ok',
+              state_written: (p.arg5 == 0) ? 1 : 0,
+              amplitude: made.amplitude, duration_ms: made.duration_ms];
+}
+
+// ---------------------------------------------------------------------------
+// Action chain handlers.
+// ---------------------------------------------------------------------------
+
+function OTAObjPresFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTAObjPresMissing(frame) && !OTAObjPresMissing(frame.param_base) &&
+        !OTAObjPresMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTAObjPresMissing(fn))
+        throw new global.Exception('OTA_OBJ_PRES_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTAObjPresCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTAObjPresMissing(cx) && !OTAObjPresMissing(cx.frame)) {
+        try {
+            if (!OTAObjPresMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_OBJ_PRES_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTAObjPresContext(a, b, c, d, e, expected) {
+    var cx = OTAObjPresFrameContext(a, b, c, d, e);
+    if (OTAObjPresMissing(cx) || OTAObjPresMissing(cx.world) ||
+        OTAObjPresMissing(cx.param_base))
+        throw new global.Exception('OTA_OBJ_PRES_CALL_CONTEXT_INVALID');
+    OTAObjPresCheckOpcode(cx, expected);
+    if (OTAObjPresMissing(cx.world.memory))
+        throw new global.Exception('OTA_OBJ_PRES_WORLD_MEMORY_MISSING');
+    return cx;
+}
+
+function OTAObjPresManager(cx) {
+    var mgr = OTAObjectManagerForWorld(cx.world);
+    if (OTAObjPresMissing(mgr) || OTAObjPresMissing(mgr.objects))
+        throw new global.Exception('OTA_OBJ_PRES_MANAGER_MISSING');
+    return mgr;
+}
+
+function OTAObjPresParamDword(world, pb, row) {
+    return OTAObjPresRead32(world, (pb + 4 + row * 8) & 0xffffffff);
+}
+
+function OTAObjPresAction63(a, b, c, d, e) {
+    var cx = OTAObjPresContext(a, b, c, d, e, 63);
+    var pb = cx.param_base & 0xffffffff;
+    var selector = OTAObjPresParamDword(cx.world, pb, 0) & 0xff;
+    var mode = OTAObjPresParamDword(cx.world, pb, 1) & 0xff;
+    var third = OTAObjPresParamDword(cx.world, pb, 2);
+    var mgr = OTAObjPresManager(cx);
+    var r = OTAObjPresReset(mgr, selector, mode, third);
+    OTAObjPresCount63 = OTAObjPresCount63 + 1;
+    OTAObjPresLog('action63 selector=' + selector + ' mode=' + mode +
+        ' third=' + third + ' slot=' + r.slot +
+        ' old_state=' + r.old_state + ' result=' + r.result +
+        ' code=' + r.code + ' native_ret=0');
+    return 0;
+}
+
+function OTAObjPresAction64(a, b, c, d, e) {
+    var cx = OTAObjPresContext(a, b, c, d, e, 64);
+    var pb = cx.param_base & 0xffffffff;
+    var selector = OTAObjPresParamDword(cx.world, pb, 0) & 0xff;
+    var flag = OTAObjPresParamDword(cx.world, pb, 1) & 0xff;
+    var slot = (selector != 0) ? 1 : 0;
+    var mgr = OTAObjPresManager(cx);
+    var obj = OTAObjPresSlotObject(mgr, slot);
+    var st = OTAObjPresStateFor(mgr, slot);
+    var old = OTAObjPresRead32(cx.world,
+        (obj.base + OTAObjPresOffState7c) & 0xffffffff);
+    var ret = 0;
+    if (old != 0) {
+        OTAObjPresReset(mgr, selector, 1, 0);
+        ret = 0;
+    } else {
+        st.query_count = st.query_count + 1;
+        ret = (OTAObjPresEffect154Active(st) == 1) ? -1 : 0;
+    }
+    OTAObjPresCount64 = OTAObjPresCount64 + 1;
+    OTAObjPresLog('action64 selector=' + selector + ' flag=' + flag +
+        ' slot=' + slot + ' old_state=' + old +
+        ' active154=' + OTAObjPresEffect154Active(st) +
+        ' ret=' + ret);
+    return ret;
+}
+
+function OTAObjPresAction108(a, b, c, d, e) {
+    var cx = OTAObjPresContext(a, b, c, d, e, 108);
+    var pb = cx.param_base & 0xffffffff;
+    var arg1 = OTAObjPresParamDword(cx.world, pb, 8) & 0xff;
+    var arg2 = OTAObjPresParamDword(cx.world, pb, 2);
+    var arg3 = OTAObjPresParamDword(cx.world, pb, 0);
+    var arg4 = OTAObjPresParamDword(cx.world, pb, 1);
+    var arg5 = OTAObjPresParamDword(cx.world, pb, 3);
+    var arg6 = OTAObjPresParamDword(cx.world, pb, 4);
+    var arg7 = (OTAObjPresParamDword(cx.world, pb, 5) != 0) ? 1 : 0;
+    var arg8 = (OTAObjPresParamDword(cx.world, pb, 6) != 0) ? 1 : 0;
+    var arg9 = (OTAObjPresParamDword(cx.world, pb, 7) != 0) ? 1 : 0;
+    var mgr = OTAObjPresManager(cx);
+    var p = %[
+        arg1: arg1, arg2: arg2, arg3: arg3, arg4: arg4, arg5: arg5,
+        arg6: arg6, arg7: arg7, arg8: arg8, arg9: arg9, arg10: 0
+    ];
+    var r = OTAObjPresQuake(mgr, arg1, p);
+    OTAObjPresCount108 = OTAObjPresCount108 + 1;
+    var ret = (r.ok == 1) ? 0 : 1;
+    OTAObjPresLog('action108 slot=' + arg1 +
+        ' args=' + arg3 + ',' + arg4 + ',' + arg2 + ',' + arg5 + ',' +
+        arg6 + ',' + arg7 + ',' + arg8 + ',' + arg9 +
+        ' ok=' + (0 + r.ok) + ' code=' + OTAObjPresText(r.code) +
+        ' state_written=' + (0 + r.state_written) +
+        ' native_ret=' + ret);
+    return ret;
+}
+
+function OTAObjPresActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 63) return OTAObjPresAction63;
+    if (code == 64) return OTAObjPresAction64;
+    if (code == 108) return OTAObjPresAction108;
+    return void;
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle hooks.  The adapter wraps the existing object-layer release/sync
+// so an owner release never leaves a quake timer touching a released Layer.
+// ---------------------------------------------------------------------------
+
+function OTAObjPresRelease(manager, index, releasing) {
+    var st = OTAObjPresStateFind(manager, index);
+    if (OTAObjPresMissing(st)) return 0;
+    OTAObjPresRelease158(st, 'owner_release');
+    OTAObjPresRelease154(st, 'owner_release');
+    st.last_code = 'owner_release';
+    return 1;
+}
+
+function OTAObjPresSync(manager, obj) {
+    if (OTAObjPresMissing(manager) || OTAObjPresMissing(obj)) return 0;
+    var st = OTAObjPresStateFind(manager, obj.index);
+    if (OTAObjPresMissing(st) || OTAObjPresMissing(st.quake)) return 0;
+    var q = st.quake;
+    if (OTAObjPresMissing(q.layer)) {
+        OTAObjPresStopQuake(st, 'layer_lost');
+        return 0;
+    }
+    try { q.layer.visible = (obj.visible == 1); } catch (eV) {}
+    return 1;
+}
+
+function OTAObjPresSetEffectEnabled(v) {
+    OTAObjPresEffectEnabled = ((0 + v) != 0) ? 1 : 0;
+    return OTAObjPresEffectEnabled;
+}
+
+function OTAObjPresInstall() {
+    if (OTAObjPresInstalled == 1) return 1;
+    var names = ['OTAActionForOpcode', 'OTAObjectManagerForWorld',
+                 'OTAObjectAcquire', 'OTAObjMem32', 'OTAObjMemWrite32'];
+    for (var i = 0; i < names.count; i = i + 1) {
+        var v = void;
+        try { v = global[names[i]]; } catch (e0) { v = void; }
+        if (OTAObjPresMissing(v)) {
+            OTAObjPresLastError = 'MISSING:' + names[i];
+            throw new global.Exception('OTA_OBJ_PRES_INSTALL_MISSING:' +
+                names[i]);
+        }
+    }
+    OTAObjPresInstalled = 1;
+    OTAObjPresLog('install=1 version=' + OTAObjPresVersion +
+        ' actions=63/64/108 shared=0x436780/0x4368D0' +
+        ' effect_enabled=' + OTAObjPresEffectEnabled +
+        ' screen=' + OTAObjPresScreenW + 'x' + OTAObjPresScreenH);
+    return 1;
+}
+
+function OTAObjPresStateDescribe(st) {
+    if (OTAObjPresMissing(st)) return void;
+    var q = st.quake;
+    return %[
+        slot: 0 + st.slot,
+        effect154_present: OTAObjPresEffect154Active(st),
+        effect154_complete: 0 + st.effect154_complete,
+        quake_present: OTAObjPresMissing(q) ? 0 : 1,
+        quake_amplitude: OTAObjPresMissing(q) ? 0 : (0 + q.amplitude),
+        quake_duration_ms: OTAObjPresMissing(q) ? 0 : (0 + q.duration_ms),
+        quake_samples: OTAObjPresMissing(q) ? 0 : (0 + q.sample_count),
+        quake_last_dx: OTAObjPresMissing(q) ? 0 : (0 + q.last_dx),
+        quake_last_dy: OTAObjPresMissing(q) ? 0 : (0 + q.last_dy),
+        reset_count: 0 + st.reset_count,
+        quake_count: 0 + st.quake_count,
+        query_count: 0 + st.query_count,
+        last_code: st.last_code,
+        last_error: st.last_error
+    ];
+}
+
+function OTAObjPresDescribe() {
+    var states = [];
+    for (var i = 0; i < OTAObjPresStates.count; i = i + 1)
+        states.push(OTAObjPresStateDescribe(OTAObjPresStates[i]));
+    return %[
+        schema: 'ota-object-presentation-family/1',
+        version: OTAObjPresVersion,
+        installed: 0 + OTAObjPresInstalled,
+        handlers: %[
+            op63: '0x440D50', op64: '0x440D70', op108: '0x4415D0'
+        ],
+        shared: %[
+            reset: '0x436780', quake: '0x4368D0',
+            transition_finish: '0x438330', query: '0x435A80',
+            release: '0x435B20', registry_create: '0x435A00',
+            quake_name: '0x5212BC'
+        ],
+        records: %[op63: 39, op64: 1, op108: 5],
+        effect_enabled: 0 + OTAObjPresEffectEnabled,
+        transition_finish: 'native 0x438330; delegated to the existing ' +
+            'renderer-transition chain (not re-implemented here)',
+        screen: OTAObjPresScreenW + 'x' + OTAObjPresScreenH,
+        dispatches: %[
+            op63: 0 + OTAObjPresCount63,
+            op64: 0 + OTAObjPresCount64,
+            op108: 0 + OTAObjPresCount108
+        ],
+        resets: 0 + OTAObjPresResetCount,
+        quakes: 0 + OTAObjPresQuakeCount,
+        quake_done: 0 + OTAObjPresQuakeDoneCount,
+        failures: 0 + OTAObjPresFailCount,
+        last_code: OTAObjPresLastCode,
+        last_error: OTAObjPresLastError,
+        last_slot: 0 + OTAObjPresLastSlot,
+        states: states,
+        limits: [
+            'quake is a target-equivalent Layer offset animation; native ' +
+            'pixel/timing equality is not claimed',
+            'op63 mode=0 old_state>3 renderer branch is implemented as an ' +
+            'explicit effect-handle query; no frozen record exercises it',
+            'op108 arg5==0 numeric state write is implemented but no frozen ' +
+            'record exercises it (all five records carry arg5=200/300/500)',
+            'the native effect-enable byte [0x52E2FC+9] is represented by ' +
+            'OTAObjPresSetEffectEnabled; its value is a host setting'
+        ]
+    ];
+}

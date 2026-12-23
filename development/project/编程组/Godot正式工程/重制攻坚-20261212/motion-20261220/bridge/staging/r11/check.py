@@ -1,0 +1,92 @@
+"""Isolated r11 source and contract checks. No engine, package writes or profile access."""
+from __future__ import annotations
+import argparse
+import json
+import os
+import re
+import sys
+
+from make import BASE, HERE, TEMP, PIN, PACK, inputs, sha
+
+
+def functions(code):
+    pattern = r"^(?:static )?func (\w+)\(.*?(?=^(?:static )?(?:func|const|var|enum|class|signal)\b|\Z)"
+    return {m[1]:m[0].rstrip() for m in re.finditer(pattern,code,re.M|re.S)}
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--sign",action="store_true")
+    cli.add_argument("--qa",action="store_true")
+    args = cli.parse_args()
+    tmp = TEMP/"bridge/parse-cache"
+    assert tmp.resolve().drive.upper()=="X:" and tmp.is_dir()
+    for key in "TEMP TMP TMPDIR HOME USERPROFILE APPDATA LOCALAPPDATA XDG_CACHE_HOME".split():
+        os.environ[key]=str(tmp)
+    sys.path.insert(0,str(TEMP.parent/"gateway/parser"))
+    from gdtoolkit.parser import parser
+    parser._cache_dirpath=str(tmp)
+    files={}
+    methods={}
+    for name,old,data in inputs():
+        path = HERE/"project"/name
+        assert path.read_bytes()==data
+        parser.parse(data.decode())
+        a,b = functions(old.decode()), functions(data.decode())
+        assert not (a.keys()-b.keys()), name
+        changed = sorted(k for k in b if b[k] != a.get(k))
+        files[name] = dict(before=sha(old),sha256=sha(data),bytes=len(data),functions=changed)
+        methods[name] = b
+    assert set(HERE.glob("project/**/*.gd")) == {HERE/"project"/p for p in files}
+    assert set(files)==set((BASE/"production.txt").read_text("utf8").splitlines())
+    p,s,g = methods.values()
+    assert files["formal/player.gd"]["functions"] == ["_restore_bookmark"]
+    assert "if from_slot and not protected_save and not replay_voice else Callable()" in p["_restore_bookmark"]
+    whitelist = {"_exit_tree","_start_sound","_stop_sound","_set_sound_movie_pause",
+                 "_active_sound_snapshot","restore","_disconnect_portrait_voice","_forget_portrait_voice",
+                 "_resume_portrait_voice"}
+    # Source regeneration pins the new declarations and old exact byte ranges.
+    assert set(files["formal/presentation.gd"]["functions"]) == whitelist, files["formal/presentation.gd"]
+    assert set(files["motion/bridge.gd"]["functions"]) == {"_exit_tree","retire","_seek","_request","_portrait_mask",
+                 "_portrait_post_draw","restored_voice_check","_restored_voice_status"}
+    for token in ('channel == "voice"', 'portrait_check.is_valid()', 'not replay_current_voice', 'not deferred_resume',
+                  'not sound.loop','not retained_chapter_voice','not retained_manual_voice',
+                  'source_reference.get("source") == "OT"', 'not chapter_voice.get("source_chapter", false)',
+                  'has_group(&"_formal_portrait_candidates")'):
+        assert token in s["restore"], token
+    assert '.play(' not in s["restore"]
+    assert s["_start_sound"].index("if _audio_suspended:") < s["_start_sound"].index("elif portrait_check.is_valid()")
+    assert '_audio_paths.get("voice") != _portrait_voice.path' in s["_resume_portrait_voice"]
+    assert "_voice_path" not in s["_resume_portrait_voice"]
+    assert 'player.get_instance_id() != id' in s["_resume_portrait_voice"]
+    assert 'player.stream.get_instance_id() != _portrait_voice.stream' in s["_resume_portrait_voice"]
+    assert '_portrait_voice.generation != _generation' in s["_resume_portrait_voice"]
+    assert 'frame_post_draw.connect(callback, CONNECT_ONE_SHOT)' in s["_resume_portrait_voice"]
+    assert s["_resume_portrait_voice"].count("player.play(offset)")==1
+    assert 'frame_post_draw.disconnect(callback)' in s["_disconnect_portrait_voice"]
+    assert all("_forget_portrait_voice()" in s[k] for k in ["_exit_tree","_stop_sound"])
+    assert '_sound_receipt(channel, player, _portrait_voice.offset)' in s["_active_sound_snapshot"]
+    assert 'is_same(_host._state, state)' in g["_restored_voice_status"] and '_host._reference(state) != ref' in g["_restored_voice_status"]
+    assert '_portrait_turn += 1' in g["_seek"] and '_portrait_turn += 1' in g["retire"]
+    assert '_portrait_drawn == 3' in g["restored_voice_check"]
+    assert all(v in g["_portrait_mask"] for v in ['slot.is_visible_in_tree()', 'actors._visible(entry)', 'slot.is_ready_to_draw()',
+                    'entry.link.owner.get_ref() != stage', 'display.gdshader', 'portrait.gdshader'])
+    assert all(token not in g["_portrait_mask"] for token in ['load(', 'snapshot(', 'get_tree()', '.new()', '_request('])
+    seal = dict(format="wingless-isolated-overlay/1",module="bridge",version="r11",production=False,
+                parent_pck=PACK,parent_seal=PIN,files=files)
+    canonical = (json.dumps(seal,ensure_ascii=False,indent=2,sort_keys=True)+"\n").encode()
+    dest=HERE/"seal.json"
+    if args.sign:
+        with dest.open("xb") as stream:stream.write(canonical)
+    if dest.exists():
+        assert dest.read_bytes()==canonical
+    print("r11",sha(canonical), "sealed" if dest.exists() else "dry run")
+    for k,v in files.items():print(k,v["sha256"],v["functions"])
+    if args.qa:
+        qa=HERE/"qa.gd"
+        parser.parse(qa.read_text("utf8"))
+        print("qa",sha(qa.read_bytes()))
+
+
+if __name__=="__main__":
+    main()

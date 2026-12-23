@@ -1,0 +1,897 @@
+// OTA dispatch hooks: connect the frozen system Call/Return family and the
+// frozen system manager consumer to the real production provider without
+// replacing any existing consumer.
+//
+// Installed pieces (all idempotent):
+//   1. manager consumer adapter (B): loads ota_system_manager_native.tjs and
+//      ota_system_manager_adapter.tjs, then lets the adapter wrap the existing
+//      RSceneSystemManagerNativeHandles/Invoke pair.  That wrapper binds
+//      0x424b00 -> existing RSceneSystemResourceNativeCreate, 0x42a4d0 ->
+//      existing RSceneSystemResourceLayerForHandle, and delegates every other
+//      address to the original R functions unchanged.
+//   2. system SOB bridge (A): loads ota_native_arguments.tjs and
+//      ota_system_sob_native.tjs.  The provider wrapper below routes the proven
+//      standalone family 0x421740/0x421760/0x421780 into that bridge; a Call is
+//      dispatched later through the existing RSceneSystemSobDispatch.
+//   3. two proven system-SOB string paths: 0x418c90 is a second
+//      USER32!wvsprintfA wrapper with the same frame shape as the existing
+//      0x412830, and RSceneSystemSobVmNative hard-codes the string handle set.
+//      Both wrappers delegate to the existing formatter; none reimplements it.
+//   4. application ABI: 0x418920/0x418930 -> PE 0x413230/0x4132C0
+//      thread-priority nesting count; 0x4247A0 -> existing R manager
+//      cancelByType 0x41E3E0.  The app+0x9C0 list handlers return their proven
+//      null-identity result and keep non-null identities typed. The distinct
+//      app+0x14C vector finish/dispose handlers stay typed; unobserved 0x42C820
+//      is not claimed.
+//
+// Production provider policy:
+//   OTANativeProviderInvoke(addr, ctx, paramBase, payload)
+//       opcode >= 0  -> original provider unchanged
+//       opcode <  0  -> OTANativeArgsProviderInvoke (proven family only)
+//       app ABI      -> 0x418920/0x418930 enter/leave count and 0x4247A0 cancel-by-type
+//       0x424760     -> existing per-world address/action route; exact NULL result or typed non-null boundary
+//       known gap    -> OTA_APPLICATION_ABI_UNPROVEN:<addr>:<code>
+//       other        -> OTA_NATIVE_ABI_UNBOUND:<addr>
+//
+// The probe install additionally accepts the live 809-word boot-title bank and
+// the state snapshot API.  The bank is labelled LIVE_BOOT_TITLE with
+// initial_state_proven=0; the normal entry never installs it.
+
+var OTADispatchHooksVersion = 'ota-dispatch-hooks/9';
+var OTADispatchHooksInstalled = 0;
+var OTADispatchHooksProbeInstalled = 0;
+var OTADispatchHooksOriginal = void;
+var OTADispatchHooksCalls = 0;
+var OTADispatchHooksStandalone = 0;
+var OTADispatchHooksHandled = 0;
+var OTADispatchHooksBlocked = 0;
+var OTADispatchHooksLast = '';
+var OTADispatchHooksLastError = '';
+var OTADispatchHooksBankSource = 'existing_world';
+var OTADispatchHooksBankInitialStateProven = 0;
+var OTADispatchHooksString418C90Installed = 0;
+var OTADispatchHooksStringOriginalSupports = void;
+var OTADispatchHooksStringOriginalInvoke = void;
+var OTADispatchHooksSobVmNative418C90Installed = 0;
+var OTADispatchHooksSobVmNativeOriginal = void;
+var OTADispatchHooksStringNativeOriginal = void;
+var OTADispatchHooksManagerInstalled = 0;
+var OTADispatchHooksManagerError = '';
+var OTADispatchHooksStateInputInstalled = 0;
+var OTADispatchHooksStateInputError = '';
+var OTADispatchHooksAppAbiInstalled = 0;
+var OTADispatchHooksAppAbiError = '';
+var OTADispatchHooksUiStorySelectorInstalled = 0;
+var OTADispatchHooksUiStorySelectorError = '';
+var OTADispatchHooksOriginalFallbackCalls = 0;
+var OTADispatchHooksOriginalFallbackLast = '';
+var OTADispatchHooksSystemSingletonCalls = 0;
+var OTADispatchHooksSystemSingletonLast = '';
+var OTADispatchHooksSystemSingletonActionName = 'ota.system.singleton_contains_424760';
+var OTADispatchHooksSystemSingletonActionRegistered = 0;
+
+function OTADispatchHooksMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTADispatchHooksIsFunction(v) {
+    if (OTADispatchHooksMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e0) {}
+    try { return (typeof v == 'Function') ? 1 : 0; } catch (e1) {}
+    return 0;
+}
+
+function OTADispatchHooksGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTADispatchHooksLog(line) {
+    try { OTASceneLog('[OTA][HOOK] ' + line); }
+    catch (e) { try { Debug.message('[OTA][HOOK] ' + line); } catch (e2) {} }
+}
+
+function OTADispatchHooksError(e) {
+    if (OTADispatchHooksMissing(e)) return 'void';
+    try { if (!OTADispatchHooksMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTADispatchHooksReadWord(world, address) {
+    try {
+        if (OTADispatchHooksMissing(world) || OTADispatchHooksMissing(world.memory))
+            return -1;
+        return 0 + global.RSceneMemRead32(world.memory, address & 0xffffffff);
+    } catch (e) { return -1; }
+}
+
+function OTADispatchHooksSystemSingletonAction(backend, payload, world) {
+    if (OTADispatchHooksMissing(payload))
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_PAYLOAD_MISSING:424760');
+    if (OTADispatchHooksMissing(world)) {
+        try { world = payload.world; } catch (eWorld) { world = void; }
+    }
+    if (OTADispatchHooksMissing(world) || OTADispatchHooksMissing(world.memory))
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_WORLD_MISSING:424760');
+    var args = void;
+    try { args = payload.args; } catch (eArgs) { args = void; }
+    if (OTADispatchHooksMissing(args) || OTADispatchHooksMissing(args.count)
+        || (0 + args.count) < 1)
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_FRAME_SHAPE:424760');
+    var frame = -1;
+    try { frame = 0 + args[0]; } catch (eFrame) { frame = -1; }
+    if (frame <= 0)
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_FRAME_SHAPE:424760');
+    var read32 = OTADispatchHooksGlobal('RSceneMemRead32');
+    if (OTADispatchHooksIsFunction(read32) != 1)
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_READ32_MISSING:424760');
+    var value = -1;
+    try { value = 0 + read32(world.memory, frame & 0xffffffff); }
+    catch (eRead) {
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_ARGUMENT_UNREADABLE:424760:frame='
+            + frame + ':' + OTADispatchHooksError(eRead));
+    }
+    if (value != 0)
+        OTADispatchHooksOriginalFallbackFail(
+            'OTA_NATIVE_SYSTEM_SINGLETON_SET_UNBOUND:424760:argument=' + value);
+    OTADispatchHooksSystemSingletonCalls =
+        (0 + OTADispatchHooksSystemSingletonCalls) + 1;
+    OTADispatchHooksSystemSingletonLast = 'addr=4343648 frame=' + frame
+        + ' method=0x48deb0 argument=0 result=0'
+        + ' source=per_world_native_handler_action';
+    OTADispatchHooksLast = OTADispatchHooksSystemSingletonLast;
+    OTADispatchHooksHandled = (0 + OTADispatchHooksHandled) + 1;
+    OTADispatchHooksLog('system_singleton_contains '
+        + OTADispatchHooksSystemSingletonLast);
+    return 0;
+}
+
+function OTADispatchHooksRegisterSystemSingletonAction() {
+    if (OTADispatchHooksSystemSingletonActionRegistered == 1) return 1;
+    var register = OTADispatchHooksGlobal('RSceneEngineHostRegisterAction');
+    if (OTADispatchHooksIsFunction(register) != 1)
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_HOST_REGISTER_MISSING:424760');
+    var result = 0;
+    try {
+        result = register(OTADispatchHooksSystemSingletonActionName,
+            OTADispatchHooksSystemSingletonAction);
+    } catch (eRegister) {
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_HOST_REGISTER_FAILED:424760:'
+            + OTADispatchHooksError(eRegister));
+    }
+    if ((0 + result) != 1)
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_HOST_REGISTER_REJECTED:424760');
+    OTADispatchHooksSystemSingletonActionRegistered = 1;
+    return 1;
+}
+
+function OTADispatchHooksBindSystemSingletonAction(world) {
+    if (OTADispatchHooksMissing(world) || OTADispatchHooksMissing(world.init))
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_WORLD_MISSING:424760');
+    OTADispatchHooksRegisterSystemSingletonAction();
+    var handlers = world.init.native_handlers;
+    if (OTADispatchHooksMissing(handlers)) {
+        handlers = [];
+        world.init.native_handlers = handlers;
+    }
+    if (!(handlers instanceof 'Array') || OTADispatchHooksMissing(handlers.count))
+        throw new global.Exception('OTA_NATIVE_SYSTEM_SET_HANDLER_TABLE_INVALID:424760');
+    for (var i = 0; i < handlers.count; i++) {
+        var entry = handlers[i];
+        if (!OTADispatchHooksMissing(entry) && !OTADispatchHooksMissing(entry.address)
+            && (0 + entry.address) == 0x424760) {
+            if (!OTADispatchHooksMissing(entry.action)
+                && ('' + entry.action) == OTADispatchHooksSystemSingletonActionName)
+                return 1;
+            throw new global.Exception('OTA_NATIVE_SYSTEM_SET_HANDLER_CONFLICT:424760');
+        }
+    }
+    handlers.push(%[address:0x424760, action:OTADispatchHooksSystemSingletonActionName,
+        source:'ota_dispatch_hooks/6']);
+    OTADispatchHooksLog('system_singleton_route_bound address=4343648 world='
+        + ('' + world.id) + ' action=' + OTADispatchHooksSystemSingletonActionName);
+    return 1;
+}
+
+function OTADispatchHooksOriginalFallbackFail(code) {
+    OTADispatchHooksBlocked = (0 + OTADispatchHooksBlocked) + 1;
+    OTADispatchHooksLastError = '' + code;
+    OTADispatchHooksOriginalFallbackLast = 'addr=4343648 result=blocked code='
+        + OTADispatchHooksLastError;
+    OTADispatchHooksLast = OTADispatchHooksOriginalFallbackLast;
+    OTADispatchHooksLog('original_fallback_failed '
+        + OTADispatchHooksOriginalFallbackLast);
+    throw new global.Exception(OTADispatchHooksLastError);
+}
+
+// Load one module only when its exported global is absent.  Returns 1 when the
+// global is present after the call.
+function OTADispatchHooksLoadIfMissing(globalName, storageName) {
+    if (!OTADispatchHooksMissing(OTADispatchHooksGlobal(globalName))) return 1;
+    try { UOTAExecStorage(storageName); }
+    catch (eLoad) {
+        OTADispatchHooksLastError = 'OTA_DISPATCH_LOAD_FAILED:' + storageName + ':'
+            + OTADispatchHooksError(eLoad);
+        OTADispatchHooksLog(OTADispatchHooksLastError);
+        return 0;
+    }
+    return OTADispatchHooksMissing(OTADispatchHooksGlobal(globalName)) ? 0 : 1;
+}
+
+// Manager consumer: the adapter is optional for an OTA-only host that has no
+// R system manager.  When the host has the R manager pair, the adapter must
+// install; a failure is recorded with its exact code and the dispatcher still
+// runs against the unmodified original functions.
+function OTADispatchHooksEnsureManager(world) {
+    if (OTADispatchHooksManagerInstalled == 1) {
+        var again = OTADispatchHooksGlobal('OTASystemManagerAdapterInstall');
+        if (OTADispatchHooksIsFunction(again) == 1) {
+            try { return 0 + again(world); } catch (eAgain) { return 0; }
+        }
+        return 1;
+    }
+    var hasManager = OTADispatchHooksIsFunction(
+        OTADispatchHooksGlobal('RSceneSystemManagerNativeHandles')) == 1
+        && OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('RSceneSystemManagerNativeInvoke')) == 1;
+    if (hasManager != 1) {
+        OTADispatchHooksManagerError = 'R_SYSTEM_MANAGER_ABSENT';
+        return 0;
+    }
+    if (OTADispatchHooksLoadIfMissing('OTASystemManagerNativeHandles',
+            'ota_system_manager_native.tjs') != 1)
+        return 0;
+    if (OTADispatchHooksLoadIfMissing('OTASystemManagerAdapterInstall',
+            'ota_system_manager_adapter.tjs') != 1)
+        return 0;
+    var adapter = OTADispatchHooksGlobal('OTASystemManagerAdapterInstall');
+    if (OTADispatchHooksIsFunction(adapter) != 1) {
+        OTADispatchHooksManagerError = 'OTA_SYSTEM_MANAGER_ADAPTER_MISSING';
+        return 0;
+    }
+    try { OTADispatchHooksManagerInstalled = 0 + adapter(world); }
+    catch (eAdapter) {
+        OTADispatchHooksManagerError = 'OTA_SYSTEM_MANAGER_ADAPTER_FAILED:'
+            + OTADispatchHooksError(eAdapter);
+        OTADispatchHooksLastError = OTADispatchHooksManagerError;
+        OTADispatchHooksLog(OTADispatchHooksManagerError);
+        return 0;
+    }
+    if (OTADispatchHooksManagerInstalled != 1) {
+        OTADispatchHooksManagerError = 'OTA_SYSTEM_MANAGER_ADAPTER_RETURNED_ZERO';
+        OTADispatchHooksLog(OTADispatchHooksManagerError);
+    }
+    return OTADispatchHooksManagerInstalled;
+}
+
+// 0x41EA60 is the this-version system state/input switch.  Its case 9 subop 3
+// reads +0x4F1|+0x4F0 of the system singleton; the host contract is in
+// ota_system_state_input_native.tjs, which reads the existing frontend
+// UIDlgAutoMode/UIStorySkipOn globals.  A missing module or missing host state
+// remains an explicit block; no zero default and no PC skip is substituted.
+function OTADispatchHooksEnsureStateInput() {
+    if (OTADispatchHooksStateInputInstalled == 1) return 1;
+    if (OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('OTASystemStateInputInvoke')) == 1) {
+        OTADispatchHooksStateInputInstalled = 1;
+        return 1;
+    }
+    try { UOTAExecStorage('ota_system_probe/ota_system_state_input_native.tjs'); }
+    catch (e0) {
+        try { UOTAExecStorage('ota_system_state_input_native.tjs'); }
+        catch (e1) {
+            OTADispatchHooksStateInputError = 'OTA_STATE_INPUT_LOAD_FAILED:'
+                + OTADispatchHooksError(e0) + ':' + OTADispatchHooksError(e1);
+            OTADispatchHooksLog(OTADispatchHooksStateInputError);
+            return 0;
+        }
+    }
+    if (OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('OTASystemStateInputInvoke')) != 1) {
+        OTADispatchHooksStateInputError = 'OTA_STATE_INPUT_MODULE_MISSING';
+        OTADispatchHooksLog(OTADispatchHooksStateInputError);
+        return 0;
+    }
+    OTADispatchHooksStateInputInstalled = 1;
+    OTADispatchHooksLog('state_input_installed handler=0x41EA60');
+    return 1;
+}
+
+// Application ABI: the 0x418920/0x418930 thread-priority nesting pair and
+// 0x4247A0 task cancel-by-type. App+0x9C0 list removals implement only the
+// proven null-identity result; non-null identities stay typed. The observed
+// app+0x14C vector finish/dispose handlers stay typed, and declared 0x42C820
+// remains unclaimed until an OTA 172/eyecatch caller is observed.
+function OTADispatchHooksEnsureApplicationAbi() {
+    if (OTADispatchHooksAppAbiInstalled == 1) return 1;
+    if (OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('OTAApplicationAbiInvoke')) == 1) {
+        OTADispatchHooksAppAbiInstalled = 1;
+        return 1;
+    }
+    try { UOTAExecStorage('ota_application_abi_native.tjs'); }
+    catch (e0) {
+        try { UOTAExecStorage('ota_system_probe/ota_application_abi_native.tjs'); }
+        catch (e1) {
+            OTADispatchHooksAppAbiError = 'OTA_APP_ABI_LOAD_FAILED:'
+                + OTADispatchHooksError(e0) + ':' + OTADispatchHooksError(e1);
+            OTADispatchHooksLog(OTADispatchHooksAppAbiError);
+            return 0;
+        }
+    }
+    if (OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('OTAApplicationAbiInvoke')) != 1) {
+        OTADispatchHooksAppAbiError = 'OTA_APP_ABI_MODULE_MISSING';
+        OTADispatchHooksLog(OTADispatchHooksAppAbiError);
+        return 0;
+    }
+    OTADispatchHooksAppAbiInstalled = 1;
+    OTADispatchHooksLog('application_abi_installed handlers=0x418920/0x418930/0x4247A0'
+        + ' list_identity_gaps=0x42A610/0x424CD0'
+        + ' system_vector_gaps=0x42C840/0x42C860 unclaimed=0x42C820');
+    return 1;
+}
+
+// UIStoryWin selector string-table family: 0x41A210/0x41A230/0x41A250/0x41A270/
+// 0x41A290/0x41A2B0/0x41A2D0/0x41A2E0.  The PE proves a global string table at
+// 0x529BC8 (constructor 0x4AE930, entries are TJS strings), not a redraw.  The
+// host table starts empty; an absent selector returns the PE's 0, never a
+// fabricated UI success.
+function OTADispatchHooksEnsureUiStorySelector() {
+    if (OTADispatchHooksUiStorySelectorInstalled == 1) return 1;
+    if (OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('OTAUiStorySelectorInvoke')) == 1) {
+        OTADispatchHooksUiStorySelectorInstalled = 1;
+        return 1;
+    }
+    try { UOTAExecStorage('ota_uistorywin_selector_native.tjs'); }
+    catch (e0) {
+        try { UOTAExecStorage('ota_system_probe/ota_uistorywin_selector_native.tjs'); }
+        catch (e1) {
+            OTADispatchHooksUiStorySelectorError = 'OTA_UISTORY_SELECTOR_LOAD_FAILED:'
+                + OTADispatchHooksError(e0) + ':' + OTADispatchHooksError(e1);
+            OTADispatchHooksLog(OTADispatchHooksUiStorySelectorError);
+            return 0;
+        }
+    }
+    if (OTADispatchHooksIsFunction(
+            OTADispatchHooksGlobal('OTAUiStorySelectorInvoke')) != 1) {
+        OTADispatchHooksUiStorySelectorError = 'OTA_UISTORY_SELECTOR_MODULE_MISSING';
+        OTADispatchHooksLog(OTADispatchHooksUiStorySelectorError);
+        return 0;
+    }
+    OTADispatchHooksUiStorySelectorInstalled = 1;
+    OTADispatchHooksLog('uistory_selector_installed handlers=0x41A210/0x41A230/0x41A250'
+        + '/0x41A270/0x41A290/0x41A2B0/0x41A2D0/0x41A2E0');
+    return 1;
+}
+
+function OTADispatchHooksProvider(addr, ctx, paramBase, payload) {
+    var op = -1;
+    if (!OTADispatchHooksMissing(payload) && !OTADispatchHooksMissing(payload.opcode))
+        op = 0 + payload.opcode;
+    OTADispatchHooksCalls = (0 + OTADispatchHooksCalls) + 1;
+    try { OTADispatchHooksEnsureString418C90(); } catch (eLate) {}
+    try { OTADispatchHooksEnsureSobVmNative418C90(); } catch (eLate2) {}
+    var world = void;
+    try { world = payload.world; } catch (e0) { world = void; }
+    var pb = -1;
+    try { pb = 0 + paramBase; } catch (ePB) { pb = -1; }
+    var a0 = -1;
+    if (pb >= 0) a0 = OTADispatchHooksReadWord(world, pb);
+    OTADispatchHooksLast = 'addr=' + ('' + addr) + ' opcode=' + op +
+        ' param_base=' + pb + ' arg0=' + a0;
+
+    if (op >= 0) {
+        var original = OTADispatchHooksOriginal;
+        if (OTADispatchHooksMissing(original))
+            throw new global.Exception('OTA_DISPATCH_ORIGINAL_MISSING');
+        var watchAudioProvider = ((0 + addr) == 0x43fe70 && op == 18);
+        if (watchAudioProvider)
+            OTADispatchHooksLog('audio_provider_delegate_begin addr=' + ('' + addr) +
+                ' opcode=' + op + ' param_base=' + pb + ' arg0=' + a0);
+        var nativeResult = original(addr, ctx, paramBase, payload);
+        if (watchAudioProvider)
+            OTADispatchHooksLog('audio_provider_delegate_return addr=' + ('' + addr) +
+                ' opcode=' + op + ' result_type=' + (typeof nativeResult));
+        return nativeResult;
+    }
+
+    // Application ABI.  The PE 0x418920/0x418930 pair is the 0x413230/0x4132C0
+    // thread-priority nesting count; 0x4247A0 is the app+0x1A20 task-list
+    // cancel-by-type wrapper. The app+0x9C0 list removals return native 1 only
+    // for a proven null identity and keep non-null list identities typed. The
+    // observed finish/dispose routes belong to [0x529DD0]=app+0x14C and retain
+    // typed child/backend gaps; declared 0x42C820 is not claimed.
+    var appAbiClaim = 0;
+    try {
+        var appClaims = OTADispatchHooksGlobal('OTAApplicationAbiClaims');
+        if (OTADispatchHooksIsFunction(appClaims) == 1)
+            appAbiClaim = 0 + appClaims(addr);
+        else if ((0 + addr) == 0x418920 || (0 + addr) == 0x418930
+                 || (0 + addr) == 0x4247a0 || (0 + addr) == 0x42a610
+                 || (0 + addr) == 0x424cd0
+                 || (0 + addr) == 0x42c840 || (0 + addr) == 0x42c860)
+            appAbiClaim = 1;
+    } catch (eAppClaim) { appAbiClaim = 0; }
+    if (appAbiClaim == 1) {
+        var appReady = 0;
+        try { appReady = OTADispatchHooksEnsureApplicationAbi(); }
+        catch (eAppLoad) {
+            OTADispatchHooksAppAbiError = 'OTA_APP_ABI_ENSURE_EXCEPTION:'
+                + OTADispatchHooksError(eAppLoad);
+            OTADispatchHooksLog(OTADispatchHooksAppAbiError);
+        }
+        if (appReady != 1)
+            throw new global.Exception('OTA_APP_ABI_MODULE_MISSING');
+        var appInvoke = OTADispatchHooksGlobal('OTAApplicationAbiInvoke');
+        if (OTADispatchHooksIsFunction(appInvoke) != 1)
+            throw new global.Exception('OTA_APP_ABI_INVOKE_MISSING');
+        var appResult = appInvoke(addr, world, paramBase, payload);
+        if (!OTADispatchHooksMissing(appResult)
+            && !OTADispatchHooksMissing(appResult.handled)
+            && (0 + appResult.handled) == 1) {
+            OTADispatchHooksHandled = (0 + OTADispatchHooksHandled) + 1;
+            OTADispatchHooksLast = 'addr=' + (0 + addr)
+                + ' handler=' + ('' + appResult.handler)
+                + ' frame=' + (0 + appResult.frame)
+                + ' value=' + (0 + appResult.value)
+                + ' source=' + ('' + appResult.source);
+            OTADispatchHooksLog('app_abi ' + OTADispatchHooksLast);
+            return 0 + appResult.value;
+        }
+        if (!OTADispatchHooksMissing(appResult)
+            && !OTADispatchHooksMissing(appResult.gap)
+            && ('' + appResult.gap) != '') {
+            OTADispatchHooksBlocked = (0 + OTADispatchHooksBlocked) + 1;
+            throw new global.Exception('OTA_APPLICATION_ABI_UNPROVEN:'
+                + (0 + addr) + ':' + ('' + appResult.gap));
+        }
+        throw new global.Exception('OTA_APPLICATION_ABI_UNHANDLED:' + (0 + addr));
+    }
+
+    // UIStoryWin selector string-table family.  The PE family is a global
+    // string table (0x529BC8) whose entries are TJS strings.  It is not a
+    // redraw and not a scene action; the empty host table returns the PE's 0.
+    var selectorClaim = 0;
+    try {
+        var selectorClaims = OTADispatchHooksGlobal('OTAUiStorySelectorClaims');
+        if (OTADispatchHooksIsFunction(selectorClaims) == 1)
+            selectorClaim = 0 + selectorClaims(addr);
+        else if ((0 + addr) == 0x41a210 || (0 + addr) == 0x41a230
+                 || (0 + addr) == 0x41a250 || (0 + addr) == 0x41a270
+                 || (0 + addr) == 0x41a290 || (0 + addr) == 0x41a2b0
+                 || (0 + addr) == 0x41a2d0 || (0 + addr) == 0x41a2e0)
+            selectorClaim = 1;
+    } catch (eSelectorClaim) { selectorClaim = 0; }
+    if (selectorClaim == 1) {
+        var selectorReady = 0;
+        try { selectorReady = OTADispatchHooksEnsureUiStorySelector(); }
+        catch (eSelectorLoad) {
+            OTADispatchHooksUiStorySelectorError = 'OTA_UISTORY_SELECTOR_ENSURE_EXCEPTION:'
+                + OTADispatchHooksError(eSelectorLoad);
+            OTADispatchHooksLog(OTADispatchHooksUiStorySelectorError);
+        }
+        if (selectorReady != 1)
+            throw new global.Exception('OTA_UISTORY_SELECTOR_MODULE_MISSING');
+        var selectorInvoke = OTADispatchHooksGlobal('OTAUiStorySelectorInvoke');
+        if (OTADispatchHooksIsFunction(selectorInvoke) != 1)
+            throw new global.Exception('OTA_UISTORY_SELECTOR_INVOKE_MISSING');
+        var selectorResult = selectorInvoke(addr, world, paramBase, payload);
+        if (!OTADispatchHooksMissing(selectorResult)
+            && !OTADispatchHooksMissing(selectorResult.handled)
+            && (0 + selectorResult.handled) == 1) {
+            OTADispatchHooksHandled = (0 + OTADispatchHooksHandled) + 1;
+            OTADispatchHooksLast = 'addr=' + (0 + addr)
+                + ' selector=' + (0 + selectorResult.selector)
+                + ' value=' + (0 + selectorResult.value)
+                + ' source=' + ('' + selectorResult.source);
+            OTADispatchHooksLog('uistory_selector ' + OTADispatchHooksLast);
+            return 0 + selectorResult.value;
+        }
+        throw new global.Exception('OTA_UISTORY_SELECTOR_UNHANDLED:' + (0 + addr));
+    }
+
+    // This-version state/input routes: 0x41A3E0/0x41A810/0x41A830/0x41A5C0
+    // receive no frame; the app getter/setter and the other listed handlers
+    // consume their existing raw argument frame.
+    if ((0 + addr) == 0x41a3e0 || (0 + addr) == 0x41a810 || (0 + addr) == 0x41a830
+        || (0 + addr) == 0x41a5c0
+        || (0 + addr) == 0x4180d0 || (0 + addr) == 0x417ba0
+        || (0 + addr) == 0x41ea60 || (0 + addr) == 0x417870
+        || (0 + addr) == 0x4177a0) {
+        var stateReady = 0;
+        try { stateReady = OTADispatchHooksEnsureStateInput(); }
+        catch (eStateLoad) {
+            OTADispatchHooksStateInputError = 'OTA_STATE_INPUT_ENSURE_EXCEPTION:'
+                + OTADispatchHooksError(eStateLoad);
+            OTADispatchHooksLog(OTADispatchHooksStateInputError);
+        }
+        if (stateReady != 1)
+            throw new global.Exception('OTA_SYSTEM_STATE_INPUT_MODULE_MISSING');
+        var stateFrame = -1;
+        try {
+            if (paramBase instanceof 'Array' && paramBase.count > 0)
+                stateFrame = 0 + paramBase[0];
+            else if (typeof paramBase == 'Integer' || typeof paramBase == 'integer')
+                stateFrame = 0 + paramBase;
+        } catch (eStateFrame) { stateFrame = -1; }
+        var stateFrameOptional = ((0 + addr) == 0x41a3e0
+            || (0 + addr) == 0x41a810 || (0 + addr) == 0x41a830
+            || (0 + addr) == 0x41a5c0);
+        if (stateFrameOptional)
+            stateFrame = -1;
+        else if (stateFrame <= 0)
+            throw new global.Exception('OTA_SYSTEM_STATE_INPUT_FRAME_SHAPE');
+        var stateInvoke = OTADispatchHooksGlobal('OTASystemStateInputInvoke');
+        if (OTADispatchHooksIsFunction(stateInvoke) != 1)
+            throw new global.Exception('OTA_SYSTEM_STATE_INPUT_INVOKE_MISSING');
+        var stateResult = stateInvoke(addr, world, stateFrame, payload);
+        if (!OTADispatchHooksMissing(stateResult)
+            && !OTADispatchHooksMissing(stateResult.handled)
+            && (0 + stateResult.handled) == 1) {
+            OTADispatchHooksHandled = (0 + OTADispatchHooksHandled) + 1;
+            OTADispatchHooksLast = 'addr=' + (0 + addr)
+                + ' case=' + (0 + stateResult.case_id)
+                + ' subop=' + (0 + stateResult.subop)
+                + ' frame=' + stateFrame
+                + ' value=' + (0 + stateResult.value)
+                + ' source=' + ('' + stateResult.flags.source);
+            OTADispatchHooksLog('state_input ' + OTADispatchHooksLast);
+            return 0 + stateResult.value;
+        }
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_UNHANDLED');
+    }
+
+    OTADispatchHooksStandalone = (0 + OTADispatchHooksStandalone) + 1;
+    var invoke = void;
+    try { invoke = global.OTANativeArgsProviderInvoke; } catch (e1) { invoke = void; }
+    if (OTADispatchHooksMissing(invoke)) {
+        OTADispatchHooksBlocked = (0 + OTADispatchHooksBlocked) + 1;
+        throw new global.Exception('OTA_NATIVE_ARGS_MODULE_MISSING');
+    }
+    var ar = invoke(addr, ctx, paramBase, payload);
+    if (!OTADispatchHooksMissing(ar) && !OTADispatchHooksMissing(ar.handled)
+        && (0 + ar.handled) == 1) {
+        OTADispatchHooksHandled = (0 + OTADispatchHooksHandled) + 1;
+        var nativeName = '';
+        var providerKey = '';
+        try { nativeName = '' + ar.native_name; } catch (eName) {}
+        try { providerKey = '' + ar.provider_key; } catch (eKey) {}
+        OTADispatchHooksLast = 'addr=' + (0 + addr) +
+            ' mode=' + (0 + ar.mode) + ' intent=' + ('' + ar.intent) +
+            ' arg0=' + (0 + ar.arg0) + ' src=' + (0 + ar.source_pointer) +
+            ' len=' + (0 + ar.bytes) + ' name=' + ('' + ar.name) +
+            ' native=' + nativeName + ' key=' + providerKey +
+            ' return=' + (0 + ar.value) + ' consumer=pending';
+        OTADispatchHooksLog('standalone ' + OTADispatchHooksLast);
+        return 0 + ar.value;
+    }
+
+    // PE 0x424760 reads the argument frame pointer, loads its first word as
+    // the method argument, loads the singleton at image VA 0x5299d0, and calls
+    // that object's vtable slot +0x14 (0x48deb0), a set-membership query.
+    // Slot +4 (0x48dd40) refuses null and inserts only non-null object
+    // pointers, so contains(0) is exactly false. Bind this address into the
+    // source player's existing per-world address/action route; the action
+    // preserves the exact null result and leaves non-null membership typed
+    // until this world has evidence for the corresponding collection.
+    if ((0 + addr) == 0x424760) {
+        var nativeFrame = -1;
+        try {
+            if (paramBase instanceof 'Array' && paramBase.count > 0)
+                nativeFrame = 0 + paramBase[0];
+            else if (typeof paramBase == 'Integer' || typeof paramBase == 'integer')
+                nativeFrame = 0 + paramBase;
+        } catch (eNativeFrame) { nativeFrame = -1; }
+        if (nativeFrame <= 0)
+            OTADispatchHooksOriginalFallbackFail(
+                'OTA_NATIVE_VTABLE_FRAME_SHAPE:4343648');
+        try { OTADispatchHooksBindSystemSingletonAction(world); }
+        catch (eBindSingleton) {
+            OTADispatchHooksOriginalFallbackFail(
+                'OTA_NATIVE_SYSTEM_SET_BIND_FAILED:424760:'
+                    + OTADispatchHooksError(eBindSingleton));
+        }
+        var invokeMapped = OTADispatchHooksGlobal('RSceneCbInvoke');
+        if (OTADispatchHooksIsFunction(invokeMapped) != 1)
+            OTADispatchHooksOriginalFallbackFail(
+                'OTA_NATIVE_SYSTEM_SET_ROUTE_MISSING:424760');
+        return invokeMapped(addr, ctx, [nativeFrame]);
+    }
+    OTADispatchHooksBlocked = (0 + OTADispatchHooksBlocked) + 1;
+    // Only the proven family may claim a standalone handler.  Every other
+    // address remains an explicit ABI boundary.  Record the real child frame
+    // words for that boundary (structure only, never a fabricated return).
+    var frameAddr = -1;
+    try {
+        if (paramBase instanceof 'Array' && paramBase.count > 0)
+            frameAddr = 0 + paramBase[0];
+        else if (typeof paramBase == 'Integer')
+            frameAddr = 0 + paramBase;
+    } catch (eFrame) { frameAddr = -1; }
+    var words = '';
+    if (frameAddr >= 0) {
+        var wi = 0;
+        while (wi < 8) {
+            var wv = OTADispatchHooksReadWord(world, frameAddr + wi * 4);
+            if (wi > 0) words = words + ',';
+            words = words + wv;
+            wi = wi + 1;
+        }
+    }
+    OTADispatchHooksLast = 'addr=' + (0 + addr) + ' opcode=' + op
+        + ' param_base=' + pb + ' frame=' + frameAddr + ' words=' + words;
+    OTADispatchHooksLog('unbound ' + OTADispatchHooksLast);
+    throw new global.Exception('OTA_NATIVE_ABI_UNBOUND:' + (0 + addr));
+}
+
+// 0x418c90 is a second USER32!wvsprintfA wrapper in the eyecatch system SOB
+// (same [dst, fmt, args] frame as the existing 0x412830 handler).  The current
+// RSceneSystemStringNativeSupports only advertises 0x412790/0x412830, so the
+// real child blocks here even though the existing format helper already
+// implements the exact operation.  Extend the existing handle set by wrapping
+// the existing functions; do not reimplement the formatter.
+function OTADispatchHooksEnsureString418C90() {
+    if (OTADispatchHooksString418C90Installed == 1) return 1;
+    var supports = void;
+    var invoke = void;
+    var formatter = void;
+    try { supports = global.RSceneSystemStringNativeSupports; } catch (e0) { supports = void; }
+    try { invoke = global.RSceneSystemStringNativeInvoke; } catch (e1) { invoke = void; }
+    try { formatter = global.RSceneSystemStringWvsprintfA; } catch (e2) { formatter = void; }
+    if (OTADispatchHooksIsFunction(supports) != 1 || OTADispatchHooksIsFunction(invoke) != 1
+        || OTADispatchHooksIsFunction(formatter) != 1)
+        return 0;
+    OTADispatchHooksStringOriginalSupports = supports;
+    OTADispatchHooksStringOriginalInvoke = invoke;
+    global.RSceneSystemStringNativeSupports = function(address) {
+        if (!OTADispatchHooksMissing(address) && (0 + address) == 0x418c90) return 1;
+        return OTADispatchHooksStringOriginalSupports(address);
+    };
+    global.RSceneSystemStringNativeInvoke = function(world, address, frame) {
+        if (!OTADispatchHooksMissing(address) && (0 + address) == 0x418c90)
+            return formatter(world, frame);
+        return OTADispatchHooksStringOriginalInvoke(world, address, frame);
+    };
+    OTADispatchHooksString418C90Installed = 1;
+    OTADispatchHooksLog('string_418c90_installed reuse=RSceneSystemStringWvsprintfA');
+    return 1;
+}
+
+// The existing RSceneSystemSobVmNative hard-codes 0x412790/0x412830 for the
+// system string natives and does not consult Supports() for other addresses.
+// Wrapping Supports alone is therefore not enough.  Wrap the existing
+// RSceneSystemSobVmNative and route 0x418c90 to the existing
+// RSceneSystemStringNativeInvoke(world, 0x412830, frame), which is the same
+// [dst,fmt,args] frame and the same USER32!wvsprintfA operation.  The wrapper
+// preserves 'this' (the dispatcher's native owner) and delegates everything
+// else unchanged.
+// Declared wrapper (not an anonymous function expression): TJS only binds
+// incontextof 'this' reliably on declared functions.  The dispatcher assigns
+// `RSceneSystemSobVmNative incontextof nativeOwner`, so the wrapper must keep
+// that owner when it delegates to the original.
+function OTADispatchHooksSobVmNative418C90(addr, arg) {
+    var owner = this;
+    if (!OTADispatchHooksMissing(addr) && (0 + addr) == 0x418c90) {
+        var w = void;
+        try { w = owner.world; } catch (eW) { w = void; }
+        if (OTADispatchHooksMissing(w))
+            throw new global.Exception('RSOB_SYSTEM_STRING_418C90_WORLD_MISSING');
+        return OTADispatchHooksStringNativeOriginal(w, 0x412830, arg);
+    }
+    var original = OTADispatchHooksGlobal('OTADispatchHooksSobVmNativeOriginal');
+    if (OTADispatchHooksMissing(original))
+        throw new global.Exception('RSOB_SYSTEM_SOBVM_ORIGINAL_MISSING');
+    var bound = original incontextof owner;
+    return bound(addr, arg);
+}
+
+function OTADispatchHooksEnsureSobVmNative418C90() {
+    if (OTADispatchHooksSobVmNative418C90Installed == 1) return 1;
+    var vmNative = void;
+    var stringInvoke = void;
+    try { vmNative = global.RSceneSystemSobVmNative; } catch (e0) { vmNative = void; }
+    try { stringInvoke = global.RSceneSystemStringNativeInvoke; } catch (e1) { stringInvoke = void; }
+    if (OTADispatchHooksIsFunction(vmNative) != 1 || OTADispatchHooksIsFunction(stringInvoke) != 1)
+        return 0;
+    OTADispatchHooksSobVmNativeOriginal = vmNative;
+    OTADispatchHooksStringNativeOriginal = stringInvoke;
+    global.RSceneSystemSobVmNative = OTADispatchHooksSobVmNative418C90;
+    OTADispatchHooksSobVmNative418C90Installed = 1;
+    OTADispatchHooksLog('sobvmnative_418c90_installed reuse=RSceneSystemStringNativeInvoke/0x412830');
+    return 1;
+}
+
+function OTADispatchHooksInstall() {
+    if (OTADispatchHooksInstalled == 1) return 1;
+    if (OTADispatchHooksMissing(OTADispatchHooksGlobal('OTANativeProviderInvoke')))
+        throw new global.Exception('OTA_BANK_DISPATCH_PROVIDER_MISSING');
+
+    // Manager consumer first: it is independent of the standalone provider.
+    try { OTADispatchHooksEnsureManager(void); }
+    catch (eMgr) {
+        OTADispatchHooksManagerError = 'OTA_SYSTEM_MANAGER_ENSURE_EXCEPTION:'
+            + OTADispatchHooksError(eMgr);
+        OTADispatchHooksLog(OTADispatchHooksManagerError);
+    }
+
+    // 0x41EA60 state/input consumer.  Failure is recorded; the provider still
+    // blocks this exact address explicitly when the module is absent.
+    try { OTADispatchHooksEnsureStateInput(); }
+    catch (eState) {
+        OTADispatchHooksStateInputError = 'OTA_STATE_INPUT_ENSURE_EXCEPTION:'
+            + OTADispatchHooksError(eState);
+        OTADispatchHooksLog(OTADispatchHooksStateInputError);
+    }
+
+    if (OTADispatchHooksMissing(OTADispatchHooksGlobal('OTANativeArgsInstall'))) {
+        try { UOTAExecStorage('ota_native_arguments.tjs'); }
+        catch (eArgs) {
+            throw new global.Exception('OTA_DISPATCH_ARGS_LOAD_FAILED:' +
+                OTADispatchHooksError(eArgs));
+        }
+    }
+    if (OTADispatchHooksMissing(OTADispatchHooksGlobal('OTANativeArgsInstall')))
+        throw new global.Exception('OTA_DISPATCH_ARGS_MODULE_MISSING');
+    global.OTANativeArgsInstall();
+
+    if (OTADispatchHooksMissing(OTADispatchHooksGlobal('OTASystemSobInstall'))) {
+        try { UOTAExecStorage('ota_system_sob_native.tjs'); }
+        catch (eSys) {
+            throw new global.Exception('OTA_DISPATCH_SYSTEM_LOAD_FAILED:' +
+                OTADispatchHooksError(eSys));
+        }
+    }
+    if (OTADispatchHooksMissing(OTADispatchHooksGlobal('OTASystemSobInstall')))
+        throw new global.Exception('OTA_DISPATCH_SYSTEM_MODULE_MISSING');
+    global.OTASystemSobInstall();
+
+    // Application ABI module is independent of the system SOB bridge.  The
+    // provider above lazy-loads it as well, so a missing optional module is
+    // recorded here and only blocks its own addresses.
+    try { OTADispatchHooksEnsureApplicationAbi(); }
+    catch (eAppAbi) {
+        OTADispatchHooksAppAbiError = 'OTA_APP_ABI_ENSURE_EXCEPTION:'
+            + OTADispatchHooksError(eAppAbi);
+        OTADispatchHooksLog(OTADispatchHooksAppAbiError);
+    }
+
+    // UIStoryWin selector string-table family.  Independent of the app ABI;
+    // the provider above lazy-loads it as well.
+    try { OTADispatchHooksEnsureUiStorySelector(); }
+    catch (eSelectorAbi) {
+        OTADispatchHooksUiStorySelectorError = 'OTA_UISTORY_SELECTOR_ENSURE_EXCEPTION:'
+            + OTADispatchHooksError(eSelectorAbi);
+        OTADispatchHooksLog(OTADispatchHooksUiStorySelectorError);
+    }
+
+    try { OTADispatchHooksEnsureString418C90(); }
+    catch (eStr) {
+        OTADispatchHooksLog('string_418c90_install_failed=' +
+            OTADispatchHooksError(eStr));
+    }
+    try { OTADispatchHooksEnsureSobVmNative418C90(); }
+    catch (eVm) {
+        OTADispatchHooksLog('sobvmnative_418c90_install_failed=' +
+            OTADispatchHooksError(eVm));
+    }
+    global.OTADispatchHooksEnsureString418C90 = OTADispatchHooksEnsureString418C90;
+    global.OTADispatchHooksEnsureSobVmNative418C90 = OTADispatchHooksEnsureSobVmNative418C90;
+    global.OTADispatchHooksEnsureManager = OTADispatchHooksEnsureManager;
+    global.OTADispatchHooksEnsureStateInput = OTADispatchHooksEnsureStateInput;
+    global.OTADispatchHooksEnsureApplicationAbi = OTADispatchHooksEnsureApplicationAbi;
+    global.OTADispatchHooksEnsureUiStorySelector = OTADispatchHooksEnsureUiStorySelector;
+
+    OTADispatchHooksOriginal = global.OTANativeProviderInvoke;
+    global.OTANativeProviderInvoke = OTADispatchHooksProvider;
+    global.OTADispatchHooksDescribe = OTADispatchHooksDescribe;
+    global.OTADispatchHooksProbeInstall = OTADispatchHooksProbeInstall;
+    OTADispatchHooksInstalled = 1;
+    OTADispatchHooksLog('install version=' + OTADispatchHooksVersion +
+        ' policy=PROVEN_FAMILY_ONLY manager=' + OTADispatchHooksManagerInstalled +
+        ' manager_error=' + OTADispatchHooksManagerError +
+        ' bank=' + OTADispatchHooksBankSource);
+    return 1;
+}
+
+// Probe-only bank install.  The 809 words are the live boot-title capture with
+// mapping_proven=1 but initial_state_proven=0.  It is never installed by the
+// normal entry.  The caller must have loaded the probe data module first, or
+// provide the explicit probe flag before invoking this function.
+function OTADispatchHooksProbeInstall() {
+    if (OTADispatchHooksProbeInstalled == 1) return 1;
+    if (OTADispatchHooksInstalled != 1) OTADispatchHooksInstall();
+
+    var stateModule = void;
+    try { stateModule = global.OTAStateInstall; } catch (e0) { stateModule = void; }
+    if (OTADispatchHooksMissing(stateModule)) {
+        try { UOTAExecStorage('ota_scene_state_native.tjs'); }
+        catch (e1) {
+            OTADispatchHooksLog('state_module_load_failed=' +
+                OTADispatchHooksError(e1));
+        }
+    }
+    if (OTADispatchHooksIsFunction(OTADispatchHooksGlobal('OTAStateInstall')) == 1) {
+        try { global.OTAStateInstall(); } catch (e2) {
+            OTADispatchHooksLog('state_install_failed=' + OTADispatchHooksError(e2));
+        }
+    }
+
+    // ota_native_bank_bootstrap.tjs is probe data (809 words).  The probe
+    // deployment preloads it from its own module directory; this function never
+    // searches for it implicitly.
+    if (OTADispatchHooksIsFunction(OTADispatchHooksGlobal('OTANativeBankBootstrapInstall')) == 1) {
+        try {
+            global.OTANativeBankBootstrapInstall();
+            OTADispatchHooksBankSource = 'live_boot_title_809';
+            OTADispatchHooksBankInitialStateProven = 0;
+        } catch (e4) {
+            OTADispatchHooksLog('bank_bootstrap_install_failed=' +
+                OTADispatchHooksError(e4));
+        }
+    } else {
+        OTADispatchHooksLog('bank_bootstrap_missing; keeping existing world bank');
+    }
+
+    OTADispatchHooksProbeInstalled = 1;
+    OTADispatchHooksLog('probe install bank=' + OTADispatchHooksBankSource +
+        ' initial_state_proven=' + OTADispatchHooksBankInitialStateProven);
+    return 1;
+}
+
+function OTADispatchHooksDescribe() {
+    var manager = void;
+    var fn = OTADispatchHooksGlobal('OTASystemManagerAdapterDescribe');
+    if (OTADispatchHooksIsFunction(fn) == 1) {
+        try { manager = fn(); } catch (e0) { manager = void; }
+    }
+    var stateInput = void;
+    var stateFn = OTADispatchHooksGlobal('OTASystemStateInputDescribe');
+    if (OTADispatchHooksIsFunction(stateFn) == 1) {
+        try { stateInput = stateFn(); } catch (e1) { stateInput = void; }
+    }
+    var appAbi = void;
+    var appFn = OTADispatchHooksGlobal('OTAApplicationAbiDescribe');
+    if (OTADispatchHooksIsFunction(appFn) == 1) {
+        try { appAbi = appFn(); } catch (e2) { appAbi = void; }
+    }
+    var uiStorySelector = void;
+    var selectorFn = OTADispatchHooksGlobal('OTAUiStorySelectorDescribe');
+    if (OTADispatchHooksIsFunction(selectorFn) == 1) {
+        try { uiStorySelector = selectorFn(); } catch (e3) { uiStorySelector = void; }
+    }
+    return %[
+        schema:'ota-dispatch-hooks/3', version:OTADispatchHooksVersion,
+        installed:OTADispatchHooksInstalled,
+        probe_installed:OTADispatchHooksProbeInstalled,
+        calls:OTADispatchHooksCalls,
+        standalone:OTADispatchHooksStandalone,
+        handled:OTADispatchHooksHandled,
+        blocked:OTADispatchHooksBlocked,
+        last:OTADispatchHooksLast,
+        last_error:OTADispatchHooksLastError,
+        bank_source:OTADispatchHooksBankSource,
+        bank_initial_state_proven:OTADispatchHooksBankInitialStateProven,
+        manager_installed:OTADispatchHooksManagerInstalled,
+        manager_error:OTADispatchHooksManagerError,
+        string_418c90_installed:OTADispatchHooksString418C90Installed,
+        sobvmnative_418c90_installed:OTADispatchHooksSobVmNative418C90Installed,
+        state_input_installed:OTADispatchHooksStateInputInstalled,
+        state_input_error:OTADispatchHooksStateInputError,
+        application_abi_installed:OTADispatchHooksAppAbiInstalled,
+        application_abi_error:OTADispatchHooksAppAbiError,
+        uistory_selector_installed:OTADispatchHooksUiStorySelectorInstalled,
+        uistory_selector_error:OTADispatchHooksUiStorySelectorError,
+        original_fallback_calls:OTADispatchHooksOriginalFallbackCalls,
+        original_fallback_last:OTADispatchHooksOriginalFallbackLast,
+        system_singleton_calls:OTADispatchHooksSystemSingletonCalls,
+        system_singleton_last:OTADispatchHooksSystemSingletonLast,
+        state_input:stateInput,
+        application_abi:appAbi,
+        uistory_selector:uiStorySelector,
+        manager:manager,
+        policy:'opcode>=0 -> original provider; 0x424760 -> per-world address/action route to 0x48deb0 set-membership semantics (null exact false, non-null typed until collection evidence); proven standalone family -> args; 0x41EA60 case9 subop3 -> real frontend UIDlgAutoMode/UIStorySkipOn flags; 0x418920/0x418930 -> PE 0x413230/0x4132C0 priority nesting count; 0x4247A0 -> existing R manager cancelByType 0x41E3E0; 0x42A610/0x424CD0 app+0x9C0 list helpers return PE 1 only for null identity and keep non-null list/registry identity typed; 0x42C840/0x42C860 [0x529DD0]=app+0x14C vector finish/dispose keep child/backend identity typed; 0x42C820 declared but unobserved and not claimed; 0x41A210/0x41A230/0x41A250/0x41A270/0x41A290/0x41A2B0/0x41A2D0/0x41A2E0 -> PE 0x529BC8 TJS string-table family (resize/select/length/trim/addref/release), empty host table returns the PE 0, no fabricated string content; 0x424b00/0x42a4d0 manager family -> existing R manager adapter; 0x418c90 wrapped at RSceneSystemSobVmNative via existing 0x412830 string native; other unknown -> ABI block'
+    ];
+}
+

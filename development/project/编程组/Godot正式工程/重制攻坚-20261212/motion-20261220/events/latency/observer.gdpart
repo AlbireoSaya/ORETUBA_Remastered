@@ -1,0 +1,126 @@
+# One isolated host. Never request a motion service or a picture.
+var _clock_trace:Array=[]
+var _clock_shader:Shader
+var _clock_count:=0
+var _clock_source:="res://motion/events/paper.gdshader"
+
+func _clock_point(hook:String,extra:Dictionary={})->void:
+	var at:=Time.get_ticks_usec()
+	_clock_trace.append({"us":at-_since,"hook":hook,"process":Engine.get_process_frames(),
+		"draw":Engine.get_frames_drawn(),"extra":extra})
+
+func _clock_state()->Dictionary:
+	var stage=game._presentation._stage
+	var bg=stage._background
+	var msg=game._message
+	var layer=bg.get_node_or_null("MotionEvent")
+	var tex=bg.texture
+	return {"step":_step(),"asset":_asset(stage._background_data),"visible":bg.is_visible_in_tree(),
+		"alpha":snappedf(bg.modulate.a,.0001),"tex":str(tex.get_instance_id()) if tex!=null else "",
+		"tag":str(tex.get_meta("_wingless_verified_raster_id","")) if tex!=null else "",
+		"message":msg.is_visible_in_tree(),"letters":msg.visible_characters,"voice":voice_state(),
+		"motion":layer!=null and layer.is_visible_in_tree() and layer._mesh.visible}
+
+func _clock_pre()->void:
+	if not _tracing or _clock_count>=4:return
+	_clock_point("pre",_clock_state())
+
+func _clock_post()->void:
+	if not _tracing or _clock_count>=4:return
+	var state:=_clock_state()
+	_clock_point("post",state)
+	if state.motion and state.step=="line-89":_clock_count+=1
+
+func _clock_draw()->void:
+	_clock_point("mesh_draw")
+
+func _clock_mesh(node:MeshInstance2D)->void:
+	if node.visible:
+		_clock_point("mesh_on",{"tex":str(node.texture.get_instance_id()) if node.texture!=null else "",
+			"surface":node.mesh.get_surface_count() if node.mesh!=null else 0})
+
+func _clock_node(node:Node)->void:
+	if not _tracing or _clock_count>=4:return
+	if node is AudioStreamPlayer and node.bus==&"FormalVoice" and node.get_parent()==game._presentation:
+		_clock_point("voice_node")
+	elif node.name==&"MotionEvent" and node.get_parent()==game._presentation._stage._background:
+		_clock_point("layer_enter")
+		node.ready.connect(func()->void:_clock_point("layer_ready"),CONNECT_ONE_SHOT)
+	elif node is MeshInstance2D and node.get_parent()!=null and node.get_parent().name==&"MotionEvent":
+		_clock_point("mesh_enter")
+		node.visibility_changed.connect(_clock_mesh.bind(node),CONNECT_ONE_SHOT)
+		node.draw.connect(_clock_draw,CONNECT_ONE_SHOT)
+
+func _clock_begin()->void:
+	_clock_point("begin")
+	get_tree().node_added.connect(_clock_node)
+	RenderingServer.frame_pre_draw.connect(_clock_pre)
+	RenderingServer.frame_post_draw.connect(_clock_post)
+
+func _clock_stop()->void:
+	RenderingServer.frame_post_draw.disconnect(_clock_post)
+	RenderingServer.frame_pre_draw.disconnect(_clock_pre)
+	get_tree().node_added.disconnect(_clock_node)
+	_clock_point("stop")
+	data.clock_trace=_clock_trace
+
+func _clock_quad()->ArrayMesh:
+	# Same primitives, vertex dimension, UV channels and index format as the event lattice.
+	var vertices:=PackedVector2Array([Vector2.ZERO,Vector2.RIGHT,Vector2.DOWN,Vector2.ONE])
+	var arrays:Array=[]
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX]=vertices
+	arrays[Mesh.ARRAY_TEX_UV]=vertices
+	arrays[Mesh.ARRAY_INDEX]=PackedInt32Array([0,1,3,0,3,2])
+	var mesh:=ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+	return mesh
+
+func _clock_prepare()->bool:
+	var trial:=OS.get_environment("EVENT_LATENCY")
+	if trial not in ["cold","warm"] or not game.all_ages_enabled() or not _line() or _step()!="line-81" \
+			or not _allowed(game._presentation._stage.snapshot()):return false
+	var settings:={"trial":trial,"renderer":RenderingServer.get_current_rendering_method(),
+		"adapter":RenderingServer.get_video_adapter_name(),"visible":str(get_window().get_visible_rect().size),
+		"window":str(get_window().size),"pixels":str(get_window().get_texture().get_size()),
+		"vsync":DisplayServer.window_get_vsync_mode(),"fps_cap":Engine.max_fps,
+		"cached":ResourceLoader.has_cached(_clock_source)}
+	data.experiment=settings
+	if trial=="cold":return true
+	# Measure displacement as well as the residual. Not a menu workaround.
+	var w:={"start":Time.get_ticks_usec(),"frame":Engine.get_frames_drawn()}
+	settings.blank=w
+	if FileAccess.get_sha256(_clock_source)!="4f90bc584d2c221b57c22ab400d97ade4a2f0221861f81bc05affe7744e3eee1":return false
+	w.checked=Time.get_ticks_usec()
+	_clock_shader=load(_clock_source) as Shader
+	if _clock_shader==null:return false
+	w.loaded=Time.get_ticks_usec()
+	var view:=SubViewport.new()
+	view.size=Vector2i(2,2)
+	view.world_2d=World2D.new()
+	view.disable_3d=true
+	view.render_target_update_mode=SubViewport.UPDATE_ONCE
+	add_child(view)
+	var holder:=MeshInstance2D.new()
+	holder.texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR
+	holder.texture_repeat=CanvasItem.TEXTURE_REPEAT_DISABLED
+	holder.scale=Vector2(2,2)
+	holder.mesh=_clock_quad()
+	var mat:=ShaderMaterial.new()
+	mat.shader=_clock_shader
+	mat.set_shader_parameter(&"cg_sheet",Vector4(0,0,800,600))
+	mat.set_shader_parameter(&"cg_cast_size",0)
+	mat.set_shader_parameter(&"cg_eye_count",0)
+	holder.material=mat
+	holder.draw.connect(func()->void:w.canvas=Time.get_ticks_usec(),CONNECT_ONE_SHOT)
+	view.add_child(holder)
+	w.ready=Time.get_ticks_usec()
+	await RenderingServer.frame_pre_draw
+	w.pre=Time.get_ticks_usec()
+	await RenderingServer.frame_post_draw
+	w.post=Time.get_ticks_usec()
+	w.drawn=Engine.get_frames_drawn()
+	view.queue_free()
+	await get_tree().process_frame
+	w.returned=Time.get_ticks_usec()
+	return w.has("canvas") and _line() and _step()=="line-81" and game.all_ages_enabled()

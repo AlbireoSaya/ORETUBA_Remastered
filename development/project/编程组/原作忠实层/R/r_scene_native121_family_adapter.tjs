@@ -1,0 +1,895 @@
+// r_scene_native121_family_adapter.tjs
+// -----------------------------------------------------------------------------
+// Target-side consumer for original high-table opcode 121.
+//
+// The native half (r_scene_native121_family_native.tjs) owns the original
+// contract: two integer slots, duration 0 -> 1000 ms, lane index transform
+// (arg < 0 ? -arg : arg + 8), ctx+0x64F2 lane-flag clear, a 0x40-byte fade
+// object with linear level = start - (start * elapsed) / duration, and the
+// finish order stop -> restore level -> clear +0x141.
+//
+// This adapter binds that contract to the already-proven target services:
+//   * world.init.native_channel_service (12 lanes; manager alias ctx+0x470);
+//   * the same world.init channel slot used by opcodes 119/122;
+//   * the existing SE WaveSoundBuffer UIStageSe created by
+//     uiStagingEnsureSe/uiStagingPlaySe (the surface opcodes 119/120 already
+//     play through);
+//   * RBgmFadeUpdate from r_bgm_fade_kernel.tjs for the integer ramp;
+//   * one Timer per active fade, following the existing transition-effect
+//     driver pattern (no new manager, no second player, no second channel
+//     table, no new UI store).
+//
+// If a channel has no device at the moment opcode 121 runs, the adapter binds
+// the live SE surface to the transformed lane slot once, because the target's
+// opcode 120 lane-3 play (0x441490 -> uiStagingPlaySe) already owns UIStageSe
+// and no other module attached that device.  This is a late bind of the same
+// surface, recorded as device_binding='late_bind_live_ui_stage_se'.
+//
+// Failure policy:
+//   * missing plan parameters / missing channel service / missing memory API
+//     raise (never zero-filled);
+//   * a missing channel, a missing device or a non-playing device follows the
+//     original 0x43E4B0/0x4B9CC0 path: the lane flag is still cleared and the
+//     outer handler returns 0, recorded as no_device/immediate rather than a
+//     fabricated fade;
+//   * the real buffer volume is read before the ramp and restored by the
+//     kernel's cleanup (backend.setVolume(targetLevel)); the stop is the
+//     existing surface/device stop.
+//
+// Host Math note: the target host has no usable Math object during the first
+// 16 ms tick.  Volume truncation and the +0x134 mirror use TJS2 integer
+// division (`\`) instead of Math.floor; no public Math shim is added.
+// -----------------------------------------------------------------------------
+
+var RSceneNative121FamilyAdapterVersion = 'r-scene-native121-family-adapter/1';
+var RSceneNative121FamilyAdapterKind = 'r-scene-native121-family-adapter';
+var RSceneNative121FamilyAdapterStatus = 'not-installed';
+var RSceneNative121FamilyOwner = void;
+var RSceneNative121FamilyProbeOwner = %[kind:'r-scene-native121-adapter-function-probe'];
+var RSceneNative121FamilyEffects = [];
+var RSceneNative121FamilyTimer = void;
+var RSceneNative121FamilyTickIntervalMs = 16;
+var RSceneNative121FamilyStarted = 0;
+var RSceneNative121FamilyCompleted = 0;
+var RSceneNative121FamilyImmediate = 0;
+var RSceneNative121FamilyNoDevice = 0;
+var RSceneNative121FamilySuperseded = 0;
+var RSceneNative121FamilyTimerTicks = 0;
+var RSceneNative121FamilyLastResult = void;
+var RSceneNative121FamilyLastError = '';
+
+function RSceneNative121FamilyAdapterMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneNative121FamilyAdapterIsFunction(v)
+{
+    if (RSceneNative121FamilyAdapterMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch(eFn) { }
+    var t = typeof v;
+    if (t == 'Object' || t == 'Class' || t == 'Instance')
+    {
+        try
+        {
+            var bound = v incontextof RSceneNative121FamilyProbeOwner;
+            if (!RSceneNative121FamilyAdapterMissing(bound)) return 1;
+        }
+        catch(eProbe) { }
+    }
+    return 0;
+}
+
+function RSceneNative121FamilyAdapterGlobal(name)
+{
+    var key = '' + name;
+    var v = void;
+    try { v = global[key]; } catch(e0) { v = void; }
+    return v;
+}
+
+function RSceneNative121FamilyAdapterU32(v)
+{
+    return (0 + v) & 0xffffffff;
+}
+
+function RSceneNative121FamilyAdapterS32(v)
+{
+    var u = (0 + v) & 0xffffffff;
+    if (u >= 0x80000000) return u - 0x100000000;
+    return u;
+}
+
+function RSceneNative121FamilyAdapterClamp(v, lo, hi)
+{
+    var x = 0 + v;
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+function RSceneNative121FamilyAdapterText(v)
+{
+    if (RSceneNative121FamilyAdapterMissing(v)) return '';
+    var s = '' + v;
+    var n = s.indexOf('\n');
+    if (n >= 0) s = s.substring(0, n);
+    n = s.indexOf('\r');
+    if (n >= 0) s = s.substring(0, n);
+    if (s.length > 240) s = s.substring(0, 240);
+    return s;
+}
+
+function RSceneNative121FamilyAdapterExceptionText(e)
+{
+    if (RSceneNative121FamilyAdapterMissing(e)) return 'void';
+    try { if (!RSceneNative121FamilyAdapterMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function RSceneNative121FamilyAdapterFail(code, detail)
+{
+    throw new global.Exception('R_NATIVE121_ADAPTER:' + ('' + code) + ':' + ('' + detail));
+}
+
+function RSceneNative121FamilyAdapterLog(code, message)
+{
+    try { Debug.message('[R][NATIVE121][' + ('' + code) + '] ' + RSceneNative121FamilyAdapterText(message)); }
+    catch(eLog) { }
+}
+
+// -----------------------------------------------------------------------------
+// SE surface (existing UIStageSe) and channel device binding
+// -----------------------------------------------------------------------------
+
+function RSceneNative121FamilyAdapterEnsureSurface()
+{
+    var surface = void;
+    try { surface = global.UIStageSe; } catch(e0) { surface = void; }
+    if (RSceneNative121FamilyAdapterMissing(surface))
+    {
+        var ensure = RSceneNative121FamilyAdapterGlobal('uiStagingEnsureSe');
+        if (RSceneNative121FamilyAdapterIsFunction(ensure) == 1)
+        {
+            try { ensure(); } catch(eEnsure) { }
+            try { surface = global.UIStageSe; } catch(e1) { surface = void; }
+        }
+    }
+    return surface;
+}
+
+// playing: 1 playing, 0 not playing, -1 unknown (returned explicitly, never
+// silently turned into a play or a stop by this probe alone).  The target's
+// WaveSoundBuffer.status is a string ("stop"/"play"/"pause") in this build;
+// a numeric status is also accepted.  The buffer has no .playing member here,
+// so it is not probed.
+function RSceneNative121FamilyAdapterSurfaceState(surface)
+{
+    var playing = -1;
+    var status = -1;
+    var statusKind = 'missing';
+    var statusText = '';
+    var volume = -1;
+    var current = '';
+    if (!RSceneNative121FamilyAdapterMissing(surface))
+    {
+        var rawStatus = void;
+        try { rawStatus = surface.status; } catch(e0) { rawStatus = void; }
+        if (!RSceneNative121FamilyAdapterMissing(rawStatus))
+        {
+            var st = typeof rawStatus;
+            if (st == 'Integer')
+            {
+                statusKind = 'integer';
+                status = 0 + rawStatus;
+                if (status == 1) playing = 1;
+                else if (status == 0) playing = 0;
+            }
+            else if (st == 'String')
+            {
+                statusKind = 'string';
+                statusText = '' + rawStatus;
+                if (statusText == 'play' || statusText == 'playing') playing = 1;
+                else if (statusText == 'stop' || statusText == 'stopped') playing = 0;
+                else if (statusText == 'pause' || statusText == 'paused') playing = 0;
+            }
+        }
+        try { volume = (0 + surface.volume) \ 1; } catch(e3) { volume = -1; }
+    }
+    try { current = '' + global.UIStageSeCur; } catch(e4) { current = ''; }
+    return %[
+        playing: playing,
+        status: status,
+        status_kind: statusKind,
+        status_text: statusText,
+        volume: volume,
+        current: current,
+        surface_present: RSceneNative121FamilyAdapterMissing(surface) ? 0 : 1
+    ];
+}
+
+function RSceneNative121FamilyAdapterDeviceSurface(device)
+{
+    var surface = void;
+    if (!RSceneNative121FamilyAdapterMissing(device))
+    {
+        try { surface = device.surface; } catch(e0) { surface = void; }
+    }
+    if (RSceneNative121FamilyAdapterMissing(surface))
+        surface = RSceneNative121FamilyAdapterEnsureSurface();
+    return surface;
+}
+
+function RSceneNative121FamilyAdapterDeviceIsPlaying()
+{
+    var device = this;
+    if (RSceneNative121FamilyAdapterMissing(device))
+        RSceneNative121FamilyAdapterFail('DEVICE_CONTEXT_MISSING', 'isPlaying');
+    device.playing_calls = (RSceneNative121FamilyAdapterMissing(device.playing_calls) ? 0 : (0 + device.playing_calls)) + 1;
+    var surface = RSceneNative121FamilyAdapterDeviceSurface(device);
+    var state = RSceneNative121FamilyAdapterSurfaceState(surface);
+    device.last_surface_state = state;
+    return (state.playing == 1) ? 1 : 0;
+}
+
+function RSceneNative121FamilyAdapterDeviceGetVolume()
+{
+    var device = this;
+    if (RSceneNative121FamilyAdapterMissing(device))
+        RSceneNative121FamilyAdapterFail('DEVICE_CONTEXT_MISSING', 'getVolume');
+    device.get_volume_calls = (RSceneNative121FamilyAdapterMissing(device.get_volume_calls) ? 0 : (0 + device.get_volume_calls)) + 1;
+    var surface = RSceneNative121FamilyAdapterDeviceSurface(device);
+    var state = RSceneNative121FamilyAdapterSurfaceState(surface);
+    var level = state.volume;
+    if (level < 0)
+        RSceneNative121FamilyAdapterFail('SURFACE_VOLUME_UNREADABLE', 'UIStageSe.volume');
+    return level;
+}
+
+function RSceneNative121FamilyAdapterDeviceSetVolume(level)
+{
+    var device = this;
+    if (RSceneNative121FamilyAdapterMissing(device))
+        RSceneNative121FamilyAdapterFail('DEVICE_CONTEXT_MISSING', 'setVolume');
+    var surface = RSceneNative121FamilyAdapterDeviceSurface(device);
+    if (RSceneNative121FamilyAdapterMissing(surface))
+        RSceneNative121FamilyAdapterFail('SURFACE_MISSING', 'setVolume');
+    var v = RSceneNative121FamilyAdapterClamp(level, 0, 100000);
+    surface.volume = v;
+    device.set_volume_calls = (RSceneNative121FamilyAdapterMissing(device.set_volume_calls) ? 0 : (0 + device.set_volume_calls)) + 1;
+    device.last_wave_volume = v;
+    return v;
+}
+
+function RSceneNative121FamilyAdapterDeviceStop()
+{
+    var device = this;
+    if (RSceneNative121FamilyAdapterMissing(device))
+        RSceneNative121FamilyAdapterFail('DEVICE_CONTEXT_MISSING', 'stop');
+    device.stop_invocations = (RSceneNative121FamilyAdapterMissing(device.stop_invocations) ? 0 : (0 + device.stop_invocations)) + 1;
+    var surface = RSceneNative121FamilyAdapterDeviceSurface(device);
+    if (!RSceneNative121FamilyAdapterMissing(surface))
+    {
+        try { surface.stop(); } catch(eStop) { device.last_stop_error = RSceneNative121FamilyAdapterExceptionText(eStop); }
+    }
+    try { global.UIStageSeCur = ''; } catch(eCur) { }
+    device.last_stop = %[ok:1, index:device.index, surface_present:(RSceneNative121FamilyAdapterMissing(surface) ? 0 : 1)];
+    return device.last_stop;
+}
+
+function RSceneNative121FamilyAdapterMakeDevice(surface, service, index, generation)
+{
+    var device = %[
+        owner_kind: 'r-scene-native121-family-device',
+        r121_owner: RSceneNative121FamilyOwner,
+        service: service,
+        surface: surface,
+        index: index,
+        generation: generation,
+        channel_id: 'se' + index,
+        stop_invocations: 0,
+        get_volume_calls: 0,
+        set_volume_calls: 0,
+        playing_calls: 0,
+        last_wave_volume: -1,
+        last_surface_state: void,
+        last_stop: void
+    ];
+    device.stop = RSceneNative121FamilyAdapterDeviceStop incontextof device;
+    device.isPlaying = RSceneNative121FamilyAdapterDeviceIsPlaying incontextof device;
+    device.getVolume = RSceneNative121FamilyAdapterDeviceGetVolume incontextof device;
+    device.setVolume = RSceneNative121FamilyAdapterDeviceSetVolume incontextof device;
+    return device;
+}
+
+function RSceneNative121FamilyAdapterRequireService(world)
+{
+    if (RSceneNative121FamilyAdapterMissing(world) || RSceneNative121FamilyAdapterMissing(world.init))
+        RSceneNative121FamilyAdapterFail('WORLD_INIT_REQUIRED', 'world.init');
+    var service = world.init.native_channel_service;
+    var require = RSceneNative121FamilyAdapterGlobal('RSceneNativeChannelRequireService');
+    if (RSceneNative121FamilyAdapterIsFunction(require) != 1)
+        RSceneNative121FamilyAdapterFail('CHANNEL_SERVICE_API_MISSING', 'RSceneNativeChannelRequireService');
+    require(service);
+    if (world.init.native_channel_owner !== service)
+        RSceneNative121FamilyAdapterFail('CHANNEL_SERVICE_OWNER_MISMATCH', 'native_channel_owner');
+    if ((0 + service.count_known) != 1 || RSceneNative121FamilyAdapterMissing(service.count) ||
+        (0 + service.count) != 12 || RSceneNative121FamilyAdapterMissing(service.channels) ||
+        service.channels.count != 12)
+        RSceneNative121FamilyAdapterFail('TWELVE_CHANNELS_REQUIRED', 'native channel service');
+    return service;
+}
+
+function RSceneNative121FamilyAdapterCancelCommand(service, channel)
+{
+    if (RSceneNative121FamilyAdapterMissing(channel) ||
+        RSceneNative121FamilyAdapterMissing(channel.command))
+        return 0;
+    var cancel = void;
+    try { cancel = service.cancel; } catch(e0) { cancel = void; }
+    if (!RSceneNative121FamilyAdapterIsFunction(cancel))
+    {
+        channel.cancel_skipped = 'EXTERNAL_MANAGER_CANCEL_NOT_ATTACHED';
+        service.retained_commands = (RSceneNative121FamilyAdapterMissing(service.retained_commands) ? 0 : (0 + service.retained_commands)) + 1;
+        return 0;
+    }
+    try { cancel(channel.command, channel); }
+    catch(eCancel)
+    {
+        channel.cancel_error = RSceneNative121FamilyAdapterExceptionText(eCancel);
+        throw eCancel;
+    }
+    channel.command = void;
+    channel.cancel_calls = (RSceneNative121FamilyAdapterMissing(channel.cancel_calls) ? 0 : (0 + channel.cancel_calls)) + 1;
+    return 1;
+}
+
+function RSceneNative121FamilyAdapterStopChannel(service, channel)
+{
+    var cancelled = RSceneNative121FamilyAdapterCancelCommand(service, channel);
+    var stopped = 0;
+    if (!RSceneNative121FamilyAdapterMissing(channel) &&
+        !RSceneNative121FamilyAdapterMissing(channel.device))
+    {
+        var device = channel.device;
+        try { device.stop(); }
+        catch(eStop)
+        {
+            channel.stop_error = RSceneNative121FamilyAdapterExceptionText(eStop);
+            throw eStop;
+        }
+        channel.stop_calls = (RSceneNative121FamilyAdapterMissing(channel.stop_calls) ? 0 : (0 + channel.stop_calls)) + 1;
+        stopped = 1;
+    }
+    if (!RSceneNative121FamilyAdapterMissing(channel))
+        channel.flag_140 = 0;
+    return %[ok:1, command_cancelled:cancelled, device_stopped:stopped];
+}
+
+// -----------------------------------------------------------------------------
+// Fade backend consumed by RBgmFadeUpdate
+// -----------------------------------------------------------------------------
+
+function RSceneNative121FamilyAdapterMakeBackend(effect, service, channel, device, surface)
+{
+    var backend = %[
+        owner_kind: 'r-scene-native121-family-backend',
+        effect: effect,
+        service: service,
+        channel: channel,
+        device: device,
+        surface: surface,
+        sets: 0,
+        stops: 0,
+        last_set: -1,
+        last_set_display: -1,
+        surface_replaced: 0
+    ];
+    backend.eligibility = RSceneNative121FamilyAdapterBackendEligibility incontextof backend;
+    backend.setVolume = RSceneNative121FamilyAdapterBackendSetVolume incontextof backend;
+    backend.stop = RSceneNative121FamilyAdapterBackendStop incontextof backend;
+    return backend;
+}
+
+function RSceneNative121FamilyAdapterBackendEligibility()
+{
+    var backend = this;
+    var effect = backend.effect;
+    var device = backend.device;
+    if (RSceneNative121FamilyAdapterMissing(device)) return 0;
+    var playing = 0;
+    var isPlaying = void;
+    try { isPlaying = device.isPlaying; } catch(e0) { isPlaying = void; }
+    if (RSceneNative121FamilyAdapterIsFunction(isPlaying))
+        playing = (isPlaying() == 1) ? 1 : 0;
+    else
+    {
+        var surface = RSceneNative121FamilyAdapterDeviceSurface(device);
+        var state = RSceneNative121FamilyAdapterSurfaceState(surface);
+        playing = (state.playing == 1) ? 1 : 0;
+    }
+    if (playing == 1 && !RSceneNative121FamilyAdapterMissing(effect) && effect.surface_path != '')
+    {
+        var current = '';
+        try { current = '' + global.UIStageSeCur; } catch(e1) { current = ''; }
+        if (current != '' && current != effect.surface_path)
+        {
+            backend.surface_replaced = 1;
+            effect.surface_replaced = 1;
+            RSceneNative121FamilyAdapterLog('SURFACE-REPLACED',
+                'id=' + effect.id + ' index=' + effect.index + ' expected=' + effect.surface_path
+                + ' current=' + current + ' -> abandon without stopping the new sound');
+            return 0;
+        }
+    }
+    return playing;
+}
+
+function RSceneNative121FamilyAdapterBackendSetVolume(level, unusedA, unusedB)
+{
+    var backend = this;
+    var effect = backend.effect;
+    if (backend.surface_replaced == 1) return 0;
+    var v = RSceneNative121FamilyAdapterClamp(level, 0, 100000);
+    var surface = backend.surface;
+    if (RSceneNative121FamilyAdapterMissing(surface))
+        surface = RSceneNative121FamilyAdapterDeviceSurface(backend.device);
+    if (RSceneNative121FamilyAdapterMissing(surface))
+        RSceneNative121FamilyAdapterFail('SURFACE_MISSING', 'fade set volume');
+    surface.volume = v;
+    backend.sets = (0 + backend.sets) + 1;
+    backend.last_set = v;
+    var channel = backend.channel;
+    if (!RSceneNative121FamilyAdapterMissing(channel))
+    {
+        channel.volume_wave = v;
+        var start = (RSceneNative121FamilyAdapterMissing(effect) ? 0 : (0 + effect.start_level));
+        if (start > 0)
+            channel.volume_display = ((v * 100) \ start);
+        else
+            channel.volume_display = 0;
+        channel.volume_display_kind = 'native +0x134 linear fade mirror';
+    }
+    if (!RSceneNative121FamilyAdapterMissing(backend.device))
+        backend.device.last_wave_volume = v;
+    if ((backend.sets % 16) == 1)
+    {
+        var tickNow = RSceneNative121FamilyAdapterTickNow();
+        var elapsed = 0;
+        if (!RSceneNative121FamilyAdapterMissing(effect))
+            elapsed = RSceneNative121FamilyAdapterU32(tickNow - effect.start_tick);
+        RSceneNative121FamilyAdapterLog('FADE',
+            'id=' + (RSceneNative121FamilyAdapterMissing(effect) ? -1 : effect.id)
+            + ' index=' + (RSceneNative121FamilyAdapterMissing(effect) ? -1 : effect.index)
+            + ' sets=' + backend.sets + ' elapsed=' + elapsed
+            + ' duration=' + (RSceneNative121FamilyAdapterMissing(effect) ? -1 : effect.duration)
+            + ' level=' + v + ' display=' + (RSceneNative121FamilyAdapterMissing(channel) ? -1 : channel.volume_display));
+    }
+    return v;
+}
+
+function RSceneNative121FamilyAdapterBackendStop()
+{
+    var backend = this;
+    if (backend.surface_replaced == 1)
+    {
+        backend.stops = (0 + backend.stops) + 1;
+        backend.last_stop_skipped = 'SURFACE_REPLACED';
+        return %[ok:1, skipped:1, reason:'SURFACE_REPLACED'];
+    }
+    backend.stops = (0 + backend.stops) + 1;
+    var result = RSceneNative121FamilyAdapterStopChannel(backend.service, backend.channel);
+    backend.last_stop = result;
+    return result;
+}
+
+// -----------------------------------------------------------------------------
+// Dispatch and timer
+// -----------------------------------------------------------------------------
+
+function RSceneNative121FamilyAdapterFindEffect(index)
+{
+    var i = 0;
+    while (i < RSceneNative121FamilyEffects.count)
+    {
+        var e = RSceneNative121FamilyEffects[i];
+        if (!RSceneNative121FamilyAdapterMissing(e) && e.index == index)
+            return i;
+        i = i + 1;
+    }
+    return -1;
+}
+
+function RSceneNative121FamilyAdapterStartTimer()
+{
+    if (RSceneNative121FamilyAdapterMissing(RSceneNative121FamilyTimer))
+    {
+        var timer = new Timer(RSceneNative121FamilyAdapterTimerTick, '');
+        timer.interval = RSceneNative121FamilyTickIntervalMs;
+        RSceneNative121FamilyTimer = timer;
+    }
+    if (RSceneNative121FamilyTimer.enabled != true)
+        RSceneNative121FamilyTimer.enabled = true;
+    return %[ok:1, interval_ms:RSceneNative121FamilyTickIntervalMs, effects:RSceneNative121FamilyEffects.count];
+}
+
+function RSceneNative121FamilyAdapterStopTimer()
+{
+    if (!RSceneNative121FamilyAdapterMissing(RSceneNative121FamilyTimer))
+    {
+        try { RSceneNative121FamilyTimer.enabled = false; } catch(eStopTimer) { }
+    }
+    return %[ok:1, effects:RSceneNative121FamilyEffects.count];
+}
+
+function RSceneNative121FamilyAdapterTickNow()
+{
+    try { return 0 + System.getTickCount(); } catch(eNow) { return 0; }
+}
+
+function RSceneNative121FamilyAdapterComplete(effect, reason)
+{
+    var channel = void;
+    var service = void;
+    if (!RSceneNative121FamilyAdapterMissing(effect))
+    {
+        try { channel = effect.channel; } catch(e0) { channel = void; }
+        try { service = effect.service; } catch(e1) { service = void; }
+    }
+    if (!RSceneNative121FamilyAdapterMissing(channel))
+    {
+        channel.flag_141 = 0;
+        channel.native121_last = %[
+            id: effect.id, index: effect.index, argument: effect.argument,
+            duration: effect.duration, start_level: effect.start_level,
+            completed_level: effect.current_level, reason: reason
+        ];
+    }
+    RSceneNative121FamilyCompleted = RSceneNative121FamilyCompleted + 1;
+    RSceneNative121FamilyAdapterLog('COMPLETED',
+        'id=' + effect.id + ' index=' + effect.index + ' argument=' + effect.argument
+        + ' duration=' + effect.duration + ' start_level=' + effect.start_level
+        + ' end_level=' + effect.current_level + ' ticks=' + effect.tick_count
+        + ' reason=' + reason + ' surface_replaced=' + effect.surface_replaced
+        + ' flag_141=0');
+    return %[ok:1, id:effect.id, index:effect.index, reason:reason];
+}
+
+function RSceneNative121FamilyAdapterTimerTick()
+{
+    RSceneNative121FamilyTimerTicks = RSceneNative121FamilyTimerTicks + 1;
+    var now = RSceneNative121FamilyAdapterTickNow();
+    var list = RSceneNative121FamilyEffects;
+    var i = 0;
+    while (i < list.count)
+    {
+        var effect = list[i];
+        if (RSceneNative121FamilyAdapterMissing(effect) || effect.state_label != 'running')
+        {
+            list.erase(i);
+            continue;
+        }
+        var done = 0;
+        try
+        {
+            var update = RSceneNative121FamilyAdapterGlobal('RSceneNative121FamilyUpdateEffect');
+            if (RSceneNative121FamilyAdapterIsFunction(update) != 1)
+                RSceneNative121FamilyAdapterFail('NATIVE_UPDATE_MISSING', 'RSceneNative121FamilyUpdateEffect');
+            done = update(effect, now, effect.backend);
+        }
+        catch(eTick)
+        {
+            effect.state_label = 'tick-exception';
+            effect.last_error = RSceneNative121FamilyAdapterExceptionText(eTick);
+            RSceneNative121FamilyLastError = effect.last_error;
+            RSceneNative121FamilyAdapterLog('TICK-EXCEPTION', 'id=' + effect.id + ' ' + effect.last_error);
+            try { RSceneNative121FamilyAdapterStopChannel(effect.service, effect.channel); } catch(eStop2) { }
+            list.erase(i);
+            continue;
+        }
+        if (done == 1)
+        {
+            RSceneNative121FamilyAdapterComplete(effect, effect.surface_replaced == 1 ? 'SURFACE_REPLACED' : 'ELAPSED');
+            list.erase(i);
+            continue;
+        }
+        i = i + 1;
+    }
+    if (list.count == 0)
+        RSceneNative121FamilyAdapterStopTimer();
+}
+
+function RSceneNative121FamilyAdapterDispatch(host, payload, world)
+{
+    var planFn = RSceneNative121FamilyAdapterGlobal('RSceneNative121FamilyPlan');
+    if (RSceneNative121FamilyAdapterIsFunction(planFn) != 1)
+        RSceneNative121FamilyAdapterFail('NATIVE_PLAN_MISSING', 'RSceneNative121FamilyPlan');
+    var plan = planFn(payload);
+
+    if (RSceneNative121FamilyAdapterMissing(world) || RSceneNative121FamilyAdapterMissing(world.memory))
+        RSceneNative121FamilyAdapterFail('WORLD_MEMORY_REQUIRED', 'payload/world');
+    var write8 = RSceneNative121FamilyAdapterGlobal('RMemoryWrite8');
+    if (RSceneNative121FamilyAdapterIsFunction(write8) != 1)
+        RSceneNative121FamilyAdapterFail('MEMORY_WRITE_API_MISSING', 'RMemoryWrite8');
+
+    // Original 0x43E4B0 clears the lane byte before it looks at the manager.
+    var flagCleared = 0;
+    if (plan.flag_eligible == 1)
+    {
+        write8(world.memory, plan.flag_address, 0);
+        flagCleared = 1;
+    }
+
+    var result = %[
+        ok: 1,
+        value: 0,
+        opcode: 121,
+        address: 0x4414c0,
+        action: 'native4414c0_lane_fadeout',
+        source_offset: plan.source_offset,
+        duration_raw: plan.duration_raw,
+        duration: plan.duration,
+        duration_defaulted: plan.duration_defaulted,
+        argument: plan.lane.argument,
+        index: plan.lane.index,
+        index_word: plan.lane.index_word,
+        flag_address: plan.flag_address,
+        flag_cleared: flagCleared,
+        state: '',
+        queue_result: 0,
+        effect_id: -1,
+        start_level: -1,
+        surface_state: void,
+        device_binding: '',
+        channel_stop: void
+    ];
+
+    if (plan.flag_eligible != 1)
+    {
+        // 0x464A30 returns null for an out-of-table index and 0x4B9BD0 fails.
+        result.state = 'INDEX_OUT_OF_TABLE';
+        RSceneNative121FamilyAdapterLog('INDEX-OUT-OF-TABLE', 'argument=' + plan.lane.argument
+            + ' index=' + plan.lane.index + ' flag_cleared=0');
+        RSceneNative121FamilyLastResult = result;
+        return result;
+    }
+
+    var service = RSceneNative121FamilyAdapterRequireService(world);
+    var channel = void;
+    try { channel = global.RSceneNativeChannelRequireChannel(service, plan.lane.index); }
+    catch(eChannel)
+    {
+        RSceneNative121FamilyAdapterFail('CHANNEL_REQUIRE_FAILED',
+            plan.lane.index + ':' + RSceneNative121FamilyAdapterExceptionText(eChannel));
+    }
+
+    RSceneNative121FamilyAdapterCancelCommand(service, channel);
+
+    var surface = RSceneNative121FamilyAdapterEnsureSurface();
+    var state = RSceneNative121FamilyAdapterSurfaceState(surface);
+    result.surface_state = state;
+
+    var device = channel.device;
+    if (RSceneNative121FamilyAdapterMissing(device))
+    {
+        // The target opcode 120 lane-3 play owns UIStageSe but the existing
+        // product did not attach a lane device.  Bind that same live surface
+        // once; if there is no live SE surface, follow the original failure
+        // return (no fade, no stop, flag already cleared).
+        var live = (state.playing == 1 || (state.playing < 0 && state.current != '' && state.volume > 0)) ? 1 : 0;
+        if (live != 1 || RSceneNative121FamilyAdapterMissing(surface))
+        {
+            var resetEvidence = '';
+            try
+            {
+                var business = global.RScenePresentationBusinessCurrent;
+                var presentation = business.presentation;
+                var pstate = presentation.state;
+                if (!RSceneNative121FamilyAdapterMissing(pstate.last_reset_banks))
+                    resetEvidence = ' last_reset_banks.se_stopped='
+                        + pstate.last_reset_banks.se_stopped
+                        + ' reset_banks_count=' + pstate.reset_banks_count;
+            }
+            catch(eResetEvidence) { resetEvidence = ' last_reset_banks=unreadable'; }
+            var seCount = -1;
+            try { seCount = 0 + global.UIStageSeCount; } catch(eSeCount) { seCount = -1; }
+            RSceneNative121FamilyNoDevice = RSceneNative121FamilyNoDevice + 1;
+            result.state = 'NO_DEVICE';
+            result.device_binding = 'none';
+            try { channel.native121_last = %[state:'NO_DEVICE', index:plan.lane.index, argument:plan.lane.argument]; } catch(eCh0) { }
+            RSceneNative121FamilyAdapterLog('NO-DEVICE', 'index=' + plan.lane.index + ' argument=' + plan.lane.argument
+                + ' surface_present=' + state.surface_present + ' playing=' + state.playing
+                + ' status_kind=' + state.status_kind + ' status=' + state.status_text
+                + ' volume=' + state.volume + ' current=' + state.current
+                + ' se_count=' + seCount + resetEvidence
+                + ' flag_cleared=' + flagCleared
+                + ' -> original 0x4B9BD0 failure path, handler returns 0');
+            RSceneNative121FamilyLastResult = result;
+            return result;
+        }
+        var attach = RSceneNative121FamilyAdapterGlobal('RSceneNativeChannelAttachDevice');
+        if (RSceneNative121FamilyAdapterIsFunction(attach) != 1)
+            RSceneNative121FamilyAdapterFail('CHANNEL_ATTACH_API_MISSING', 'RSceneNativeChannelAttachDevice');
+        device = RSceneNative121FamilyAdapterMakeDevice(surface, service, plan.lane.index, channel.generation);
+        attach(service, plan.lane.index, device);
+        channel.device = device;
+        result.device_binding = 'late_bind_live_ui_stage_se';
+    }
+    else
+    {
+        result.device_binding = 'existing_channel_device';
+    }
+
+    var playing = 0;
+    var isPlaying = void;
+    try { isPlaying = device.isPlaying; } catch(eIs0) { isPlaying = void; }
+    if (RSceneNative121FamilyAdapterIsFunction(isPlaying))
+        playing = (isPlaying() == 1) ? 1 : 0;
+    else
+        playing = (RSceneNative121FamilyAdapterSurfaceState(RSceneNative121FamilyAdapterDeviceSurface(device)).playing == 1) ? 1 : 0;
+
+    var startLevel = -1;
+    var getVolume = void;
+    try { getVolume = device.getVolume; } catch(eVol0) { getVolume = void; }
+    if (RSceneNative121FamilyAdapterIsFunction(getVolume))
+        startLevel = 0 + getVolume();
+    else
+    {
+        var s2 = RSceneNative121FamilyAdapterSurfaceState(RSceneNative121FamilyAdapterDeviceSurface(device));
+        startLevel = s2.volume;
+    }
+
+    if (playing != 1 || startLevel <= 0)
+    {
+        // 0x4B9B50 finishes immediately when the device is not playing;
+        // 0x4B9CC0 stops, restores the start level (no fade happened) and
+        // clears +0x141.
+        var stopResult = RSceneNative121FamilyAdapterStopChannel(service, channel);
+        channel.flag_141 = 0;
+        var setVolume = void;
+        try { setVolume = device.setVolume; } catch(eSet0) { setVolume = void; }
+        var restored = 0;
+        if (startLevel > 0 && RSceneNative121FamilyAdapterIsFunction(setVolume))
+        {
+            try { restored = 0 + setVolume(startLevel); } catch(eRestore0) { restored = 0; }
+        }
+        channel.volume_display = 100;
+        RSceneNative121FamilyImmediate = RSceneNative121FamilyImmediate + 1;
+        result.state = 'IMMEDIATE_FINISH';
+        result.start_level = (startLevel < 0) ? -1 : startLevel;
+        result.channel_stop = stopResult;
+        result.restored_level = restored;
+        try
+        {
+            channel.native121_last = %[
+                state:'IMMEDIATE_FINISH', index:plan.lane.index, argument:plan.lane.argument,
+                playing:playing, start_level:startLevel, restored:restored,
+                stopped:stopResult.device_stopped, flag_140:channel.flag_140, flag_141:0
+            ];
+        }
+        catch(eCh1) { }
+        RSceneNative121FamilyAdapterLog('IMMEDIATE',
+            'index=' + plan.lane.index + ' argument=' + plan.lane.argument + ' duration=' + plan.duration
+            + ' playing=' + playing + ' start_level=' + startLevel + ' restored=' + restored
+            + ' device_stopped=' + stopResult.device_stopped + ' flag_141=0 -> handler returns 0');
+        RSceneNative121FamilyLastResult = result;
+        return result;
+    }
+
+    // A later opcode 121 for the same lane supersedes the older trajectory.
+    var existing = RSceneNative121FamilyAdapterFindEffect(plan.lane.index);
+    if (existing >= 0)
+    {
+        var old = RSceneNative121FamilyEffects[existing];
+        RSceneNative121FamilyEffects.erase(existing);
+        if (!RSceneNative121FamilyAdapterMissing(old))
+        {
+            old.state_label = 'superseded';
+            RSceneNative121FamilySuperseded = RSceneNative121FamilySuperseded + 1;
+            RSceneNative121FamilyAdapterLog('SUPERSEDED', 'old_id=' + old.id + ' index=' + old.index);
+        }
+    }
+
+    var createFn = RSceneNative121FamilyAdapterGlobal('RSceneNative121FamilyCreateEffect');
+    if (RSceneNative121FamilyAdapterIsFunction(createFn) != 1)
+        RSceneNative121FamilyAdapterFail('NATIVE_CREATE_MISSING', 'RSceneNative121FamilyCreateEffect');
+    var effect = createFn(plan, startLevel, RSceneNative121FamilyAdapterTickNow());
+    effect.service = service;
+    effect.channel = channel;
+    effect.device = device;
+    effect.backend = RSceneNative121FamilyAdapterMakeBackend(effect, service, channel, device, surface);
+    try { effect.surface_path = ('' + global.UIStageSeCur); } catch(ePath) { effect.surface_path = ''; }
+    effect.surface_replaced = 0;
+
+    RSceneNative121FamilyEffects.push(effect);
+    RSceneNative121FamilyAdapterStartTimer();
+    RSceneNative121FamilyStarted = RSceneNative121FamilyStarted + 1;
+
+    channel.native121_last = %[
+        state: 'STARTED', id: effect.id, index: effect.index, argument: effect.argument,
+        duration: effect.duration, start_level: effect.start_level,
+        surface_path: effect.surface_path, device_binding: result.device_binding,
+        flag_140: channel.flag_140, flag_141: channel.flag_141
+    ];
+    result.state = 'EFFECT_STARTED';
+    result.effect_id = effect.id;
+    result.start_level = startLevel;
+    result.queue_result = 1;
+    RSceneNative121FamilyAdapterLog('STARTED',
+        'id=' + effect.id + ' index=' + effect.index + ' argument=' + effect.argument
+        + ' duration=' + effect.duration + ' duration_raw=' + plan.duration_raw
+        + ' start_level=' + startLevel + ' surface_path=' + effect.surface_path
+        + ' device_binding=' + result.device_binding + ' timer_ms=' + RSceneNative121FamilyTickIntervalMs
+        + ' flag_cleared=' + flagCleared + ' handler_return=0');
+    RSceneNative121FamilyLastResult = result;
+    return result;
+}
+
+function RSceneNative121FamilyAdapterInstall()
+{
+    if (RSceneNative121FamilyAdapterMissing(RSceneNative121FamilyOwner))
+    {
+        RSceneNative121FamilyOwner = %[
+            kind: 'r-scene-native121-family-owner',
+            version: RSceneNative121FamilyAdapterVersion,
+            action: 'native4414c0_lane_fadeout',
+            native_handler: 0x4414c0,
+            opcode: 121,
+            registered: 0,
+            started: 0,
+            completed: 0,
+            immediate: 0,
+            no_device: 0,
+            last_result: void
+        ];
+    }
+    var register = RSceneNative121FamilyAdapterGlobal('RSceneEngineHostRegisterAction');
+    if (RSceneNative121FamilyAdapterIsFunction(register) != 1)
+        RSceneNative121FamilyAdapterFail('HOST_ACTION_REGISTRY_MISSING', 'RSceneEngineHostRegisterAction');
+    register('native4414c0_lane_fadeout', global.RSceneNative121FamilyAdapterDispatch);
+    RSceneNative121FamilyOwner.registered = 1;
+    RSceneNative121FamilyAdapterStatus = 'registered';
+    return %[ok:1, action:'native4414c0_lane_fadeout', address:0x4414c0,
+        version:RSceneNative121FamilyAdapterVersion, status:RSceneNative121FamilyAdapterStatus];
+}
+
+function RSceneNative121FamilyAdapterRelease()
+{
+    RSceneNative121FamilyAdapterStopTimer();
+    var i = 0;
+    while (i < RSceneNative121FamilyEffects.count)
+    {
+        var e = RSceneNative121FamilyEffects[i];
+        if (!RSceneNative121FamilyAdapterMissing(e))
+        {
+            try { RSceneNative121FamilyAdapterStopChannel(e.service, e.channel); } catch(eStopRel) { }
+            e.state_label = 'released';
+        }
+        RSceneNative121FamilyEffects.erase(i);
+    }
+    return %[ok:1, effects:0, timer:'disabled'];
+}
+
+function RSceneNative121FamilyAdapterSummary()
+{
+    return %[
+        ok: 1,
+        version: RSceneNative121FamilyAdapterVersion,
+        kind: RSceneNative121FamilyAdapterKind,
+        status: RSceneNative121FamilyAdapterStatus,
+        action: 'native4414c0_lane_fadeout',
+        address: 0x4414c0,
+        tick_interval_ms: RSceneNative121FamilyTickIntervalMs,
+        timer_present: RSceneNative121FamilyAdapterMissing(RSceneNative121FamilyTimer) ? 0 : 1,
+        timer_ticks: RSceneNative121FamilyTimerTicks,
+        active_effects: RSceneNative121FamilyEffects.count,
+        started: RSceneNative121FamilyStarted,
+        completed: RSceneNative121FamilyCompleted,
+        immediate: RSceneNative121FamilyImmediate,
+        no_device: RSceneNative121FamilyNoDevice,
+        superseded: RSceneNative121FamilySuperseded,
+        last_error: RSceneNative121FamilyLastError,
+        last_result: RSceneNative121FamilyLastResult
+    ];
+}

@@ -1,0 +1,844 @@
+// ot_source_character_adapter.tjs
+//
+// Private adapter for OT native vector index 672 (VA 0x431CA0).
+//
+// Load order: ot_scene_bridge.tjs -> ot_resource_presentation.tjs ->
+// ot_source_audio_manager_*.tjs -> ot_family658_*.tjs -> this file.
+// This adapter replaces only the 0x431CA0 handler entry. It does not touch
+// H658..H677, H207..H213, H532, H672's legacy synthetic character functions,
+// or any public builder/runner file owned by thread 153.
+//
+// The handler is installed even when no audio host is bound; invoking it then
+// raises OTK10_SOURCE_CHARACTER_GAP:host-unbound instead of returning a
+// constant or fabricating a channel. A real host must be supplied by 153:
+//
+//   OTK10SourceCharacterAdapterBindHost(host, source)
+//   or OTK10SourceCharacterAdapterBindSoundBuffers(buffers, clock, source)
+//
+// host contract:
+//   getChannel(index) -> %[primary, volume(0..100), volume255(0..255),
+//                          controller] or null
+//   setVolume(index, volume100, volume255)
+//   stopChannel(index)
+//   isPrimaryAlive(primary) -> non-zero if the primary source object lives
+//   setController(index, recordOrNull)
+//   setFadeState(index, value)            [optional]
+//   clock() or now()                      [may be passed separately]
+//
+// The source-proven effect is the volume ramp + stop + restore on the bound
+// source channel. The KRKR mapping for a WaveSoundBuffer is:
+//   source volume 0..100  ->  buffer.volume = volume * 1000 (0..100000)
+//   buffer.volume / 1000   ->  source volume 0..100
+//   stop                   ->  buffer.stop()
+// The source 0..255 secondary field has no direct KRKR property and is kept in
+// the record as a typed host-mapping gap when it cannot be applied.
+
+var OTK10SourceCharacterAdapterVersion = "ot-source-character-adapter/1";
+var OTK10SourceCharacterAdapterInstalled = 0;
+var OTK10SourceCharacterAdapterHost = null;
+var OTK10SourceCharacterAdapterManager = null;
+var OTK10SourceCharacterAdapterOriginalH672 = null;
+var OTK10SourceCharacterAdapterLastStatus = 0;
+var OTK10SourceCharacterAdapterStatusText = "not-installed";
+var OTK10SourceCharacterAdapterSoundBuffers = null;
+var OTK10SourceCharacterAdapterControllers = null;
+var OTK10SourceCharacterAdapterClockBound = null;
+var OTK10SourceCharacterAdapterTimer = void;
+var OTK10SourceCharacterAdapterTimerInterval = 16;
+var OTK10SourceCharacterAdapterBgmChannel = 6;
+var OTK10SourceCharacterAdapterLastError = "";
+var OTK10AudioChannelBuffers = %[];
+var OTK10AudioChannelControllers = %[];
+
+function OTK10SourceCharacterAdapterClockCall()
+{
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterClockBound))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:clock");
+    return 0 + OTK10SourceCharacterAdapterClockBound();
+}
+
+function OTK10SourceCharacterAdapterRead32(ptr)
+{
+    var reader = void;
+    try { reader = OTK10Read32; } catch (eRead) { reader = void; }
+    if (reader === void || reader === null)
+        throw new Exception("OTK10_SOURCE_CHARACTER_READ32_MISSING");
+    return reader(ptr);
+}
+
+function OTK10SourceCharacterAdapterClock()
+{
+    if (!OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterHost))
+    {
+        try
+        {
+            if (!OTK10SourceCharacterMissing(
+                    OTK10SourceCharacterAdapterHost.clock))
+                return 0 + OTK10SourceCharacterAdapterHost.clock();
+        }
+        catch (eClock) { }
+        try
+        {
+            if (!OTK10SourceCharacterMissing(
+                    OTK10SourceCharacterAdapterHost.now))
+                return 0 + OTK10SourceCharacterAdapterHost.now();
+        }
+        catch (eNow) { }
+    }
+
+    try { return 0 + System.getTickCount(); }
+    catch (eSystem) { }
+    throw new Exception("OTK10_SOURCE_CHARACTER_GAP:clock");
+}
+
+// ---------------------------------------------------------------------------
+// Real audio-channel host for the 171 source-audio manager.
+//
+// H672 channel numbers are the original audio-manager slot indexes.  The 171
+// provider owns those slots; this host binds the already-produced KRKR
+// WaveSoundBuffer objects to them.  No second audio manager and no synthetic
+// channel table is created.
+
+function OTK10AudioChannelManager()
+{
+    var manager = void;
+    try { manager = OTK10SourceAudioManagerState; } catch (eManager) { manager = void; }
+    if (OTK10SourceCharacterMissing(manager)) return null;
+    if (manager.provider_kind != "ot-source-audio-manager-native/1") return null;
+    return manager;
+}
+
+function OTK10AudioChannelSlot(index)
+{
+    var manager = OTK10AudioChannelManager();
+    if (OTK10SourceCharacterMissing(manager) ||
+        OTK10SourceCharacterMissing(manager.channels))
+        return null;
+    if (index < 0 || index >= manager.channels.count) return null;
+    return manager.channels[index];
+}
+
+function OTK10AudioChannelEnsureSlot(index)
+{
+    var manager = OTK10AudioChannelManager();
+    if (OTK10SourceCharacterMissing(manager) ||
+        OTK10SourceCharacterMissing(manager.channels))
+        return null;
+    if (index < 0) return null;
+    if (index >= manager.channels.count)
+    {
+        if (OTK10IsFunction(OTK10SourceAudioManagerResize) != 1)
+            return null;
+        var resizeStatus = 0;
+        try
+        {
+            resizeStatus = OTK10SourceAudioManagerResize(manager, index + 1);
+        }
+        catch (eResize)
+        {
+            throw new Exception("OTK10_SOURCE_CHARACTER_CHANNEL_RESIZE_FAILED:" +
+                                eResize.message);
+        }
+        if (resizeStatus != 0) return null;
+    }
+    if (index >= manager.channels.count) return null;
+    return manager.channels[index];
+}
+
+function OTK10AudioChannelPrimaryAlive(primary)
+{
+    if (OTK10SourceCharacterMissing(primary)) return 0;
+    try
+    {
+        var playing = primary.playing;
+        if (typeof playing != "void" && !OTK10SourceCharacterMissing(playing))
+            return playing ? 1 : 0;
+    }
+    catch (ePlaying) { }
+    try
+    {
+        var status = primary.status;
+        if (typeof status == "String")
+            return (status == "play" || status == "playing") ? 1 : 0;
+        if (typeof status == "Integer")
+            return (status != 0) ? 1 : 0;
+    }
+    catch (eStatus) { }
+    throw new Exception("OTK10_SOURCE_CHARACTER_GAP:primary-alive-property");
+}
+
+function OTK10AudioChannelBufferAt(index)
+{
+    // The H650/H655 BGM lifecycle owns one real WaveSoundBuffer and may
+    // replace it on a BGM switch.  For the inferred BGM slot 6, the live
+    // global buffer is authoritative; the manager slot is a mirror.
+    if (index == OTK10SourceCharacterAdapterBgmChannel)
+    {
+        try
+        {
+            var bgm = OTK10BgmBuffer;
+            if (!OTK10SourceCharacterMissing(bgm) &&
+                OTK10AudioChannelPrimaryAlive(bgm) == 1)
+                return bgm;
+        }
+        catch (eBgm) { }
+    }
+    var slot = OTK10AudioChannelSlot(index);
+    if (!OTK10SourceCharacterMissing(slot) &&
+        !OTK10SourceCharacterMissing(slot.primary_object) &&
+        !OTK10SourceCharacterMissing(slot.primary_object.buffer))
+        return slot.primary_object.buffer;
+    var direct = void;
+    try { direct = OTK10AudioChannelBuffers["" + index]; }
+    catch (eDirect) { direct = void; }
+    if (!OTK10SourceCharacterMissing(direct)) return direct;
+    return null;
+}
+
+function OTK10AudioChannelView(index)
+{
+    var slot = OTK10AudioChannelSlot(index);
+    var buffer = OTK10AudioChannelBufferAt(index);
+    if (OTK10SourceCharacterMissing(buffer)) return null;
+
+    var volume = 100;
+    try { volume = Math.floor((0 + buffer.volume) / 1000); }
+    catch (eVolume) { volume = 100; }
+    volume = OTK10SourceCharacterClamp(volume, 0, 100);
+
+    var volume255 = 255;
+    if (!OTK10SourceCharacterMissing(slot) &&
+        !OTK10SourceCharacterMissing(slot.scale_138))
+        volume255 = slot.scale_138;
+
+    var controller = null;
+    if (!OTK10SourceCharacterMissing(slot) &&
+        !OTK10SourceCharacterMissing(slot.controller_object))
+        controller = slot.controller_object;
+    if (OTK10SourceCharacterMissing(controller))
+    {
+        try { controller = OTK10AudioChannelControllers["" + index]; }
+        catch (eController) { controller = null; }
+    }
+
+    return %[
+        primary: buffer,
+        volume: volume,
+        volume255: volume255,
+        controller: controller
+    ];
+}
+
+function OTK10AudioChannelSetVolume(index, volume100, volume255)
+{
+    var volume = OTK10SourceCharacterClamp(volume100, 0, 100);
+    var volume255 = OTK10SourceCharacterClamp(volume255, 0, 256);
+    var slot = OTK10AudioChannelSlot(index);
+    var buffer = OTK10AudioChannelBufferAt(index);
+
+    if (OTK10SourceCharacterMissing(slot) &&
+        OTK10SourceCharacterMissing(buffer))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:channel-unbound:" + index);
+
+    if (!OTK10SourceCharacterMissing(slot))
+    {
+        slot.volume_134 = volume;
+        slot.scale_138 = volume255;
+        try
+        {
+            OTK10Write32(slot.native_address + 0x134, volume);
+            OTK10Write32(slot.native_address + 0x138, volume255);
+        }
+        catch (eWrite) { }
+    }
+    if (!OTK10SourceCharacterMissing(buffer))
+    {
+        try { buffer.volume = volume * 1000; }
+        catch (eSet)
+        {
+            throw new Exception("OTK10_SOURCE_CHARACTER_SET_VOLUME_FAILED:" +
+                                eSet.message);
+        }
+    }
+    return 1;
+}
+
+function OTK10AudioChannelStop(index)
+{
+    var slot = OTK10AudioChannelSlot(index);
+    var buffer = OTK10AudioChannelBufferAt(index);
+    if (OTK10SourceCharacterMissing(slot) &&
+        OTK10SourceCharacterMissing(buffer))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:channel-unbound:" + index);
+
+    if (!OTK10SourceCharacterMissing(buffer))
+    {
+        try { buffer.stop(); }
+        catch (eStop)
+        {
+            throw new Exception("OTK10_SOURCE_CHARACTER_STOP_FAILED:" +
+                                eStop.message);
+        }
+    }
+    if (!OTK10SourceCharacterMissing(slot))
+    {
+        slot.active = 0;
+        try { OTK10Write8(slot.native_address + 0x140, 0); }
+        catch (eActive) { }
+    }
+
+    // The source SE channel service may own the same real buffer; stop its
+    // bookkeeping too when this index is a source-SE channel.
+    try
+    {
+        var state = OTK10SeSourceChannels["" + index];
+        if (!OTK10SourceCharacterMissing(state) &&
+            OTK10IsFunction(OTK10SeSourceStopChannel) == 1)
+            OTK10SeSourceStopChannel(index);
+    }
+    catch (eSeStop) { }
+    return 1;
+}
+
+function OTK10AudioChannelSetController(index, record)
+{
+    var slot = OTK10AudioChannelSlot(index);
+    if (!OTK10SourceCharacterMissing(slot))
+        slot.controller_object = record;
+    OTK10AudioChannelControllers["" + index] = record;
+    return 1;
+}
+
+function OTK10AudioChannelSetFadeState(index, value)
+{
+    var slot = OTK10AudioChannelSlot(index);
+    if (OTK10SourceCharacterMissing(slot)) return 0;
+    slot.channel_fade_state = value;
+    try { OTK10Write8(slot.native_address + 0x141, value); }
+    catch (eFade) { }
+    return 1;
+}
+
+function OTK10AudioChannelSourceState()
+{
+    var manager = OTK10AudioChannelManager();
+    if (OTK10SourceCharacterMissing(manager)) return "unknown";
+    if (manager.destroyed == 1) return "null";
+    if (OTK10SourceCharacterMissing(manager.native_pointer) ||
+        OTK10SourceCharacterMissing(manager.source_context))
+        return "unknown";
+    if (manager.native_pointer == 0 || manager.source_context == 0)
+        return "null";
+    return "ready";
+}
+
+function OTK10AudioChannelBindBuffer(index, buffer, source)
+{
+    if (OTK10SourceCharacterMissing(buffer))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:channel-buffer-null:" +
+                            index);
+
+    OTK10AudioChannelBuffers["" + index] = buffer;
+    var slot = OTK10AudioChannelEnsureSlot(index);
+    var volume = 100;
+    try { volume = Math.floor((0 + buffer.volume) / 1000); }
+    catch (eVolume) { volume = 100; }
+    volume = OTK10SourceCharacterClamp(volume, 0, 100);
+
+    if (!OTK10SourceCharacterMissing(slot))
+    {
+        var volume255 = 255;
+        if (!OTK10SourceCharacterMissing(slot.scale_138))
+            volume255 = slot.scale_138;
+        slot.primary = buffer;
+        slot.primary_object = %[
+            buffer: buffer,
+            channel: index,
+            method_10: function () {
+                try { this.buffer.stop(); } catch (eStop) { }
+                return 0;
+            },
+            method_38: function (a, b) {
+                return OTK10AudioChannelPrimaryAlive(this.buffer);
+            }
+        ];
+        slot.volume_134 = volume;
+        slot.scale_138 = volume255;
+        slot.active = 1;
+        try
+        {
+            OTK10Write32(slot.native_address + 0x134, volume);
+            OTK10Write32(slot.native_address + 0x138, volume255);
+            OTK10Write8(slot.native_address + 0x140, 1);
+            OTK10Write8(slot.native_address + 0x141, 0);
+            OTK10Write8(slot.native_address + 0x142, 1);
+        }
+        catch (eWrite) { }
+        var manager = OTK10AudioChannelManager();
+        OTK10SourceCharacterLog("AUDIO_CHANNEL_BIND",
+            "channel=" + index + " source=" + source +
+            " manager_count=" + manager.channels.count +
+            " volume=" + volume + " volume255=" + volume255);
+    }
+    else
+    {
+        OTK10SourceCharacterLog("AUDIO_CHANNEL_BUFFER_ONLY",
+            "channel=" + index + " source=" + source +
+            " reason=manager-slot-unavailable");
+    }
+    return 1;
+}
+
+function OTK10SourceCharacterAdapterRealClock()
+{
+    try { return 0 + System.getTickCount(); }
+    catch (eSystem) { }
+    try
+    {
+        if (OTK10IsFunction(OTK10F208Now) == 1)
+            return 0 + OTK10F208Now();
+    }
+    catch (eF208) { }
+    throw new Exception("OTK10_SOURCE_CHARACTER_GAP:clock");
+}
+
+// Shared 16ms source-audio scheduler service.  H672 and H657 use the same
+// source-context timer; hooks are not a second scheduler.
+var OTK10SourceAudioSchedulerHooks = [];
+
+function OTK10SourceAudioSchedulerRegisterHook(name, fn)
+{
+    if (OTK10SourceCharacterMissing(fn) ||
+        OTK10IsFunction(fn) != 1)
+        throw new Exception("OTK10_SOURCE_AUDIO_SCHEDULER_GAP:hook-function");
+    var key = "" + name;
+    var next = [];
+    for (var i = 0; i < OTK10SourceAudioSchedulerHooks.count; i++)
+    {
+        var row = OTK10SourceAudioSchedulerHooks[i];
+        if (row.name != key) next.push(row);
+    }
+    next.push(%[name: key, fn: fn]);
+    OTK10SourceAudioSchedulerHooks = next;
+    return 1;
+}
+
+function OTK10SourceAudioSchedulerUnregisterHook(name)
+{
+    var key = "" + name;
+    var next = [];
+    for (var i = 0; i < OTK10SourceAudioSchedulerHooks.count; i++)
+    {
+        var row = OTK10SourceAudioSchedulerHooks[i];
+        if (row.name != key) next.push(row);
+    }
+    OTK10SourceAudioSchedulerHooks = next;
+    return 1;
+}
+
+function OTK10SourceAudioSchedulerRunHooks(now)
+{
+    for (var i = 0; i < OTK10SourceAudioSchedulerHooks.count; i++)
+    {
+        var row = OTK10SourceAudioSchedulerHooks[i];
+        try { row.fn(now); }
+        catch (eHook)
+        {
+            OTK10SourceCharacterLog("SOURCE_AUDIO_SCHEDULER_HOOK_ERROR",
+                "name=" + row.name + " error=" + eHook.message);
+        }
+    }
+    return 1;
+}
+
+function OTK10SourceCharacterAdapterTimerTick()
+{
+    var now = void;
+    try { now = OTK10SourceCharacterAdapterRealClock(); }
+    catch (eClock) { now = void; }
+    try { OTK10SourceCharacterAdapterTick(now); }
+    catch (eTick)
+    {
+        OTK10SourceCharacterAdapterLastError = "" + eTick.message;
+        OTK10SourceCharacterLog("SOURCE_CHARACTER_TICK_ERROR",
+                                OTK10SourceCharacterAdapterLastError);
+        if (!OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterTimer))
+        {
+            try { OTK10SourceCharacterAdapterTimer.enabled = false; }
+            catch (eTimer) { }
+        }
+    }
+    try { OTK10SourceAudioSchedulerRunHooks(now); }
+    catch (eHooks)
+    {
+        OTK10SourceCharacterLog("SOURCE_AUDIO_SCHEDULER_ERROR",
+                                "" + eHooks.message);
+    }
+}
+
+function OTK10SourceCharacterAdapterBindAudioProvider(source)
+{
+    var host = %[
+        getChannel: function (index) { return OTK10AudioChannelView(index); },
+        setVolume: function (index, volume100, volume255) {
+            return OTK10AudioChannelSetVolume(index, volume100, volume255);
+        },
+        stopChannel: function (index) { return OTK10AudioChannelStop(index); },
+        isPrimaryAlive: function (primary) {
+            return OTK10AudioChannelPrimaryAlive(primary);
+        },
+        setController: function (index, record) {
+            return OTK10AudioChannelSetController(index, record);
+        },
+        setFadeState: function (index, value) {
+            return OTK10AudioChannelSetFadeState(index, value);
+        },
+        sourceState: function () { return OTK10AudioChannelSourceState(); },
+        clock: function () { return OTK10SourceCharacterAdapterRealClock(); }
+    ];
+
+    var state = OTK10AudioChannelSourceState();
+    if (state == "unknown")
+        throw new Exception("OTK10_SOURCE_CHARACTER_SOURCE_MANAGER_UNBOUND");
+    var bound = OTK10SourceCharacterAdapterBindHostWithClock(
+        host, host.clock, source);
+    OTK10SourceCharacterAdapterStatusText =
+        "host-bound:audio-provider:" + state;
+    OTK10SourceCharacterLog("SOURCE_CHARACTER_AUDIO_HOST_BOUND",
+        "source=" + source + " source_state=" + state +
+        " bgm_channel=" + OTK10SourceCharacterAdapterBgmChannel);
+    return bound;
+}
+
+function OTK10SourceCharacterAdapterEnsureTimer()
+{
+    if (typeof Timer == "void")
+    {
+        OTK10SourceCharacterAdapterLastError = "Timer-unavailable";
+        OTK10SourceCharacterLog("SOURCE_CHARACTER_TIMER_UNAVAILABLE",
+                                "host has no Timer class");
+        return 0;
+    }
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterTimer))
+    {
+        try
+        {
+            OTK10SourceCharacterAdapterTimer =
+                OTUOwn(new Timer(OTK10SourceCharacterAdapterTimerTick, ""), "timer");
+        }
+        catch (eTimer)
+        {
+            OTK10SourceCharacterAdapterTimer = void;
+        }
+    }
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterTimer))
+    {
+        OTK10SourceCharacterAdapterLastError = "Timer-create-failed";
+        OTK10SourceCharacterLog("SOURCE_CHARACTER_TIMER_CREATE_FAILED",
+                                "timer=unbound");
+        return 0;
+    }
+    try
+    {
+        OTK10SourceCharacterAdapterTimer.interval =
+            OTK10SourceCharacterAdapterTimerInterval;
+        OTK10SourceCharacterAdapterTimer.enabled = true;
+    }
+    catch (eEnable)
+    {
+        OTK10SourceCharacterAdapterLastError = "Timer-enable-failed:" +
+                                               eEnable.message;
+        return 0;
+    }
+    return 1;
+}
+
+function OTK10SourceCharacterAdapterBindHostWithClock(host, clock, source)
+{
+    OTK10SourceCharacterRequireHost(host);
+    if (OTK10SourceCharacterMissing(clock))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:clock");
+
+    OTK10SourceCharacterAdapterClockBound = clock;
+    var manager = OTK10SourceCharacterManagerCreate(
+        OTK10SourceCharacterAdapterClockCall, source);
+
+    OTK10SourceCharacterAdapterHost = host;
+    OTK10SourceCharacterAdapterManager = manager;
+    OTK10SourceCharacterAdapterStatusText = "host-bound";
+    OTK10SourceCharacterAdapterEnsureTimer();
+    OTK10SourceCharacterLog("SOURCE_CHARACTER_HOST_BOUND",
+                            "source=" + source + " manager=0x503218" +
+                            " tick_ms=" + OTK10SourceCharacterAdapterTimerInterval);
+    return 1;
+}
+
+function OTK10SourceCharacterAdapterBindHost(host, source)
+{
+    OTK10SourceCharacterRequireHost(host);
+    return OTK10SourceCharacterAdapterBindHostWithClock(
+        host, OTK10SourceCharacterAdapterClock, source);
+}
+
+function OTK10SourceCharacterAdapterBufferAt(index)
+{
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterSoundBuffers))
+        return null;
+    var buffer = void;
+    try { buffer = OTK10SourceCharacterAdapterSoundBuffers[index]; }
+    catch (eIndex) { buffer = void; }
+    if (OTK10SourceCharacterMissing(buffer))
+    {
+        try { buffer = OTK10SourceCharacterAdapterSoundBuffers["" + index]; }
+        catch (eKey) { buffer = void; }
+    }
+    return buffer;
+}
+
+function OTK10SourceCharacterAdapterControllerAt(index)
+{
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterControllers))
+        return null;
+    var controller = void;
+    try { controller = OTK10SourceCharacterAdapterControllers["" + index]; }
+    catch (eIndex) { controller = void; }
+    return controller;
+}
+
+function OTK10SourceCharacterAdapterBindSoundBuffers(buffers, clock, source)
+{
+    if (OTK10SourceCharacterMissing(buffers))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:sound-buffers");
+
+    OTK10SourceCharacterAdapterSoundBuffers = buffers;
+    OTK10SourceCharacterAdapterControllers = %[];
+
+    var host = %[
+        getChannel: function (index) {
+            var buffer = OTK10SourceCharacterAdapterBufferAt(index);
+            if (OTK10SourceCharacterMissing(buffer)) return null;
+            var volume = 100;
+            try { volume = Math.floor((0 + buffer.volume) / 1000); }
+            catch (eVolume) { volume = 100; }
+            volume = OTK10SourceCharacterClamp(volume, 0, 100);
+            return %[
+                primary: buffer,
+                volume: volume,
+                volume255: 255,
+                controller: OTK10SourceCharacterAdapterControllerAt(index)
+            ];
+        },
+        setVolume: function (index, volume100, volume255) {
+            var buffer = OTK10SourceCharacterAdapterBufferAt(index);
+            if (OTK10SourceCharacterMissing(buffer)) return 0;
+            var scaled = OTK10SourceCharacterClamp(volume100, 0, 100) * 1000;
+            try { buffer.volume = scaled; } catch (eSet) { return 0; }
+            return 1;
+        },
+        stopChannel: function (index) {
+            var buffer = OTK10SourceCharacterAdapterBufferAt(index);
+            if (OTK10SourceCharacterMissing(buffer)) return 0;
+            try { buffer.stop(); } catch (eStop) { return 0; }
+            return 1;
+        },
+        isPrimaryAlive: function (primary) {
+            if (OTK10SourceCharacterMissing(primary)) return 0;
+            try
+            {
+                if (!OTK10SourceCharacterMissing(primary.playing))
+                    return primary.playing ? 1 : 0;
+            }
+            catch (ePlaying) { }
+            try
+            {
+                if (!OTK10SourceCharacterMissing(primary.status))
+                    return (primary.status != 0) ? 1 : 0;
+            }
+            catch (eStatus) { }
+            throw new Exception(
+                "OTK10_SOURCE_CHARACTER_GAP:primary-alive-property");
+        },
+        setController: function (index, record) {
+            if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterControllers))
+                OTK10SourceCharacterAdapterControllers = %[];
+            OTK10SourceCharacterAdapterControllers["" + index] = record;
+            return 1;
+        }
+    ];
+
+    if (OTK10SourceCharacterMissing(clock))
+        clock = OTK10SourceCharacterAdapterClock;
+    var bound = OTK10SourceCharacterAdapterBindHostWithClock(host, clock, source);
+    OTK10SourceCharacterAdapterStatusText = "host-bound:sound-buffer";
+    return bound;
+}
+
+function OTK10SourceCharacterAdapterTick(now)
+{
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterManager))
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:host-unbound");
+    var current = now;
+    if (OTK10SourceCharacterMissing(current))
+        current = OTK10SourceCharacterAdapterClock();
+    return OTK10SourceCharacterManagerTick(OTK10SourceCharacterAdapterManager,
+                                           current);
+}
+
+function OTK10SourceCharacterH672(framePtr)
+{
+    if (framePtr === void || framePtr === null || framePtr == 0)
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:frame");
+    if (OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterManager) ||
+        OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterHost))
+    {
+        // An unbound adapter host is an unknown integration state, not the
+        // original null source context/audio manager. Do not return 1 here.
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:host-unbound");
+    }
+
+    var sourceState = "unknown";
+    try
+    {
+        if (OTK10IsFunction(
+                OTK10SourceCharacterAdapterHost.sourceState) == 1)
+            sourceState = "" + OTK10SourceCharacterAdapterHost.sourceState();
+    }
+    catch (eSourceState) { sourceState = "unknown"; }
+
+    if (sourceState == "unknown")
+        throw new Exception(
+            "OTK10_SOURCE_CHARACTER_GAP:source-manager-unknown");
+    if (sourceState == "null")
+    {
+        // 0x4BB0BE status 1: the source context/audio manager is genuinely
+        // null. No controller is registered.
+        OTK10SourceCharacterAdapterLastStatus = 1;
+        OTK10SourceCharacterLog("SOURCE_CHARACTER_H672",
+                                "status=1 reason=source-manager-null");
+        return 1;
+    }
+    if (sourceState != "ready")
+        throw new Exception(
+            "OTK10_SOURCE_CHARACTER_GAP:source-state:" + sourceState);
+
+    if (OTK10SourceCharacterAdapterEnsureTimer() != 1)
+        throw new Exception("OTK10_SOURCE_CHARACTER_GAP:timer");
+
+    var duration = OTK10SourceCharacterAdapterRead32(framePtr);
+    var channel = OTK10SourceCharacterAdapterRead32(framePtr + 4);
+    var status = OTK10SourceCharacterInvoke(
+        OTK10SourceCharacterAdapterManager,
+        OTK10SourceCharacterAdapterHost,
+        duration, channel, "ot-native-0x431CA0");
+
+    OTK10SourceCharacterAdapterLastStatus = status;
+    OTK10SourceCharacterLog("SOURCE_CHARACTER_H672",
+                            "duration=" + duration + " channel=" + channel +
+                            " status=" + status +
+                            " source_state=" + sourceState +
+                            " manager_count=" +
+                            OTK10SourceCharacterAdapterManager.count);
+    return status;
+}
+
+function OTK10SourceCharacterAdapterInstall()
+{
+    if (OTK10SourceCharacterAdapterInstalled == 1) return 1;
+
+    var table = void;
+    var bundle = void;
+    try { table = OTK10NativeHandlers; } catch (eTable) { table = void; }
+    if (table === void || table === null)
+        throw new Exception("OTK10_SOURCE_CHARACTER_HANDLER_TABLE_MISSING");
+    try { bundle = OTK10Bundle; } catch (eBundle) { bundle = void; }
+    if (bundle === void || bundle === null)
+        throw new Exception("OTK10_SOURCE_CHARACTER_NATIVE_VECTOR_MISSING");
+
+    var vector = void;
+    try { vector = bundle.native.vector; } catch (eVector) { vector = void; }
+    if (vector === void || vector === null || vector.count <= 672)
+        throw new Exception("OTK10_SOURCE_CHARACTER_NATIVE_VECTOR_SHORT");
+
+    var actual = 0 + vector[672];
+    if (OTK10SourceCharacterSigned32(actual) !=
+        OTK10SourceCharacterSigned32(0x431CA0))
+        throw new Exception("OTK10_SOURCE_CHARACTER_VECTOR_MISMATCH:" +
+                            actual);
+
+    var key = "" + 0x431CA0;
+    var original = void;
+    try { original = table[key]; } catch (eOriginal) { original = void; }
+    if (original === void || original === null)
+        throw new Exception("OTK10_SOURCE_CHARACTER_LEGACY_H672_MISSING");
+
+    OTK10SourceCharacterAdapterOriginalH672 = original;
+    table[key] = OTK10SourceCharacterH672;
+    OTK10SourceCharacterAdapterInstalled = 1;
+    OTK10SourceCharacterAdapterStatusText =
+        "handlers-installed:host-unbound";
+    if (!OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterManager))
+        OTK10SourceCharacterAdapterStatusText = "handlers-installed:host-bound";
+    OTK10SourceCharacterLog("SOURCE_CHARACTER_ADAPTER_READY",
+                            "index=672 va=0x431CA0 class=audio-fade " +
+                            OTK10SourceCharacterAdapterStatusText);
+    return 1;
+}
+
+function OTK10SourceCharacterAdapterStatus()
+{
+    var count = 0;
+    var states = [];
+    var fadeStates = [];
+    if (!OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterManager))
+    {
+        var summary = OTK10SourceCharacterSummary(
+            OTK10SourceCharacterAdapterManager);
+        count = summary.manager_count;
+        states = summary.states;
+        fadeStates = summary.fade_states;
+    }
+    var sourceState = "host-unbound";
+    if (!OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterHost))
+    {
+        try
+        {
+            if (OTK10IsFunction(
+                    OTK10SourceCharacterAdapterHost.sourceState) == 1)
+                sourceState = "" +
+                    OTK10SourceCharacterAdapterHost.sourceState();
+        }
+        catch (eSourceState) { sourceState = "unknown"; }
+    }
+    var timerRunning = 0;
+    if (!OTK10SourceCharacterMissing(OTK10SourceCharacterAdapterTimer))
+    {
+        try
+        {
+            timerRunning =
+                OTK10SourceCharacterAdapterTimer.enabled ? 1 : 0;
+        }
+        catch (eTimer) { timerRunning = 0; }
+    }
+    return %[
+        version: OTK10SourceCharacterAdapterVersion,
+        installed: OTK10SourceCharacterAdapterInstalled,
+        status: OTK10SourceCharacterAdapterStatusText,
+        host_bound: OTK10SourceCharacterMissing(
+            OTK10SourceCharacterAdapterHost) ? 0 : 1,
+        manager_bound: OTK10SourceCharacterMissing(
+            OTK10SourceCharacterAdapterManager) ? 0 : 1,
+        manager_count: count,
+        states: states,
+        fade_states: fadeStates,
+        last_status: OTK10SourceCharacterAdapterLastStatus,
+        source_state: sourceState,
+        timer_running: timerRunning,
+        timer_interval: OTK10SourceCharacterAdapterTimerInterval,
+        bgm_channel: OTK10SourceCharacterAdapterBgmChannel,
+        last_error: OTK10SourceCharacterAdapterLastError,
+        is_character: 0,
+        source_class: "ot.source.audio.fade-out-controller"
+    ];
+}
+
+OTK10SourceCharacterAdapterInstall();

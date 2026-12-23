@@ -1,0 +1,907 @@
+// OTA After Story scene/control family native primitives (thread 144).
+//
+// Owned opcodes (real OTA 126-slot handler table, OT_AFTER_CN.EXE
+// sha256 92fce0231fcbceeb00d13544dcea6c7ac2a1d66c1819d7a6216edf3cfb3d25f5):
+//
+//   op13  0x0043FF90  10 params  choice list (2..3 option strings observed)
+//   op14  0x0043FE90   0 params  choice block begin; serializes ctx+0x95EC args
+//   op17  0x0043FF40   0 params  choice block end; 0x434450 text page advance
+//   op71  0x00440DD0   1 param   bool flag -> byte ctx+0x48E
+//   op92  0x00441180   0 params  flush helper 0x438330 (pending window state)
+//   op109 0x00441620   2 params  object resource state 0x436A00
+//
+// TOB structure evidence (project-owned, not a guess):
+//   * 20 op13 records are the only records whose declared strings are choice
+//     option sentences; op14/op17 occur once in each of the same 20 scenes.
+//     `新源侧/TOB0/TOB0文法_说明.md` names 0x0D=choice, 0x0E=choice_begin,
+//     0x11=choice_end from the same 20-scene corpus.
+//   * The two op8 branch conditions immediately after a choice read user
+//     variable 285 (`maps[0]` relocation group 0 index 285) and compare it
+//     with 0/1.  The 24_1b choice has exactly two options.  That makes
+//     variable 285 the engine's choice-result slot; this module writes the
+//     selected index there.  No hard-coded branch target is used.
+//
+// Native effects kept exactly:
+//   op71: `ctx+0x48E = (param[0].value != 0)`; eax=0.
+//   op14: 0x4323B0 serializer layout:
+//           byte0=0, byte1='[', u32 total_len, u32 id, u32 count,
+//           repeated { tag byte; if tag&2: u32 strlen+1 + bytes; else u32 }.
+//   op17: precondition `*ctx+0x95EC == ctx+0x85EC` and ctx+0x7F18 != 0,
+//         ctx+0x4B9 pulse, then 0x434450:
+//           if ctx+0x7F56 != 0: ctx+0x7F56=0; ctx+0x7F57++; wrap 0 -> 1.
+//   op92: 0x438330 only acts when ctx+0x6725 != 0; then it truncates the
+//         pending native text window.  The TJS runtime has no native window
+//         object, so a set flag is an explicit unbound error, never a silent 0.
+//   op109: object table ctx+0x6A84[index] (index = bool(param0)); if
+//          object+0x7C == 3, release object+0x158 and set +0x7C=0; otherwise
+//          0x435A80(handle, bool(param1)).  The existing OTA object manager
+//          owns the same two objects (ctx+0x67BC / ctx+0x6920, stride 0x164).
+//
+// Not replaced by constants:
+//   * op13 native vtable calls 0x7D1C+0x80/+0x84/+0xAC are UI-manager calls;
+//     this module uses the existing UI choice list and R wait scheduler
+//     instead and records that exact boundary.
+//   * op17 native 0x439B70 commits the native text window; this module
+//     performs the proven precondition/pulse/page-advance and leaves the
+//     native window commit to the existing UI consumer (no fake success).
+//   * op109 0x435A80 is reproduced at resource-state level (handle==0 ->
+//     0; failed -> clear handle; loaded -> 0/1 sign preserved; auto/skip
+//     guard from ctx+0x4F0/0x4F1 and [0x52E2FC]+9).
+//
+// Public API:
+//   OTASceneControlInstall()
+//   OTASceneControlAction13/14/17/71/92/109(a,b,c,d,e)
+//   OTASceneControlChoiceSelect(index)
+//   OTASceneControlChoiceProbe(args)
+//   OTASceneControlChoiceAttachServices(services)
+//   OTASceneControlChoiceDescribe()
+//   OTASceneControlDescribe()
+
+var OTASceneControlVersion = 'ota-scene-control-family/1';
+var OTASceneControlInstalled = 0;
+var OTASceneControlCalls = 0;
+var OTASceneControlLastOpcode = -1;
+var OTASceneControlLastError = '';
+var OTASceneControlLastLine = '';
+
+var OTASceneControlOp13Va = 0x0043FF90;
+var OTASceneControlOp14Va = 0x0043FE90;
+var OTASceneControlOp17Va = 0x0043FF40;
+var OTASceneControlOp71Va = 0x00440DD0;
+var OTASceneControlOp92Va = 0x00441180;
+var OTASceneControlOp109Va = 0x00441620;
+
+var OTASceneControlOffBoolFlag = 0x48E;      // op71 target byte
+var OTASceneControlOffMarkFlags = 0x4B4;     // op20 mark bytes, 5 bytes
+var OTASceneControlOffBusyPulse = 0x4B9;     // op13/op17 pulse
+var OTASceneControlOffArgsBuffer = 0x95EC;   // pointer to ctx+0x85EC
+var OTASceneControlOffArgsReady = 0x95F0;    // op14 guard byte
+var OTASceneControlOffArgsCount = 0x95F4;    // op14 serializer count
+var OTASceneControlOffChoiceCount = 0x7F18;  // op13 option count
+var OTASceneControlOffPendingWin = 0x6725;   // op92 pending window flag
+var OTASceneControlOffPendingWin2 = 0x490;   // op92 pending payload
+var OTASceneControlOffPageFlag = 0x7F56;     // 0x434450 pair
+var OTASceneControlOffPageNumber = 0x7F57;
+var OTASceneControlOffObjectTable = 0x6A84;  // two object pointers
+
+var OTASceneControlChoiceResultVar = 285;    // maps[0] index in the op8 conditions
+var OTASceneControlChoiceMax = 8;
+
+var OTASceneControlChoicePending = 0;
+var OTASceneControlChoiceCount = 0;
+var OTASceneControlChoiceSelected = -1;
+var OTASceneControlChoiceOptions = [];
+var OTASceneControlChoiceToken = '';
+var OTASceneControlChoiceState = void;
+var OTASceneControlChoiceWorldId = '';
+var OTASceneControlChoiceBegan = 0;
+var OTASceneControlChoiceEnded = 0;
+var OTASceneControlChoiceSerial = 0;
+var OTASceneControlChoiceResultAddress = 0;
+var OTASceneControlChoiceResultWrites = 0;
+var OTASceneControlChoiceLast = '';
+var OTASceneControlChoiceLastError = '';
+var OTASceneControlChoiceServiceAttached = 0;
+
+function OTASceneControlMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTASceneControlText(v) {
+    if (OTASceneControlMissing(v)) return '';
+    return '' + v;
+}
+
+function OTASceneControlErrorText(e) {
+    if (OTASceneControlMissing(e)) return 'void';
+    try { if (!OTASceneControlMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTASceneControlLog(line) {
+    try { Debug.message('[OTA][SCENE-CONTROL] ' + line); } catch (e) {}
+}
+
+function OTASceneControlGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTASceneControlIsFunction(v) {
+    if (OTASceneControlMissing(v)) return 0;
+    try { if (typeof v == 'Function') return 1; } catch (e0) {}
+    try { if (v instanceof 'Function') return 1; } catch (e1) {}
+    return 0;
+}
+
+function OTASceneControlRead8(world, address) {
+    return global.RSceneMemRead8(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTASceneControlRead32(world, address) {
+    return global.RSceneMemRead32(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTASceneControlWrite8(world, address, value) {
+    global.RSceneMemWrite8(world.memory, address & 0xffffffff, value & 0xff);
+}
+
+function OTASceneControlWrite32(world, address, value) {
+    global.RSceneMemWrite32(world.memory, address & 0xffffffff, value & 0xffffffff);
+}
+
+// Evidence-only range check.  It never substitutes a value; the caller still
+// performs the real read/write and receives the engine exception on failure.
+function OTASceneControlRange(world, address, size, needWrite) {
+    var mapped = 0;
+    var writable = 0;
+    var regions = void;
+    try { regions = world.memory.regions; } catch (e) { regions = void; }
+    if (OTASceneControlMissing(regions)) {
+        return %[mapped:0, writable:0, size:size, need_write:needWrite,
+                 regions:-1];
+    }
+    for (var i = 0; i < size; i = i + 1) {
+        var q = (address + i) & 0xffffffff;
+        for (var j = 0; j < regions.count; j = j + 1) {
+            var r = regions[j];
+            if (q >= r.base && q < r.base + r.size) {
+                mapped = mapped + 1;
+                if (r.writable == 1) writable = writable + 1;
+                break;
+            }
+        }
+    }
+    return %[mapped:mapped, writable:writable, size:size,
+             need_write:needWrite, regions:regions.count];
+}
+
+function OTASceneControlRequireMapped(world, address, size, needWrite, code) {
+    var r = OTASceneControlRange(world, address, size, needWrite);
+    if (r.mapped != size)
+        throw new global.Exception(code + ':mapped=' + r.mapped + '/' + size + ':addr=' + address);
+    if (needWrite == 1 && r.writable != size)
+        throw new global.Exception(code + ':writable=' + r.writable + '/' + size + ':addr=' + address);
+    return r;
+}
+
+function OTASceneControlContext(a, b, c, d, e) {
+    var cx = void;
+    var fn = OTASceneControlGlobal('RSourceTextRecordCallContext');
+    if (OTASceneControlIsFunction(fn) != 1)
+        throw new global.Exception('OTA_SCENE_CONTROL_CALL_CONTEXT_MISSING');
+    try { cx = fn(a, b, c, d, e); }
+    catch (eCtx) {
+        throw new global.Exception('OTA_SCENE_CONTROL_CALL_CONTEXT_FAILED:'
+            + OTASceneControlErrorText(eCtx));
+    }
+    if (OTASceneControlMissing(cx) || OTASceneControlMissing(cx.world) ||
+        OTASceneControlMissing(cx.world.memory) ||
+        OTASceneControlMissing(cx.ctx) ||
+        OTASceneControlMissing(cx.param_base))
+        throw new global.Exception('OTA_SCENE_CONTROL_CALL_CONTEXT_INVALID');
+    return cx;
+}
+
+function OTASceneControlCheckOpcode(cx, expected) {
+    var op = -1;
+    try {
+        if (!OTASceneControlMissing(cx) && !OTASceneControlMissing(cx.frame) &&
+            !OTASceneControlMissing(cx.frame.opcode))
+            op = 0 + cx.frame.opcode;
+    } catch (e) { op = -1; }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_SCENE_CONTROL_OPCODE_MISMATCH:'
+            + op + ':expected=' + expected);
+    return op;
+}
+
+function OTASceneControlSlotTag(cx, index) {
+    var off = (cx.param_base + index * 8) & 0xffffffff;
+    return OTASceneControlRead32(cx.world, off);
+}
+
+function OTASceneControlSlotValue(cx, index) {
+    var off = (cx.param_base + index * 8 + 4) & 0xffffffff;
+    return OTASceneControlRead32(cx.world, off);
+}
+
+function OTASceneControlRecordDesc(cx) {
+    var desc = void;
+    try {
+        if (!OTASceneControlMissing(cx) && !OTASceneControlMissing(cx.frame))
+            desc = cx.frame.record_desc;
+    } catch (e0) { desc = void; }
+    if (OTASceneControlMissing(desc)) {
+        try { desc = global.RSceneActiveRecordDesc; } catch (e1) { desc = void; }
+    }
+    return desc;
+}
+
+function OTASceneControlDescItem(cx, index) {
+    var desc = OTASceneControlRecordDesc(cx);
+    if (OTASceneControlMissing(desc) || OTASceneControlMissing(desc.items))
+        return void;
+    var items = desc.items;
+    if (index < 0 || index >= items.count) return void;
+    return items[index];
+}
+
+function OTASceneControlItemText(cx, index) {
+    var it = OTASceneControlDescItem(cx, index);
+    if (OTASceneControlMissing(it)) return void;
+    var kind = '';
+    try { kind = '' + it.kind; } catch (eKind) { kind = ''; }
+    if (kind != 'string') return void;
+    var text = void;
+    try { text = it.text; } catch (eText) { text = void; }
+    if (OTASceneControlMissing(text)) return void;
+    return '' + text;
+}
+
+function OTASceneControlItemValue(cx, index) {
+    var it = OTASceneControlDescItem(cx, index);
+    if (!OTASceneControlMissing(it)) {
+        try {
+            if (!OTASceneControlMissing(it.value)) return 0 + it.value;
+        } catch (e0) {}
+    }
+    return OTASceneControlSlotValue(cx, index);
+}
+
+function OTASceneControlRecordEnd(cx) {
+    var desc = OTASceneControlRecordDesc(cx);
+    if (OTASceneControlMissing(desc)) return -1;
+    var end = -1;
+    try { end = 0 + desc.end; } catch (e) { end = -1; }
+    return end;
+}
+
+function OTASceneControlChoiceReset(reason) {
+    OTASceneControlChoicePending = 0;
+    OTASceneControlChoiceCount = 0;
+    OTASceneControlChoiceSelected = -1;
+    OTASceneControlChoiceOptions = [];
+    OTASceneControlChoiceToken = '';
+    OTASceneControlChoiceState = void;
+    OTASceneControlChoiceWorldId = '';
+    OTASceneControlChoiceBegan = 0;
+    OTASceneControlChoiceEnded = 0;
+    OTASceneControlChoiceLast = '' + reason;
+    return 1;
+}
+
+function OTASceneControlChoiceResultSlot() {
+    var bank = OTASceneControlGlobal('OTAColdDeclarationBankData');
+    if (OTASceneControlMissing(bank)) return 0;
+    var addresses = void;
+    try { addresses = bank.variable_addresses; } catch (e0) { addresses = void; }
+    if (OTASceneControlMissing(addresses) ||
+        OTASceneControlChoiceResultVar >= addresses.count)
+        return 0;
+    var address = 0;
+    try { address = 0 + addresses[OTASceneControlChoiceResultVar]; }
+    catch (e1) { address = 0; }
+    return address & 0xffffffff;
+}
+
+// Existing UI choice list: UIStoryScene.choices[i].tx is the exact consumer
+// field used by uiStoryApplyChoices(); no new UI layer is introduced.
+function OTASceneControlChoiceApplyUi() {
+    var labels = [];
+    var texts = [];
+    var actions = [];
+    for (var i = 0; i < OTASceneControlChoiceOptions.count; i = i + 1) {
+        labels.push(%[tx: OTASceneControlChoiceOptions[i].tx, index: i]);
+        texts.push('' + OTASceneControlChoiceOptions[i].tx);
+        actions.push('select_choice');
+    }
+    var scene = OTASceneControlGlobal('UIStoryScene');
+    var applied = 0;
+    if (!OTASceneControlMissing(scene)) {
+        try {
+            scene.choices = labels;
+            applied = 1;
+        } catch (e0) { applied = 0; }
+    }
+    var apply = OTASceneControlGlobal('uiStoryApplyChoices');
+    if (OTASceneControlIsFunction(apply) == 1) {
+        try { apply(); applied = applied + 1; } catch (e1) {
+            OTASceneControlChoiceLastError = 'UI_APPLY:' + OTASceneControlErrorText(e1);
+        }
+    }
+    // Direct dialog-element path: the OTA continuation scene may not populate
+    // UIStoryScene.choices, and uiDialogChoiceCount() reads el.labels.
+    var screenFn = OTASceneControlGlobal('uiStoryDialogScreen');
+    var findFn = OTASceneControlGlobal('uiStoryFindEl');
+    if (OTASceneControlIsFunction(screenFn) == 1 &&
+        OTASceneControlIsFunction(findFn) == 1) {
+        try {
+            var screen = screenFn();
+            var el = findFn(screen, 'dlg.choices');
+            if (!OTASceneControlMissing(el)) {
+                el.labels = texts;
+                el.actions = actions;
+                applied = applied + 1;
+            }
+        } catch (e2) {
+            OTASceneControlChoiceLastError = 'UI_ELEMENT:' + OTASceneControlErrorText(e2);
+        }
+    }
+    var open = OTASceneControlGlobal('uiDialogOpenChoices');
+    if (OTASceneControlIsFunction(open) == 1) {
+        try { open(); applied = applied + 1; } catch (e3) {
+            OTASceneControlChoiceLastError = 'UI_OPEN:' + OTASceneControlErrorText(e3);
+        }
+    }
+    return applied;
+}
+
+function OTASceneControlChoiceCloseUi() {
+    var close = OTASceneControlGlobal('uiDialogCloseChoices');
+    if (OTASceneControlIsFunction(close) == 1) {
+        try { close(); } catch (e) {}
+    }
+}
+
+function OTASceneControlRequestWait(cx, tag) {
+    var state = void;
+    try { state = cx.state; } catch (e0) { state = void; }
+    if (OTASceneControlMissing(state)) {
+        try { state = global.RSceneActiveState; } catch (e1) { state = void; }
+    }
+    if (OTASceneControlMissing(state))
+        throw new global.Exception('OTA_SCENE_CONTROL_PLAYER_STATE_MISSING');
+    // Do not hijack a text/transition wait.  op13 is only reachable after the
+    // previous wait was consumed; a live wait here is a real conflict.
+    var pending = void;
+    try { pending = cx.world.pending_wait; } catch (ePending) { pending = void; }
+    if (!OTASceneControlMissing(pending))
+        throw new global.Exception('OTA_SCENE_CONTROL_WAIT_ALREADY_PENDING:'
+            + OTASceneControlText(pending.token));
+    var fn = OTASceneControlGlobal('RScenePlayerRequestWait');
+    if (OTASceneControlIsFunction(fn) != 1)
+        throw new global.Exception('OTA_SCENE_CONTROL_WAIT_SCHEDULER_MISSING');
+    var token = fn(state, cx.world.id, 0, '' + tag);
+    if (OTASceneControlMissing(token) || ('' + token) == '')
+        throw new global.Exception('OTA_SCENE_CONTROL_WAIT_TOKEN_MISSING');
+    var end = OTASceneControlRecordEnd(cx);
+    if (end >= 0) {
+        var resume = (0 + cx.world.source_base) + end;
+        try {
+            cx.world.pending_wait.resume_cursor = resume;
+            cx.world.pending_wait.tag = '' + tag;
+            cx.world.pending_wait.ms = 0;
+        } catch (e2) {
+            throw new global.Exception('OTA_SCENE_CONTROL_WAIT_CURSOR_FAILED:'
+                + OTASceneControlErrorText(e2));
+        }
+    }
+    return %[state: state, token: '' + token, world_id: '' + cx.world.id];
+}
+
+function OTASceneControlResumeWait(state, worldId, token) {
+    if (OTASceneControlMissing(state) || OTASceneControlMissing(token) ||
+        ('' + token) == '') return 0;
+    var fn = OTASceneControlGlobal('RScenePlayerResumeWait');
+    if (OTASceneControlIsFunction(fn) != 1) return 0;
+    var r = 0;
+    try { r = 0 + fn(state, worldId, token, 1); }
+    catch (e) {
+        OTASceneControlChoiceLastError = 'RESUME:' + OTASceneControlErrorText(e);
+        return 0;
+    }
+    return (r != 0) ? 1 : 0;
+}
+
+// op14 native serializer 0x4323B0.  The output buffer is ctx+0x85EC (the
+// constructor stores ctx+0x85EC in ctx+0x95EC).  We reproduce the exact byte
+// layout and read the count/id from the same context fields.
+function OTASceneControlSerializeArgs(cx) {
+    var world = cx.world;
+    var ctx = 0 + cx.ctx;
+    var destp = (ctx + OTASceneControlOffArgsBuffer) & 0xffffffff;
+    var buf = OTASceneControlRead32(world, destp);
+    if (buf == 0) return 0;
+    var ready = OTASceneControlRead8(world, (ctx + OTASceneControlOffArgsReady) & 0xffffffff);
+    if (ready != 0) return 0;
+    var id = OTASceneControlRead32(world, (ctx + 0x85E4) & 0xffffffff);
+    var count = OTASceneControlRead32(world, (ctx + OTASceneControlOffArgsCount) & 0xffffffff);
+    if (count < 0 || count > 64)
+        throw new global.Exception('OTA_SCENE_CONTROL_SERIALIZE_COUNT:' + count);
+    OTASceneControlRequireMapped(world, buf, 14, 1, 'OTA_SCENE_CONTROL_SERIALIZE_BUFFER');
+    var out = buf;
+    OTASceneControlWrite8(world, out, 0);
+    out = (out + 1) & 0xffffffff;
+    OTASceneControlWrite8(world, out, 0x5b); // '['
+    out = (out + 1) & 0xffffffff;
+    var lenAt = out;
+    out = (out + 4) & 0xffffffff;
+    OTASceneControlWrite32(world, out, id);
+    out = (out + 4) & 0xffffffff;
+    OTASceneControlWrite32(world, out, count);
+    out = (out + 4) & 0xffffffff;
+    for (var i = 0; i < count; i = i + 1) {
+        var tag = OTASceneControlSlotTag(cx, i);
+        var isString = 0;
+        var text = OTASceneControlItemText(cx, i);
+        if (!OTASceneControlMissing(text)) isString = 1;
+        if ((tag & 2) != 0) isString = 1;
+        var value = OTASceneControlSlotValue(cx, i);
+        if (isString == 1) {
+            tag = tag | 2;
+            var ptr = value;
+            if (ptr == 0)
+                throw new global.Exception('OTA_SCENE_CONTROL_SERIALIZE_STRING_NULL:' + i);
+            var n = 0;
+            while (n < 0x10000) {
+                if (OTASceneControlRead8(world, (ptr + n) & 0xffffffff) == 0) break;
+                n = n + 1;
+            }
+            if (n >= 0x10000)
+                throw new global.Exception('OTA_SCENE_CONTROL_SERIALIZE_STRING_LIMIT:' + i);
+            OTASceneControlRequireMapped(world, out, n + 5, 1,
+                'OTA_SCENE_CONTROL_SERIALIZE_ITEM');
+            OTASceneControlWrite8(world, out, tag);
+            out = (out + 1) & 0xffffffff;
+            OTASceneControlWrite32(world, out, n + 1);
+            out = (out + 4) & 0xffffffff;
+            for (var k = 0; k < n + 1; k = k + 1) {
+                OTASceneControlWrite8(world, (out + k) & 0xffffffff,
+                    OTASceneControlRead8(world, (ptr + k) & 0xffffffff));
+            }
+            out = (out + n + 1) & 0xffffffff;
+        } else {
+            OTASceneControlRequireMapped(world, out, 5, 1,
+                'OTA_SCENE_CONTROL_SERIALIZE_ITEM');
+            OTASceneControlWrite8(world, out, tag);
+            out = (out + 1) & 0xffffffff;
+            OTASceneControlWrite32(world, out, value);
+            out = (out + 4) & 0xffffffff;
+        }
+    }
+    var total = (out - (buf + 2)) & 0xffffffff;
+    OTASceneControlWrite32(world, lenAt, total);
+    return total;
+}
+
+// op13: the native handler clears the UI choice list, passes the last
+// parameter and uses the strings in slots 1..8.  The existing runtime replaces
+// the native UI manager with UIStoryScene/uiDialog and the R wait scheduler.
+function OTASceneControlAction13(a, b, c, d, e) {
+    var cx = OTASceneControlContext(a, b, c, d, e);
+    OTASceneControlCheckOpcode(cx, 13);
+    OTASceneControlCalls = OTASceneControlCalls + 1;
+    OTASceneControlLastOpcode = 13;
+    var options = [];
+    var marks = [];
+    for (var i = 1; i <= OTASceneControlChoiceMax; i = i + 1) {
+        var tag = OTASceneControlSlotTag(cx, i);
+        var text = OTASceneControlItemText(cx, i);
+        if (!OTASceneControlMissing(text) && ('' + text) != '') {
+            options.push(%[tx: '' + text, slot: i]);
+        } else if (tag == 0) {
+            // Native count is the number of non-empty tags in 1..8; an empty
+            // slot is not an option.  A non-empty non-string slot would be
+            // outside the 20-record observed shape and blocks below.
+        } else {
+            throw new global.Exception('OTA_SCENE_CONTROL_OP13_OPTION_KIND:' + i);
+        }
+        marks.push(OTASceneControlRead8(cx.world,
+            (cx.ctx + OTASceneControlOffMarkFlags + i - 1) & 0xffffffff));
+    }
+    if (options.count == 0)
+        throw new global.Exception('OTA_SCENE_CONTROL_OP13_OPTIONS_EMPTY');
+    if (options.count > OTASceneControlChoiceMax)
+        throw new global.Exception('OTA_SCENE_CONTROL_OP13_OPTION_LIMIT:' + options.count);
+
+    var ensureHooks = OTASceneControlGlobal('OTASceneControlAdapterEnsureHooks');
+    if (OTASceneControlIsFunction(ensureHooks) == 1) ensureHooks();
+
+    OTASceneControlChoiceReset('op13');
+    OTASceneControlChoiceSerial = OTASceneControlChoiceSerial + 1;
+    OTASceneControlChoiceCount = options.count;
+    OTASceneControlChoiceOptions = options;
+    OTASceneControlChoiceBegan = 1;
+    OTASceneControlChoiceEnded = 0;
+    OTASceneControlChoiceSelected = -1;
+    OTASceneControlChoiceResultAddress = OTASceneControlChoiceResultSlot();
+    // Native handler stores the option count at ctx+0x7F18 and clears the
+    // five op20 mark bytes at ctx+0x4B4 after building the list.
+    OTASceneControlWrite32(cx.world,
+        (cx.ctx + OTASceneControlOffChoiceCount) & 0xffffffff, options.count);
+    for (var m = 0; m < 5; m = m + 1)
+        OTASceneControlWrite8(cx.world,
+            (cx.ctx + OTASceneControlOffMarkFlags + m) & 0xffffffff, 0);
+
+    var ui = OTASceneControlChoiceApplyUi();
+    var wait = OTASceneControlRequestWait(cx, 'choice');
+    OTASceneControlChoiceToken = wait.token;
+    OTASceneControlChoiceState = wait.state;
+    OTASceneControlChoiceWorldId = wait.world_id;
+    OTASceneControlChoicePending = 1;
+    OTASceneControlLastLine = 'op13 options=' + options.count +
+        ' first=' + OTASceneControlItemValue(cx, 0) +
+        ' last=' + OTASceneControlItemValue(cx, 9) +
+        ' ui=' + ui + ' wait=' + wait.token +
+        ' result_var=' + OTASceneControlChoiceResultVar +
+        ' result_addr=' + OTASceneControlChoiceResultAddress;
+    OTASceneControlLog(OTASceneControlLastLine);
+    return 0;
+}
+
+// op14: choice block begin.  The native 0x4323B0 serialization is executed
+// exactly; no UI visibility is changed here.
+function OTASceneControlAction14(a, b, c, d, e) {
+    var cx = OTASceneControlContext(a, b, c, d, e);
+    OTASceneControlCheckOpcode(cx, 14);
+    OTASceneControlCalls = OTASceneControlCalls + 1;
+    OTASceneControlLastOpcode = 14;
+    OTASceneControlChoiceReset('op14_begin');
+    OTASceneControlChoiceBegan = 1;
+    var total = 0;
+    try { total = OTASceneControlSerializeArgs(cx); }
+    catch (eSer) {
+        OTASceneControlLastError = OTASceneControlErrorText(eSer);
+        throw eSer;
+    }
+    OTASceneControlLastLine = 'op14 choice_begin serialized=' + total +
+        ' ctx=' + cx.ctx;
+    OTASceneControlLog(OTASceneControlLastLine);
+    return 0;
+}
+
+// 0x434450 exact page advance, shared by op17.
+function OTASceneControlAdvancePage(ctx, world) {
+    var flag = OTASceneControlRead8(world,
+        (ctx + OTASceneControlOffPageFlag) & 0xffffffff);
+    if (flag == 0) return 0;
+    OTASceneControlWrite8(world, (ctx + OTASceneControlOffPageFlag) & 0xffffffff, 0);
+    var al = (OTASceneControlRead8(world,
+        (ctx + OTASceneControlOffPageNumber) & 0xffffffff) + 1) & 0xff;
+    if (al == 0) al = 1;
+    OTASceneControlWrite8(world, (ctx + OTASceneControlOffPageNumber) & 0xffffffff, al);
+    return 1;
+}
+
+// op17: choice block end.  The native 0x439B70 UI commit is replaced by the
+// existing choice state/wait commit; the proven precondition and 0x434450
+// page advance are exact.
+function OTASceneControlAction17(a, b, c, d, e) {
+    var cx = OTASceneControlContext(a, b, c, d, e);
+    OTASceneControlCheckOpcode(cx, 17);
+    OTASceneControlCalls = OTASceneControlCalls + 1;
+    OTASceneControlLastOpcode = 17;
+    var world = cx.world;
+    var ctx = 0 + cx.ctx;
+    if (OTASceneControlRead8(world, (ctx + 0x4F5) & 0xffffffff) == 0) {
+        var buf = OTASceneControlRead32(world,
+            (ctx + OTASceneControlOffArgsBuffer) & 0xffffffff);
+        var defaultBuffer = (ctx + 0x85EC) & 0xffffffff;
+        if (((buf - defaultBuffer) & 0xffffffff) != 0) {
+            OTASceneControlLastLine = 'op17 skipped reason=args_buffer_not_default';
+            OTASceneControlLog(OTASceneControlLastLine);
+            return 0;
+        }
+        if (OTASceneControlRead32(world,
+            (ctx + OTASceneControlOffChoiceCount) & 0xffffffff) == 0) {
+            OTASceneControlLastLine = 'op17 skipped reason=choice_count_zero';
+            OTASceneControlLog(OTASceneControlLastLine);
+            return 0;
+        }
+        OTASceneControlWrite8(world, (ctx + OTASceneControlOffBusyPulse) & 0xffffffff, 1);
+    }
+    // Existing choice end: keep the wait owned by op13; a selected choice has
+    // already resumed through OTASceneControlChoiceSelect().
+    OTASceneControlChoiceEnded = 1;
+    OTASceneControlWrite8(world, (ctx + OTASceneControlOffBusyPulse) & 0xffffffff, 0);
+    var advanced = OTASceneControlAdvancePage(ctx, world);
+    OTASceneControlLastLine = 'op17 choice_end pending=' +
+        OTASceneControlChoicePending + ' selected=' + OTASceneControlChoiceSelected +
+        ' page_advance=' + advanced;
+    OTASceneControlLog(OTASceneControlLastLine);
+    return 0;
+}
+
+// op71: exact native store.  The parameter is the first slot value.
+function OTASceneControlAction71(a, b, c, d, e) {
+    var cx = OTASceneControlContext(a, b, c, d, e);
+    OTASceneControlCheckOpcode(cx, 71);
+    OTASceneControlCalls = OTASceneControlCalls + 1;
+    OTASceneControlLastOpcode = 71;
+    var value = OTASceneControlSlotValue(cx, 0);
+    var flag = (value != 0) ? 1 : 0;
+    OTASceneControlWrite8(cx.world,
+        (cx.ctx + OTASceneControlOffBoolFlag) & 0xffffffff, flag);
+    OTASceneControlLastLine = 'op71 value=' + value + ' flag=' + flag +
+        ' target=0x48e';
+    OTASceneControlLog(OTASceneControlLastLine);
+    return 0;
+}
+
+// op92: 0x438330 is a conditional native text-window flush.  The flag read is
+// exact; a set flag means the native window object (ctx+0x464 vtable
+// +0x4C/+0x24/+0x5C) would be required and is not present in this runtime.
+function OTASceneControlAction92(a, b, c, d, e) {
+    var cx = OTASceneControlContext(a, b, c, d, e);
+    OTASceneControlCheckOpcode(cx, 92);
+    OTASceneControlCalls = OTASceneControlCalls + 1;
+    OTASceneControlLastOpcode = 92;
+    var pending = OTASceneControlRead8(cx.world,
+        (cx.ctx + OTASceneControlOffPendingWin) & 0xffffffff);
+    if (pending != 0) {
+        OTASceneControlLastError = 'OTA_SCENE_CONTROL_OP92_PENDING_WINDOW_UNBOUND:'
+            + pending;
+        OTASceneControlLastLine = 'op92 pending=' + pending + ' blocked';
+        OTASceneControlLog(OTASceneControlLastLine);
+        throw new global.Exception(OTASceneControlLastError);
+    }
+    OTASceneControlLastLine = 'op92 pending=0 native_noop=1';
+    OTASceneControlLog(OTASceneControlLastLine);
+    return 0;
+}
+
+// 0x435B20: release object+0x158 when non-zero; native also clears the
+// resource's +0x20 and the pointer.  The existing OTA object manager owns the
+// TJS resource/layer handles that stand in for those native pointers.
+function OTASceneControlReleaseObjectResource(manager, index) {
+    var obj = OTASceneControlGlobal('OTAObjectAcquire');
+    if (OTASceneControlIsFunction(obj) != 1)
+        throw new global.Exception('OTA_SCENE_CONTROL_OBJECT_ACQUIRE_MISSING');
+    var o = obj(manager, index);
+    if (OTASceneControlMissing(o))
+        throw new global.Exception('OTA_SCENE_CONTROL_OBJECT_MISSING:' + index);
+    var handleAddr = (o.base + 0x158) & 0xffffffff;
+    var handle = OTASceneControlRead32(manager.world, handleAddr);
+    var layerRelease = OTASceneControlGlobal('OTAObjectLayerRelease');
+    if (OTASceneControlIsFunction(layerRelease) == 1)
+        layerRelease(manager, index);
+    if (!OTASceneControlMissing(o.resource)) {
+        var release = OTASceneControlGlobal('OTAResourceRelease');
+        if (OTASceneControlIsFunction(release) != 1)
+            throw new global.Exception('OTA_SCENE_CONTROL_RESOURCE_RELEASE_MISSING');
+        release(o.resource);
+    }
+    if (!OTASceneControlMissing(o.layer)) {
+        UOTAReleaseLayer(o.layer, 'ota_scene_control_family_native.tjs');
+    }
+    o.resource = void;
+    o.layer = void;
+    o.resource_status = 'released';
+    o.visible = 0;
+    o.pan_active = 0;
+    if (handle != 0) OTASceneControlWrite32(manager.world, handleAddr, 0);
+    return 1;
+}
+
+// op109: 0x436A00 exact object selection and state branch; 0x435A80's
+// resource query is reproduced from the TJS resource state.  The two helper
+// arguments are the boolean conversions of slot 0 and slot 1.
+function OTASceneControlAction109(a, b, c, d, e) {
+    var cx = OTASceneControlContext(a, b, c, d, e);
+    OTASceneControlCheckOpcode(cx, 109);
+    OTASceneControlCalls = OTASceneControlCalls + 1;
+    OTASceneControlLastOpcode = 109;
+    var index = (OTASceneControlSlotValue(cx, 0) != 0) ? 1 : 0;
+    var flag1 = (OTASceneControlSlotValue(cx, 1) != 0) ? 1 : 0;
+    var managerFn = OTASceneControlGlobal('OTAObjectManagerForWorld');
+    if (OTASceneControlIsFunction(managerFn) != 1)
+        throw new global.Exception('OTA_SCENE_CONTROL_OBJECT_MANAGER_MISSING');
+    var manager = managerFn(cx.world);
+    if (OTASceneControlMissing(manager))
+        throw new global.Exception('OTA_SCENE_CONTROL_OBJECT_MANAGER_INVALID');
+    var tableAddr = (cx.ctx + OTASceneControlOffObjectTable + index * 4) & 0xffffffff;
+    var objBase = OTASceneControlRead32(cx.world, tableAddr);
+    if (objBase == 0)
+        throw new global.Exception('OTA_SCENE_CONTROL_OP109_OBJECT_NULL:' + index);
+    var state = OTASceneControlRead32(cx.world, (objBase + 0x7C) & 0xffffffff);
+    if (state == 3) {
+        OTASceneControlReleaseObjectResource(manager, index);
+        OTASceneControlWrite32(cx.world, (objBase + 0x7C) & 0xffffffff, 0);
+        OTASceneControlLastLine = 'op109 index=' + index + ' state=3 release=1';
+        OTASceneControlLog(OTASceneControlLastLine);
+        return 0;
+    }
+    // 0x435A80(object+0x158, flag1):
+    var handle = OTASceneControlRead32(cx.world, (objBase + 0x158) & 0xffffffff);
+    if (handle == 0) {
+        OTASceneControlLastLine = 'op109 index=' + index + ' state=' + state +
+            ' handle=0 ret=0';
+        OTASceneControlLog(OTASceneControlLastLine);
+        return 0;
+    }
+    var resource = void;
+    try {
+        var acquire = OTASceneControlGlobal('OTAObjectAcquire');
+        resource = acquire(manager, index);
+    } catch (eRes) { resource = void; }
+    if (OTASceneControlMissing(resource) || OTASceneControlMissing(resource.resource)) {
+        OTASceneControlWrite32(cx.world, (objBase + 0x158) & 0xffffffff, 0);
+        OTASceneControlLastLine = 'op109 index=' + index + ' state=' + state +
+            ' handle=' + handle + ' resource=missing ret=0';
+        OTASceneControlLog(OTASceneControlLastLine);
+        return 0;
+    }
+    var status = OTASceneControlText(resource.resource_status);
+    if (status == 'failed' || status == 'none' || status == 'released') {
+        OTASceneControlWrite32(cx.world, (objBase + 0x158) & 0xffffffff, 0);
+        OTASceneControlLastLine = 'op109 index=' + index + ' status=' + status +
+            ' handle_clear=1 ret=0';
+        OTASceneControlLog(OTASceneControlLastLine);
+        return 0;
+    }
+    var auto = OTASceneControlRead8(cx.world, (cx.ctx + 0x4F0) & 0xffffffff);
+    var skip = OTASceneControlRead8(cx.world, (cx.ctx + 0x4F1) & 0xffffffff);
+    if (flag1 != 0 && auto == 0 && skip == 0) {
+        OTASceneControlReleaseObjectResource(manager, index);
+        OTASceneControlLastLine = 'op109 index=' + index + ' status=' + status +
+            ' flag1=1 release=1 ret=0';
+        OTASceneControlLog(OTASceneControlLastLine);
+        return 0;
+    }
+    OTASceneControlLastLine = 'op109 index=' + index + ' status=' + status +
+        ' flag1=' + flag1 + ' auto=' + auto + ' skip=' + skip +
+        ' keep=1 helper_ret=1 ret=0';
+    OTASceneControlLog(OTASceneControlLastLine);
+    return 0;
+}
+
+// Choice selection: write the selected index to the exact variable the
+// following op8 conditions read (group 0 index 285), clear the pending state,
+// close the existing UI choice list and resume the existing wait token.
+function OTASceneControlChoiceSelect(index) {
+    if (OTASceneControlChoicePending != 1)
+        throw new global.Exception('OTA_SCENE_CONTROL_CHOICE_NOT_PENDING');
+    var selected = 0 + index;
+    if (selected < 0 || selected >= OTASceneControlChoiceCount)
+        throw new global.Exception('OTA_SCENE_CONTROL_CHOICE_INDEX:' + selected +
+            '/' + OTASceneControlChoiceCount);
+    var address = OTASceneControlChoiceResultAddress;
+    if (address == 0) address = OTASceneControlChoiceResultSlot();
+    if (address == 0)
+        throw new global.Exception('OTA_SCENE_CONTROL_CHOICE_RESULT_BANK_UNBOUND');
+    var state = OTASceneControlChoiceState;
+    var world = void;
+    var getWorld = OTASceneControlGlobal('RScenePlayerGetWorld');
+    if (OTASceneControlIsFunction(getWorld) == 1)
+        try { world = getWorld(state, OTASceneControlChoiceWorldId); } catch (eW) { world = void; }
+    if (OTASceneControlMissing(world))
+        throw new global.Exception('OTA_SCENE_CONTROL_CHOICE_WORLD_UNBOUND');
+    OTASceneControlRequireMapped(world, address, 4, 1,
+        'OTA_SCENE_CONTROL_CHOICE_RESULT_UNMAPPED');
+    OTASceneControlWrite32(world, address, selected & 0xffffffff);
+    OTASceneControlChoiceResultWrites = OTASceneControlChoiceResultWrites + 1;
+    OTASceneControlChoiceSelected = selected;
+    OTASceneControlChoicePending = 0;
+    OTASceneControlChoiceCloseUi();
+    var resumed = OTASceneControlResumeWait(state, OTASceneControlChoiceWorldId,
+        OTASceneControlChoiceToken);
+    OTASceneControlChoiceLast = 'selected=' + selected +
+        ' result_addr=' + address + ' resumed=' + resumed;
+    OTASceneControlLog('choice_select ' + OTASceneControlChoiceLast);
+    if (resumed != 1) {
+        OTASceneControlChoicePending = 1;
+        throw new global.Exception('OTA_SCENE_CONTROL_CHOICE_RESUME_FAILED:'
+            + OTASceneControlChoiceToken);
+    }
+    return %[ok: 1, selected: selected, count: OTASceneControlChoiceCount,
+             result_address: address, resumed: resumed,
+             token: OTASceneControlChoiceToken];
+}
+
+function OTASceneControlChoiceProbe(args) {
+    return %[ok: 1,
+             pending: OTASceneControlChoicePending,
+             count: OTASceneControlChoiceCount,
+             selected: OTASceneControlChoiceSelected,
+             serial: OTASceneControlChoiceSerial,
+             began: OTASceneControlChoiceBegan,
+             ended: OTASceneControlChoiceEnded,
+             token: OTASceneControlChoiceToken,
+             result_var: OTASceneControlChoiceResultVar,
+             result_address: OTASceneControlChoiceResultAddress,
+             last: OTASceneControlChoiceLast];
+}
+
+function OTASceneControlChoiceAttachServices(services) {
+    // Optional: RSceneProductSessionChoiceProbe treats pending as a terminal
+    // state with no in-place resume API, so the adapter does not attach this
+    // by default.  The default consumer is RScenePlayerRequestWait('choice')
+    // plus OTASceneControlChoiceSelect() -> RScenePlayerResumeWait().
+    if (OTASceneControlMissing(services)) return 0;
+    try {
+        services.choice_probe = %[owner: global, fn: OTASceneControlChoiceProbe];
+    } catch (e) {
+        OTASceneControlChoiceLastError = 'ATTACH:' + OTASceneControlErrorText(e);
+        return 0;
+    }
+    OTASceneControlChoiceServiceAttached = 1;
+    OTASceneControlLog('choice_probe attached to K09Services');
+    return 1;
+}
+
+function OTASceneControlChoiceDescribe() {
+    return %[schema: 'ota-scene-control-choice/1',
+             pending: OTASceneControlChoicePending,
+             count: OTASceneControlChoiceCount,
+             selected: OTASceneControlChoiceSelected,
+             options: OTASceneControlChoiceOptions,
+             token: OTASceneControlChoiceToken,
+             began: OTASceneControlChoiceBegan,
+             ended: OTASceneControlChoiceEnded,
+             serial: OTASceneControlChoiceSerial,
+             result_var: OTASceneControlChoiceResultVar,
+             result_address: OTASceneControlChoiceResultAddress,
+             result_writes: OTASceneControlChoiceResultWrites,
+             service_attached: OTASceneControlChoiceServiceAttached,
+             last: OTASceneControlChoiceLast,
+             last_error: OTASceneControlChoiceLastError];
+}
+
+function OTASceneControlDescribe() {
+    return %[schema: 'ota-scene-control-family/1',
+             version: OTASceneControlVersion,
+             installed: OTASceneControlInstalled,
+             calls: OTASceneControlCalls,
+             last_opcode: OTASceneControlLastOpcode,
+             last: OTASceneControlLastLine,
+             last_error: OTASceneControlLastError,
+             handlers: [
+                 %[opcode: 13, va: OTASceneControlOp13Va, params: 10, family: 'choice'],
+                 %[opcode: 14, va: OTASceneControlOp14Va, params: 0, family: 'choice_begin'],
+                 %[opcode: 17, va: OTASceneControlOp17Va, params: 0, family: 'choice_end'],
+                 %[opcode: 71, va: OTASceneControlOp71Va, params: 1, family: 'control_flag'],
+                 %[opcode: 92, va: OTASceneControlOp92Va, params: 0, family: 'window_flush'],
+                 %[opcode: 109, va: OTASceneControlOp109Va, params: 2, family: 'object_resource']
+             ],
+             choice: OTASceneControlChoiceDescribe(),
+             residuals: [
+                 'op13 native UI manager vtable +0x80/+0x84/+0xAC is not called; the existing UIStoryScene/uiDialog choice list and R wait scheduler replace it',
+                 'op14 0x4323B0 layout is exact, but the live param projection stores string kind as 1; the serializer normalizes string items to tag|2 so the string payload is carried',
+                 'op17 0x439B70 native window commit is replaced by the choice state; 0x434450 page advance and preconditions are exact',
+                 'op92 with ctx+0x6725 != 0 is an explicit unknown (no native window object in this runtime)',
+                 'op109 0x435A80 auto/skip loop is not reproduced; handle release and the 0/1 sign contract are kept',
+                 'default choice consumer is the R wait scheduler; K09Services.choice_probe is an optional terminal-state export and is not auto-attached'
+             ],
+             policy: 'observed native bytes exact; native UI manager/vtable calls replaced only by the existing UI+wait contract; pending native window is an explicit block'];
+}
+
+function OTASceneControlInstall() {
+    if (OTASceneControlInstalled == 1) return 1;
+    global.OTASceneControlAction13 = OTASceneControlAction13;
+    global.OTASceneControlAction14 = OTASceneControlAction14;
+    global.OTASceneControlAction17 = OTASceneControlAction17;
+    global.OTASceneControlAction71 = OTASceneControlAction71;
+    global.OTASceneControlAction92 = OTASceneControlAction92;
+    global.OTASceneControlAction109 = OTASceneControlAction109;
+    global.OTASceneControlChoiceSelect = OTASceneControlChoiceSelect;
+    global.OTASceneControlChoiceProbe = OTASceneControlChoiceProbe;
+    global.OTASceneControlChoiceAttachServices = OTASceneControlChoiceAttachServices;
+    global.OTASceneControlChoiceDescribe = OTASceneControlChoiceDescribe;
+    global.OTASceneControlDescribe = OTASceneControlDescribe;
+    OTASceneControlInstalled = 1;
+    OTASceneControlLog('native install version=' + OTASceneControlVersion);
+    return 1;
+}
+
+OTASceneControlInstall();

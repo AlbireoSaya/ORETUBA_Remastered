@@ -1,0 +1,510 @@
+// r_scene_root_bootstrap.tjs
+// K03 diagnostic scene-root bootstrap adapter. It reuses the existing
+// RTOBHeader, RScriptNewObject, RScriptPublishFields, RScriptStart and
+// RRecordLowJump primitives. It does not create a VM, an IR, a schema, or a
+// second source loader. All writes go through the caller's RMemory world.
+//
+// Offset note: canonical RScriptStart writes the current script object at
+// ctx+0x20 and the selection sentinel at ctx+0x24. RRecordLowJump reads the
+// current object from ctx+0x20. ctx+8/ctx+12 remain vector begin/end.
+//
+// Scope is explicitly scene-root only. Global/GUI state that is not proved by
+// the actual bundle source, header and current ctx remains unknown. The report
+// carries provenance=diagnostic_scene_root and always has full_scene_complete=0
+// and original_newgame=0; this adapter never claims an original newgame.
+
+var RSceneRootBootstrapVersion = 'r-scene-root-bootstrap/2';
+var RSceneRootBootstrapProvenance = 'diagnostic_scene_root';
+var RSceneRootBootstrapScope = 'scene_root_only';
+var RSceneRootStartLookup = 0x4ac960;
+
+function RSceneRootIsMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneRootIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function RSceneRootGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function RSceneRootHasGlobal(name)
+{
+    return !RSceneRootIsMissing(RSceneRootGlobal(name));
+}
+
+function RSceneRootExceptionText(e)
+{
+    if (RSceneRootIsMissing(e)) return 'void';
+    try { if (!RSceneRootIsMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function RSceneRootRaise(msg)
+{
+    throw new global.Exception('' + msg);
+}
+
+function RSceneRootRead8(mem, q)
+{
+    var fn = RSceneRootGlobal('RMemoryRead8');
+    if (RSceneRootIsMissing(fn)) RSceneRootRaise('R_MEMORY_READ8_MISSING');
+    return fn(mem, q);
+}
+
+function RSceneRootRead32(mem, q)
+{
+    var fn = RSceneRootGlobal('RMemoryRead32');
+    if (RSceneRootIsMissing(fn)) RSceneRootRaise('R_MEMORY_READ32_MISSING');
+    return fn(mem, q);
+}
+
+function RSceneRootWrite32(mem, q, v)
+{
+    var fn = RSceneRootGlobal('RMemoryWrite32');
+    if (RSceneRootIsMissing(fn)) RSceneRootRaise('R_MEMORY_WRITE32_MISSING');
+    fn(mem, q, v);
+}
+
+// TJS2 resolves unqualified names against the incontextof owner. The owner
+// carries the module global object as host, so a bound callback reaches module
+// functions through host instead of resolving them on the small state
+// dictionary and getting void.
+function RSceneRootCbRd(q)
+{
+    return this.host.RSceneRootRead32(this.memory, q);
+}
+
+function RSceneRootCbWr(q, v)
+{
+    this.host.RSceneRootWrite32(this.memory, q, v);
+}
+
+function RSceneRootCbRb(q)
+{
+    return this.host.RSceneRootRead8(this.memory, q);
+}
+
+function RSceneRootMakeCallbacks(memory)
+{
+    var owner = %[memory: memory, host: global];
+    var rd = RSceneRootCbRd incontextof owner;
+    var wr = RSceneRootCbWr incontextof owner;
+    var rb = RSceneRootCbRb incontextof owner;
+    return %[rd: rd, wr: wr, rb: rb];
+}
+
+function RSceneRootFailure(code, msg, missing)
+{
+    var m = [];
+    if (!RSceneRootIsMissing(missing))
+    {
+        var i = 0;
+        while (i < missing.count)
+        {
+            m.push(missing[i]);
+            i = i + 1;
+        }
+    }
+    var empty = [];
+    return %[ok: 0, code: '' + code, error: '' + msg, provenance: RSceneRootBootstrapProvenance, scope: RSceneRootBootstrapScope, missing_dependencies: m, missingDependencies: m, allocated_cells: empty, allocatedcells: empty, allocated_bytes: 0, allocatedbytes: 0, installed: 0, selected: 0, preserved: 0, full_scene_complete: 0, original_newgame: 0, whole_original_newgame: 0];
+}
+
+function RSceneRootRangeWritable(world, addr, size, label)
+{
+    var U = 0xffffffff;
+    if (RSceneRootIsMissing(world) || RSceneRootIsMissing(world.memory)) RSceneRootRaise('MEMORY_REQUIRED:' + label);
+    if (!RSceneRootIsInteger(addr) || !RSceneRootIsInteger(size) || addr < 0 || size <= 0) RSceneRootRaise('INVALID_WRITE_RANGE:' + label);
+    var end = addr + size;
+    if (end > 0x100000000) RSceneRootRaise('WRITE_RANGE_OVERFLOW:' + label);
+    if (addr < world.source_end && world.source_base < end) RSceneRootRaise('SOURCE_IMAGE_OVERWRITE_FORBIDDEN:' + label);
+    var find = RSceneRootGlobal('RMemoryFind');
+    if (RSceneRootIsMissing(find)) RSceneRootRaise('R_MEMORY_FIND_MISSING');
+    var offset = 0;
+    while (offset < size)
+    {
+        find(world.memory, (addr + offset) & U, 4, true);
+        offset = offset + 4;
+    }
+    return 1;
+}
+
+function RSceneRootCtxSnapshot(world)
+{
+    var U = 0xffffffff;
+    var c = world.ctx;
+    // Canonical current-object and sentinel slots are 0x20 and 0x24.
+    // The vector begin/end slots remain 8 and 12.
+    return %[field_8: RSceneRootRead32(world.memory, (c + 8) & U), field_12: RSceneRootRead32(world.memory, (c + 12) & U), field_20: RSceneRootRead32(world.memory, (c + 0x20) & U), field_24: RSceneRootRead32(world.memory, (c + 0x24) & U), field_42c: RSceneRootRead32(world.memory, (c + 0x42c) & U), field_434: RSceneRootRead32(world.memory, (c + 0x434) & U), field_440: RSceneRootRead32(world.memory, (c + 0x440) & U), field_444: RSceneRootRead32(world.memory, (c + 0x444) & U)];
+}
+
+function RSceneRootNewControlSnapshot(world)
+{
+    var U = 0xffffffff;
+    var c = world.ctx;
+    // New-mode reporting reads only the target-owned control slots that this
+    // root has just written. Old runtime/gameplay output slots (0x434, 0x440,
+    // 0x444, ...) are deliberately not read as old inputs.
+    return %[field_8: RSceneRootRead32(world.memory, (c + 8) & U), field_12: RSceneRootRead32(world.memory, (c + 12) & U), field_20: RSceneRootRead32(world.memory, (c + 0x20) & U), field_24: RSceneRootRead32(world.memory, (c + 0x24) & U), field_42c: RSceneRootRead32(world.memory, (c + 0x42c) & U)];
+}
+
+function RSceneRootCtxSame(a, b)
+{
+    if (RSceneRootIsMissing(a) || RSceneRootIsMissing(b)) return 0;
+    if (a.field_8 != b.field_8) return 0;
+    if (a.field_12 != b.field_12) return 0;
+    if (a.field_20 != b.field_20) return 0;
+    if (a.field_24 != b.field_24) return 0;
+    if (a.field_42c != b.field_42c) return 0;
+    if (a.field_434 != b.field_434) return 0;
+    if (a.field_440 != b.field_440) return 0;
+    if (a.field_444 != b.field_444) return 0;
+    return 1;
+}
+
+function RSceneRootWorldMissing(world)
+{
+    var a = [];
+    if (RSceneRootIsMissing(world)) { a.push('world'); return a; }
+    if (RSceneRootIsMissing(world.bundle)) a.push('world.bundle');
+    else if (RSceneRootIsMissing(world.bundle.source)) a.push('world.bundle.source');
+    else if (!RSceneRootIsInteger(world.bundle.source.size)) a.push('world.bundle.source.size:Integer');
+    if (RSceneRootIsMissing(world.memory)) a.push('world.memory');
+    if (!RSceneRootIsInteger(world.ctx)) a.push('world.ctx:Integer');
+    if (!RSceneRootIsInteger(world.source_base)) a.push('world.source_base:Integer');
+    if (!RSceneRootIsInteger(world.source_end)) a.push('world.source_end:Integer');
+    return a;
+}
+
+function RSceneRootAddGlobal(a, name)
+{
+    if (!RSceneRootHasGlobal(name)) a.push(name);
+}
+
+function RSceneRootRequired(mode, installMode, world)
+{
+    var a = RSceneRootWorldMissing(world);
+    if (mode == 'continue')
+    {
+        RSceneRootAddGlobal(a, 'RMemoryRead32');
+        RSceneRootAddGlobal(a, 'RTOBHeader');
+    }
+    else
+    {
+        RSceneRootAddGlobal(a, 'RMemoryRead32');
+        RSceneRootAddGlobal(a, 'RMemoryWrite32');
+        RSceneRootAddGlobal(a, 'RMemoryFind');
+        RSceneRootAddGlobal(a, 'RTOBHeader');
+        RSceneRootAddGlobal(a, 'RScriptNewObject');
+        RSceneRootAddGlobal(a, 'RScriptPublishFields');
+        if (installMode == 1) RSceneRootAddGlobal(a, 'RScriptStart');
+    }
+    return a;
+}
+
+function RSceneRootHeader(world)
+{
+    var U = 0xffffffff;
+    var src = world.bundle.source;
+    var base = world.source_base & U;
+    var size = 0 + src.size;
+    var end = base + size;
+    if (base < 0 || size <= 0 || end < base) RSceneRootRaise('INVALID_BUNDLE_SOURCE_RANGE');
+    var cb = RSceneRootMakeCallbacks(world.memory);
+    var fn = RSceneRootGlobal('RTOBHeader');
+    if (RSceneRootIsMissing(fn)) RSceneRootRaise('RTOB_HEADER_MISSING');
+    var h = fn(cb.rd, base);
+    if (RSceneRootIsMissing(h) || !(h.valid == true || h.valid == 1)) RSceneRootRaise('RTOB_HEADER_INVALID');
+    if (!RSceneRootIsInteger(h.body_offset) || !RSceneRootIsInteger(h.aux_offset)) RSceneRootRaise('RTOB_HEADER_FIELDS_INVALID');
+    var body = 0 + h.body_offset;
+    var aux = 0 + h.aux_offset;
+    if (body < 0 || body > size || base + body > end) RSceneRootRaise('RTOB_BODY_OUTSIDE_SOURCE');
+    if (aux < 0 || (aux != 0 && (base + aux > end))) RSceneRootRaise('RTOB_AUX_OUTSIDE_SOURCE');
+    var sha = '';
+    if (!RSceneRootIsMissing(src.sha256)) sha = '' + src.sha256;
+    var bundleId = '';
+    if (!RSceneRootIsMissing(world.bundle.id)) bundleId = '' + world.bundle.id;
+    return %[valid: 1, body_offset: body, aux_offset: aux, body_address: (base + body) & U, rawbase: base, source_size: size, source_sha256: sha, bundle_id: bundleId];
+}
+
+function RSceneRootCheckObjectCore(world, obj, header)
+{
+    var U = 0xffffffff;
+    var f = %[rawbase: RSceneRootRead32(world.memory, obj & U), field_4: RSceneRootRead32(world.memory, (obj + 4) & U), index: RSceneRootRead32(world.memory, (obj + 8) & U), body_offset: RSceneRootRead32(world.memory, (obj + 12) & U), aux: RSceneRootRead32(world.memory, (obj + 16) & U)];
+    if (f.rawbase != (world.source_base & U)) RSceneRootRaise('SCRIPT_OBJECT_RAWBASE_MISMATCH');
+    if (f.field_4 != 0) RSceneRootRaise('SCRIPT_OBJECT_FIELD4_NONZERO');
+    if (f.body_offset != header.body_offset) RSceneRootRaise('SCRIPT_OBJECT_BODY_OFFSET_MISMATCH');
+    var expectedAux = 0;
+    if (header.aux_offset != 0) expectedAux = (world.source_base + header.aux_offset) & U;
+    if (f.aux != expectedAux) RSceneRootRaise('SCRIPT_OBJECT_AUX_MISMATCH');
+    return f;
+}
+
+function RSceneRootVerifyObject(world, obj, header, index)
+{
+    var f = RSceneRootCheckObjectCore(world, obj, header);
+    if (f.index != index) RSceneRootRaise('SCRIPT_OBJECT_INDEX_MISMATCH');
+    return f;
+}
+
+function RSceneRootArenaNext(arena, count)
+{
+    if (RSceneRootIsMissing(arena)) RSceneRootRaise('ARENA_REQUIRED');
+    var cursor = arena.next;
+    if (RSceneRootIsMissing(cursor)) cursor = arena.cursor;
+    if (RSceneRootIsMissing(cursor)) cursor = arena.base;
+    var limit = arena.limit;
+    if (RSceneRootIsMissing(limit)) limit = arena.end;
+    if (RSceneRootIsMissing(limit) && !RSceneRootIsMissing(arena.base) && !RSceneRootIsMissing(arena.size)) limit = arena.base + arena.size;
+    if (!RSceneRootIsInteger(cursor) || !RSceneRootIsInteger(limit) || cursor < 0 || count <= 0) RSceneRootRaise('ARENA_RANGE_INVALID');
+    var start = (cursor + 3) & 0xfffffffc;
+    var end = start + count;
+    if (start < cursor || end > limit) RSceneRootRaise('ARENA_EXHAUSTED');
+    return start;
+}
+
+function RSceneRootAllocateCells(world, arena)
+{
+    var U = 0xffffffff;
+    if (RSceneRootIsMissing(arena)) RSceneRootRaise('ARENA_REQUIRED');
+    var eo = arena.object;
+    var ev = arena.vector;
+    var cells = [];
+    if (!RSceneRootIsMissing(eo) || !RSceneRootIsMissing(ev))
+    {
+        if (RSceneRootIsMissing(eo) || RSceneRootIsMissing(ev)) RSceneRootRaise('ARENA_EXPLICIT_CELLS_INCOMPLETE');
+        if (!RSceneRootIsInteger(eo) || !RSceneRootIsInteger(ev)) RSceneRootRaise('ARENA_EXPLICIT_CELLS_NOT_INTEGER');
+        if ((eo & 3) != 0 || (ev & 3) != 0) RSceneRootRaise('ARENA_EXPLICIT_CELLS_UNALIGNED');
+        if (ev < eo + 20 && eo < ev + 4) RSceneRootRaise('ARENA_EXPLICIT_CELLS_OVERLAP');
+        RSceneRootRangeWritable(world, ev, 4, 'root_vector');
+        RSceneRootRangeWritable(world, eo, 20, 'script_object');
+        cells.push(%[kind: 'root_vector', address: ev, size: 4, source: 'arena_explicit']);
+        cells.push(%[kind: 'script_object', address: eo, size: 20, source: 'arena_explicit']);
+        return %[vector: ev, object: eo, cells: cells, bytes: 24, arena_mode: 'explicit'];
+    }
+    var start = RSceneRootArenaNext(arena, 24);
+    var vec = start;
+    var obj = (start + 4) & U;
+    RSceneRootRangeWritable(world, vec, 4, 'root_vector');
+    RSceneRootRangeWritable(world, obj, 20, 'script_object');
+    arena.next = start + 24;
+    cells.push(%[kind: 'root_vector', address: vec, size: 4, source: 'arena_cursor', offset: 0]);
+    cells.push(%[kind: 'script_object', address: obj, size: 20, source: 'arena_cursor', offset: 4]);
+    return %[vector: vec, object: obj, cells: cells, bytes: 24, arena_mode: 'cursor', reserved_from: start, reserved_to: start + 24];
+}
+
+function RSceneRootForeignAlloc(tag, args)
+{
+    var o = this;
+    var g = o.host;
+    var n = 20;
+    if (!g.RSceneRootIsMissing(args) && !g.RSceneRootIsMissing(args.count) && (0 + args.count) > 0) n = 0 + args[0];
+    if (n != o.size) g.RSceneRootRaise('SCRIPT_OBJECT_ALLOCATION_SIZE');
+    if (o.calls != 0) g.RSceneRootRaise('SCRIPT_OBJECT_ALLOCATION_REUSED');
+    o.calls = o.calls + 1;
+    return o.address;
+}
+
+function RSceneRootReadyStartInvoke(addr, ctx, args)
+{
+    var o = this;
+    if (addr != o.expected_addr) o.host.RSceneRootRaise('UNEXPECTED_SCRIPT_START_INVOKE');
+    o.calls = o.calls + 1;
+    o.last_addr = addr;
+    o.last_ctx = ctx;
+    return 0;
+}
+
+function RSceneRootJumpInvoke(addr, ctx, args)
+{
+    this.host.RSceneRootRaise('UNEXPECTED_LOW_JUMP_INVOKE');
+}
+
+function RSceneRootNew(world, options, arena, installMode)
+{
+    var U = 0xffffffff;
+    var index = 0 + options.index;
+    var header = RSceneRootHeader(world);
+    var cells = RSceneRootAllocateCells(world, arena);
+    var cb = RSceneRootMakeCallbacks(world.memory);
+    var objectAddress = cells.object;
+    var vectorAddress = cells.vector;
+    var foreignOwner = %[address: objectAddress, size: 20, calls: 0, host: global];
+    var foreign = RSceneRootForeignAlloc incontextof foreignOwner;
+    var newFn = RSceneRootGlobal('RScriptNewObject');
+    if (RSceneRootIsMissing(newFn)) RSceneRootRaise('R_SCRIPT_NEW_OBJECT_MISSING');
+    var obj = newFn(cb.wr, vectorAddress, foreign);
+    if (!RSceneRootIsInteger(obj)) RSceneRootRaise('SCRIPT_OBJECT_RESULT_INVALID');
+    obj = obj & U;
+    if (obj != objectAddress) RSceneRootRaise('SCRIPT_OBJECT_ADDRESS_MISMATCH');
+    if (RSceneRootRead32(world.memory, vectorAddress) != obj) RSceneRootRaise('ROOT_VECTOR_NOT_SELECTED_BY_NEW_OBJECT');
+    var pubFn = RSceneRootGlobal('RScriptPublishFields');
+    if (RSceneRootIsMissing(pubFn)) RSceneRootRaise('R_SCRIPT_PUBLISH_FIELDS_MISSING');
+    pubFn(cb.wr, obj, world.source_base & U, header.body_offset, header.aux_offset, index);
+    var fields = RSceneRootVerifyObject(world, obj, header, index);
+    var sha = '';
+    if (!RSceneRootIsMissing(world.bundle.source.sha256)) sha = '' + world.bundle.source.sha256;
+    var root = %[version: RSceneRootBootstrapVersion, ok: 1, provenance: RSceneRootBootstrapProvenance, scope: RSceneRootBootstrapScope, mode: 'new', ctx: world.ctx, source_base: world.source_base, source_end: world.source_end, bundle_id: header.bundle_id, source_sha256: sha, index: index, header: header, object: obj, vector: vectorAddress, vector_slot: obj, object_fields: fields, allocated_cells: cells.cells, allocatedcells: cells.cells, allocated_bytes: cells.bytes, allocatedbytes: cells.bytes, arena_mode: cells.arena_mode, reserved_from: cells.reserved_from, reserved_to: cells.reserved_to, foreign_calls: foreignOwner.calls, header_primitive: 'RTOBHeader', object_primitive: 'RScriptNewObject', publish_primitive: 'RScriptPublishFields', start_primitive: 'RScriptStart', header_primitive_reused: 1, object_primitive_reused: 1, publish_primitive_reused: 1, start_primitive_reused: 0, missing_dependencies: [], missingDependencies: [], full_scene_complete: 0, original_newgame: 0, whole_original_newgame: 0];
+    if (installMode != 1)
+    {
+        root.installed = 0;
+        root.selected = 0;
+        root.ctx_untouched = 1;
+        root.start_called = 0;
+        root.start_callback_calls = 0;
+        root.start_invoke_source = 'not_called_construct_only';
+        return root;
+    }
+    var ctx = world.ctx;
+    RSceneRootRangeWritable(world, (ctx + 8) & U, 4, 'ctx_8');
+    RSceneRootRangeWritable(world, (ctx + 12) & U, 4, 'ctx_12');
+    RSceneRootRangeWritable(world, (ctx + 0x20) & U, 4, 'ctx_20');
+    RSceneRootRangeWritable(world, (ctx + 0x24) & U, 4, 'ctx_24');
+    RSceneRootRangeWritable(world, (ctx + 0x42c) & U, 4, 'ctx_42c');
+    RSceneRootRangeWritable(world, (ctx + 0x440) & U, 4, 'ctx_440_metadata_table');
+    RSceneRootWrite32(world.memory, (ctx + 8) & U, vectorAddress);
+    RSceneRootWrite32(world.memory, (ctx + 12) & U, vectorAddress);
+    // The new root owns the optional metadata-table slot. There is no
+    // captured original table to copy, so represent the empty table
+    // explicitly. Canonical RScriptStart sees table=0 and leaves ctx+0x444
+    // untouched; this adapter neither reads nor derives it.
+    RSceneRootWrite32(world.memory, (ctx + 0x440) & U, 0);
+    var name = '';
+    if (!RSceneRootIsMissing(options.name) && typeof options.name == 'String') name = '' + options.name;
+    var startOwner = void;
+    var invoke = void;
+    if (!RSceneRootIsMissing(options.start_invoke)) invoke = options.start_invoke;
+    else
+    {
+        startOwner = %[calls: 0, last_addr: 0, last_ctx: 0, name: name, ctx: ctx, expected_addr: RSceneRootStartLookup, host: global];
+        invoke = RSceneRootReadyStartInvoke incontextof startOwner;
+    }
+    var startFn = RSceneRootGlobal('RScriptStart');
+    if (RSceneRootIsMissing(startFn)) RSceneRootRaise('R_SCRIPT_START_MISSING');
+    var ret = startFn(cb.rd, cb.wr, ctx, name, invoke);
+    if (!RSceneRootIsInteger(ret) || (0 + ret) != 0) RSceneRootRaise('RSCRIPT_START_FAILED:' + ret);
+    var after = RSceneRootNewControlSnapshot(world);
+    if (after.field_8 != vectorAddress) RSceneRootRaise('CTX_8_NOT_ROOT_VECTOR');
+    if (after.field_12 != vectorAddress) RSceneRootRaise('CTX_12_NOT_ROOT_VECTOR_BOUNDARY');
+    if (after.field_20 != obj) RSceneRootRaise('CTX_20_NOT_SCRIPT_OBJECT');
+    if (after.field_24 != U) RSceneRootRaise('CTX_24_NOT_SENTINEL');
+    if (after.field_42c != ((world.source_base + header.body_offset) & U)) RSceneRootRaise('CTX_42C_NOT_BODY_POINTER');
+    root.installed = 1;
+    root.selected = 1;
+    root.ctx_untouched = 0;
+    root.start_called = 1;
+    root.start_callback_calls = RSceneRootIsMissing(startOwner) ? -1 : (0 + startOwner.calls);
+    root.start_invoke_source = RSceneRootIsMissing(startOwner) ? 'caller' : 'explicit_selection_ready';
+    root.start_primitive_reused = 1;
+    root.metadata_table = 0;
+    root.metadata_table_owner = 'target_new_root_empty';
+    root.metadata_table_boundary = 'no_original_optional_table_read_or_copied';
+    root.control_fields = after;
+    return root;
+}
+
+function RSceneRootContinue(world, options)
+{
+    var U = 0xffffffff;
+    var ctx = world.ctx;
+    // Canonical current-object slot is ctx+0x20, not decimal 20.
+    var obj = RSceneRootRead32(world.memory, (ctx + 0x20) & U);
+    var vec = RSceneRootRead32(world.memory, (ctx + 8) & U);
+    if (obj == 0 || vec == 0) RSceneRootRaise('CONTINUATION_ROOT_MISSING');
+    if (RSceneRootRead32(world.memory, vec) != obj) RSceneRootRaise('CONTINUATION_VECTOR_MISMATCH');
+    var header = RSceneRootHeader(world);
+    var fields = RSceneRootCheckObjectCore(world, obj, header);
+    var idx = fields.index;
+    if (!RSceneRootIsMissing(options.index))
+    {
+        if (!RSceneRootIsInteger(options.index) || options.index < 0) RSceneRootRaise('CONTINUATION_INDEX_INVALID');
+        idx = 0 + options.index;
+    }
+    if (!RSceneRootIsInteger(idx) || fields.index != idx) RSceneRootRaise('CONTINUATION_INDEX_MISMATCH');
+    var before = RSceneRootCtxSnapshot(world);
+    var after = RSceneRootCtxSnapshot(world);
+    if (!RSceneRootCtxSame(before, after)) RSceneRootRaise('CONTINUATION_CALLER_STATE_CHANGED');
+    var sha = '';
+    if (!RSceneRootIsMissing(world.bundle.source.sha256)) sha = '' + world.bundle.source.sha256;
+    var empty = [];
+    return %[version: RSceneRootBootstrapVersion, ok: 1, provenance: RSceneRootBootstrapProvenance, scope: RSceneRootBootstrapScope, mode: 'continue', ctx: ctx, source_base: world.source_base, source_end: world.source_end, bundle_id: header.bundle_id, source_sha256: sha, index: idx, header: header, object: obj, vector: vec, vector_slot: obj, object_fields: fields, allocated_cells: empty, allocatedcells: empty, allocated_bytes: 0, allocatedbytes: 0, installed: 0, selected: 1, preserved: 1, resumed: 1, ctx_untouched: 1, start_called: 0, start_callback_calls: 0, start_invoke_source: 'not_called_continue', header_primitive: 'RTOBHeader', object_primitive: 'RScriptNewObject', publish_primitive: 'RScriptPublishFields', start_primitive: 'RScriptStart', header_primitive_reused: 1, object_primitive_reused: 1, publish_primitive_reused: 1, start_primitive_reused: 0, caller_fields: before, saved: before, missing_dependencies: [], missingDependencies: [], full_scene_complete: 0, original_newgame: 0, whole_original_newgame: 0];
+}
+
+function RSceneRootBootstrapEntry(world, options, arena, installMode)
+{
+    var mode = void;
+    if (!RSceneRootIsMissing(options)) mode = options.mode;
+    if (RSceneRootIsMissing(mode)) return RSceneRootFailure('OPTIONS_MODE_REQUIRED', 'options.mode must be new or continue', ['options.mode']);
+    if (mode != 'new' && mode != 'continue') return RSceneRootFailure('OPTIONS_MODE_INVALID', 'options.mode must be new or continue', ['options.mode:new|continue']);
+    if (mode == 'new')
+    {
+        if (RSceneRootIsMissing(options.index) || !RSceneRootIsInteger(options.index) || options.index < 0) return RSceneRootFailure('OPTIONS_INDEX_REQUIRED', 'options.index is required for a new root', ['options.index:Integer']);
+        if (RSceneRootIsMissing(arena)) return RSceneRootFailure('ARENA_REQUIRED', 'an explicit scene-root arena is required', ['arena']);
+    }
+    var missing = RSceneRootRequired(mode, installMode, world);
+    if (missing.count != 0) return RSceneRootFailure('MISSING_DEPENDENCIES', 'required scene-root dependencies are missing', missing);
+    try
+    {
+        if (mode == 'continue') return RSceneRootContinue(world, options);
+        return RSceneRootNew(world, options, arena, installMode);
+    }
+    catch (e)
+    {
+        return RSceneRootFailure('SCENE_ROOT_BOOTSTRAP_EXCEPTION', RSceneRootExceptionText(e), []);
+    }
+}
+
+function RSceneRootBootstrapInstall(world, options, arena)
+{
+    return RSceneRootBootstrapEntry(world, options, arena, 1);
+}
+
+function RSceneRootBootstrapConstruct(world, options, arena)
+{
+    return RSceneRootBootstrapEntry(world, options, arena, 0);
+}
+
+function RSceneRootBootstrapJump(world, root, record, invoke, api, scratch)
+{
+    var U = 0xffffffff;
+    if (RSceneRootIsMissing(world) || RSceneRootIsMissing(world.memory)) RSceneRootRaise('LOW_JUMP_WORLD_REQUIRED');
+    if (RSceneRootIsMissing(record) || !RSceneRootIsInteger(record.param_base)) RSceneRootRaise('LOW_JUMP_RECORD_REQUIRED');
+    var fn = RSceneRootGlobal('RRecordLowJump');
+    if (RSceneRootIsMissing(fn)) RSceneRootRaise('R_RECORD_LOW_JUMP_MISSING');
+    if (!RSceneRootHasGlobal('RRecordLowFinish')) RSceneRootRaise('R_RECORD_LOW_FINISH_MISSING');
+    var selected = RSceneRootRead32(world.memory, (world.ctx + 0x20) & U);
+    if (!RSceneRootIsMissing(root) && !RSceneRootIsMissing(root.object) && selected != root.object) RSceneRootRaise('ROOT_NOT_SELECTED_FOR_LOW_JUMP');
+    if (RSceneRootIsMissing(invoke))
+    {
+        var jumpOwner = %[host: global];
+        invoke = RSceneRootJumpInvoke incontextof jumpOwner;
+    }
+    if (RSceneRootIsMissing(api)) api = %[];
+    if (RSceneRootIsMissing(scratch)) scratch = [];
+    var cb = RSceneRootMakeCallbacks(world.memory);
+    var target = fn(cb.rd, cb.wr, cb.rb, world.ctx, record, invoke, api, scratch);
+    if (!RSceneRootIsInteger(target)) RSceneRootRaise('LOW_JUMP_RESULT_INVALID');
+    target = target & U;
+    if (target < world.source_base || target > world.source_end) RSceneRootRaise('LOW_JUMP_TARGET_OUTSIDE_SOURCE');
+    return target;
+}
+
+function RSceneRootBootstrapStatus(root)
+{
+    if (RSceneRootIsMissing(root)) return RSceneRootFailure('ROOT_REQUIRED', 'scene-root report is required', ['root']);
+    var cells = root.allocated_cells;
+    if (RSceneRootIsMissing(cells)) cells = root.allocatedcells;
+    if (RSceneRootIsMissing(cells)) cells = [];
+    var missing = root.missing_dependencies;
+    if (RSceneRootIsMissing(missing)) missing = root.missingDependencies;
+    if (RSceneRootIsMissing(missing)) missing = [];
+    return %[ok: root.ok, provenance: root.provenance, scope: root.scope, mode: root.mode, object: root.object, vector: root.vector, index: root.index, installed: root.installed, selected: root.selected, preserved: root.preserved, allocated_cells: cells, allocatedcells: cells, allocated_bytes: root.allocated_bytes, allocatedbytes: root.allocatedbytes, missing_dependencies: missing, missingDependencies: missing, full_scene_complete: 0, original_newgame: 0, whole_original_newgame: 0];
+}
+
+var RSceneRootBootstrap = RSceneRootBootstrapInstall;

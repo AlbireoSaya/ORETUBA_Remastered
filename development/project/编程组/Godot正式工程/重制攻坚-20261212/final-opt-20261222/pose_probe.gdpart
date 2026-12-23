@@ -1,0 +1,101 @@
+func _pose(i:int) -> Dictionary:
+	var at:=0.173*(i+1)
+	return {"t":at,"breath":sin(at*0.3),"neck_breath":cos(at*0.38),"hand_breath":cos(at*1.8),"lean":cos(at*0.94),
+		"reaction":maxf(sin(at)*0.7,0.0),"wind":sin(at*1.193)*1.21,"hair":1.13 if i%3!=0 else 0.0,"scarf":.93 if i%4!=0 else 0.0,
+		"head": Vector2(cos(at*1.3),sin(at*0.74))}
+
+
+func _pair_test(old:RefCounted,now:RefCounted,n:int,label:String) -> bool:
+	if not _check(old.rest==now.rest and old.uv==now.uv and old.indices==now.indices,"surface "+label):
+		return false
+	if not _check((not now._sampler._table.is_empty())==(mode!="portable"),"native path "+label):return false
+	var rest:PackedByteArray=now.rest.to_byte_array()
+	for i in n:
+		var params:=_pose(i+result.poses.assets*11)
+		var raised:=i%2==0
+		var t:=Time.get_ticks_usec()
+		old.sample(params,raised)
+		var mid:=Time.get_ticks_usec()
+		now.sample(params,raised)
+		result.poses.before+=mid-t
+		result.poses.after+=Time.get_ticks_usec()-mid
+		if old.points.to_byte_array()!=now.points.to_byte_array():
+			var different:=0
+			var worst:=0.0
+			var ix:=-1
+			for j in old.points.size():
+				var diff:float=old.points[j].distance_to(now.points[j])
+				if diff>0:different+=1
+				if diff>worst:
+					ix=j
+					worst=diff
+			if ix>=0:print("first drift ",label," i ",i," points ",different," maximum ",worst," index ",ix," old ",old.points[ix]," new ",now.points[ix])
+			return _check(false,"motion difference "+label+" "+str(i))
+		_check(now.rest.to_byte_array()==rest,"rest changed "+label)
+		result.poses.frames+=1
+		result.poses.vertices+=now.points.size()
+	result.poses.assets+=1
+	return true
+
+
+func _all_bodies() -> Dictionary:
+	var profiles: Array=JSON.parse_string(FileAccess.get_file_as_string("res://profiles.json"))
+	var bodies:={}
+	var count:=0
+	for path:String in profiles:
+		# Use the independently mounted baseline for every body, even when
+		# release profiles have been split into compressed byte windows.
+		var rows:Dictionary=JSON.parse_string(_original_profiles[path].get_string_from_utf8())
+		for key:String in rows:
+			var body:Dictionary=rows[key].get("body",{})
+			if body.is_empty():continue
+			var id:String=data.sha(var_to_bytes(body))
+			if not bodies.has(id):bodies[id]=body
+			count+=1
+	result.poses.profiles=profiles.size()
+	result.poses.definitions=count
+	return bodies
+
+
+func _poses() -> void:
+	result.poses={"before":0,"after":0,"assets":0,"frames":0,"vertices":0,"bind_original_us":0,"bind_updated_us":0}
+	var bodies:=_all_bodies()
+	var modern=load("res://motion/actors/body.gd")
+	var legacy=load("res://before.gd")
+	if mode in ["rigs","rigcheck"]:
+		_with_views(bodies)
+		if mode=="rigs":
+			_assemble_rigs(bodies,legacy)
+			return
+	if not _pair_test(load("res://before_sheet.gd").new(),load("res://motion/actors/sheet.gd").new(),120,"ASU02"):return
+	var count:=0
+	for ident:String in bodies:
+		var body:Dictionary=bodies[ident]
+		if not modern.accepts(body,modern.xy(body.size)):
+			_check(false,"invalid profile "+ident.left(8))
+			continue
+		for crop:int in (2 if mode!="rigcheck" and count%11==0 else 1):
+			var spec:=body.duplicate(true)
+			if crop:
+				var size:Vector2=modern.xy(spec.size)
+				spec.formal_rect=Rect2(size*.15,size*Vector2(.6,.5))
+			var t:=Time.get_ticks_usec()
+			var old=legacy.new(spec)
+			var mid:=Time.get_ticks_usec()
+			var now=modern.new(spec)
+			result.poses.bind_original_us+=mid-t
+			result.poses.bind_updated_us+=Time.get_ticks_usec()-mid
+			if not _pair_test(old,now,12,ident.left(8)+"/"+str(crop)):return
+			if mode=="rigcheck" and count%13==0:
+				_compare_private_rigs(now,modern,spec)
+			if mode!="portable":
+				var broken:Variant=ClassDB.class_call_static(&"WinglessRaster",&"portrait_points",old.rest.to_byte_array(),PackedByteArray([5,6]),PackedFloat64Array())
+				if not _check(broken==null,"invalid packet"):return
+		count+=1
+		if count%50==0:print("bodies ",count)
+		if mode=="portable" and count==6:break
+	_check(count==bodies.size() or mode=="portable","body inventory")
+	if mode=="rigcheck":
+		var stats:Dictionary=load("res://fast/geometry.gd").stats
+		result.poses.cache=stats
+		_check(stats.bank>=count and stats.built==0,"complete rig coverage")

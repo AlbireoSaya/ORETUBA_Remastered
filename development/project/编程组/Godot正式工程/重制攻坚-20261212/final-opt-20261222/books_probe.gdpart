@@ -1,0 +1,84 @@
+func _parse_mapping(path:String)->Dictionary:
+	var f:=FileAccess.open(path,FileAccess.READ)
+	var catalog:={}
+	if f==null:return catalog
+	while not f.eof_reached():
+		var line:=f.get_line()
+		if line.strip_edges().is_empty():continue
+		var row:Variant=JSON.parse_string(line)
+		if row is Dictionary and row.get("source_asset_key") is String:
+			catalog[row.source_asset_key]=row
+	f.close()
+	return catalog
+
+
+func _books()->void:
+	var files:Array=JSON.parse_string(FileAccess.get_file_as_string(output.path_join("files.json")))
+	var old:=0
+	var new:=0
+	var count:=0
+	var specs:={}
+	var frozen:=mode=="bookcheck"
+	var ledger:Script=load("res://fast/ledger.gd") if frozen else null
+	var sink:=FileAccess.open(output.path_join("table.bin"),FileAccess.WRITE) if not frozen else null
+	var mapping_stats:=[]
+	for k:String in files:
+		var path:String=setup.src.path_join(k)
+		var live:String=setup.game.path_join(k)
+		var bytes:=FileAccess.get_file_as_bytes(path)
+		var tick:=Time.get_ticks_usec()
+		var obj:Variant=_parse_mapping(path) if k.ends_with(".jsonl") else JSON.parse_string(FileAccess.get_file_as_string(path))
+		old+=Time.get_ticks_usec()-tick
+		if not _check(obj is Dictionary or obj is Array,k):break
+		if k.ends_with(".jsonl"):
+			if not _check(obj.size()>1000,"mapping"):break
+			result.mapping=obj.size()
+		var payload:=var_to_bytes(obj)
+		if not _check(payload.size()<=67108864,"size "+k):break
+		count+=bytes.size()
+		if frozen:
+			tick=Time.get_ticks_usec()
+			var actual:Variant=ledger.mapping(live) if k.ends_with(".jsonl") else ledger.document(live)
+			new+=Time.get_ticks_usec()-tick
+			if not _check(actual==obj and var_to_bytes(actual)==payload,"installed "+k):break
+			if k.ends_with(".jsonl"):
+				for i in 3:
+					tick=Time.get_ticks_usec()
+					var reused=ledger.mapping(live)
+					mapping_stats.append(Time.get_ticks_usec()-tick)
+					_check(reused.is_read_only() and is_same(reused,actual) and reused.values()[0].is_read_only(),"map const")
+			else:
+				var again=ledger.document(live)
+				_check(not is_same(actual,again) and again==obj,"independent "+k)
+			specs[k]=true
+			continue
+		var packed:=payload.compress(FileAccess.COMPRESSION_ZSTD)
+		var restored:Variant=bytes_to_var(packed.decompress(payload.size(),FileAccess.COMPRESSION_ZSTD))
+		if not _check(restored==obj and var_to_bytes(restored)==payload,"before "+k):break
+		specs[k]=[bytes.size(),data.sha(bytes),sink.get_position(),packed.size(),payload.size(),data.sha(payload)]
+		sink.store_buffer(packed)
+	if not frozen:
+		sink.close()
+		var pins:=FileAccess.open(output.path_join("shelf.json"),FileAccess.WRITE)
+		pins.store_string(JSON.stringify(specs))
+		pins.close()
+	else:
+		var base:String=setup.game.path_join("formal_data")
+		var program:=base.path_join("audio-program.jsonl")
+		var roles:=base.path_join("voice-roles.json")
+		var audio:=base.path_join("prelude-chapter-finish/prelude-chapter-audio-bindings-r01.json")
+		var before=load("res://old_admission.gd")
+		var live=load("res://formal/prelude_audio_admitted_catalog.gd")
+		var tick:=Time.get_ticks_usec()
+		var expected:Dictionary=before.load_current(program,roles,audio)
+		result.audio_reference=Time.get_ticks_usec()-tick
+		result.audio=[]
+		_check(expected.get("rows",{}).size()==6024,"audio ref")
+		for i in 3:
+			tick=Time.get_ticks_usec()
+			var actual:Dictionary=live.load_current(program,roles,audio)
+			result.audio.append(Time.get_ticks_usec()-tick)
+			_check(actual.is_read_only() and actual==expected and var_to_bytes(actual)==var_to_bytes(expected),"audio identity")
+			_check(live.load_current(program,roles,roles).is_empty(),"stale admission")
+	result.books={"source":count,"keys":specs.size(),"raw_us":old,"warm_mapping_us":mapping_stats,"installed_us":new}
+	_check(specs.size()==files.size(),"documents complete")

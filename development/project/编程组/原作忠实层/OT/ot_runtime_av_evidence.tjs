@@ -1,0 +1,778 @@
+// ot_runtime_av_evidence.tjs
+// Thread 190: minimal runtime A/V evidence helper for the OT candidate.
+//
+// What it does (and does not do):
+//   * Captures the real engine-side layer images (not PrintWindow / GDI).
+//     Each layer is saved as a PNG; the Python CLI composites them locally in
+//     the known OTK10Window order and runs pixel/OCR checks.
+//   * Emits only derived metadata: seq, tag, dimensions, visible/opacity,
+//     text pointer, text length, body draw counters, audio buffer state.
+//     It never logs the story text itself.
+//   * Does not draw, resize, change layers, change audio, or create a GUI.
+//   * max_frames is a HARD cap for every path (including the H462 hook and an
+//     explicit request).  force=1 bypasses only the interval_ms throttle.
+//
+// TJS2 constraints used deliberately:
+//   * no String.charCodeAt / parseInt / finally / >>> / Function.call
+//   * arrays use .count; dictionaries use %[...] / ["key"]
+//   * every optional global is accessed through try/catch so a missing
+//     module is counted, not turned into an exception.
+//
+// Integration (one call, after the OT modules and before the scene starts):
+//   try {
+//     Scripts.execStorage("ot_runtime_av_evidence.tjs");
+//     OTK10RuntimeAVEvidenceInstall(
+//       "D:/.../ot_av_evidence/",
+//       %[interval_ms: 1500, max_frames: 48, capture_on_text: 1, periodic: 0]);
+//   } catch (eAV) { Debug.message("[OTAV] INSTALL_FAIL " + eAV.message); }
+//
+// The directory must already exist.  If the path is empty, Debug.logLocation
+// is used (the candidate savedata directory).
+
+var OTK10AVVersion = "1.1";
+var OTK10AVDir = "";
+var OTK10AVSession = "";
+var OTK10AVSeq = 0;
+var OTK10AVCaptures = 0;
+var OTK10AVErrors = 0;
+var OTK10AVInstalled = 0;
+var OTK10AVEnabled = 1;
+var OTK10AVTimer = void;
+var OTK10AVIntervalMs = 1500;
+var OTK10AVMaxFrames = 48;
+var OTK10AVCaptureOnText = 1;
+var OTK10AVPeriodic = 0;
+var OTK10AVLastTick = 0;
+var OTK10AVLastCaptureMs = 0;
+var OTK10AVSkippedMax = 0;
+var OTK10AVSkippedInterval = 0;
+var OTK10AVSkipLogs = 0;
+var OTK10AVRequestArmed = 1;
+var OTK10AVRequestName = "otav_request.flag";
+var OTK10AVOrigH462 = void;
+var OTK10AVH462Wrapped = 0;
+var OTK10AVOrigBodyOnMessage = void;
+var OTK10AVBodyWrapped = 0;
+var OTK10AVExtraLayers = [];
+var OTK10AVExtraNames = [];
+
+function OTK10AVMissing(value)
+{
+    var t = typeof value;
+    return (t == "void" || t == "undefined" || t == "Undefined" || value === null);
+}
+
+function OTK10AVNow()
+{
+    try { return 0 + (new Date()).getTime(); }
+    catch (eNow) { return 0; }
+}
+
+function OTK10AVPad4(value)
+{
+    var s = "" + value;
+    while (s.length < 4) s = "0" + s;
+    return s;
+}
+
+function OTK10AVDirNormalize(dir)
+{
+    var s = "";
+    try { s = "" + dir; } catch (eDir) { s = ""; }
+    if (s == "") return "";
+    var last = s.charAt(s.length - 1);
+    if (last != "/" && last != "\\") s = s + "/";
+    return s;
+}
+
+function OTK10AVLog(tag, message)
+{
+    try { Debug.message("[OTAV] " + tag + " " + message); }
+    catch (eLog) { }
+}
+
+// Save into the requested directory; if it does not exist, fall back once to
+// Debug.logLocation (the candidate savedata directory, which always exists).
+// Returns the actual file path, or "" on failure.
+function OTK10AVSaveBitmap(bmp, prefix, name)
+{
+    var file = OTK10AVDir + prefix + "_" + name + ".png";
+    try
+    {
+        bmp.save(file, "png");
+        return file;
+    }
+    catch (eFirst)
+    {
+        var fallback = "";
+        try { fallback = OTK10AVDirNormalize("" + Debug.logLocation); }
+        catch (eLogLoc) { fallback = ""; }
+        if (fallback != "" && fallback != OTK10AVDir)
+        {
+            OTK10AVDir = fallback;
+            file = OTK10AVDir + prefix + "_" + name + ".png";
+            try
+            {
+                bmp.save(file, "png");
+                OTK10AVLog("DIR_FALLBACK", "dir=" + OTK10AVDir +
+                           " reason=" + eFirst.message);
+                return file;
+            }
+            catch (eSecond) { return ""; }
+        }
+        return "";
+    }
+}
+
+function OTK10AVOption(options, name, fallback)
+{
+    if (OTK10AVMissing(options)) return fallback;
+    var v = void;
+    try { v = options["" + name]; }
+    catch (eOpt) { return fallback; }
+    if (OTK10AVMissing(v)) return fallback;
+    return v;
+}
+
+function OTK10AVSafeInt(obj, name, fallback)
+{
+    var v = fallback;
+    try { v = 0 + obj["" + name]; } catch (eInt) { v = fallback; }
+    return v;
+}
+
+function OTK10AVSafeText(obj, name, fallback)
+{
+    var v = fallback;
+    try { v = "" + obj["" + name]; } catch (eText) { v = fallback; }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Layer list.  Order is the OTK10Window construction order in
+// ot_scene_bridge.tjs (primary layer first, then effect/char/text/name/
+// status/transition/choice).  nameLayer is a child of textLayer and is
+// composited immediately after it by the CLI.
+// ---------------------------------------------------------------------------
+function OTK10AVLayerSpecs()
+{
+    var a = [];
+    try { a.push(%[name: "layer", obj: OTK10Win.layer]); } catch (e0) { }
+    try { a.push(%[name: "effect", obj: OTK10Win.effectLayer]); } catch (e1) { }
+    try { a.push(%[name: "char", obj: OTK10Win.charLayer]); } catch (e2) { }
+    try { a.push(%[name: "text", obj: OTK10Win.textLayer]); } catch (e3) { }
+    try { a.push(%[name: "name", obj: OTK10Win.nameLayer]); } catch (e4) { }
+    try { a.push(%[name: "status", obj: OTK10Win.statusLayer]); } catch (e5) { }
+    try { a.push(%[name: "transition", obj: OTK10Win.transitionLayer]); } catch (e6) { }
+    try { a.push(%[name: "choice", obj: OTK10Win.choiceLayer]); } catch (e7) { }
+    var i = 0;
+    while (i < OTK10AVExtraLayers.count)
+    {
+        var extraName = "extra_" + OTK10AVExtraNames[i];
+        a.push(%[name: extraName, obj: OTK10AVExtraLayers[i], extra: 1]);
+        i = i + 1;
+    }
+    return a;
+}
+
+function OTK10AVCaptureLayers(seq, prefix)
+{
+    var ok = 0;
+    var fail = 0;
+    var specs = OTK10AVLayerSpecs();
+    var i = 0;
+    while (i < specs.count)
+    {
+        var spec = specs[i];
+        var layer = spec.obj;
+        var name = spec.name;
+        if (OTK10AVMissing(layer))
+        {
+            OTK10AVLog("LAYER", "seq=" + seq + " name=" + name +
+                       " ok=0 reason=void");
+            fail = fail + 1;
+            i = i + 1;
+        }
+        else
+        {
+            var visible = 0;
+            var opacity = 255;
+            var lw = -1;
+            var lh = -1;
+            var left = 0;
+            var top = 0;
+            var ltype = -1;
+            try { visible = (layer.visible == true) ? 1 : 0; } catch (eV) { }
+            try { opacity = 0 + layer.opacity; } catch (eO) { }
+            try { lw = 0 + layer.imageWidth; } catch (eW) { }
+            try { lh = 0 + layer.imageHeight; } catch (eH) { }
+            try { left = 0 + layer.left; } catch (eL) { }
+            try { top = 0 + layer.top; } catch (eT) { }
+            try { ltype = 0 + layer.type; } catch (eType) { }
+            try
+            {
+                var bmp = new Bitmap();
+                layer.copyToBitmapFromMainImage(bmp);
+                var file = OTK10AVSaveBitmap(bmp, prefix, name);
+                if (file == "")
+                    throw new Exception("save_failed");
+                OTK10AVLog("LAYER", "seq=" + seq + " name=" + name +
+                           " ok=1 visible=" + visible + " opacity=" + opacity +
+                           " type=" + ltype + " w=" + lw + " h=" + lh +
+                           " left=" + left + " top=" + top +
+                           " file=" + file);
+                ok = ok + 1;
+            }
+            catch (eSave)
+            {
+                OTK10AVLog("LAYER", "seq=" + seq + " name=" + name +
+                           " ok=0 visible=" + visible + " opacity=" + opacity +
+                           " type=" + ltype + " w=" + lw + " h=" + lh +
+                           " error=" + eSave.message);
+                fail = fail + 1;
+                OTK10AVErrors = OTK10AVErrors + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return %[ok: ok, fail: fail];
+}
+
+// ---------------------------------------------------------------------------
+// Text / body metadata.  Only lengths and counters are emitted.
+// ---------------------------------------------------------------------------
+function OTK10AVBodyMeta(rec)
+{
+    var d = %[obj: -1, chars: -1, lines: -1, drawn: -1, draw_count: -1,
+              status: -1, status_source: "", rect_t: -1, rect_b: -1,
+              text_set: -1, layer_ok: 0, text_layer_ok: 0];
+    if (OTK10AVMissing(rec)) return d;
+    try { d.obj = 0 + rec.obj; } catch (e0) { }
+    try { d.chars = ("" + rec.text).length; } catch (e1) { }
+    try { d.lines = 0 + rec.line_count; } catch (e2) { }
+    try { d.drawn = 0 + rec.drawn; } catch (e3) { }
+    try { d.draw_count = 0 + rec.draw_count; } catch (e4) { }
+    try { d.status = 0 + rec.status; } catch (e5) { }
+    try { d.status_source = "" + rec.status_source; } catch (e6) { }
+    try { d.rect_t = 0 + rec.rect_t; } catch (e7) { }
+    try { d.rect_b = 0 + rec.rect_b; } catch (e8) { }
+    try { d.text_set = 0 + rec.text_set; } catch (e9) { }
+    try { d.layer_ok = OTK10AVMissing(rec.layer) ? 0 : 1; } catch (e10) { }
+    try { d.text_layer_ok = OTK10AVMissing(rec.text_layer) ? 0 : 1; } catch (e11) { }
+    return d;
+}
+
+function OTK10AVLastBodyRec()
+{
+    var rec = void;
+    try
+    {
+        var i = (0 + OTK10BodyOrder.count) - 1;
+        while (i >= 0)
+        {
+            var r = OTK10BodyObjects["" + OTK10BodyOrder[i]];
+            if (!OTK10AVMissing(r))
+            {
+                if ((0 + r.text_set) == 1)
+                {
+                    rec = r;
+                    i = -1;
+                }
+            }
+            if (i >= 0) i = i - 1;
+        }
+    }
+    catch (eOrder) { rec = void; }
+    return rec;
+}
+
+function OTK10AVTextMeta(seq, rec)
+{
+    var ptr = -1;
+    var chars = -1;
+    var nameChars = -1;
+    var textLines = -1;
+    var captured = -1;
+    var drawn = -1;
+    var sentinel = -1;
+    var unproven = -1;
+    var bodyDraws = -1;
+    var noRect = -1;
+    var noFont = -1;
+    try { ptr = 0 + OTK10StoryCurrentPtr; } catch (e0) { }
+    try { chars = ("" + OTK10StoryCurrentDisplay).length; } catch (e1) { }
+    try { nameChars = ("" + OTK10StoryCurrentName).length; } catch (e2) { }
+    try { textLines = 0 + OTK10TextLines; } catch (e3) { }
+    try { captured = 0 + OTK10StoryTextCaptured; } catch (e4) { }
+    try { drawn = 0 + OTK10StoryTextDrawn; } catch (e5) { }
+    try { sentinel = 0 + OTK10StoryTextDrawSentinel; } catch (e6) { }
+    try { unproven = 0 + OTK10StoryTextDrawUnproven; } catch (e7) { }
+    try { bodyDraws = 0 + OTK10BodyDrawCount; } catch (e8) { }
+    try { noRect = 0 + OTK10BodyDrawSkippedNoRect; } catch (e9) { }
+    try { noFont = 0 + OTK10BodyDrawSkippedNoFont; } catch (e10) { }
+    if (OTK10AVMissing(rec)) rec = OTK10AVLastBodyRec();
+    var b = OTK10AVBodyMeta(rec);
+    OTK10AVLog("TEXT", "seq=" + seq + " ptr=" + ptr + " chars=" + chars +
+               " name_chars=" + nameChars + " text_lines=" + textLines +
+               " story_captured=" + captured + " story_drawn=" + drawn +
+               " draw_sentinel=" + sentinel + " draw_unproven=" + unproven +
+               " body_draws=" + bodyDraws + " body_no_rect=" + noRect +
+               " body_no_font=" + noFont + " body_obj=" + b.obj +
+               " body_chars=" + b.chars + " body_lines=" + b.lines +
+               " body_drawn=" + b.drawn + " body_draw_count=" + b.draw_count +
+               " body_status=" + b.status +
+               " body_status_source=" + b.status_source +
+               " body_rect_t=" + b.rect_t + " body_rect_b=" + b.rect_b +
+               " body_text_set=" + b.text_set +
+               " body_layer=" + b.layer_ok + " body_text_layer=" + b.text_layer_ok);
+    return %[ptr: ptr, chars: chars, name_chars: nameChars,
+              body: b, text_lines: textLines];
+}
+
+// ---------------------------------------------------------------------------
+// Audio meta.  This is the event/state layer only; it is not PCM and it is
+// never treated as "heard".  The CLI resolves the same path to decoded PCM
+// separately and can accept a process-loopback WAV as the sample layer.
+// ---------------------------------------------------------------------------
+function OTK10AVBufferState(name, buf, path, token)
+{
+    if (OTK10AVMissing(buf)) return void;
+    var d = %[name: name, status: "unknown", position: -1, total_ms: -1,
+              volume: -1, paused: -1, frequency: -1, channels: -1,
+              bits: -1, looping: -1, sample_position: -1,
+              path: "", token: ""];
+    try { d.status = "" + buf.status; } catch (e0) { }
+    try { d.position = 0 + buf.position; } catch (e1) { }
+    try { d.total_ms = 0 + buf.totalTime; } catch (e2) { }
+    try { d.volume = 0 + buf.volume; } catch (e3) { }
+    try { d.paused = (buf.paused == true) ? 1 : 0; } catch (e4) { }
+    try { d.frequency = 0 + buf.frequency; } catch (e5) { }
+    try { d.channels = 0 + buf.channels; } catch (e6) { }
+    try { d.bits = 0 + buf.bits; } catch (e7) { }
+    try { d.looping = (buf.looping == true) ? 1 : 0; } catch (e8) { }
+    try { d.sample_position = 0 + buf.samplePosition; } catch (e9) { }
+    if (!OTK10AVMissing(path)) { try { d.path = "" + path; } catch (e10) { } }
+    if (!OTK10AVMissing(token)) { try { d.token = "" + token; } catch (e11) { } }
+    return d;
+}
+
+function OTK10AVAudioLines(seq)
+{
+    var list = OTK10RuntimeAVEvidenceAudioState();
+    var i = 0;
+    while (i < list.count)
+    {
+        var d = list[i];
+        var line = "seq=" + seq + " name=" + d.name + " status=" + d.status +
+                   " position=" + d.position + " total_ms=" + d.total_ms +
+                   " volume=" + d.volume + " paused=" + d.paused +
+                   " frequency=" + d.frequency + " channels=" + d.channels +
+                   " bits=" + d.bits + " looping=" + d.looping +
+                   " sample_position=" + d.sample_position;
+        if (d.path != "") line = line + " path=" + d.path;
+        if (d.token != "") line = line + " token=" + d.token;
+        OTK10AVLog("AUDIO", line);
+        i = i + 1;
+    }
+}
+
+function OTK10RuntimeAVEvidenceAudioState()
+{
+    var a = [];
+    var voicePath = "";
+    var voiceToken = "";
+    try { voiceToken = "" + OTK10VoiceToken; } catch (eToken) { voiceToken = ""; }
+    try
+    {
+        if (!OTK10AVMissing(OTK10VoiceCatalog) && voiceToken != "")
+            voicePath = "" + OTK10VoiceCatalog["" + voiceToken];
+    }
+    catch (eVoicePath) { voicePath = ""; }
+    try
+    {
+        var bgm = OTK10AVBufferState("bgm", OTK10BgmBuffer, OTK10BgmPath, "");
+        if (!OTK10AVMissing(bgm)) a.push(bgm);
+    }
+    catch (eBgm) { }
+    try
+    {
+        var voice = OTK10AVBufferState("voice", OTK10VoiceBuffer, voicePath,
+                                       voiceToken);
+        if (!OTK10AVMissing(voice)) a.push(voice);
+    }
+    catch (eVoice) { }
+    try
+    {
+        var se = OTK10AVBufferState("se", OTK10SeBuffer, OTK10SePath, "");
+        if (!OTK10AVMissing(se)) a.push(se);
+    }
+    catch (eSe) { }
+    try
+    {
+        var next = OTK10AVBufferState("bgm_next", OTK10BgmNextBuffer, "", "");
+        if (!OTK10AVMissing(next)) a.push(next);
+    }
+    catch (eNext) { }
+    return a;
+}
+
+// ---------------------------------------------------------------------------
+// Public capture API.  force=1 bypasses only the interval_ms throttle.
+// The max_frames cap is a HARD bound for every capture path, including the
+// H462 text hook and an explicit request.  This is the repair for the live
+// 189-02 overcapture (max_frames=24 produced seq=530 / 4240 PNGs because the
+// old hook passed force=1 and the old cap skipped only when force!=1).
+// ---------------------------------------------------------------------------
+function OTK10AVCaptureSkip(reason, tag)
+{
+    if (reason == "max_frames")
+    {
+        OTK10AVSkippedMax = OTK10AVSkippedMax + 1;
+        if (OTK10AVSkippedMax <= 3)
+            OTK10AVLog("CAPTURE_SKIP", "tag=" + tag + " reason=max_frames seq=" +
+                       OTK10AVSeq + " max_frames=" + OTK10AVMaxFrames +
+                       " skipped=" + OTK10AVSkippedMax);
+    }
+    else
+    {
+        OTK10AVSkippedInterval = OTK10AVSkippedInterval + 1;
+        if (OTK10AVSkippedInterval <= 3)
+            OTK10AVLog("CAPTURE_SKIP", "tag=" + tag + " reason=interval seq=" +
+                       OTK10AVSeq + " interval_ms=" + OTK10AVIntervalMs +
+                       " skipped=" + OTK10AVSkippedInterval);
+    }
+}
+
+function OTK10AVCapture(tag, force, rec)
+{
+    if (OTK10AVEnabled != 1) return 0;
+    if (OTK10AVMissing(force)) force = 0;
+    if (OTK10AVMissing(OTK10Win))
+    {
+        try { OTK10EnsureWindow(); } catch (eWin) { }
+    }
+    if (OTK10AVMissing(OTK10Win))
+    {
+        OTK10AVLog("CAPTURE_FAIL", "tag=" + tag + " stage=window error=no_window");
+        OTK10AVErrors = OTK10AVErrors + 1;
+        return 0;
+    }
+    if (OTK10AVSeq >= OTK10AVMaxFrames)
+    {
+        OTK10AVCaptureSkip("max_frames", tag);
+        return 0;
+    }
+    var now = OTK10AVNow();
+    var minInterval = OTK10AVIntervalMs;
+    if (minInterval < 300) minInterval = 300;
+    if (force != 1 && OTK10AVLastCaptureMs > 0 &&
+        (now - OTK10AVLastCaptureMs) < minInterval)
+    {
+        OTK10AVCaptureSkip("interval", tag);
+        return 0;
+    }
+    if (OTK10AVDir == "")
+    {
+        var fallback = "";
+        try { fallback = "" + Debug.logLocation; } catch (eLogLoc) { fallback = ""; }
+        OTK10AVDir = OTK10AVDirNormalize(fallback);
+    }
+    if (OTK10AVDir == "") return 0;
+    if (OTK10AVSession == "") OTK10AVSession = "" + now;
+    var seq = OTK10AVSeq + 1;
+    OTK10AVSeq = seq;
+    var prefix = "otav_" + OTK10AVSession + "_" + OTK10AVPad4(seq);
+    OTK10AVLog("FRAME", "seq=" + seq + " tag=" + tag + " t=" + now +
+               " dir=" + OTK10AVDir + " prefix=" + prefix);
+    var layers = OTK10AVCaptureLayers(seq, prefix);
+    OTK10AVTextMeta(seq, rec);
+    OTK10AVAudioLines(seq);
+    if (layers.ok <= 0)
+    {
+        OTK10AVLog("CAPTURE_FAIL", "seq=" + seq + " tag=" + tag +
+                   " stage=layers error=no_layer_saved");
+        OTK10AVErrors = OTK10AVErrors + 1;
+        return 0;
+    }
+    OTK10AVLog("DONE", "seq=" + seq + " tag=" + tag +
+               " layers_ok=" + layers.ok + " layers_fail=" + layers.fail);
+    OTK10AVCaptures = OTK10AVCaptures + 1;
+    OTK10AVLastCaptureMs = now;
+    return 1;
+}
+
+function OTK10RuntimeAVEvidenceCapture(tag, force, rec)
+{
+    var t = "capture";
+    try { t = "" + tag; } catch (eTag) { t = "capture"; }
+    return OTK10AVCapture(t, force, rec);
+}
+
+function OTK10RuntimeAVEvidenceRegisterLayer(name, layer)
+{
+    if (OTK10AVMissing(layer)) return 0;
+    try
+    {
+        var key = "" + name;
+        var i = 0;
+        while (i < OTK10AVExtraNames.count)
+        {
+            if (OTK10AVExtraNames[i] == key)
+            {
+                OTK10AVExtraLayers[i] = layer;
+                return 1;
+            }
+            i = i + 1;
+        }
+        OTK10AVExtraNames.push(key);
+        OTK10AVExtraLayers.push(layer);
+        return 1;
+    }
+    catch (eReg) { return 0; }
+}
+
+// H191 convenience: register the body's own layers (if it created new ones)
+// and capture immediately after a successful draw.  Only lengths/counters are
+// logged; the layer images stay local.
+function OTK10RuntimeAVEvidenceCaptureBody(rec, tag)
+{
+    if (!OTK10AVMissing(rec))
+    {
+        try
+        {
+            if (!OTK10AVMissing(rec.layer))
+                OTK10RuntimeAVEvidenceRegisterLayer("h191_body", rec.layer);
+            if (!OTK10AVMissing(rec.text_layer))
+                OTK10RuntimeAVEvidenceRegisterLayer("h191_text", rec.text_layer);
+        }
+        catch (eRegBody) { }
+    }
+    var t = "h191_body";
+    try { if (!OTK10AVMissing(tag) && ("" + tag) != "") t = "" + tag; }
+    catch (eTag) { t = "h191_body"; }
+    return OTK10AVCapture(t, 1, rec);
+}
+
+function OTK10RuntimeAVEvidenceTextState(rec)
+{
+    if (OTK10AVMissing(rec)) rec = OTK10AVLastBodyRec();
+    var b = OTK10AVBodyMeta(rec);
+    var ptr = -1;
+    var chars = -1;
+    var nameChars = -1;
+    try { ptr = 0 + OTK10StoryCurrentPtr; } catch (e0) { }
+    try { chars = ("" + OTK10StoryCurrentDisplay).length; } catch (e1) { }
+    try { nameChars = ("" + OTK10StoryCurrentName).length; } catch (e2) { }
+    return %[ptr: ptr, chars: chars, name_chars: nameChars, body: b];
+}
+
+// ---------------------------------------------------------------------------
+// Runtime hooks.  Only the actual dispatch entry (OTK10NativeHandlers 4398752)
+// is wrapped when present; otherwise the global OTK10H462Real is wrapped.
+// This avoids double-wrapping and recursion.  H191 can call
+// OTK10RuntimeAVEvidenceCapture("h191_body", 0, rec) after a successful draw.
+// ---------------------------------------------------------------------------
+function OTK10AVH462Hook(framePtr)
+{
+    var r = OTK10AVOrigH462(framePtr);
+    try
+    {
+        if (OTK10AVCaptureOnText == 1) OTK10AVCapture("h462", 0);
+    }
+    catch (eCap) { OTK10AVLog("CAPTURE_FAIL", "tag=h462 stage=hook error=" + eCap.message); }
+    return r;
+}
+
+function OTK10AVInstallH462Hook()
+{
+    var wrapped = 0;
+    try
+    {
+        if (!OTK10AVMissing(OTK10NativeHandlers))
+        {
+            var h = OTK10NativeHandlers["" + 4398752];
+            if (OTK10IsFunction(h))
+            {
+                OTK10AVOrigH462 = h;
+                OTK10NativeHandlers["" + 4398752] = OTK10AVH462Hook;
+                wrapped = 1;
+            }
+        }
+    }
+    catch (eTable) { }
+    if (wrapped == 0)
+    {
+        try
+        {
+            if (OTK10IsFunction(OTK10H462Real))
+            {
+                OTK10AVOrigH462 = OTK10H462Real;
+                OTK10H462Real = OTK10AVH462Hook;
+                wrapped = 1;
+            }
+        }
+        catch (eGlobal) { }
+    }
+    OTK10AVH462Wrapped = wrapped;
+    return wrapped;
+}
+
+function OTK10AVBodyHook(ptr)
+{
+    var r = OTK10AVOrigBodyOnMessage(ptr);
+    try
+    {
+        if (OTK10AVCaptureOnText == 1)
+        {
+            var now = OTK10AVNow();
+            if ((now - OTK10AVLastCaptureMs) >= 1200)
+                OTK10AVCapture("body_msg", 0);
+        }
+    }
+    catch (eCap) { OTK10AVLog("CAPTURE_FAIL", "tag=body_msg stage=hook error=" + eCap.message); }
+    return r;
+}
+
+function OTK10RuntimeAVEvidenceInstallBodyHook()
+{
+    if (OTK10AVBodyWrapped == 1) return 1;
+    try
+    {
+        if (OTK10IsFunction(OTK10BodyOnMessage))
+        {
+            OTK10AVOrigBodyOnMessage = OTK10BodyOnMessage;
+            OTK10BodyOnMessage = OTK10AVBodyHook;
+            OTK10AVBodyWrapped = 1;
+        }
+    }
+    catch (eBody) { }
+    return OTK10AVBodyWrapped;
+}
+
+function OTK10AVRequestExists()
+{
+    var req = 0;
+    try { req = Storages.isExistentStorage(OTK10AVRequestName) ? 1 : 0; }
+    catch (e0) { req = 0; }
+    if (req == 0 && OTK10AVDir != "")
+    {
+        try { req = Storages.isExistentStorage(OTK10AVDir + OTK10AVRequestName) ? 1 : 0; }
+        catch (e1) { req = 0; }
+    }
+    return req;
+}
+
+function OTK10AVTick()
+{
+    if (OTK10AVInstalled != 1 || OTK10AVEnabled != 1) return;
+    try
+    {
+        var req = OTK10AVRequestExists();
+        if (req == 1 && OTK10AVRequestArmed == 1)
+        {
+            OTK10AVRequestArmed = 0;
+            OTK10AVLog("REQUEST", "flag=" + OTK10AVRequestName + " action=capture");
+            OTK10AVCapture("request", 1);
+        }
+        else if (req == 0)
+        {
+            OTK10AVRequestArmed = 1;
+        }
+        if (OTK10AVPeriodic == 1 && OTK10AVRequestArmed == 1)
+        {
+            var now = OTK10AVNow();
+            if ((now - OTK10AVLastTick) >= OTK10AVIntervalMs &&
+                OTK10AVSeq < OTK10AVMaxFrames)
+            {
+                OTK10AVLastTick = now;
+                OTK10AVCapture("tick", 0);
+            }
+        }
+    }
+    catch (eTick)
+    {
+        OTK10AVErrors = OTK10AVErrors + 1;
+        OTK10AVLog("TICK_FAIL", "error=" + eTick.message);
+    }
+}
+
+function OTK10RuntimeAVEvidenceStop()
+{
+    OTK10AVEnabled = 0;
+    if (!OTK10AVMissing(OTK10AVTimer))
+    {
+        try { OTK10AVTimer.enabled = false; } catch (eStop) { }
+    }
+    OTK10AVLog("STOP", "seq=" + OTK10AVSeq + " captures=" + OTK10AVCaptures +
+               " errors=" + OTK10AVErrors + " skipped_max=" + OTK10AVSkippedMax +
+               " skipped_interval=" + OTK10AVSkippedInterval);
+    return 1;
+}
+
+function OTK10RuntimeAVEvidenceStatus()
+{
+    return %[version: OTK10AVVersion, installed: OTK10AVInstalled,
+              enabled: OTK10AVEnabled, dir: OTK10AVDir,
+              session: OTK10AVSession, seq: OTK10AVSeq,
+              captures: OTK10AVCaptures, errors: OTK10AVErrors,
+              skipped_max: OTK10AVSkippedMax,
+              skipped_interval: OTK10AVSkippedInterval,
+              h462_wrapped: OTK10AVH462Wrapped,
+              body_wrapped: OTK10AVBodyWrapped,
+              extra_layers: OTK10AVExtraLayers.count];
+}
+
+function OTK10RuntimeAVEvidenceInstall(dir, options)
+{
+    if (OTK10AVInstalled == 1) return 1;
+    try
+    {
+        var target = dir;
+        if (OTK10AVMissing(target) || ("" + target) == "")
+        {
+            try { target = "" + Debug.logLocation; } catch (eLog) { target = ""; }
+        }
+        OTK10AVDir = OTK10AVDirNormalize(target);
+        if (OTK10AVDir == "")
+        {
+            OTK10AVLog("INSTALL_FAIL", "reason=empty_dir");
+            return 0;
+        }
+        OTK10AVIntervalMs = 0 + OTK10AVOption(options, "interval_ms", OTK10AVIntervalMs);
+        OTK10AVMaxFrames = 0 + OTK10AVOption(options, "max_frames", OTK10AVMaxFrames);
+        OTK10AVCaptureOnText = 0 + OTK10AVOption(options, "capture_on_text", OTK10AVCaptureOnText);
+        OTK10AVPeriodic = 0 + OTK10AVOption(options, "periodic", OTK10AVPeriodic);
+        if (OTK10AVIntervalMs < 300) OTK10AVIntervalMs = 300;
+        if (OTK10AVMaxFrames < 1) OTK10AVMaxFrames = 1;
+        OTK10AVSession = "" + OTK10AVNow();
+        OTK10AVInstallH462Hook();
+        OTK10RuntimeAVEvidenceInstallBodyHook();
+        try
+        {
+            OTK10AVTimer = new Timer(OTK10AVTick, "");
+            OTK10AVTimer.interval = 400;
+            OTK10AVTimer.enabled = true;
+        }
+        catch (eTimer)
+        {
+            OTK10AVErrors = OTK10AVErrors + 1;
+            OTK10AVLog("TIMER_FAIL", "error=" + eTimer.message);
+        }
+        OTK10AVInstalled = 1;
+        OTK10AVLog("INSTALL", "version=" + OTK10AVVersion +
+                   " dir=" + OTK10AVDir + " session=" + OTK10AVSession +
+                   " interval_ms=" + OTK10AVIntervalMs +
+                   " max_frames=" + OTK10AVMaxFrames +
+                   " capture_on_text=" + OTK10AVCaptureOnText +
+                   " periodic=" + OTK10AVPeriodic +
+                   " h462_wrapped=" + OTK10AVH462Wrapped +
+                   " body_wrapped=" + OTK10AVBodyWrapped);
+        return 1;
+    }
+    catch (eInstall)
+    {
+        OTK10AVErrors = OTK10AVErrors + 1;
+        OTK10AVLog("INSTALL_FAIL", "error=" + eInstall.message);
+        return 0;
+    }
+}

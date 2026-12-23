@@ -1,0 +1,1417 @@
+// Same-world scheduler for native mode=2 system SOB calls.
+// The module buffer, relocation vectors, zero sentinel and saved return PC
+// follow the observed 4A7000/41BD90 loader path.  This is not the TOB
+// 4AC960 loader and does not replace the active source world.
+//
+// v3 common-function-library binding, 2026-10-30:
+//   The v2 "root MAIN" binding was reproduced as the actual scene12 group-3
+//   error.  EyeCatch body is 1392600844; its g3 table entry at site 4652 is
+//   offset 7960.  With the v2 MAIN body 1392597260 the relocated value became
+//   1392597260 + 7960 = 1392605220, which is exactly EyeCatch body + 4376.
+//   That is the next allocation's body, not a function library.  The VM then
+//   executed op4 at body+4648, afterPC=body+4376, immediately followed by
+//   op0 yield: 15 op8 pushes + op4 return = 64 bytes per ring, repeated for
+//   three rings with no return/free/native transition.  Stack capacity was not
+//   the cause and EyeCatch must not be skipped.
+//
+//   Real source metadata, read locally with lucifen_sob_loader.parse_container
+//   (no original script text is copied here):
+//     MAIN     sha256 f776e630...b626fa, header 2256, code 3364, body 3583,
+//              groups 25/33/15/2/202/0, own g3 max offset 19100.
+//     FUNC_LIB sha256 89a4998a...58e0be0, header 13296, code 25236,
+//              body 25302, groups 93/183/0/0/1381/0, g3 empty.
+//     EyeCatch sha256 a3f96a31...57d856, header 11348, code 11348,
+//              body 11727, groups 17/32/0/15/582/0, g3 max offset 22000.
+//   MAIN body is 3583 bytes, so neither 7960 nor 22000 (nor MAIN's own
+//   19100 g3 maximum) can be an offset into MAIN.  FUNC_LIB body 25302
+//   contains both 7960 and 22000.  The old inference "the unique assignment
+//   at 0x40CE86/0x40CE92/0x40CEA0 is followed by a MAIN request, therefore
+//   g3 is MAIN" is removed; the observed range is the counterexample.
+//
+//   Host-side provenance note: the source-side unique assignment and native
+//   initial controller field ([app+0x1AB8]+0xD4) are not proven on this host.
+//   No world.ctx+0xD4 probe and no synthetic controller field is introduced;
+//   this comment records the gap instead of filling it.
+//
+//   Binding order for every world:
+//     1. reuse a previously built real FUNC_LIB binding on this world/memory;
+//     2. otherwise load real FUNC_LIB through the existing 5-argument system
+//        SOB provider exactly once, relocate it into the existing script
+//        arena, and cache it.  FUNC_LIB startup is not executed: entered and
+//        vm_entered stay 0.  MAIN is never loaded or executed.
+//   FUNC_LIB's own g3 table is empty in the measured file; its own relocated
+//   body is used as funcBase during its build (an unused argument for the real
+//   file) and consumers use that same body as their group-3 base.
+//   A legacy world.system_sob_root_main cache written by v2 is never reused:
+//   v2 stored a 3583-byte MAIN body there, which cannot contain 7960/22000.
+//   The field remains only as a FUNC_LIB alias for callers that still read it,
+//   and the binding's name is explicitly 'FUNC_LIB'.
+//   0x5355E4 is mirrored only to the confirmed FUNC_LIB body base.
+//
+//   Groups 0..2 still go through the real current-world RSceneCbResolveExpr.
+//   At the relocation contract boundary every group-3 offset is checked
+//   against the FUNC_LIB code/body extent; no per-opcode guard is added.
+
+var RSceneSystemSobDispatchVersion = 'r-scene-system-sob-dispatch/3';
+
+function RSceneSystemSobMissing(v)
+{
+    var t = typeof v;
+    return t == 'void' || t == 'undefined' || t == 'Undefined' || v === null;
+}
+
+function RSceneSystemSobFunction(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function RSceneSystemSobIsFunction(fn)
+{
+    if (RSceneSystemSobMissing(fn)) return 0;
+    try { return fn instanceof 'Function' ? 1 : 0; } catch (e) { return 0; }
+}
+
+function RSceneSystemSobEnsureManager(world)
+{
+    var adapterInstall = RSceneSystemSobFunction('RSceneSystemManagerSourceAdapterInstall');
+    if (RSceneSystemSobIsFunction(adapterInstall) == 1)
+    {
+        try
+        {
+            var adapterInstalled = adapterInstall(world, %[
+                default_effect_type: 0x2EE0,
+                require_source_resolution: 1
+            ]);
+            if (!RSceneSystemSobMissing(adapterInstalled)
+                && !RSceneSystemSobMissing(adapterInstalled.ok)
+                && (0 + adapterInstalled.ok) == 1)
+                return 1;
+            RSceneSystemSobLog('SYSTEM-MANAGER', 'source_adapter_rejected=' + adapterInstalled);
+        }
+        catch (eAdapter)
+        {
+            RSceneSystemSobLog('SYSTEM-MANAGER', 'source_adapter_exception=' + eAdapter);
+        }
+    }
+    var statusFn = RSceneSystemSobFunction('RSceneSystemManagerStatus');
+    if (RSceneSystemSobIsFunction(statusFn) == 1)
+    {
+        var status = statusFn(world);
+        if (!RSceneSystemSobMissing(status) && !RSceneSystemSobMissing(status.ok)
+            && (0 + status.ok) == 1)
+            return 1;
+    }
+    var installFn = RSceneSystemSobFunction('RSceneSystemManagerInstall');
+    if (RSceneSystemSobIsFunction(installFn) != 1) return 0;
+    try
+    {
+        var installed = installFn(world, %[]);
+        if (!RSceneSystemSobMissing(installed) && !RSceneSystemSobMissing(installed.ok)
+            && (0 + installed.ok) == 1)
+            return 1;
+        RSceneSystemSobLog('SYSTEM-MANAGER', 'install_rejected=' + installed);
+    }
+    catch (e)
+    {
+        RSceneSystemSobLog('SYSTEM-MANAGER', 'install_exception=' + e);
+    }
+    return 0;
+}
+
+function RSceneSystemSobEnsureEyecatchObjects(world)
+{
+    var install = RSceneSystemSobFunction('RSceneSystemEyecatchObjectInstall');
+    if (RSceneSystemSobIsFunction(install) != 1) return 0;
+    try
+    {
+        var installed = install(world, %[]);
+        if (!RSceneSystemSobMissing(installed) && !RSceneSystemSobMissing(installed.ok)
+            && (0 + installed.ok) == 1)
+            return 1;
+        RSceneSystemSobLog('SYSTEM-EYECATCH-OBJECT', 'install_rejected=' + installed);
+    }
+    catch (eEyecatch)
+    {
+        RSceneSystemSobLog('SYSTEM-EYECATCH-OBJECT', 'install_exception=' + eEyecatch);
+    }
+    return 0;
+}
+
+function RSceneSystemSobEnsureEyecatchDrawOwner(world)
+{
+    var install = RSceneSystemSobFunction('RSceneSystemEyecatchDrawOwnerInstall');
+    if (RSceneSystemSobIsFunction(install) != 1) return 0;
+    try
+    {
+        var installed = install(world, %[]);
+        if (!RSceneSystemSobMissing(installed) && !RSceneSystemSobMissing(installed.ok)
+            && (0 + installed.ok) == 1)
+            return 1;
+        RSceneSystemSobLog('SYSTEM-EYECATCH-DRAW-OWNER', 'install_rejected=' + installed);
+    }
+    catch (eOwner)
+    {
+        RSceneSystemSobLog('SYSTEM-EYECATCH-DRAW-OWNER', 'install_exception=' + eOwner);
+    }
+    return 0;
+}
+
+function RSceneSystemSobEnsureEventControl(world)
+{
+    var install = RSceneSystemSobFunction('RSceneSystemEventControlInstall');
+    if (RSceneSystemSobIsFunction(install) != 1) return 0;
+    var options = %[];
+    try
+    {
+        var win = global.UIStoryWin;
+        if (!RSceneSystemSobMissing(win) && !RSceneSystemSobMissing(win.primaryLayer))
+        {
+            var vw = win.primaryLayer.width;
+            var vh = win.primaryLayer.height;
+            if (typeof vw == 'Integer' && vw > 0) options.width = vw;
+            if (typeof vh == 'Integer' && vh > 0) options.height = vh;
+        }
+    }
+    catch (eViewport)
+    {
+    }
+    try
+    {
+        var installed = install(world, options);
+        if (!RSceneSystemSobMissing(installed) && !RSceneSystemSobMissing(installed.ok)
+            && (0 + installed.ok) == 1)
+            return 1;
+        RSceneSystemSobLog('SYSTEM-EVENT-CONTROL', 'install_rejected=' + installed);
+    }
+    catch (eEventControl)
+    {
+        RSceneSystemSobLog('SYSTEM-EVENT-CONTROL', 'install_exception=' + eEventControl);
+    }
+    return 0;
+}
+
+function RSceneSystemSobEnsureTimerBootstrap(world)
+{
+    if (RSceneSystemSobMissing(world) || !RSceneSystemSobMissing(world.system_timer_bootstrap))
+        return 0;
+    var bind = RSceneSystemSobFunction('RSceneSystemTimerBootstrapBind');
+    if (RSceneSystemSobIsFunction(bind) != 1) return 0;
+    try
+    {
+        var bound = bind(world);
+        if (!RSceneSystemSobMissing(bound) && !RSceneSystemSobMissing(bound.ok)
+            && (0 + bound.ok) == 1)
+            return 1;
+        RSceneSystemSobLog('SYSTEM-TIMER-BOOTSTRAP', 'bind_rejected=' + bound);
+    }
+    catch (eTimerBind)
+    {
+        RSceneSystemSobLog('SYSTEM-TIMER-BOOTSTRAP', 'bind_exception=' + eTimerBind);
+    }
+    return 0;
+}
+
+var RSceneSystemSobNativeReadWorld = void;
+var RSceneSystemSobVirtualWorld = void;
+
+function RSceneSystemSobNativeRead32(q)
+{
+    var w = global.RSceneSystemSobNativeReadWorld;
+    if (RSceneSystemSobMissing(w) || RSceneSystemSobMissing(w.memory))
+        throw new global.Exception('RSOB_SYSTEM_NATIVE_READ_WORLD_MISSING');
+    return RMemoryRead32(w.memory, q);
+}
+
+function RSceneSystemSobNativeRead8(q)
+{
+    var w = global.RSceneSystemSobNativeReadWorld;
+    if (RSceneSystemSobMissing(w) || RSceneSystemSobMissing(w.memory))
+        throw new global.Exception('RSOB_SYSTEM_NATIVE_READ_WORLD_MISSING');
+    return RMemoryRead8(w.memory, q);
+}
+
+function RSceneSystemSobTraceRd(q)
+{
+    var o = this;
+    o.trace.operation = 'rd32';
+    o.trace.address = q;
+    return o.base_rd(q);
+}
+
+function RSceneSystemSobTraceWr(q, v)
+{
+    var o = this;
+    o.trace.operation = 'wr32';
+    o.trace.address = q;
+    return o.base_wr(q, v);
+}
+
+function RSceneSystemSobTraceRb(q)
+{
+    var o = this;
+    o.trace.operation = 'rb8';
+    o.trace.address = q;
+    return o.base_rb(q);
+}
+
+function RSceneSystemSobTraceWb(q, v)
+{
+    var o = this;
+    o.trace.operation = 'wb8';
+    o.trace.address = q;
+    return o.base_wb(q, v);
+}
+
+function RSceneSystemSobTraceResolveWorldRelocation(group, index)
+{
+    var o = this;
+    o.trace.group = group;
+    o.trace.index = index;
+    o.trace.operation = 'resolve_expr';
+    o.trace.address = -1;
+    var resolver = RSceneSystemSobFunction('RSceneCbResolveExpr');
+    if (RSceneSystemSobIsFunction(resolver) != 1)
+        throw new global.Exception('RSOB_SYSTEM_WORLD_RELOCATION_RESOLVER_MISSING');
+    return resolver(group, index, 0);
+}
+
+function RSceneSystemSobText(e)
+{
+    if (RSceneSystemSobMissing(e)) return 'void';
+    try { if (!RSceneSystemSobMissing(e.message)) return '' + e.message; } catch (e2) { }
+    return '' + e;
+}
+
+function RSceneSystemSobLog(code, message)
+{
+    try { Debug.message('[R][SYSTEM-SOB][' + code + '] ' + message); } catch (e) { }
+}
+
+function RSceneSystemSobU32Bytes(v)
+{
+    var x = v & 0xffffffff;
+    return [x & 255, (x >> 8) & 255, (x >> 16) & 255, (x >> 24) & 255];
+}
+
+// Return the real FUNC_LIB binding cached on this world/memory.  The legacy
+// world.system_sob_root_main slot is accepted only when it already names
+// FUNC_LIB.  A v2 MAIN binding is rejected and cleared: its 3583-byte body
+// cannot cover the observed g3 offsets 7960/22000.
+function RSceneSystemSobFunctionLibraryBinding(world)
+{
+    if (RSceneSystemSobMissing(world)) return void;
+    var b = void;
+    var slot = '';
+    try { b = world.system_sob_function_library; } catch (e0) { b = void; }
+    if (RSceneSystemSobMissing(b))
+    {
+        try { b = world.system_sob_root_main; } catch (e1) { b = void; }
+        if (!RSceneSystemSobMissing(b)) slot = 'legacy';
+    }
+    if (RSceneSystemSobMissing(b)) return void;
+
+    var valid = 1;
+    var base = 0;
+    if (typeof b.body_base != 'Integer') valid = 0;
+    else
+    {
+        base = b.body_base & 0xffffffff;
+        if (base == 0) valid = 0;
+    }
+    if (valid == 1 && (RSceneSystemSobMissing(b.name) || ('' + b.name) != 'FUNC_LIB'))
+        valid = 0;
+    if (valid == 1 && !RSceneSystemSobMissing(b.kind)
+        && ('' + b.kind) != 'r-scene-system-sob-function-library')
+        valid = 0;
+    if (valid == 1 && (typeof b.body_bytes != 'Integer' || b.body_bytes <= 0
+        || b.body_bytes > 0xffffffff))
+        valid = 0;
+    if (valid == 1 && (typeof b.code_bytes != 'Integer' || b.code_bytes < 0
+        || b.code_bytes > b.body_bytes))
+        valid = 0;
+    if (valid == 1 && !RSceneSystemSobMissing(b.world) && b.world !== world)
+        valid = 0;
+    if (valid == 1 && !RSceneSystemSobMissing(b.memory) && b.memory !== world.memory)
+        valid = 0;
+    // No controller_d4 binding is produced here.  The source-side controller
+    // field is not proven on this host, so an unproven binding is not adopted.
+    if (valid == 1 && !RSceneSystemSobMissing(b.source)
+        && ('' + b.source) == 'controller_d4')
+        valid = 0;
+
+    if (valid == 0)
+    {
+        try
+        {
+            if (!RSceneSystemSobMissing(b.name) && ('' + b.name) == 'MAIN')
+                RSceneSystemSobLog('FUNC-LIB-CACHE', 'reject legacy MAIN binding world='
+                    + world.id + ' slot=' + slot);
+        }
+        catch (eLog) { }
+        try
+        {
+            if (slot == 'legacy') world.system_sob_root_main = void;
+            else world.system_sob_function_library = void;
+        }
+        catch (eClear) { }
+        return void;
+    }
+    return b;
+}
+
+// Legacy export names retained for callers.  Every returned binding is the
+// common function library, whose name is 'FUNC_LIB'; these wrappers never
+// return a MAIN binding.
+function RSceneSystemSobRootMainBinding(world)
+{
+    return RSceneSystemSobFunctionLibraryBinding(world);
+}
+
+// Mirror only the confirmed FUNC_LIB body base.  The existing helper installs
+// exactly these four bytes when the slot is absent; it never creates a page of
+// unknown zeros.  A read-only or conflicting slot becomes an explicit block.
+function RSceneSystemSobMirrorFunctionLibrary(world, rd, wr, bodyBase, source)
+{
+    if (RSceneSystemSobMissing(world) || RSceneSystemSobMissing(world.memory))
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_MIRROR_WORLD_INVALID');
+    if (typeof bodyBase != 'Integer' || bodyBase <= 0 || bodyBase > 0xffffffff)
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_MIRROR_VALUE_INVALID');
+    var q = 0x5355e4;
+    var base = bodyBase & 0xffffffff;
+    var current = void;
+    try { current = rd(q) & 0xffffffff; } catch (e) { current = void; }
+    if (typeof current == 'Integer' && current == base)
+        return %[installed:0,already:1,address:q,value:base,
+                 source:('' + source),name:'FUNC_LIB'];
+    var ensure = RSceneSystemSobFunction('K09SCEnsureWritableBytes');
+    if (RSceneSystemSobIsFunction(ensure) != 1)
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_MIRROR_API_MISSING');
+    try { ensure(world.memory, q, RSceneSystemSobU32Bytes(base)); }
+    catch (e1)
+    {
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_MIRROR_MAP:' + RSceneSystemSobText(e1));
+    }
+    try { wr(q, base); }
+    catch (e2)
+    {
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_MIRROR_WRITE:' + RSceneSystemSobText(e2));
+    }
+    var after = rd(q) & 0xffffffff;
+    if (after != base)
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_MIRROR_MISMATCH:' + after);
+    return %[installed:1,already:0,address:q,value:base,
+             source:('' + source),name:'FUNC_LIB'];
+}
+
+// Legacy export name.  The argument/return shape is unchanged, but the value
+// is always the FUNC_LIB body, never a MAIN body.
+function RSceneSystemSobMirrorRootMain(world, rd, wr, bodyBase, source)
+{
+    return RSceneSystemSobMirrorFunctionLibrary(world, rd, wr, bodyBase, source);
+}
+
+// Build the shared FUNC_LIB code/data body exactly once per world memory.
+// FUNC_LIB is not executed here: entered/vm_entered stay 0.  Its own group 3
+// is empty in the measured file, so the self-base passed to relocation is
+// unused for that table; consumers use this same body as their g3 base.
+function RSceneSystemSobBuildFunctionLibrary(world, deps)
+{
+    if (RSceneSystemSobMissing(deps) || RSceneSystemSobMissing(deps.trace))
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_DEPENDENCY_MISSING');
+    var trace = deps.trace;
+    trace.stage = 'func_lib_load';
+    var desc = deps.load(deps.rb, deps.rd, deps.wb, deps.invoke, 'FUNC_LIB');
+    var sourceBase = 0;
+    if (!RSceneSystemSobMissing(desc) && typeof desc.sourceBase == 'Integer')
+        sourceBase = desc.sourceBase & 0xffffffff;
+    var vectorsInfo = void;
+    var destBase = 0;
+    var copy = void;
+    var released = 0;
+    try
+    {
+        if (RSceneSystemSobMissing(desc) || desc.original_name != 'FUNC_LIB')
+            throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_DESCRIPTOR_MISMATCH');
+        if (RSceneSystemSobMissing(desc.se) || typeof desc.se != 'Integer' || desc.se <= 0)
+            throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_BODY_EMPTY');
+        if (RSceneSystemSobMissing(desc.ss) || typeof desc.ss != 'Integer'
+            || desc.ss < 0 || desc.ss > desc.se)
+            throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_CODE_EXTENT_INVALID');
+        trace.stage = 'func_lib_vector_resolve';
+        vectorsInfo = RSceneSystemSobResolveVectors(desc, deps.resolver, 'FUNC_LIB');
+        trace.stage = 'func_lib_destination_alloc';
+        destBase = deps.alloc(deps.low, desc.se);
+        if (typeof destBase != 'Integer' || destBase <= 0 || destBase + desc.se > 0x100000000)
+            throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_DESTINATION_INVALID');
+        trace.stage = 'func_lib_copy_relocate';
+        copy = deps.relocate(deps.rd, deps.wr, deps.rb, deps.wb, desc,
+                             destBase & 0xffffffff, destBase & 0xffffffff,
+                             vectorsInfo.vectors);
+    }
+    catch (e)
+    {
+        if (released == 0 && sourceBase != 0)
+        {
+            released = 1;
+            try { deps.invoke(0x44b6b0, 0, [sourceBase]); } catch (eRelease) { }
+        }
+        throw e;
+    }
+    if (released == 0 && sourceBase != 0)
+    {
+        released = 1;
+        deps.invoke(0x44b6b0, 0, [sourceBase]);
+    }
+
+    var binding = %[
+        kind:'r-scene-system-sob-function-library',
+        version:RSceneSystemSobDispatchVersion,
+        name:'FUNC_LIB',
+        world:world,
+        memory:world.memory,
+        body_base:(destBase & 0xffffffff),
+        func_base:(destBase & 0xffffffff),
+        source:'system_sob_provider',
+        source_file:desc.source_file,
+        magic:desc.magic,
+        source_base:sourceBase,
+        source_size:desc.sourceSize,
+        code_bytes:desc.ss,
+        body_bytes:desc.se,
+        relocation_count:copy.relocationCount,
+        group_counts:copy.groupCounts,
+        vector_indices:vectorsInfo.indices,
+        vector_counts:vectorsInfo.counts,
+        profile_world_id:world.id,
+        profile_bundle_id:world.bundle.id,
+        built:1,
+        shared:1,
+        entered:0,
+        vm_entered:0,
+        main_executed:0,
+        legacy_alias:'system_sob_root_main'
+    ];
+    // Store before mirroring: a mirror-slot failure must not force a second
+    // FUNC_LIB body allocation on retry; the body is already real and reusable.
+    world.system_sob_function_library = binding;
+    // Legacy alias: this field now carries a FUNC_LIB binding, never v2 MAIN.
+    world.system_sob_root_main = binding;
+    trace.stage = 'func_lib_mirror';
+    binding.mirror = RSceneSystemSobMirrorFunctionLibrary(world, deps.rd, deps.wr,
+                                                          binding.body_base,
+                                                          'system_sob_provider');
+    RSceneSystemSobLog('FUNC-LIB', 'source=FUNC_LIB world=' + world.id
+        + ' body=' + binding.body_base + ' file=' + desc.source_file
+        + ' code_bytes=' + desc.ss + ' body_bytes=' + desc.se
+        + ' relocations=' + copy.relocationCount
+        + ' groups=' + copy.groupCounts[0] + ',' + copy.groupCounts[1] + ','
+        + copy.groupCounts[2] + ',' + copy.groupCounts[3] + ','
+        + copy.groupCounts[4]
+        + ' g0_indices=' + vectorsInfo.indices[0].count
+        + ' g1_indices=' + vectorsInfo.indices[1].count
+        + ' g2_indices=' + vectorsInfo.indices[2].count
+        + ' mirror=' + binding.mirror.address + ':' + binding.mirror.value
+        + ' entered=0 vm_entered=0 main_executed=0 shared=1');
+    return binding;
+}
+
+// Legacy export name.  It builds/reuses FUNC_LIB, not MAIN.
+function RSceneSystemSobBuildRootMain(world, deps)
+{
+    return RSceneSystemSobBuildFunctionLibrary(world, deps);
+}
+
+function RSceneSystemSobFunctionLibraryFor(world, deps)
+{
+    if (RSceneSystemSobMissing(deps) || RSceneSystemSobMissing(deps.trace))
+        throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_DEPENDENCY_MISSING');
+    var known = RSceneSystemSobFunctionLibraryBinding(world);
+    if (!RSceneSystemSobMissing(known))
+    {
+        try { world.system_sob_function_library = known; } catch (e0) { }
+        try { world.system_sob_root_main = known; } catch (e1) { }
+        deps.trace.stage = 'func_lib_mirror';
+        known.mirror = RSceneSystemSobMirrorFunctionLibrary(world, deps.rd, deps.wr,
+                                                            known.body_base, known.source);
+        deps.trace.func_lib_body = known.body_base;
+        deps.trace.func_lib_source = known.source;
+        deps.trace.func_lib_body_bytes = known.body_bytes;
+        deps.trace.func_lib_code_bytes = known.code_bytes;
+        return known;
+    }
+    var built = RSceneSystemSobBuildFunctionLibrary(world, deps);
+    deps.trace.func_lib_body = built.body_base;
+    deps.trace.func_lib_source = built.source;
+    deps.trace.func_lib_body_bytes = built.body_bytes;
+    deps.trace.func_lib_code_bytes = built.code_bytes;
+    return built;
+}
+
+// Legacy export name.  It returns/reuses FUNC_LIB, not MAIN.
+function RSceneSystemSobRootMainFor(world, deps)
+{
+    return RSceneSystemSobFunctionLibraryFor(world, deps);
+}
+
+// Contract check at the real load/relocation boundary.  A group-3 value is an
+// offset into the shared FUNC_LIB body, so it must fit that body; a site in the
+// code extent must be 4-byte aligned.  This is deliberately not a per-opcode
+// schema: it only exposes the reproduced MAIN-body substitution, where MAIN's
+// 3583-byte body cannot contain 7960 or 22000.
+function RSceneSystemSobCheckFunctionLibraryOffsets(desc, binding, label)
+{
+    var tag = RSceneSystemSobMissing(label) ? '' : ('' + label);
+    if (RSceneSystemSobMissing(desc) || RSceneSystemSobMissing(desc.maps)
+        || desc.maps.count != 6)
+        throw new global.Exception('RSOB_SYSTEM_G3_MAPS_INVALID:' + tag);
+    if (RSceneSystemSobMissing(binding)
+        || typeof binding.body_bytes != 'Integer'
+        || typeof binding.code_bytes != 'Integer'
+        || binding.body_bytes <= 0 || binding.body_bytes > 0xffffffff
+        || binding.code_bytes < 0 || binding.code_bytes > binding.body_bytes)
+        throw new global.Exception('RSOB_SYSTEM_FUNCTION_LIBRARY_EXTENT_INVALID:' + tag);
+    var rows = desc.maps[3];
+    if (RSceneSystemSobMissing(rows) || RSceneSystemSobMissing(rows.count))
+        throw new global.Exception('RSOB_SYSTEM_G3_TABLE_INVALID:' + tag);
+    var bodyBytes = 0 + binding.body_bytes;
+    var codeBytes = 0 + binding.code_bytes;
+    for (var i = 0; i < rows.count; i++)
+    {
+        var row = rows[i];
+        if (RSceneSystemSobMissing(row) || row.count < 2
+            || typeof row[1] != 'Integer' || row[1] < 0 || row[1] > 0xffffffff)
+            throw new global.Exception('RSOB_SYSTEM_G3_ENTRY_INVALID:' + tag + ':' + i);
+        var value = 0 + row[1];
+        if (value + 4 > bodyBytes)
+            throw new global.Exception('RSOB_SYSTEM_G3_OFFSET_OUTSIDE_FUNCTION_LIBRARY:'
+                + tag + ':' + value + ':' + bodyBytes);
+        if (value < codeBytes && (value % 4) != 0)
+            throw new global.Exception('RSOB_SYSTEM_G3_OFFSET_UNALIGNED_FUNCTION_LIBRARY:'
+                + tag + ':' + value);
+    }
+}
+
+function RSceneSystemSobProviderInvoke(addr, ctx, args)
+{
+    var o = this;
+    var a = addr & 0xffffffff;
+    if (a == 0x50577f)
+    {
+        if (RSceneSystemSobMissing(args) || RSceneSystemSobMissing(args.count) || args.count < 1)
+            throw new global.Exception('RSOB_SYSTEM_ALLOC_ARGS');
+        var sourceBase = global.RSceneProductLowControlScriptAlloc(o.low, 0 + args[0]);
+        o.trace.source_base = sourceBase & 0xffffffff;
+        o.trace.source_size = 0 + args[0];
+        return sourceBase;
+    }
+    if (a == 0x44b6b0)
+    {
+        var foreignOwner = %[service:o.low];
+        var foreign = global.RSceneProductLowControlScriptForeign incontextof foreignOwner;
+        return foreign(a, args);
+    }
+    var native = o.world.init.native_invoke;
+    if (RSceneSystemSobIsFunction(native) != 1)
+        throw new global.Exception('RSOB_SYSTEM_NATIVE_INVOKE_MISSING');
+    return native(addr, ctx, args, %[world:o.world,state:o.state,system_sob_provider:1]);
+}
+
+function RSceneSystemSobVmNative(addr, arg)
+{
+    var o = this;
+    var a = addr & 0xffffffff;
+    var otaFrameNative=RSceneSystemSobFunction('OTASourceFrameNativeInvoke');
+    if(RSceneSystemSobIsFunction(otaFrameNative)==1 && global.OTASourceFrameEnabled==1) {
+        var otaResult=otaFrameNative(a,o.world,arg);
+        if(!RSceneSystemSobMissing(otaResult) && otaResult.handled==1) {
+            o.native_calls++;o.last_native=a;return otaResult.value;
+        }
+    }
+    RSceneSystemSobEnsureEyecatchObjects(o.world);
+    RSceneSystemSobEnsureEyecatchDrawOwner(o.world);
+    RSceneSystemSobEnsureEventControl(o.world);
+    RSceneSystemSobEnsureTimerBootstrap(o.world);
+    var managerHandles = RSceneSystemSobFunction('RSceneSystemManagerNativeHandles');
+    if (RSceneSystemSobIsFunction(managerHandles) == 1 && managerHandles(a) == 1)
+    {
+        var managerInvoke = RSceneSystemSobFunction('RSceneSystemManagerNativeInvoke');
+        if (RSceneSystemSobIsFunction(managerInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_MANAGER_INVOKE_MISSING');
+        if (RSceneSystemSobEnsureManager(o.world) != 1)
+            throw new global.Exception('RSOB_SYSTEM_MANAGER_NOT_INSTALLED');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-MANAGER', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return managerInvoke(o.world, a, arg);
+    }
+    var sourceUpdateHandles = RSceneSystemSobFunction('RSceneSystemSourceUpdateHandles');
+    if (RSceneSystemSobIsFunction(sourceUpdateHandles) == 1 && sourceUpdateHandles(a) == 1)
+    {
+        var sourceUpdateInvoke = RSceneSystemSobFunction('RSceneSystemSourceUpdateInvoke');
+        if (RSceneSystemSobIsFunction(sourceUpdateInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_SOURCE_UPDATE_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-SOURCE-UPDATE', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return sourceUpdateInvoke(o.world, a, arg);
+    }
+    var resourceHandles = RSceneSystemSobFunction('RSceneSystemResourceNativeHandles');
+    if (RSceneSystemSobIsFunction(resourceHandles) == 1 && resourceHandles(a) == 1)
+    {
+        var resourceInvoke = RSceneSystemSobFunction('RSceneSystemResourceNativeInvoke');
+        if (RSceneSystemSobIsFunction(resourceInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_RESOURCE_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-RESOURCE', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return resourceInvoke(o.world, a, arg);
+    }
+    var native424110Handles = RSceneSystemSobFunction('RSceneSystem424110NativeHandles');
+    if (RSceneSystemSobIsFunction(native424110Handles) == 1 && native424110Handles(a) == 1)
+    {
+        var native424110Invoke = RSceneSystemSobFunction('RSceneSystem424110NativeInvoke');
+        if (RSceneSystemSobIsFunction(native424110Invoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_424110_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-424110', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return native424110Invoke(o.world, a, arg);
+    }
+    var eyecatchDrawOwnerHandles = RSceneSystemSobFunction('RSceneSystemEyecatchDrawOwnerNativeHandles');
+    if (RSceneSystemSobIsFunction(eyecatchDrawOwnerHandles) == 1
+        && eyecatchDrawOwnerHandles(a) == 1)
+    {
+        var drawOwnerRoute = 1;
+        if (a != 0x41e850 && a != 0x41e880)
+        {
+            var drawOwnerProbe = RSceneSystemSobFunction('RSceneSystemEyecatchDrawOwnerFrameIsOwner');
+            if (RSceneSystemSobIsFunction(drawOwnerProbe) != 1 || drawOwnerProbe(o.world, arg) != 1)
+                drawOwnerRoute = 0;
+        }
+        if (drawOwnerRoute == 1)
+        {
+            var eyecatchDrawOwnerInvoke = RSceneSystemSobFunction('RSceneSystemEyecatchDrawOwnerNativeInvoke');
+            if (RSceneSystemSobIsFunction(eyecatchDrawOwnerInvoke) != 1)
+                throw new global.Exception('RSOB_SYSTEM_EYECATCH_DRAW_OWNER_INVOKE_MISSING');
+            o.native_calls = (0 + o.native_calls) + 1;
+            o.last_native = a;
+            RSceneSystemSobLog('SYSTEM-EYECATCH-DRAW-OWNER', 'handler=' + a + ' module=' + o.frame.original_name
+                + ' frame=' + arg);
+            return eyecatchDrawOwnerInvoke(o.world, a, arg);
+        }
+    }
+    var eyecatchObjectHandles = RSceneSystemSobFunction('RSceneSystemEyecatchObjectNativeHandles');
+    if (RSceneSystemSobIsFunction(eyecatchObjectHandles) == 1 && eyecatchObjectHandles(a) == 1)
+    {
+        var eyecatchObjectInvoke = RSceneSystemSobFunction('RSceneSystemEyecatchObjectNativeInvoke');
+        if (RSceneSystemSobIsFunction(eyecatchObjectInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_EYECATCH_OBJECT_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-EYECATCH-OBJECT', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return eyecatchObjectInvoke(o.world, a, arg);
+    }
+    // EyeCatch system SOB natives.  arg is the existing SOB VM args[0] frame
+    // pointer.  Return values stay the handlers' own: config 0, lstrcatA dst,
+    // wvsprintfA 0.  When a handler module is not loaded, fall through to the
+    // old unsupported path unchanged; nothing here invents a success value.
+    if (a == 0x411300)
+    {
+        var configInvoke = RSceneSystemSobFunction('RSceneSystemConfigNativeInvoke');
+        if (RSceneSystemSobIsFunction(configInvoke) == 1)
+        {
+            o.native_calls = (0 + o.native_calls) + 1;
+            o.last_native = a;
+            var configResult = configInvoke(o.world, arg);
+            RSceneSystemSobLog('SYSTEM-CONFIG', 'handler=' + a + ' module=' + o.frame.original_name
+                + ' frame=' + arg + ' result=' + configResult);
+            return configResult;
+        }
+        RSceneSystemSobLog('SYSTEM-CONFIG', 'handler=' + a + ' module_absent=1');
+    }
+    else if (a == 0x4113d0)
+    {
+        var getterInvoke = RSceneSystemSobFunction('RSceneSystemConfigNativeGetterInvoke');
+        if (RSceneSystemSobIsFunction(getterInvoke) == 1)
+        {
+            o.native_calls = (0 + o.native_calls) + 1;
+            o.last_native = a;
+            var getterResult = getterInvoke(o.world, arg);
+            RSceneSystemSobLog('SYSTEM-CONFIG-GET', 'handler=' + a + ' module=' + o.frame.original_name
+                + ' frame=' + arg + ' result=' + getterResult);
+            return getterResult;
+        }
+        RSceneSystemSobLog('SYSTEM-CONFIG-GET', 'handler=' + a + ' module_absent=1');
+    }
+    else if (a == 0x412790 || a == 0x412830)
+    {
+        var stringInvoke = RSceneSystemSobFunction('RSceneSystemStringNativeInvoke');
+        if (RSceneSystemSobIsFunction(stringInvoke) == 1)
+        {
+            o.native_calls = (0 + o.native_calls) + 1;
+            o.last_native = a;
+            var stringResult = stringInvoke(o.world, a, arg);
+            RSceneSystemSobLog('SYSTEM-STRING', 'handler=' + a + ' module=' + o.frame.original_name
+                + ' frame=' + arg + ' result=' + stringResult);
+            return stringResult;
+        }
+        RSceneSystemSobLog('SYSTEM-STRING', 'handler=' + a + ' module_absent=1');
+    }
+    if (a == 0x424b80 || a == 0x424ba0)
+    {
+        var wrapperName = (a == 0x424b80) ? 'RNative424B80' : 'RNative424BA0';
+        var wrapper = RSceneSystemSobFunction(wrapperName);
+        var invokeOwner = %[state:o.state,world:o.world,frame:o.frame];
+        var invoke = RSceneSystemSobFunction('RSceneSystemSobVirtualInvoke');
+        if (RSceneSystemSobIsFunction(invoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_VIRTUAL_INVOKE_MISSING');
+        if (RSceneSystemSobIsFunction(wrapper) != 1)
+            throw new global.Exception('RSOB_SYSTEM_NATIVE_WRAPPER_MISSING:' + wrapperName);
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('NATIVE_WRAPPER', 'handler=' + a + ' module=' + o.frame.original_name);
+        global.RSceneSystemSobNativeReadWorld = o.world;
+        global.RSceneSystemSobVirtualWorld = o.world;
+        var cbRd = RSceneSystemSobFunction('RSceneSystemSobNativeRead32');
+        var cbRb = RSceneSystemSobFunction('RSceneSystemSobNativeRead8');
+        if (RSceneSystemSobIsFunction(cbRd) != 1 || RSceneSystemSobIsFunction(cbRb) != 1)
+            throw new global.Exception('RSOB_SYSTEM_CALLBACK_MISSING');
+        var wrapperResult = wrapper(cbRd, cbRb, arg, invoke);
+        global.RSceneSystemSobNativeReadWorld = void;
+        global.RSceneSystemSobVirtualWorld = void;
+        return wrapperResult;
+    }
+    if (a == 0x424bc0 || a == 0x424ad0)
+    {
+        var wrapperName2 = (a == 0x424bc0) ? 'RNative424BC0' : 'RNative424AD0';
+        var wrapper2 = RSceneSystemSobFunction(wrapperName2);
+        var invoke2 = RSceneSystemSobFunction('RSceneSystemSobVirtualInvoke');
+        if (RSceneSystemSobIsFunction(invoke2) != 1)
+            throw new global.Exception('RSOB_SYSTEM_VIRTUAL_INVOKE_MISSING');
+        if (RSceneSystemSobIsFunction(wrapper2) != 1)
+            throw new global.Exception('RSOB_SYSTEM_NATIVE_WRAPPER_MISSING:' + wrapperName2);
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('NATIVE_WRAPPER', 'handler=' + a + ' module=' + o.frame.original_name);
+        global.RSceneSystemSobNativeReadWorld = o.world;
+        global.RSceneSystemSobVirtualWorld = o.world;
+        var cbRd2 = RSceneSystemSobFunction('RSceneSystemSobNativeRead32');
+        if (RSceneSystemSobIsFunction(cbRd2) != 1)
+            throw new global.Exception('RSOB_SYSTEM_CALLBACK_MISSING');
+        var wrapperResult2 = wrapper2(cbRd2, arg, invoke2);
+        global.RSceneSystemSobNativeReadWorld = void;
+        global.RSceneSystemSobVirtualWorld = void;
+        return wrapperResult2;
+    }
+    var resumeActionHandles = RSceneSystemSobFunction('RSceneSystemResumeActionsNativeHandles');
+    if (RSceneSystemSobIsFunction(resumeActionHandles) == 1 && resumeActionHandles(a) == 1)
+    {
+        var resumeActionInvoke = RSceneSystemSobFunction('RSceneSystemResumeActionsNativeInvoke');
+        if (RSceneSystemSobIsFunction(resumeActionInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_RESUME_ACTIONS_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-RESUME-ACTIONS', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return resumeActionInvoke(o.world, a, arg);
+    }
+    var eventControlHandles = RSceneSystemSobFunction('RSceneSystemEventControlNativeHandles');
+    if (RSceneSystemSobIsFunction(eventControlHandles) == 1 && eventControlHandles(a) == 1)
+    {
+        var eventControlInvoke = RSceneSystemSobFunction('RSceneSystemEventControlNativeInvoke');
+        if (RSceneSystemSobIsFunction(eventControlInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_EVENT_CONTROL_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-EVENT-CONTROL', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return eventControlInvoke(o.world, a, arg);
+    }
+    var timerBootstrapInvoke = RSceneSystemSobFunction('RSceneSystemTimerBootstrapNativeInvoke');
+    if (RSceneSystemSobIsFunction(timerBootstrapInvoke) == 1)
+    {
+        var timerBootstrapResult = timerBootstrapInvoke(o.world, o.frame, a, arg);
+        if (!RSceneSystemSobMissing(timerBootstrapResult))
+        {
+            o.native_calls = (0 + o.native_calls) + 1;
+            o.last_native = a;
+            RSceneSystemSobLog('SYSTEM-TIMER-BOOTSTRAP', 'handler=' + a
+                + ' module=' + o.frame.original_name + ' frame=' + arg);
+            return timerBootstrapResult;
+        }
+    }
+    var lifecycleActionHandles = RSceneSystemSobFunction('RSceneSystemLifecycleActionsNativeHandles');
+    if (RSceneSystemSobIsFunction(lifecycleActionHandles) == 1 && lifecycleActionHandles(a) == 1)
+    {
+        var lifecycleActionInvoke = RSceneSystemSobFunction('RSceneSystemLifecycleActionsNativeInvoke');
+        if (RSceneSystemSobIsFunction(lifecycleActionInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_LIFECYCLE_ACTIONS_INVOKE_MISSING');
+        o.native_calls = (0 + o.native_calls) + 1;
+        o.last_native = a;
+        RSceneSystemSobLog('SYSTEM-LIFECYCLE-ACTIONS', 'handler=' + a + ' module=' + o.frame.original_name
+            + ' frame=' + arg);
+        return lifecycleActionInvoke(o.world, a, arg);
+    }
+    var invokeFn = RSceneSystemSobFunction('RSceneCbInvoke');
+    if (RSceneSystemSobIsFunction(invokeFn) != 1)
+        throw new global.Exception('RSOB_SYSTEM_VM_NATIVE_INVOKE_MISSING');
+    o.native_calls = (0 + o.native_calls) + 1;
+    o.last_native = a;
+    return invokeFn(addr, o.world.ctx, [arg]);
+}
+
+function RSceneSystemSobVirtualInvoke(addr, ctx, args)
+{
+    var w = global.RSceneSystemSobVirtualWorld;
+    if (RSceneSystemSobMissing(w))
+    {
+        var o = this;
+        if (!RSceneSystemSobMissing(o)) w = o.world;
+    }
+    if (!RSceneSystemSobMissing(w)) RSceneSystemSobEnsureEyecatchObjects(w);
+    if (!RSceneSystemSobMissing(w)) RSceneSystemSobEnsureEyecatchDrawOwner(w);
+    var eyecatchDrawOwnerVirtualHandles = RSceneSystemSobFunction('RSceneSystemEyecatchDrawOwnerVirtualHandles');
+    if (RSceneSystemSobIsFunction(eyecatchDrawOwnerVirtualHandles) == 1
+        && eyecatchDrawOwnerVirtualHandles(addr) == 1)
+    {
+        var eyecatchDrawOwnerVirtualInvoke = RSceneSystemSobFunction('RSceneSystemEyecatchDrawOwnerVirtualInvoke');
+        if (RSceneSystemSobIsFunction(eyecatchDrawOwnerVirtualInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_EYECATCH_DRAW_OWNER_VIRTUAL_INVOKE_MISSING');
+        if (RSceneSystemSobMissing(w))
+            throw new global.Exception('RSOB_SYSTEM_VIRTUAL_WORLD_MISSING');
+        return eyecatchDrawOwnerVirtualInvoke(w, addr, ctx, args);
+    }
+    var eyecatchObjectVirtualHandles = RSceneSystemSobFunction('RSceneSystemEyecatchObjectVirtualHandles');
+    if (RSceneSystemSobIsFunction(eyecatchObjectVirtualHandles) == 1
+        && eyecatchObjectVirtualHandles(addr) == 1)
+    {
+        var eyecatchObjectVirtualInvoke = RSceneSystemSobFunction('RSceneSystemEyecatchObjectVirtualInvoke');
+        if (RSceneSystemSobIsFunction(eyecatchObjectVirtualInvoke) != 1)
+            throw new global.Exception('RSOB_SYSTEM_EYECATCH_OBJECT_VIRTUAL_INVOKE_MISSING');
+        if (RSceneSystemSobMissing(w))
+            throw new global.Exception('RSOB_SYSTEM_VIRTUAL_WORLD_MISSING');
+        return eyecatchObjectVirtualInvoke(w, addr, ctx, args);
+    }
+    return RSceneCbInvoke(addr, ctx, args);
+}
+
+function RSceneSystemSobResolveVectors(desc, resolver, label)
+{
+    var tag = RSceneSystemSobMissing(label) ? '' : ('' + label);
+    if (RSceneSystemSobMissing(desc) || RSceneSystemSobMissing(desc.maps)
+        || desc.maps.count != 6)
+        throw new global.Exception('RSOB_SYSTEM_DESCRIPTOR_MAPS_INVALID:' + tag);
+    if (RSceneSystemSobIsFunction(resolver) != 1)
+        throw new global.Exception('RSOB_SYSTEM_BANK_RESOLVER_MISSING:' + tag);
+
+    // Keep vectors sparse.  Resolve only the indices present in this exact
+    // SOB's tables; unknown bank entries must not be filled with zero.
+    var vectors = [[], [], []];
+    var indices = [[], [], []];
+    var counts = [0, 0, 0];
+    for (var group = 0; group < 3; group++)
+    {
+        var rows = desc.maps[group];
+        var seen = %[];
+        for (var i = 0; i < rows.count; i++)
+        {
+            var row = rows[i];
+            if (RSceneSystemSobMissing(row) || row.count < 2 || typeof row[1] != 'Integer'
+                || row[1] < 0 || row[1] > 0xffffffff)
+                throw new global.Exception('RSOB_SYSTEM_MAP_ENTRY_INVALID:' + tag + ':' + group + ':' + i);
+            var index = 0 + row[1];
+            var key = '' + index;
+            if (seen[key] == 1) continue;
+            seen[key] = 1;
+            var value = void;
+            try { value = resolver(group, index); }
+            catch (eResolve)
+            {
+                throw new global.Exception('RSOB_SYSTEM_BANK_RESOLVE_FAILED:' + tag
+                    + ':' + group + ':' + index + ':' + RSceneSystemSobText(eResolve));
+            }
+            if (typeof value != 'Integer' || value < 0 || value > 0xffffffff)
+                throw new global.Exception('RSOB_SYSTEM_BANK_VALUE_INVALID:' + tag + ':' + group + ':' + index);
+            vectors[group][index] = value & 0xffffffff;
+            indices[group].push(index);
+            counts[group] = counts[group] + 1;
+        }
+    }
+    return %[vectors:vectors,indices:indices,counts:counts];
+}
+
+function RSceneSystemSobInvokeNested(state, world, request, vmCtx)
+{
+    var rd = RSceneSystemSobFunction('RSceneCbRd');
+    var wr = RSceneSystemSobFunction('RSceneCbWr');
+    var rb = RSceneSystemSobFunction('RSceneCbRb');
+    var wb = RSceneSystemSobFunction('RSceneCbWb');
+    var load = RSceneSystemSobFunction('RSceneSystemSobLoad');
+    var relocate = RSceneSystemSobFunction('RSobCopyRelocate');
+    var lowFind = RSceneSystemSobFunction('RSceneProductLowControlFindService');
+    var alloc = RSceneSystemSobFunction('RSceneProductLowControlScriptAlloc');
+    var entry = RSceneSystemSobFunction('RVMEntry');
+    var step = RSceneSystemSobFunction('RVMStep');
+    var playerCtx = RSceneSystemSobFunction('RScenePlayerVmContextFor');
+    if (RSceneSystemSobIsFunction(rd) != 1 || RSceneSystemSobIsFunction(wr) != 1
+        || RSceneSystemSobIsFunction(rb) != 1 || RSceneSystemSobIsFunction(wb) != 1
+        || RSceneSystemSobIsFunction(load) != 1 || RSceneSystemSobIsFunction(relocate) != 1
+        || RSceneSystemSobIsFunction(lowFind) != 1 || RSceneSystemSobIsFunction(alloc) != 1
+        || RSceneSystemSobIsFunction(entry) != 1 || RSceneSystemSobIsFunction(step) != 1
+        || RSceneSystemSobIsFunction(playerCtx) != 1)
+        throw new global.Exception('RSOB_SYSTEM_DEPENDENCY_MISSING');
+
+    var trace = %[stage:'func_lib_bind',operation:'',address:-1,source_base:-1,
+                  source_size:-1,group:-1,index:-1,
+                  func_lib_body:-1,func_lib_source:'',
+                  func_lib_body_bytes:-1,func_lib_code_bytes:-1];
+    world.system_sob_trace = trace;
+    var low = lowFind(world);
+    if (RSceneSystemSobMissing(low) || low.world !== world || low.memory !== world.memory)
+        throw new global.Exception('RSOB_SYSTEM_LOW_CONTROL_WORLD_MISMATCH');
+    var memoryOwner = %[trace:trace,base_rd:rd,base_wr:wr,base_rb:rb,base_wb:wb];
+    var tracedRd = RSceneSystemSobTraceRd incontextof memoryOwner;
+    var tracedWr = RSceneSystemSobTraceWr incontextof memoryOwner;
+    var tracedRb = RSceneSystemSobTraceRb incontextof memoryOwner;
+    var tracedWb = RSceneSystemSobTraceWb incontextof memoryOwner;
+    var resolverOwner = %[trace:trace];
+    var bankResolver = RSceneSystemSobTraceResolveWorldRelocation incontextof resolverOwner;
+    var invokeOwner = %[state:state,world:world,low:low,trace:trace];
+    var invoke = RSceneSystemSobProviderInvoke incontextof invokeOwner;
+    var deps = %[low:low,trace:trace,rd:tracedRd,wr:tracedWr,rb:tracedRb,wb:tracedWb,
+                  load:load,relocate:relocate,alloc:alloc,invoke:invoke,resolver:bankResolver];
+
+    var originalName = '' + request.source_id;
+    trace.stage = 'provider_load';
+    var desc = load(tracedRb, tracedRd, tracedWb, invoke, originalName);
+    if (RSceneSystemSobMissing(desc) || desc.original_name != originalName)
+        throw new global.Exception('RSOB_SYSTEM_PROVIDER_DESCRIPTOR_MISMATCH');
+
+    var requestedSourceBase = (desc.sourceBase & 0xffffffff);
+    var requestedSourceSize = desc.sourceSize;
+    var vectorsInfo = void;
+    var funcLibrary = void;
+    var funcBase = 0;
+    var destBase = 0;
+    var copy = void;
+    var released = 0;
+    try
+    {
+        trace.stage = 'vector_resolve';
+        vectorsInfo = RSceneSystemSobResolveVectors(desc, bankResolver, originalName);
+
+        var group3Count = 0;
+        if (!RSceneSystemSobMissing(desc.maps) && desc.maps.count == 6
+            && !RSceneSystemSobMissing(desc.maps[3])
+            && !RSceneSystemSobMissing(desc.maps[3].count))
+            group3Count = 0 + desc.maps[3].count;
+        if (group3Count > 0)
+        {
+            trace.stage = 'func_lib_bind';
+            funcLibrary = RSceneSystemSobFunctionLibraryFor(world, deps);
+            if (RSceneSystemSobMissing(funcLibrary)
+                || typeof funcLibrary.body_base != 'Integer'
+                || funcLibrary.body_base <= 0)
+                throw new global.Exception('RSOB_SYSTEM_FUNC_LIB_BASE_INVALID');
+            trace.stage = 'func_lib_g3_check';
+            RSceneSystemSobCheckFunctionLibraryOffsets(desc, funcLibrary, originalName);
+            trace.stage = 'function_base';
+            funcBase = funcLibrary.body_base & 0xffffffff;
+        }
+        else
+        {
+            // No group 3 relocation uses a function base.  Do not read or
+            // invent a function-library body for this SOB.
+            funcBase = 0;
+        }
+        // Restore the requested SOB's source trace after the FUNC_LIB load.
+        trace.source_base = requestedSourceBase;
+        trace.source_size = requestedSourceSize;
+
+        trace.stage = 'destination_alloc';
+        destBase = alloc(low, desc.se);
+        if (typeof destBase != 'Integer' || destBase <= 0 || destBase + desc.se > 0x100000000)
+            throw new global.Exception('RSOB_SYSTEM_DESTINATION_INVALID');
+
+        trace.stage = 'copy_relocate';
+        copy = relocate(tracedRd, tracedWr, tracedRb, tracedWb, desc,
+                        destBase & 0xffffffff, funcBase, vectorsInfo.vectors);
+    }
+    catch (eCopy)
+    {
+        if (released == 0)
+        {
+            released = 1;
+            try { invoke(0x44b6b0, 0, [desc.sourceBase]); } catch (eRelease) { }
+        }
+        throw eCopy;
+    }
+    if (released == 0)
+    {
+        released = 1;
+        invoke(0x44b6b0, 0, [desc.sourceBase]);
+    }
+
+    // The original 4A7000 module record is four words: [body, 0, -1, ss].
+    // It is distinct from the 20-byte TOB script object handled by RScript*.
+    trace.stage = 'module_record_alloc';
+    var moduleRecord = alloc(low, 16);
+    tracedWr(moduleRecord, destBase & 0xffffffff);
+    tracedWr((moduleRecord + 4) & 0xffffffff, 0);
+    tracedWr((moduleRecord + 8) & 0xffffffff, 0xffffffff);
+    tracedWr((moduleRecord + 12) & 0xffffffff, desc.ss & 0xffffffff);
+
+    trace.stage = 'vm_entry';
+    var vm = playerCtx(world);
+    if (vm !== vmCtx || typeof vm != 'Integer')
+        throw new global.Exception('RSOB_SYSTEM_VM_CONTEXT_CHANGED');
+    var validate = RSceneSystemSobFunction('RScenePlayerValidateVmWorkspace');
+    if (RSceneSystemSobIsFunction(validate) == 1) validate(world);
+    var parentPc = tracedRd((vmCtx + 8) & 0xffffffff) & 0xffffffff;
+    var parentSp = tracedRd((vmCtx + 12) & 0xffffffff) & 0xffffffff;
+    if (parentPc == 0 || parentSp == 0 || parentSp > 0xffffffef)
+        throw new global.Exception('RSOB_SYSTEM_PARENT_FRAME_INVALID');
+    var requireWritable = RSceneSystemSobFunction('RScenePlayerRequireWritableRange');
+    if (RSceneSystemSobIsFunction(requireWritable) == 1)
+        requireWritable(world, (parentSp + 4) & 0xffffffff, 4, 'RSOB_SYSTEM_RETURN_MARK_UNWRITABLE');
+
+    // Save the actual caller PC, then RVMEntry pushes the original zero
+    // return marker.  Opcode 1 pops zero at child return; the saved PC is
+    // restored below, matching the observed mode=2 scheduler frame.
+    tracedWr(parentSp, parentPc);
+    tracedWr((vmCtx + 12) & 0xffffffff, (parentSp + 4) & 0xffffffff);
+    entry(tracedRd, tracedWr, vmCtx, destBase & 0xffffffff, 0);
+    tracedWr(0x5355c0, 0);
+
+    var funcLibBody = RSceneSystemSobMissing(funcLibrary) ? -1 : (funcLibrary.body_base & 0xffffffff);
+    var funcLibSource = RSceneSystemSobMissing(funcLibrary) ? '' : ('' + funcLibrary.source);
+    var funcLibBuilt = (RSceneSystemSobMissing(funcLibrary) || RSceneSystemSobMissing(funcLibrary.built))
+        ? 0 : (0 + funcLibrary.built);
+    var funcLibRelocations = (RSceneSystemSobMissing(funcLibrary)
+        || RSceneSystemSobMissing(funcLibrary.relocation_count)) ? -1 : (0 + funcLibrary.relocation_count);
+    var funcLibMirror = RSceneSystemSobMissing(funcLibrary) ? void : funcLibrary.mirror;
+
+    var frame = %[
+        state:state, world:world, vm_ctx:vmCtx, request:request,
+        original_name:originalName, source_file:desc.source_file,
+        magic:desc.magic, source_base:(desc.sourceBase & 0xffffffff), source_size:desc.sourceSize,
+        header:desc.header, code_bytes:desc.ss, body_bytes:desc.se,
+        relocations:copy.relocationCount, group_counts:copy.groupCounts,
+        vector_indices:vectorsInfo.indices, vector_counts:vectorsInfo.counts,
+        func_base:funcBase, dest_base:(destBase & 0xffffffff), module_record:moduleRecord,
+        parent_pc:parentPc, parent_sp:parentSp,
+        parent_bundle_id:world.bundle.id, parent_cursor:world.cursor,
+        func_library:funcLibrary,
+        func_lib_body:funcLibBody, func_lib_source:funcLibSource,
+        func_lib_built:funcLibBuilt, func_lib_relocations:funcLibRelocations,
+        func_lib_mirror:funcLibMirror,
+        steps:0, native_calls:0, last_native:void, entered:1, active:1
+    ];
+    var nativeOwner = %[state:state,world:world,frame:frame,native_calls:0,last_native:void];
+    frame.native_owner = nativeOwner;
+    frame.vm_native = RSceneSystemSobVmNative incontextof nativeOwner;
+    frame.low = low;
+    RSceneSystemSobLog('LINK', 'source=' + originalName + ' file=' + desc.source_file
+        + ' world=' + world.id + ' vm=' + vmCtx + ' parent_pc=' + parentPc
+        + ' parent_sp=' + parentSp + ' body=' + destBase + ' code_bytes=' + desc.ss
+        + ' body_bytes=' + desc.se + ' relocations=' + copy.relocationCount
+        + ' groups=' + copy.groupCounts[0] + ',' + copy.groupCounts[1] + ','
+        + copy.groupCounts[2] + ',' + copy.groupCounts[3] + ',' + copy.groupCounts[4]
+        + ' g0_indices=' + vectorsInfo.indices[0].count
+        + ' g1_indices=' + vectorsInfo.indices[1].count
+        + ' func_lib=' + funcLibBody + ' func_base=' + funcBase
+        + ' func_lib_source=' + funcLibSource + ' func_lib_built=' + funcLibBuilt);
+    return frame;
+}
+
+function RSceneSystemSobControlPending(state, world)
+{
+    var mode = 0;
+    try { mode = RSceneCbRd(0x5355c0) & 0xffffffff; } catch (e0) { return void; }
+    if (mode != 2) return void;
+    var take = RSceneSystemSobFunction('K09NativeSourceControlTakePendingSystemSob');
+    if (RSceneSystemSobIsFunction(take) != 1)
+        return %[invalid:1,error:'K09NativeSourceControlTakePendingSystemSob is unavailable'];
+    var request = take(state, world);
+    if (RSceneSystemSobMissing(request))
+        return %[invalid:1,error:'mode=2 flag has no matching pending request'];
+    return request;
+}
+
+function RSceneSystemSobBlock(state, world, frame, code, message)
+{
+    var nextBlock = RSceneSystemSobFunction('RScenePlayerNextBlockWorld');
+    if (RSceneSystemSobIsFunction(nextBlock) == 1)
+    {
+        var offset = -1;
+        try { offset = world.cursor - world.source_base; } catch (e0) { }
+        nextBlock(world, code, message, %[source_offset:offset,
+            system_sob:frame.original_name,
+            system_sob_pc:(RSceneCbRd((frame.vm_ctx + 8) & 0xffffffff) & 0xffffffff),
+            system_sob_function_library:(RSceneSystemSobMissing(frame.func_lib_body) ? -1 : frame.func_lib_body)]);
+    }
+    frame.active = 0;
+    RSceneSystemSobLog('BLOCK', 'source=' + frame.original_name + ' world=' + world.id
+        + ' code=' + code + ' ' + message);
+}
+
+function RSceneSystemSobCompleteFrame(frame)
+{
+    var rd = RSceneSystemSobFunction('RSceneCbRd');
+    var wr = RSceneSystemSobFunction('RSceneCbWr');
+    var foreignOwner = %[service:frame.low];
+    var foreign = global.RSceneProductLowControlScriptForeign incontextof foreignOwner;
+    var vm = frame.vm_ctx;
+    var parentSp = frame.parent_sp;
+    var storedPc = rd(parentSp) & 0xffffffff;
+    var spAfterSentinel = rd((vm + 12) & 0xffffffff) & 0xffffffff;
+    if (storedPc != frame.parent_pc || spAfterSentinel != ((parentSp + 4) & 0xffffffff))
+        throw new global.Exception('RSOB_SYSTEM_RETURN_FRAME_MISMATCH');
+    wr((vm + 8) & 0xffffffff, storedPc);
+    wr((vm + 12) & 0xffffffff, parentSp);
+    foreign(0x44b6b0, [frame.dest_base]);
+    foreign(0x44b6b0, [frame.module_record]);
+    frame.active = 0;
+    var complete = RSceneSystemSobFunction('K09NativeSourceControlCompleteSystemSob');
+    if (RSceneSystemSobIsFunction(complete) == 1) complete(frame.request, frame);
+    var funcLibBody = RSceneSystemSobMissing(frame.func_lib_body) ? -1 : frame.func_lib_body;
+    var funcLibSource = RSceneSystemSobMissing(frame.func_lib_source) ? '' : frame.func_lib_source;
+    RSceneSystemSobLog('RETURN', 'source=' + frame.original_name + ' world=' + frame.world.id
+        + ' return=0 parent_pc=' + frame.parent_pc + ' restored_pc='
+        + (rd((vm + 8) & 0xffffffff) & 0xffffffff) + ' parent_sp=' + parentSp
+        + ' restored_sp=' + (rd((vm + 12) & 0xffffffff) & 0xffffffff)
+        + ' parent_bundle=' + frame.parent_bundle_id + ' parent_cursor=' + frame.parent_cursor
+        + ' func_lib=' + funcLibBody + ' func_lib_source=' + funcLibSource
+        + ' steps=' + frame.steps + ' native_calls=' + frame.native_owner.native_calls);
+}
+
+function RSceneSystemSobSliceBefore()
+{
+    var o=this;
+    o.world.source_update_tick=(RSceneSystemSobIsFunction(o.managerTaskTick)==1)
+        ?o.managerTaskTick(o.world,%[draw:1]):o.sourceUpdateTick(o.world,%[draw:1]);
+    if(RSceneSystemSobIsFunction(o.managerTaskDetach)==1) o.managerTaskDetach(o.world);
+}
+function RSceneSystemSobSliceAfter(row)
+{
+    var o=this;
+    o.frame.steps=o.frame.steps+1;
+    o.frame.native_calls=o.frame.native_owner.native_calls;
+    // Preserve the existing R-derived control seam and its current priority.
+    // This refactor does not claim OTA nested-request adoption or repair it.
+    var nested=RSceneSystemSobControlPending(o.state,o.world);
+    if(!RSceneSystemSobMissing(nested)) return %[kind:'nested',request:nested];
+    if(!RSceneSystemSobMissing(o.world.pending_wait)) return %[kind:'wait'];
+    if((0+o.world.blocked)==1) return %[kind:'blocked'];
+    return void;
+}
+function RSceneSystemSobRunOnce(state, world)
+{
+    var frames=world.system_sob_frames;
+    var rd=RSceneSystemSobFunction('RSceneCbRd');
+    var slice=RSceneSystemSobFunction('OTAWaitRunSlice');
+    var sourceUpdateTick=RSceneSystemSobFunction('RSceneSystemSourceUpdateTick');
+    var managerTaskTick=RSceneSystemSobFunction('RSceneSystemManagerTaskTick');
+    var managerTaskDetach=RSceneSystemSobFunction('RSceneSystemManagerTaskDetach');
+    var limit=10000;
+    if(!RSceneSystemSobMissing(world.init.vm_max_steps)
+        && typeof world.init.vm_max_steps=='Integer' && world.init.vm_max_steps>0)
+        limit=0+world.init.vm_max_steps;
+    if(RSceneSystemSobIsFunction(slice)!=1 || RSceneSystemSobIsFunction(rd)!=1
+        || RSceneSystemSobIsFunction(sourceUpdateTick)!=1)
+        throw new global.Exception('RSOB_SYSTEM_VM_STEP_MISSING');
+    while(frames.count>0)
+    {
+        var frame=frames[frames.count-1];
+        var owner=%[state:state,world:world,frame:frame,sourceUpdateTick:sourceUpdateTick,
+            managerTaskTick:managerTaskTick,managerTaskDetach:managerTaskDetach];
+        var before=RSceneSystemSobSliceBefore incontextof owner;
+        var after=RSceneSystemSobSliceAfter incontextof owner;
+        var result=slice(RSceneCbRd,RSceneCbWr,frame.vm_ctx,frame.vm_native,limit,before,after);
+        if(result.kind=='owner')
+        {
+            var decision=result.decision;
+            if(decision.kind=='nested')
+            {
+                var request=decision.request;
+                if(!RSceneSystemSobMissing(request.invalid) && (0+request.invalid)==1)
+                {
+                    RSceneSystemSobBlock(state,world,frame,'RSOB_SYSTEM_REQUEST_STATE_MISMATCH',request.error);
+                    return %[handled:1,started:1,completed:0,pending:0,blocked:1,
+                        world_id:world.id,source_id:frame.original_name,error:request.error];
+                }
+                frames.push(RSceneSystemSobInvokeNested(state,world,request,frame.vm_ctx));
+                continue;
+            }
+            if(decision.kind=='wait')
+            {
+                RSceneSystemSobLog('WAIT','source='+frame.original_name+' world='+world.id
+                    +' token='+world.pending_wait.token+' pc='+result.row[0]
+                    +' source_offset='+world.pending_wait.source_offset);
+                return %[handled:1,started:1,completed:0,pending:1,reason:'wait',
+                    world_id:world.id,source_id:frame.original_name];
+            }
+            if(decision.kind=='blocked')
+            {
+                RSceneSystemSobLog('BLOCK','source='+frame.original_name+' world='+world.id
+                    +' code='+(RSceneSystemSobMissing(world.block)?'PLAYER_BLOCKED':world.block.code));
+                return %[handled:1,started:1,completed:0,pending:0,blocked:1,
+                    world_id:world.id,source_id:frame.original_name];
+            }
+            throw new global.Exception('RSOB_SYSTEM_SLICE_DECISION_INVALID');
+        }
+        if(result.kind=='control')
+        {
+            if((0+result.control)==0)
+            {
+                RSceneSystemSobCompleteFrame(frame);frames.pop();continue;
+            }
+            if((0+result.control)==1)
+            {
+                RSceneSystemSobLog('YIELD','source='+frame.original_name+' world='+world.id
+                    +' pc='+(rd((frame.vm_ctx+8)&0xffffffff)&0xffffffff)
+                    +' sp='+(rd((frame.vm_ctx+12)&0xffffffff)&0xffffffff)+' steps='+frame.steps);
+                return %[handled:1,started:1,completed:0,pending:1,reason:'vm_yield',
+                    world_id:world.id,source_id:frame.original_name];
+            }
+            RSceneSystemSobBlock(state,world,frame,'RSOB_SYSTEM_VM_RETURN_INVALID','return_code='+result.control);
+            return %[handled:1,started:1,completed:0,pending:0,blocked:1,
+                world_id:world.id,source_id:frame.original_name];
+        }
+        RSceneSystemSobBlock(state,world,frame,'RSOB_SYSTEM_VM_STEP_BUDGET','vm_max_steps='+limit);
+        return %[handled:1,started:1,completed:0,pending:0,blocked:1,
+            world_id:world.id,source_id:frame.original_name];
+    }
+    return %[handled:1,started:1,completed:1,pending:0,blocked:0,world_id:world.id,same_world:1];
+}
+
+function RSceneSystemSobRunStack(state, world)
+{
+    var frameRun=RSceneSystemSobFunction('OTASourceFrameRunSob');
+    if(RSceneSystemSobIsFunction(frameRun)==1 && global.OTASourceFrameEnabled==1)
+        return frameRun(state,world);
+    return RSceneSystemSobRunOnce(state,world);
+}
+
+function RSceneSystemSobDispatch(state, world, request)
+{
+    if (RSceneSystemSobMissing(state) || RSceneSystemSobMissing(world)
+        || RSceneSystemSobMissing(request) || RSceneSystemSobMissing(request.source_id))
+        return %[handled:0,started:0,completed:0,error:'RSOB_SYSTEM_REQUEST_INVALID'];
+    if (RSceneSystemSobMissing(world.init) || RSceneSystemSobMissing(world.memory)
+        || world.id != request.world_id || request.state !== state)
+        return %[handled:0,started:0,completed:0,error:'RSOB_SYSTEM_REQUEST_WORLD_MISMATCH'];
+    var getWorld = RSceneSystemSobFunction('RScenePlayerGetWorld');
+    if (RSceneSystemSobIsFunction(getWorld) != 1 || getWorld(state, world.id) !== world)
+        return %[handled:0,started:0,completed:0,error:'RSOB_SYSTEM_WORLD_NOT_ACTIVE'];
+
+    var enter = RSceneSystemSobFunction('RScenePlayerExecEnter');
+    var leave = RSceneSystemSobFunction('RScenePlayerExecLeave');
+    if (RSceneSystemSobIsFunction(enter) != 1 || RSceneSystemSobIsFunction(leave) != 1)
+        return %[handled:0,started:0,completed:0,error:'RSOB_SYSTEM_PLAYER_OWNER_MISSING'];
+    var saved = enter(state, world, void, void);
+    var output = void;
+    try
+    {
+        if (RSceneSystemSobMissing(world.system_sob_frames)) world.system_sob_frames = [];
+        if (world.system_sob_frames.count != 0)
+            throw new global.Exception('RSOB_SYSTEM_DISPATCH_REENTRANT');
+        var frame = RSceneSystemSobInvokeNested(state, world, request,
+            RScenePlayerVmContextFor(world));
+        world.system_sob_frames.push(frame);
+        world.system_sob_trace.stage = 'child_vm';
+        output = RSceneSystemSobRunStack(state, world);
+    }
+    catch (e)
+    {
+        var code = RSceneSystemSobText(e);
+        var traceText = '';
+        try
+        {
+            var trace = world.system_sob_trace;
+            if (!RSceneSystemSobMissing(trace))
+                traceText = ' stage=' + trace.stage + ' operation=' + trace.operation
+                    + ' address=' + trace.address + ' source_base=' + trace.source_base
+                    + ' source_size=' + trace.source_size
+                    + ' group=' + trace.group + ' index=' + trace.index
+                    + ' func_lib_body=' + trace.func_lib_body
+                    + ' func_lib_source=' + trace.func_lib_source
+                    + ' func_lib_body_bytes=' + trace.func_lib_body_bytes
+                    + ' func_lib_code_bytes=' + trace.func_lib_code_bytes;
+        }
+        catch (traceError) { }
+        var frames = world.system_sob_frames;
+        if (!RSceneSystemSobMissing(frames) && frames.count > 0)
+            RSceneSystemSobBlock(state, world, frames[frames.count - 1],
+                'RSOB_SYSTEM_DISPATCH_EXCEPTION', code);
+        output = %[handled:1,started:((!RSceneSystemSobMissing(frames) && frames.count > 0)?1:0),
+            completed:0,pending:0,blocked:1,world_id:world.id,source_id:request.source_id,error:code];
+        RSceneSystemSobLog('ERROR', 'source=' + request.source_id + ' world=' + world.id
+            + ' file=r_scene_system_sob_dispatch.tjs error=' + code + traceText);
+    }
+    leave(saved);
+    if (RSceneSystemSobMissing(output))
+        return %[handled:1,started:1,completed:0,blocked:1,world_id:world.id,
+            source_id:request.source_id,error:'RSOB_SYSTEM_DISPATCH_NO_RESULT'];
+    output.request_seq = request.seq;
+    output.source_id = request.source_id;
+    output.world_id = world.id;
+    output.same_world = 1;
+    output.parent_bundle_id = world.bundle.id;
+    output.parent_cursor = world.cursor;
+    var funcBinding = RSceneSystemSobFunctionLibraryBinding(world);
+    if (!RSceneSystemSobMissing(funcBinding))
+    {
+        output.func_lib_name = funcBinding.name;
+        output.func_lib_body = funcBinding.body_base;
+        output.func_lib_source = funcBinding.source;
+        output.func_lib_built = (RSceneSystemSobMissing(funcBinding.built) ? 0 : funcBinding.built);
+        output.func_lib_body_bytes = funcBinding.body_bytes;
+        output.func_lib_code_bytes = funcBinding.code_bytes;
+    }
+    return output;
+}
+
+function RSceneSystemSobResumePending(state, worldId)
+{
+    var getWorld = RSceneSystemSobFunction('RScenePlayerGetWorld');
+    if (RSceneSystemSobIsFunction(getWorld) != 1) return %[handled:0];
+    var world = getWorld(state, worldId);
+    if (RSceneSystemSobMissing(world) || RSceneSystemSobMissing(world.system_sob_frames)
+        || world.system_sob_frames.count == 0) return %[handled:0];
+    if ((0 + world.blocked) == 1)
+        return %[handled:1,started:1,completed:0,pending:0,blocked:1,world_id:world.id];
+    var enter = RSceneSystemSobFunction('RScenePlayerExecEnter');
+    var leave = RSceneSystemSobFunction('RScenePlayerExecLeave');
+    var saved = enter(state, world, void, void);
+    var output = void;
+    try
+    {
+        if (!RSceneSystemSobMissing(world.system_sob_trace))
+            world.system_sob_trace.stage = 'child_vm';
+        output = RSceneSystemSobRunStack(state, world);
+    }
+    catch (e)
+    {
+        var frames = world.system_sob_frames;
+        var code = RSceneSystemSobText(e);
+        if (frames.count > 0) RSceneSystemSobBlock(state, world, frames[frames.count - 1],
+            'RSOB_SYSTEM_RESUME_EXCEPTION', code);
+        output = %[handled:1,started:1,completed:0,pending:0,blocked:1,
+            world_id:world.id,error:code];
+        RSceneSystemSobLog('ERROR', 'source=' + (frames.count > 0 ? frames[frames.count - 1].original_name : '')
+            + ' world=' + world.id + ' file=r_scene_system_sob_dispatch.tjs error=' + code);
+    }
+    leave(saved);
+    if (RSceneSystemSobMissing(output)) output = %[handled:1,started:1,completed:0,pending:0,blocked:1,
+        world_id:world.id,error:'RSOB_SYSTEM_RESUME_NO_RESULT'];
+    if ((0 + output.completed) == 1)
+        RSceneSystemSobLog('CONTINUE', 'world=' + world.id + ' bundle=' + world.bundle.id
+            + ' source_offset=' + (world.cursor - world.source_base));
+    return output;
+}

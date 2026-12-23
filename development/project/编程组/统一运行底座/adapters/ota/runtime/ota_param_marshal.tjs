@@ -1,0 +1,168 @@
+// H35H OTA source-parameter marshalling into the native callee buffer.
+// The source record items are real decoded source metadata (kind/tag/value/
+// data_hex).  Strings are copied byte-for-byte from the source data_hex into
+// a guest scratch area; the native buffer holds a pointer to that guest copy.
+// No arbitrary pointer or synthetic value is fabricated.
+var OTAParamMarshalVersion = 'ota-param-marshal/1';
+
+function OTAParamHexNibble(ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    throw new global.Exception('OTA_PARAM_HEX_INVALID');
+}
+
+function OTAParamWriteBytes(world, addr, hex) {
+    var w8 = global.RSceneMemWrite8;
+    var n = ('' + hex).length / 2;
+    for (var i = 0; i < n; i = i + 1) {
+        var hi = OTAParamHexNibble(hex.charAt(i * 2));
+        var lo = OTAParamHexNibble(hex.charAt(i * 2 + 1));
+        w8(world.memory, (addr + i) & 0xffffffff, (hi * 16 + lo) & 0xff);
+    }
+    return n;
+}
+
+function OTAParamRangeCoverage(world, addr, size) {
+    var mapped = 0;
+    var writable = 0;
+    var regionCount = -1;
+    var firstBase = -1;
+    var firstSize = -1;
+    var lastBase = -1;
+    var lastSize = -1;
+    try {
+        var regions = world.memory.regions;
+        regionCount = regions.count;
+        for (var i = 0; i < size; i = i + 1) {
+            var q = (addr + i) & 0xffffffff;
+            for (var j = 0; j < regionCount; j = j + 1) {
+                var r = regions[j];
+                if (q >= r.base && q < r.base + r.size) {
+                    mapped = mapped + 1;
+                    if (r.writable == 1) writable = writable + 1;
+                    if (firstBase < 0) {
+                        firstBase = r.base;
+                        firstSize = r.size;
+                    }
+                    lastBase = r.base;
+                    lastSize = r.size;
+                    break;
+                }
+            }
+        }
+    } catch (e) {}
+    return %[mapped_bytes:mapped, writable_bytes:writable, range_bytes:size,
+             region_count:regionCount, first_region_base:firstBase,
+             first_region_size:firstSize, last_region_base:lastBase,
+             last_region_size:lastSize];
+}
+
+function OTAParamMarshal(world, desc, ctx, traceOpcode) {
+    if (typeof desc == 'void' || desc === null || typeof desc.items == 'void')
+        throw new global.Exception('OTA_PARAM_DESC_MISSING');
+    var w32 = global.RSceneMemWrite32;
+    var w8 = global.RSceneMemWrite8;
+    var items = desc.items;
+    var base = (ctx + 0xA000) & 0xffffffff;
+    var scratch = (ctx + 0xB000) & 0xffffffff;
+    var scratchStart = scratch;
+    var slotBytes = items.count * 8;
+    var scratchBytes = 0;
+    var traceOp18 = (traceOpcode == 18);
+    if (traceOp18) {
+        try {
+            Debug.message('[OTA][PARAM][OP18] enter ctx=' + ctx +
+                ' base=' + base + ' scratch=' + scratchStart +
+                ' items=' + items.count);
+        } catch (eEnterLog) {}
+        for (var p = 0; p < items.count; p = p + 1) {
+            var pre = items[p];
+            var preKind = (typeof pre.kind == 'void') ? '' : ('' + pre.kind);
+            if (preKind == 'string' && typeof pre.data_hex != 'void'
+             && ('' + pre.data_hex).length > 0) {
+                var preBytes = ('' + pre.data_hex).length / 2;
+                scratchBytes = scratchBytes + ((preBytes + 4) & ~3);
+            }
+        }
+        var slotRange = OTAParamRangeCoverage(world, base, slotBytes);
+        var scratchRange = OTAParamRangeCoverage(world, scratchStart, scratchBytes);
+        try {
+            Debug.message('[OTA][PARAM][OP18] begin ctx=' + ctx +
+                ' base=' + base + ' slot_bytes=' + slotBytes +
+                ' scratch=' + scratchStart + ' scratch_bytes=' + scratchBytes +
+                ' items=' + items.count + ' regions=' + slotRange.region_count +
+                ' slots_mapped=' + slotRange.mapped_bytes +
+                ' slots_writable=' + slotRange.writable_bytes +
+                ' slots_first_region=' + slotRange.first_region_base +
+                ':' + slotRange.first_region_size +
+                ' slots_last_region=' + slotRange.last_region_base +
+                ':' + slotRange.last_region_size +
+                ' scratch_mapped=' + scratchRange.mapped_bytes +
+                ' scratch_writable=' + scratchRange.writable_bytes +
+                ' scratch_first_region=' + scratchRange.first_region_base +
+                ':' + scratchRange.first_region_size +
+                ' scratch_last_region=' + scratchRange.last_region_base +
+                ':' + scratchRange.last_region_size);
+        } catch (eLog) {}
+    }
+    for (var i = 0; i < items.count; i = i + 1) {
+        var it = items[i];
+        var slot = (base + i * 8) & 0xffffffff;
+        var tag = 0;
+        if (typeof it.tag != 'void') tag = it.tag & 0xffffffff;
+        w32(world.memory, slot, tag);
+        var value = 0;
+        var kind = (typeof it.kind == 'void') ? '' : ('' + it.kind);
+        var dataBytes = 0;
+        if (kind == 'string' && typeof it.data_hex != 'void')
+            dataBytes = ('' + it.data_hex).length / 2;
+        if (traceOp18) {
+            try {
+                Debug.message('[OTA][PARAM][OP18] item_begin index=' + i +
+                    ' tag=' + tag + ' kind=' + kind + ' data_bytes=' + dataBytes +
+                    ' slot=' + slot + ' scratch=' + scratch);
+            } catch (eItemLog) {}
+        }
+        if (kind == 'string' && typeof it.data_hex != 'void'
+         && ('' + it.data_hex).length > 0) {
+            var n = OTAParamWriteBytes(world, scratch, '' + it.data_hex);
+            w8(world.memory, (scratch + n) & 0xffffffff, 0);
+            value = scratch;
+            scratch = (scratch + ((n + 4) & ~3)) & 0xffffffff;
+        } else if (typeof it.value != 'void') {
+            value = it.value & 0xffffffff;
+        }
+        w32(world.memory, (slot + 4) & 0xffffffff, value);
+        if (traceOp18) {
+            try {
+                Debug.message('[OTA][PARAM][OP18] item_done index=' + i +
+                    ' tag=' + tag + ' kind=' + kind + ' value_ptr=' + value +
+                    ' scratch_end=' + scratch);
+            } catch (eItemDoneLog) {}
+        }
+    }
+    if (traceOp18) {
+        var writtenScratch = (scratch - scratchStart) & 0xffffffff;
+        var writtenSlots = OTAParamRangeCoverage(world, base, slotBytes);
+        var writtenBytes = OTAParamRangeCoverage(world, scratchStart, writtenScratch);
+        try {
+            Debug.message('[OTA][PARAM][OP18] complete ctx=' + ctx +
+                ' effective_base=' + base + ' scratch_start=' + scratchStart +
+                ' scratch_end=' + scratch + ' items=' + items.count +
+                ' slots_mapped=' + writtenSlots.mapped_bytes +
+                ' slots_writable=' + writtenSlots.writable_bytes +
+                ' slots_first_region=' + writtenSlots.first_region_base +
+                ':' + writtenSlots.first_region_size +
+                ' scratch_mapped=' + writtenBytes.mapped_bytes +
+                ' scratch_writable=' + writtenBytes.writable_bytes +
+                ' scratch_first_region=' + writtenBytes.first_region_base +
+                ':' + writtenBytes.first_region_size);
+        } catch (eCompleteLog) {}
+    }
+    try {
+        Debug.message('[OTA][PARAM] marshalled items=' + items.count +
+            ' base=' + base + ' scratch_end=' + scratch);
+    } catch (e) {}
+    return base;
+}

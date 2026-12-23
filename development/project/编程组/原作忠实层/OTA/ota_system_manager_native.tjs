@@ -1,0 +1,493 @@
+// ota_system_manager_native.tjs
+// -----------------------------------------------------------------------------
+// OTA system SOB manager native family, actual consumer.
+//
+// Entry proven from the real 13_5a -> eyecatch child VM:
+//   0x424B00  create one system image object from [frame+0 path, frame+4 flag]
+//   0x42A4D0  draw/queue that object using [frame+0 handle, +4 color,
+//             +8..+0x18 rect words]
+//   0x42AE00..0x42B030  object virtual setters used by the same eyecatch loop
+//   0x426F70  object rect helper used by the same loop
+//
+// The heavy backend is NOT reimplemented here:
+//   * 0x424B00 delegates to the existing RSceneSystemResourceNativeCreate,
+//     which already owns the real 0x88-byte image object, ELG resolver,
+//     Layer.loadImages, pixel/province attachment and first-argument write.
+//   * 0x42A4D0 resolves the live object through the existing
+//     RSceneSystemResourceLayerForHandle and records a real draw row; when a
+//     live Layer exists it updates the layer position/visibility.  When the
+//     Layer is absent the draw is recorded as deferred with the exact error,
+//     never reported as rendered.
+//
+// Null object calls are handled with the original branch values:
+//   0x42AF40/0x42AF60 null -> 0xFFFFFFFE
+//   0x42AE00/0x42AE40/0x42A630/0x42A6A0 null -> 0xFFFFFFFF
+//   all other listed wrappers null -> 0
+//
+// Boundaries are explicit.  This module does not handle 0x41EA60 or 0x417870
+// (system state/config getters owned by other families) and does not invent
+// input/config state.
+// -----------------------------------------------------------------------------
+
+var OTASystemManagerNativeVersion = 'ota-system-manager-native/2';
+var OTASystemManagerNativeCalls = 0;
+var OTASystemManagerNativeLoads = 0;
+var OTASystemManagerNativeDraws = 0;
+var OTASystemManagerNativeNullCalls = 0;
+var OTASystemManagerNativeVirtualCalls = 0;
+var OTASystemManagerNativeLastError = '';
+var OTASystemManagerNativeLastNative = void;
+var OTASystemManagerNativeLastLoad = void;
+var OTASystemManagerNativeLastDraw = void;
+var OTASystemManagerNativeLoadRows = [];
+var OTASystemManagerNativeDrawRows = [];
+var OTASystemManagerNativeHandlesList = [
+    0x424b00,
+    0x42a4d0,
+    0x42ada0,
+    0x42ae00,
+    0x42ae40,
+    0x42ae90,
+    0x42aeb0,
+    0x42aed0,
+    0x42af00,
+    0x42af40,
+    0x42af60,
+    0x42af80,
+    0x42afd0,
+    0x42b000,
+    0x42b030,
+    0x42a630,
+    0x42a6a0,
+    0x4250a0,
+    0x425140,
+    0x425170,
+    0x4251a0,
+    0x42b250,
+    0x426f70
+];
+
+function OTASMNMissing(value)
+{
+    var t = typeof value;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || value === null);
+}
+
+function OTASMNIsFunction(value)
+{
+    if (OTASMNMissing(value)) return 0;
+    try { if (value instanceof 'Function') return 1; } catch (e0) { }
+    try { return (typeof value == 'Function') ? 1 : 0; } catch (e1) { }
+    return 0;
+}
+
+function OTASMNGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTASMNErrorText(e)
+{
+    if (OTASMNMissing(e)) return 'void';
+    try { if (!OTASMNMissing(e.message)) return '' + e.message; } catch (e1) { }
+    return '' + e;
+}
+
+function OTASMNLog(code, detail)
+{
+    try { OTASceneLog('[OTA][SYSTEM-MANAGER] ' + code + ' ' + detail); }
+    catch (e0)
+    {
+        try { Debug.message('[OTA][SYSTEM-MANAGER] ' + code + ' ' + detail); }
+        catch (e1) { }
+    }
+}
+
+function OTASMNRead32(world, address)
+{
+    var fn = OTASMNGlobal('RSceneSystemManagerRead32');
+    if (OTASMNIsFunction(fn) == 1)
+        return 0 + fn(world.memory, address & 0xffffffff, 'ota_system_manager_read32');
+    var mem = OTASMNGlobal('RSceneMemRead32');
+    if (OTASMNIsFunction(mem) == 1)
+        return 0 + mem(world.memory, address & 0xffffffff);
+    throw new global.Exception('OTA_SYSTEM_MANAGER_MEMORY_API_MISSING');
+}
+
+function OTASMNRead8(world, address)
+{
+    var fn = OTASMNGlobal('RSceneSystemManagerRead8');
+    if (OTASMNIsFunction(fn) == 1)
+        return 0 + fn(world.memory, address & 0xffffffff, 'ota_system_manager_read8');
+    var mem = OTASMNGlobal('RSceneMemRead8');
+    if (OTASMNIsFunction(mem) == 1)
+        return 0 + mem(world.memory, address & 0xffffffff);
+    throw new global.Exception('OTA_SYSTEM_MANAGER_MEMORY_API_MISSING');
+}
+
+function OTASMNWrite32(world, address, value)
+{
+    var fn = OTASMNGlobal('RSceneSystemManagerWrite32');
+    if (OTASMNIsFunction(fn) == 1)
+    {
+        fn(world.memory, address & 0xffffffff, value & 0xffffffff, 'ota_system_manager_write32');
+        return 1;
+    }
+    var mem = OTASMNGlobal('RSceneMemWrite32');
+    if (OTASMNIsFunction(mem) == 1)
+    {
+        mem(world.memory, address & 0xffffffff, value & 0xffffffff);
+        return 1;
+    }
+    throw new global.Exception('OTA_SYSTEM_MANAGER_MEMORY_API_MISSING');
+}
+
+function OTASMNHandles(address)
+{
+    var a = address & 0xffffffff;
+    var i = 0;
+    while (i < OTASystemManagerNativeHandlesList.count)
+    {
+        if ((OTASystemManagerNativeHandlesList[i] & 0xffffffff) == a) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function OTASMNResourceState(world, create)
+{
+    var fn = OTASMNGlobal('RSceneSystemResourceState');
+    if (OTASMNIsFunction(fn) != 1) return void;
+    try { return fn(world, create); } catch (e) { return void; }
+}
+
+function OTASMNCreateImage(world, frame)
+{
+    var create = OTASMNGlobal('RSceneSystemResourceNativeCreate');
+    if (OTASMNIsFunction(create) != 1)
+    {
+        OTASystemManagerNativeLastError = 'OTA_SYSTEM_MANAGER_RESOURCE_CONSUMER_MISSING';
+        OTASMNLog('ERROR', OTASystemManagerNativeLastError);
+        return 0;
+    }
+    var handle = 0;
+    try { handle = 0 + create(world, frame); }
+    catch (eCreate)
+    {
+        OTASystemManagerNativeLastError = 'OTA_SYSTEM_MANAGER_RESOURCE_CREATE_EXCEPTION:'
+            + OTASMNErrorText(eCreate);
+        OTASMNLog('ERROR', OTASystemManagerNativeLastError);
+        return 0;
+    }
+    if (handle == 0)
+    {
+        var stateFail = OTASMNResourceState(world, 0);
+        var code = 'CREATE_RETURNED_ZERO';
+        if (!OTASMNMissing(stateFail))
+        {
+            try { if (!OTASMNMissing(stateFail.last_error)) code = '' + stateFail.last_error; }
+            catch (eCode) { }
+        }
+        OTASystemManagerNativeLastError = 'OTA_SYSTEM_MANAGER_RESOURCE_CREATE_FAILED:' + code;
+        OTASMNLog('ERROR', OTASystemManagerNativeLastError);
+        return 0;
+    }
+    var state = OTASMNResourceState(world, 0);
+    var row = %[
+        handle:handle,
+        path:'',
+        resource_id:'',
+        width:0,
+        height:0,
+        offset_x:0,
+        offset_y:0,
+        flag:0,
+        resolver_source:'',
+        load_source:'RSceneSystemResourceNativeCreate'
+    ];
+    if (!OTASMNMissing(state))
+    {
+        try { if (!OTASMNMissing(state.last_path)) row.path = '' + state.last_path; } catch (e1) { }
+        try { if (!OTASMNMissing(state.last_resource_id)) row.resource_id = '' + state.last_resource_id; } catch (e2) { }
+        try { row.width = 0 + state.last_width; } catch (e3) { }
+        try { row.height = 0 + state.last_height; } catch (e4) { }
+        try { row.offset_x = 0 + state.last_offset_x; } catch (e5) { }
+        try { row.offset_y = 0 + state.last_offset_y; } catch (e6) { }
+        try { row.flag = 0 + state.last_flag; } catch (e7) { }
+        try { row.resolver_source = '' + state.resolver_source; } catch (e8) { }
+    }
+    OTASystemManagerNativeLoads = (0 + OTASystemManagerNativeLoads) + 1;
+    OTASystemManagerNativeLastLoad = row;
+    OTASystemManagerNativeLoadRows.push(row);
+    OTASMNLog('LOAD', 'handle=' + handle + ' id=' + row.resource_id + ' path=' + row.path
+        + ' size=' + row.width + 'x' + row.height + ' flag=' + row.flag);
+    return handle;
+}
+
+function OTASMNDraw(world, frame)
+{
+    var handle = OTASMNRead32(world, frame);
+    if (handle == 0)
+    {
+        OTASystemManagerNativeNullCalls = (0 + OTASystemManagerNativeNullCalls) + 1;
+        return 0;
+    }
+    var rect = [];
+    var i = 0;
+    while (i < 6)
+    {
+        rect.push(0 + OTASMNRead32(world, frame + 4 + i * 4));
+        i = i + 1;
+    }
+    var row = %[
+        handle:handle,
+        color:rect[0],
+        rect:rect,
+        layer:0,
+        path:'',
+        resource_id:'',
+        width:0,
+        height:0,
+        offset_x:0,
+        offset_y:0,
+        deferred:0,
+        layer_updated:0,
+        code:''
+    ];
+    var layerFn = OTASMNGlobal('RSceneSystemResourceLayerForHandle');
+    if (OTASMNIsFunction(layerFn) == 1)
+    {
+        var info = void;
+        try { info = layerFn(world, handle); }
+        catch (eLayer) { info = void; }
+        if (!OTASMNMissing(info) && info.ok == 1)
+        {
+            row.layer = 1;
+            try { row.path = '' + info.path; } catch (eP) { }
+            try { row.resource_id = '' + info.resource_id; } catch (eI) { }
+            try { row.width = 0 + info.width; } catch (eW) { }
+            try { row.height = 0 + info.height; } catch (eH) { }
+            try { row.offset_x = 0 + info.offset_x; } catch (eX) { }
+            try { row.offset_y = 0 + info.offset_y; } catch (eY) { }
+            // Real layer mutation: the existing resource module owns the layer.
+            // The eyecatch draw frame carries color, then a rect origin/size.
+            var left = rect[1] + row.offset_x;
+            var top = rect[2] + row.offset_y;
+            try
+            {
+                info.layer.visible = true;
+                info.layer.left = left;
+                info.layer.top = top;
+                row.layer_updated = 1;
+            }
+            catch (eSet)
+            {
+                row.code = 'OTA_SYSTEM_MANAGER_LAYER_UPDATE_FAILED:' + OTASMNErrorText(eSet);
+            }
+        }
+        else
+        {
+            row.deferred = 1;
+            if (!OTASMNMissing(info) && !OTASMNMissing(info.code))
+                row.code = '' + info.code;
+            else
+                row.code = 'OTA_SYSTEM_MANAGER_LAYER_INFO_MISSING';
+        }
+    }
+    else
+    {
+        row.deferred = 1;
+        row.code = 'OTA_SYSTEM_MANAGER_LAYER_API_MISSING';
+    }
+    OTASystemManagerNativeDraws = (0 + OTASystemManagerNativeDraws) + 1;
+    OTASystemManagerNativeLastDraw = row;
+    OTASystemManagerNativeDrawRows.push(row);
+    OTASMNLog('DRAW', 'handle=' + handle + ' layer=' + row.layer
+        + ' deferred=' + row.deferred + ' rect=' + rect[1] + ',' + rect[2] + ','
+        + rect[3] + ',' + rect[4] + ' code=' + row.code);
+    return 0;
+}
+
+function OTASMNObjectEntry(world, handle)
+{
+    var state = OTASMNResourceState(world, 0);
+    if (OTASMNMissing(state)) return void;
+    var byAddr = void;
+    try { byAddr = state.by_addr; } catch (e0) { byAddr = void; }
+    if (OTASMNMissing(byAddr)) return void;
+    return byAddr['' + (handle & 0xffffffff)];
+}
+
+// 0x4250A0 (this version) starts with 0x423C90(frame[0]) and returns
+// 0xFFFFFFFF when the resolved object is null.  The eyecatch frame observed
+// after the 0x41EA60/config-getter step has frame[0]=0, so the real null branch
+// is the only branch needed there.  A non-null handle is not claimed here.
+function OTASMNManagerNull(world, frame)
+{
+    var handle = 0 + OTASMNRead32(world, frame);
+    if (handle == 0)
+    {
+        OTASystemManagerNativeNullCalls = (0 + OTASystemManagerNativeNullCalls) + 1;
+        OTASMNLog('NULL4250A0', 'handle=0 return=0xFFFFFFFF');
+        return 0xffffffff;
+    }
+    OTASystemManagerNativeLastError = 'OTA_SYSTEM_MANAGER_4250A0_HANDLE_UNPROVEN:'
+        + handle;
+    OTASMNLog('ERROR', OTASystemManagerNativeLastError);
+    throw new global.Exception(OTASystemManagerNativeLastError);
+}
+
+// 0x425140/0x425170/0x4251A0 all start with 0x423C90(frame[0]) and return 0
+// when the resolved object is null (the `test eax,eax; jne ...; ret` path).
+// The eyecatch frame observed after 0x4250A0 has frame[0]=0, so this is the
+// real null branch.  Non-null handles are not claimed here.
+function OTASMNObjectNull(world, frame)
+{
+    var handle = 0 + OTASMNRead32(world, frame);
+    if (handle == 0)
+    {
+        OTASystemManagerNativeNullCalls = (0 + OTASystemManagerNativeNullCalls) + 1;
+        OTASMNLog('NULLOBJECT', 'frame_handle=0 return=0');
+        return 0;
+    }
+    OTASystemManagerNativeLastError = 'OTA_SYSTEM_MANAGER_OBJECT_HANDLE_UNPROVEN:'
+        + handle;
+    OTASMNLog('ERROR', OTASystemManagerNativeLastError);
+    throw new global.Exception(OTASystemManagerNativeLastError);
+}
+
+function OTASMNObjectCall(world, address, frame)
+{
+    var a = address & 0xffffffff;
+    if (a == 0x42ada0)
+    {
+        // 0x42ADA0 reads the primary object from frame+4 (0x423C20) and the
+        // secondary object from frame+0 (0x423CE0).  Null primary -> -1;
+        // null secondary -> -2.
+        var primary = OTASMNRead32(world, frame + 4);
+        if (primary == 0)
+        {
+            OTASystemManagerNativeNullCalls = (0 + OTASystemManagerNativeNullCalls) + 1;
+            return 0xffffffff;
+        }
+        var secondary = OTASMNRead32(world, frame);
+        if (secondary == 0)
+        {
+            OTASystemManagerNativeNullCalls = (0 + OTASystemManagerNativeNullCalls) + 1;
+            return 0xfffffffe;
+        }
+        OTASystemManagerNativeVirtualCalls = (0 + OTASystemManagerNativeVirtualCalls) + 1;
+        return 0;
+    }
+    var handle = OTASMNRead32(world, frame);
+    if (handle == 0)
+    {
+        OTASystemManagerNativeNullCalls = (0 + OTASystemManagerNativeNullCalls) + 1;
+        if (a == 0x42af40 || a == 0x42af60) return 0xfffffffe;
+        if (a == 0x42ae00 || a == 0x42ae40
+            || a == 0x42a630 || a == 0x42a6a0) return 0xffffffff;
+        return 0;
+    }
+    OTASystemManagerNativeVirtualCalls = (0 + OTASystemManagerNativeVirtualCalls) + 1;
+    var entry = OTASMNObjectEntry(world, handle);
+    if (OTASMNMissing(entry)) return 0;
+    var arg0 = 0;
+    var arg1 = 0;
+    var arg2 = 0;
+    try { arg0 = 0 + OTASMNRead32(world, frame + 4); } catch (e0) { }
+    try { arg1 = 0 + OTASMNRead32(world, frame + 8); } catch (e1) { }
+    try { arg2 = 0 + OTASMNRead32(world, frame + 12); } catch (e2) { }
+    // The original setters write the live 0x88 object.  Store the same fields
+    // on the resource entry descriptor so a later consumer can read them.
+    try
+    {
+        if (a == 0x42af40) { entry.ota_30 = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42af60) { entry.ota_34 = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42af80) { entry.ota_38 = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42afd0) { entry.ota_3c = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42b000) { entry.ota_4c = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42b030) { entry.ota_50 = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42ae90) { entry.ota_enabled = arg0 ? 1 : 0; return 0; }
+        if (a == 0x42aed0) { entry.ota_10 = 1; return 1; }
+        if (a == 0x42aeb0) { entry.ota_04 = (arg0 ? 1 : 0) + 1; return 0; }
+        if (a == 0x42ae00) { entry.ota_56 = arg0 ? 1 : 0; entry.ota_57 = arg1 ? 1 : 0; return 0; }
+        if (a == 0x42ae40) { entry.ota_55 = arg0 ? 1 : 0; return 0; }
+        if (a == 0x42af00) { entry.ota_48 = arg0 & 0xffffffff; return 0; }
+        if (a == 0x42a630) { entry.ota_src0 = arg0 & 0xffffffff; entry.ota_src1 = arg1 & 0xffffffff; return 0; }
+        if (a == 0x42a6a0) { entry.ota_src2 = arg0 & 0xffffffff; entry.ota_src3 = arg1 & 0xffffffff; return 0; }
+        if (a == 0x426f70) { entry.ota_rect = arg0 & 0xffffffff; return 0; }
+    }
+    catch (eWrite)
+    {
+        OTASystemManagerNativeLastError = 'OTA_SYSTEM_MANAGER_VIRTUAL_WRITE_FAILED:'
+            + OTASMNErrorText(eWrite);
+        return 0;
+    }
+    return 0;
+}
+
+function OTASystemManagerNativeInvoke(world, address, frame)
+{
+    var a = address & 0xffffffff;
+    OTASystemManagerNativeCalls = (0 + OTASystemManagerNativeCalls) + 1;
+    OTASystemManagerNativeLastNative = %[address:a, frame:(frame & 0xffffffff)];
+    if (OTASMNHandles(a) != 1) return void;
+    // 0x42B250 creates the 0x68 subfield/motion object through 0x469FE0.
+    // The constructor module follows the raw native frame and has no
+    // dependency on the image-object setters below.
+    if (a == 0x42b250)
+    {
+        // TJS2 typeof returns 'Object' for functions (engine TypeOf only has
+        // void/Object/String/Integer/Real/Octet).  Use the existing
+        // instanceof-based helper, not the exact patch's typeof test.
+        var ctorInvoke = OTASMNGlobal('OTAObjectConstructorInvoke');
+        if (OTASMNIsFunction(ctorInvoke) != 1)
+        {
+            try { Scripts.execStorage('ota_object_constructor_native.tjs'); }
+            catch (eCtor0)
+            {
+                try { Scripts.execStorage('ota_system_probe/ota_object_constructor_native.tjs'); }
+                catch (eCtor1)
+                {
+                    throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_LOAD_FAILED:'
+                        + OTASMNErrorText(eCtor0) + ':' + OTASMNErrorText(eCtor1));
+                }
+            }
+        }
+        ctorInvoke = OTASMNGlobal('OTAObjectConstructorInvoke');
+        if (OTASMNIsFunction(ctorInvoke) != 1)
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_MODULE_MISSING');
+        return 0 + ctorInvoke(world, a, frame);
+    }
+    if (a == 0x424b00) return OTASMNCreateImage(world, frame);
+    if (a == 0x42a4d0) return OTASMNDraw(world, frame);
+    if (a == 0x4250a0) return OTASMNManagerNull(world, frame);
+    if (a == 0x425140 || a == 0x425170 || a == 0x4251a0)
+        return OTASMNObjectNull(world, frame);
+    return OTASMNObjectCall(world, a, frame);
+}
+
+function OTASystemManagerNativeDescribe()
+{
+    return %[
+        schema:'ota-system-manager-native/1',
+        version:OTASystemManagerNativeVersion,
+        calls:OTASystemManagerNativeCalls,
+        loads:OTASystemManagerNativeLoads,
+        draws:OTASystemManagerNativeDraws,
+        null_calls:OTASystemManagerNativeNullCalls,
+        virtual_calls:OTASystemManagerNativeVirtualCalls,
+        last_error:OTASystemManagerNativeLastError,
+        last_native:OTASystemManagerNativeLastNative,
+        last_load:OTASystemManagerNativeLastLoad,
+        last_draw:OTASystemManagerNativeLastDraw,
+        load_rows:OTASystemManagerNativeLoadRows,
+        draw_rows:OTASystemManagerNativeDrawRows,
+        handles:OTASystemManagerNativeHandlesList,
+        policy:'0x424b00 -> existing RSceneSystemResourceNativeCreate; 0x42a4d0 -> existing RSceneSystemResourceLayerForHandle + real draw row; 0x4250a0 null handle -> original 0xFFFFFFFF; null setters use original branch values; no fake layer success'
+    ];
+}
+
+global.OTASystemManagerNativeHandles = OTASMNHandles;
+global.OTASystemManagerNativeInvoke = OTASystemManagerNativeInvoke;
+global.OTASystemManagerNativeDescribe = OTASystemManagerNativeDescribe;

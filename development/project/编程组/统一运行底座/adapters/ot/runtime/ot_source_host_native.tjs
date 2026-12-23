@@ -1,0 +1,382 @@
+// ot_source_host_native.tjs
+// Normal-host adapter for the OT source-request chain.
+//
+// This file owns only the hand-off between a real source h1 request and the
+// existing request lifecycle already provided by:
+//   * ot_scene_bridge.tjs        (OTK10SourceRequestObserve/Continue/Start)
+//   * ot_text_voice_map_loader.tjs (sidecar install, voice binding)
+//   * ot_source_voice_resolver.tjs (identity-named shared cache)
+//
+// It does not implement a VM, a scene catalog, a player, a decoder, an IR or a
+// second executor.  It never guesses a scene from a file name and never starts
+// a scene from h1 alone: continuation happens only at the existing h656
+// transition boundary, only for a state=1 hash that the real 51 catalog and
+// the real 412 sidecar describe as ready.
+//
+// The presentation module's OTK10TransitionAfterCover is wrapped, not
+// replaced: when no source request is ready, the original function (including
+// the existing fixed next-scene fallback) runs unchanged.
+//
+// No source text or dialogue is read, logged or stored here.
+
+var OTK10SourceHostVersion = "ot-source-host-native/1";
+var OTK10SourceHostInstalled = 0;
+var OTK10SourceHostEnabled = 1;
+var OTK10SourceHostPendingHash = 0;
+var OTK10SourceHostPendingSeq = 0;
+var OTK10SourceHostHandledSeq = 0;
+// Scene-request sequence numbers restart at 1 for every installed source
+// module.  A handled-scene sequence alone therefore cannot distinguish a
+// second, isomorphic h1 request from the already consumed first one.  The
+// host serial is monotonic for the life of the host and is the only
+// duplicate-suppression key used by OTK10SourceHostReady.
+var OTK10SourceHostRequestSerial = 0;
+var OTK10SourceHostPendingSerial = 0;
+var OTK10SourceHostHandledSerial = 0;
+// Test-only cap: 0 means unlimited (normal production host).  The runner's
+// candidate startup sets 1 for a single natural successor; the host still
+// decides from the real h1 request and never chooses the next scene itself.
+var OTK10SourceHostMaxRuns = 0;
+var OTK10SourceHostLimitHit = 0;
+var OTK10SourceHostRuns = 0;
+var OTK10SourceHostBlocked = 0;
+var OTK10SourceHostLastAction = "none";
+var OTK10SourceHostLastReason = "";
+var OTK10SourceHostLastHash = 0;
+var OTK10SourceHostPrevAfterCover = void;
+
+// Two shared entities, each file present exactly once:
+//   * writable H root: new on-demand entities from source_audio_service.py;
+//   * frozen A root: the two existing 44,987 B entities, direct read-only.
+// The resolver also checks the game-local cache/voice first.
+var OTK10SourceHostSharedRoot = OTUResolve("ot.voice-cache", "");
+var OTK10SourceHostReadOnlyRoot = OTUResolve("ot.voice-read", "");
+var OTK10SourceHostLocalRoot = OTK10SourceHostSharedRoot;
+
+function OTK10SourceHostLog(code, message)
+{
+    OTK10Log("SOURCE_HOST_" + code, message);
+}
+
+function OTK10SourceHostConfigure(sharedRoot, localRoot)
+{
+    if (typeof sharedRoot != "void" && "" + sharedRoot != "")
+        OTK10SourceHostSharedRoot = "" + sharedRoot;
+    if (typeof localRoot != "void" && "" + localRoot != "")
+        OTK10SourceHostLocalRoot = "" + localRoot;
+    if (typeof OTK10SourceVoiceSharedRoot != "void")
+        OTK10SourceVoiceSharedRoot = OTK10SourceHostSharedRoot;
+    if (typeof OTK10SourceVoiceReadOnlyRoot != "void")
+        OTK10SourceVoiceReadOnlyRoot = OTK10SourceHostReadOnlyRoot;
+    if (typeof OTK10SourceVoiceCacheRoot != "void")
+        OTK10SourceVoiceCacheRoot = OTK10SourceHostLocalRoot;
+    if (typeof OTK10SourceAudioConfigure != "void" &&
+        typeof OTK10SourceAudioConfigure != "undefined" &&
+        OTK10IsFunction(OTK10SourceAudioConfigure))
+    {
+        try
+        {
+            OTK10SourceAudioConfigure(void, void,
+                                      OTK10SourceHostSharedRoot,
+                                      OTK10SourceHostReadOnlyRoot,
+                                      void, void);
+        }
+        catch (eAudioConfig)
+        {
+            OTK10SourceHostLog("AUDIO_CONFIG_FAILED",
+                               "error=" + eAudioConfig.message);
+        }
+    }
+    OTK10SourceHostLog("CONFIG", "local=" + OTK10SourceHostLocalRoot +
+                       " shared=" + OTK10SourceHostSharedRoot +
+                       " read_only=" + OTK10SourceHostReadOnlyRoot +
+                       " demand=" +
+                       ((typeof OTK10SourceAudioDemand != "void" &&
+                         typeof OTK10SourceAudioDemand != "undefined" &&
+                         OTK10IsFunction(OTK10SourceAudioDemand)) ? 1 : 0));
+    return 1;
+}
+
+function OTK10SourceHostOnRequest(hash, state)
+{
+    if (state == 1)
+    {
+        // A later real source request is also a valid seam-release edge if the
+        // caller reached it without the ordinary input callback.
+        try
+        {
+            if (OTK10IsFunction(OTK10SeamComplete))
+                OTK10SeamComplete("next-source-request");
+        }
+        catch (eSeamComplete) { }
+    }
+    if (state != 1)
+    {
+        OTK10SourceHostLastAction = "ignored_non_h1";
+        OTK10SourceHostLastReason = "state_" + state;
+        return 0;
+    }
+    if (typeof OTK10SourceRequestPhase == "void" ||
+        OTK10SourceRequestPhase != "observed")
+    {
+        OTK10SourceHostPendingHash = 0;
+        OTK10SourceHostPendingSeq = 0;
+        OTK10SourceHostLastAction = "blocked_observe";
+        OTK10SourceHostLastReason = "" + OTK10SourceRequestPhase;
+        OTK10SourceHostLog("REQUEST_BLOCKED", "hash=" + hash +
+                           " phase=" + OTK10SourceRequestPhase +
+                           " reason=" + OTK10SourceRequestBlockReason);
+        return 0;
+    }
+    OTK10SourceHostRequestSerial = OTK10SourceHostRequestSerial + 1;
+    OTK10SourceHostPendingSerial = OTK10SourceHostRequestSerial;
+    OTK10SourceHostPendingHash = hash;
+    OTK10SourceHostPendingSeq = OTK10SourceRequestLastSeq;
+    OTK10SourceHostLastHash = hash;
+    OTK10SourceHostLastAction = "pending";
+    OTK10SourceHostLastReason = "observed";
+    OTK10SourceHostLog("REQUEST_PENDING", "hash=" + hash +
+                       " seq=" + OTK10SourceHostPendingSeq +
+                       " serial=" + OTK10SourceHostPendingSerial +
+                       " module_entries=" + OTK10SourceRequestTextEntries +
+                       " voices=" + OTK10SourceRequestVoiceEntries +
+                       " voice_status=" + OTK10SourceRequestVoiceStatus);
+    return 1;
+}
+
+function OTK10SourceHostReady()
+{
+    if (OTK10SourceHostInstalled != 1 || OTK10SourceHostEnabled != 1)
+        return 0;
+    if (OTK10SourceHostMaxRuns > 0 &&
+        OTK10SourceHostRuns >= OTK10SourceHostMaxRuns)
+        return 0;
+    if (OTK10SourceHostPendingHash == 0)
+        return 0;
+    if (OTK10SourceHostPendingSerial == 0)
+        return 0;
+    if (OTK10SourceHostHandledSerial == OTK10SourceHostPendingSerial)
+        return 0;
+    if (!OTK10IsFunction(OTK10SourceRequestReady))
+        return 0;
+    if (OTK10SourceRequestReady() != 1)
+        return 0;
+    if (OTK10SourceRequestLastHash != OTK10SourceHostPendingHash)
+        return 0;
+    if (OTK10SourceRequestLastState != 1)
+        return 0;
+    return 1;
+}
+
+function OTK10SourceHostAfterCover()
+{
+    if (typeof OTK10TransitionNextLogged != "void" &&
+        OTK10TransitionNextLogged == 1)
+        return;
+    if (OTK10SourceHostReady() != 1)
+    {
+        if (OTK10SourceHostMaxRuns > 0 &&
+            OTK10SourceHostRuns >= OTK10SourceHostMaxRuns)
+        {
+            OTK10SourceHostLimitHit = 1;
+            OTK10SourceHostLastHash = OTK10SourceHostPendingHash;
+            OTK10SourceHostLastAction = "limit";
+            OTK10SourceHostLastReason = "max_runs";
+            OTK10SourceHostLog("LIMIT", "runs=" + OTK10SourceHostRuns +
+                               " max=" + OTK10SourceHostMaxRuns +
+                               " hash=" + OTK10SourceHostPendingHash +
+                               " seq=" + OTK10SourceHostPendingSeq +
+                               " serial=" + OTK10SourceHostPendingSerial);
+            if (typeof OTK10TransitionNextLogged != "void")
+                OTK10TransitionNextLogged = 1;
+            if (typeof OTK10TransitionState != "void")
+                OTK10TransitionState = "limited";
+            return 0;
+        }
+        if (OTK10SourceHostPendingHash != 0 &&
+            OTK10SourceHostHandledSerial != OTK10SourceHostPendingSerial)
+        {
+            OTK10SourceHostBlocked = OTK10SourceHostBlocked + 1;
+            OTK10SourceHostLastAction = "fallback";
+            OTK10SourceHostLastReason = "request_not_ready";
+            OTK10SourceHostLog("FALLBACK", "hash=" + OTK10SourceHostPendingHash +
+                               " seq=" + OTK10SourceHostPendingSeq +
+                               " serial=" + OTK10SourceHostPendingSerial +
+                               " phase=" + OTK10SourceRequestPhase +
+                               " reason=" + OTK10SourceRequestBlockReason);
+        }
+        if (OTK10IsFunction(OTK10SourceHostPrevAfterCover))
+            return OTK10SourceHostPrevAfterCover();
+        return 0;
+    }
+
+    var hash = OTK10SourceHostPendingHash;
+    var seq = OTK10SourceHostPendingSeq;
+    var serial = OTK10SourceHostPendingSerial;
+    OTK10SourceHostHandledSeq = seq;
+    OTK10SourceHostHandledSerial = serial;
+    OTK10SourceHostLastHash = hash;
+    OTK10SourceHostLastAction = "continuing";
+    OTK10SourceHostLastReason = "boundary";
+    OTK10SourceHostLog("CONTINUE", "hash=" + hash + " seq=" + seq +
+                       " serial=" + serial +
+                       " text=" + OTK10SourceRequestTextEntries +
+                       " voices=" + OTK10SourceRequestVoiceEntries);
+    // Consume the existing h656 after-cover once.  The original function has
+    // its own next-logged guard; since the host wrapper replaces the call, set
+    // the same guard so a later stale call cannot start a second scene.
+    if (typeof OTK10TransitionNextLogged != "void")
+        OTK10TransitionNextLogged = 1;
+
+    // The source transition must carry the original variable/saved bank.  The
+    // seam only hashes and reports before/after OTK10SourceRequestContinue; it
+    // never clears, rebuilds or defaults a bank.
+    try
+    {
+        if (OTK10IsFunction(OTK10SeamCarryBegin))
+            OTK10SeamCarryBegin("source-continue-" + hash);
+    }
+    catch (eCarryBegin)
+    {
+        OTK10SourceHostLog("STATE_CARRY_BEGIN_FAILED",
+                           "error=" + eCarryBegin.message);
+    }
+    var continued = 0;
+    try { continued = OTK10SourceRequestContinue(hash); }
+    catch (eContinue)
+    {
+        try
+        {
+            if (OTK10IsFunction(OTK10SeamCarryEnd))
+                OTK10SeamCarryEnd("source-continue-" + hash);
+        }
+        catch (eCarryEndCatch) { }
+        OTK10SourceHostBlocked = OTK10SourceHostBlocked + 1;
+        OTK10SourceHostLastAction = "continue_exception";
+        OTK10SourceHostLastReason = OTK10ExceptionText(eContinue);
+        OTK10SourceHostLog("CONTINUE_EXCEPTION", "hash=" + hash +
+                           " error=" + OTK10SourceHostLastReason);
+        return 0;
+    }
+    try
+    {
+        if (OTK10IsFunction(OTK10SeamCarryEnd))
+            OTK10SeamCarryEnd("source-continue-" + hash);
+    }
+    catch (eCarryEnd)
+    {
+        OTK10SourceHostLog("STATE_CARRY_END_FAILED",
+                           "error=" + eCarryEnd.message);
+    }
+    if (continued != 1)
+    {
+        OTK10SourceHostBlocked = OTK10SourceHostBlocked + 1;
+        OTK10SourceHostLastAction = "continue_blocked";
+        OTK10SourceHostLastReason = "continue_failed";
+        OTK10SourceHostLog("CONTINUE_BLOCKED", "hash=" + hash +
+                           " reason=" + OTK10SourceRequestBlockReason +
+                           " status=" + OTK10SourceLoadStatus);
+        if (typeof OTK10TransitionState != "void")
+            OTK10TransitionState = "enter-failed";
+        return 0;
+    }
+
+    // Mirror the existing OTK10LoadNextScene entry/exit behavior: the h656
+    // cover was opaque when the boundary fired, so the new scene must clear
+    // it and publish the same entered state.  This is host presentation state,
+    // not a new player or a second scene loader.
+    if (typeof OTK10TransitionState != "void")
+        OTK10TransitionState = "entering";
+
+    var started = 0;
+    try { started = OTK10SourceRequestStart(hash); }
+    catch (eStart)
+    {
+        OTK10SourceHostBlocked = OTK10SourceHostBlocked + 1;
+        OTK10SourceHostLastAction = "start_exception";
+        OTK10SourceHostLastReason = OTK10ExceptionText(eStart);
+        OTK10SourceHostLog("START_EXCEPTION", "hash=" + hash +
+                           " error=" + OTK10SourceHostLastReason);
+        return 0;
+    }
+    // OTK10LoadCatalogScene returns OTK10Run()'s status string on a successful
+    // install/entry (for example "waiting_input" or "vm_return"); only 0 is the
+    // install/entry failure signal.  Treating every non-1 value as failure made
+    // the host log START_BLOCKED while s01_02a was already running at its first
+    // real wait.
+    if (started == 0)
+    {
+        OTK10SourceHostBlocked = OTK10SourceHostBlocked + 1;
+        OTK10SourceHostLastAction = "start_blocked";
+        OTK10SourceHostLastReason = "start_failed";
+        OTK10SourceHostLog("START_BLOCKED", "hash=" + hash +
+                           " status=" + OTK10SourceLoadStatus +
+                           " map=" + OTK10SourceMapInstallResult);
+        if (typeof OTK10TransitionState != "void")
+            OTK10TransitionState = "enter-failed";
+        return 0;
+    }
+
+    if (OTK10IsFunction(OTK10TransitionSetOpacity))
+        OTK10TransitionSetOpacity(0);
+    if (typeof OTK10TransitionState != "void")
+        OTK10TransitionState = "entered";
+    OTK10SourceHostRuns = OTK10SourceHostRuns + 1;
+    OTK10SourceHostLastAction = "started";
+    OTK10SourceHostLastReason = "boundary_continue_start";
+    OTK10SourceHostLog("STARTED", "hash=" + hash + " seq=" + seq +
+                       " serial=" + serial +
+                       " runs=" + OTK10SourceHostRuns +
+                       " status=" + OTK10Status +
+                       " scene=" + OTK10SourceScenePhase);
+    return 1;
+}
+
+function OTK10SourceHostStatus()
+{
+    return %[version: OTK10SourceHostVersion,
+             installed: OTK10SourceHostInstalled,
+             enabled: OTK10SourceHostEnabled,
+             pending_hash: OTK10SourceHostPendingHash,
+             pending_seq: OTK10SourceHostPendingSeq,
+             handled_seq: OTK10SourceHostHandledSeq,
+             pending_serial: OTK10SourceHostPendingSerial,
+             handled_serial: OTK10SourceHostHandledSerial,
+             max_runs: OTK10SourceHostMaxRuns,
+             limit_hit: OTK10SourceHostLimitHit,
+             runs: OTK10SourceHostRuns,
+             blocked: OTK10SourceHostBlocked,
+             last_action: OTK10SourceHostLastAction,
+             last_reason: OTK10SourceHostLastReason,
+             last_hash: OTK10SourceHostLastHash,
+             local_root: OTK10SourceHostLocalRoot,
+             shared_root: OTK10SourceHostSharedRoot];
+}
+
+function OTK10SourceHostInstall()
+{
+    if (OTK10SourceHostInstalled == 1) return 1;
+    OTK10SourceHostConfigure(OTK10SourceHostSharedRoot,
+                             OTK10SourceHostLocalRoot);
+    if (!OTK10IsFunction(OTK10TransitionAfterCover))
+    {
+        OTK10SourceHostLog("INSTALL_BLOCKED", "reason=transition_missing");
+        return 0;
+    }
+    if (!OTK10IsFunction(OTK10SourceRequestContinue) ||
+        !OTK10IsFunction(OTK10SourceRequestStart))
+    {
+        OTK10SourceHostLog("INSTALL_BLOCKED", "reason=request_api_missing");
+        return 0;
+    }
+    OTK10SourceHostPrevAfterCover = OTK10TransitionAfterCover;
+    OTK10TransitionAfterCover = OTK10SourceHostAfterCover;
+    OTK10SourceHostInstalled = 1;
+    OTK10SourceHostLastAction = "installed";
+    OTK10SourceHostLastReason = "after_cover_wrapped";
+    OTK10SourceHostLog("INSTALLED", "version=" + OTK10SourceHostVersion +
+                       " local=" + OTK10SourceHostLocalRoot +
+                       " shared=" + OTK10SourceHostSharedRoot +
+                       " ready_api=" + (OTK10IsFunction(OTK10SourceRequestReady) ? 1 : 0));
+    return 1;
+}

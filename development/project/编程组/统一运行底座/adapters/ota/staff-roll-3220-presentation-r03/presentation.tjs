@@ -1,0 +1,170 @@
+// Render a decoded command table using its original 800x600 coordinate space.
+// The source clock and the caller's scene/continuation remain separate owners.
+class OTA3220StaffPresentation {
+    var host = void;
+    var plan = void;
+    var clock = void;
+    var layers = void;
+    var rows = void;
+    var groups = void;
+    var viewport = void;
+    var matte = void;
+    var frame = void;
+    var cancelTick = void;
+    var reason = '';
+    var visibleRows = 0;
+    var visibleGroups = 0;
+
+    function OTA3220StaffPresentation(hostValue, planValue) {
+        host = hostValue;
+        plan = planValue;
+        layers = [];
+        rows = [];
+        groups = [];
+        clock = new OTA3220StaffClock(plan.duration, plan.end_hold, plan.end_fade, plan.extent);
+    }
+
+    function addLayer(parent, kind) {
+        var layer = UOTANewLayer(host.window, parent);
+        layers.push(layer);
+        layer.visible = false;
+        layer.type = kind;
+        layer.hasImage = true;
+        return layer;
+    }
+
+    function loadImage(layer, root, file, width, height) {
+        layer.loadImages(host.services.resolve(root, file));
+        if (layer.imageWidth != width || layer.imageHeight != height)
+            throw new Exception('OTA3220_STAFF_IMAGE_SIZE:'+file);
+        layer.setSizeToImageSize();
+    }
+
+    function alignX(row, width) {
+        var x = row.x + row.layout;
+        var free = plan.width - width - row.layout;
+        if (row.align == 1) return x + Math.floor(free / 2.0);
+        if (row.align == 2) return x + free;
+        return x;
+    }
+
+    function addRow(row) {
+        var layer = addLayer(viewport, ltAlpha);
+        var width, height;
+        if (row.kind == 'gtext') {
+            width = row.width;
+            height = row.height;
+            loadImage(layer, 'staff_sys', row.asset, width, height);
+            layer.left = alignX(row, width);
+        } else {
+            layer.font.face = row.face;
+            layer.font.height = row.size;
+            width = layer.font.getTextWidth(row.text);
+            height = layer.font.getTextHeight(row.text);
+            if (height <= 0) height = row.size;
+            layer.setImageSize(plan.width, height);
+            layer.setSizeToImageSize();
+            layer.fillRect(0, 0, plan.width, height, 0);
+            if (width > 0)
+                layer.drawText(alignX(row, width), 0, row.text, 0xffffff, 255, true, 0, 0, 0, 0, 0);
+        }
+        rows.push(%[layer:layer, y:row.y, height:height]);
+    }
+
+    function open() {
+        if (viewport !== void || host.width < plan.width || host.height < plan.height)
+            throw new Exception('OTA3220_STAFF_VIEWPORT_INVALID');
+        matte = addLayer(host.stage, ltOpaque);
+        matte.setImageSize(host.width, host.height);
+        matte.setSizeToImageSize();
+        matte.fillRect(0, 0, host.width, host.height, 0xff000000);
+        matte.bringToFront();
+        viewport = addLayer(matte, ltOpaque);
+        loadImage(viewport, 'staff_pic', 'ota_bg72.png', plan.width, plan.height);
+        viewport.setPos(int ((host.width-plan.width)/2), int ((host.height-plan.height)/2));
+        viewport.visible = true;
+        for (var i = 0; i < plan.groups.count; i++) {
+            var item = plan.groups[i];
+            var group = addLayer(viewport, ltAlpha);
+            loadImage(group, 'staff_sys', item.asset, item.width, item.height);
+            group.setPos(item.x, item.y);
+            groups.push(%[layer:group, spec:item, phase:0, since:0, alpha:0]);
+        }
+        for (var j = 0; j < plan.rows.count; j++) addRow(plan.rows[j]);
+        matte.visible = true;
+    }
+
+    function close() {
+        if (matte !== void && (isvalid matte)) matte.visible = false;
+        for (var i = layers.count-1; i >= 0; i--)
+            UOTAReleaseLayer(layers[i], 'staff_roll');
+        layers = [];
+        rows = [];
+        groups = [];
+        viewport = void;
+        matte = void;
+    }
+
+    function cancel(tick) {
+        if (cancelTick !== void || reason != '') return 0;
+        cancelTick = tick;
+        return 1;
+    }
+
+    function setOpacity(value) {
+        matte.opacity = value;
+    }
+
+    function updateGroup(item, sample) {
+        var spec = item.spec;
+        if (item.phase == 0 && sample.position >= spec.begin) {
+            item.phase = 1;
+            item.since = sample.elapsed;
+        } else if (item.phase == 1) {
+            var amount = sample.elapsed - item.since;
+            item.alpha = Math.min(255, int (amount * 255 / spec.fade_in));
+            if (amount >= spec.fade_in) item.phase = 2;
+        } else if (item.phase == 2 && sample.position >= spec.end) {
+            item.phase = 3;
+            item.since = sample.elapsed;
+        } else if (item.phase == 3) {
+            var amountOut = sample.elapsed - item.since;
+            item.alpha = Math.max(0, int ((spec.fade_out-amountOut) * 255 / spec.fade_out));
+            if (amountOut >= spec.fade_out) item.phase = 4;
+        }
+        item.layer.opacity = item.alpha;
+        item.layer.visible = item.alpha > 0;
+        return item.alpha > 0 ? 1 : 0;
+    }
+
+    function paint(tick) {
+        if (reason != '') return reason;
+        if (cancelTick !== void) {
+            // Hold the current visual while it fades on a fresh first-view cancel.
+            var elapsed = (tick-cancelTick) & 0xffffffff;
+            var a = Math.max(0, 255-int (elapsed*255/plan.end_fade));
+            matte.opacity = a;
+            if (elapsed >= plan.end_fade) reason = 'cancel';
+            return reason;
+        }
+        var sample = clock.paintTick(tick);
+        if (!sample.repaint) return reason;
+        frame = sample;
+        visibleGroups = 0;
+        visibleRows = 0;
+        for (var i = 0; i < groups.count; i++) visibleGroups += updateGroup(groups[i], sample);
+        for (var j = 0; j < rows.count; j++) {
+            var row = rows[j];
+            var y = row.y - sample.position;
+            var onCanvas = sample.opacity > 0 && y < plan.height && y + row.height > 0;
+            if (onCanvas) {
+                row.layer.top = y;
+                row.layer.opacity = sample.opacity;
+                visibleRows++;
+            }
+            row.layer.visible = onCanvas;
+        }
+        if (sample.status == 2) reason = 'natural';
+        return reason;
+    }
+}

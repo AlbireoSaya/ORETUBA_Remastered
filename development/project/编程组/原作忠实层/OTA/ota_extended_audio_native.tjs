@@ -1,0 +1,416 @@
+// ota_extended_audio_native.tjs
+// OTA long-tail audio resource-consumption provider: op119 SE lane play.
+//
+// Derived contract (local targeted disassembly; provenance only):
+//   op119 handler reads [param+4] string, [param+0xc] volume (default 1000),
+//   [param+0x14] lane index, [param+0x1c] flag (bool), and calls the native
+//   SE helper with (path, volume, lane, flag); the helper selects lane
+//   (index + 7) and constructs a SoundBuffer at the requested volume.
+//   All frozen op119 records use flag=0.
+//
+// Consumer: the existing 49 12-lane ui_audio surface
+//   uiAudioPlaySe(path, lane, void) / uiAudioStopSe(lane)
+// which owns the WaveSoundBuffer open/play/stop.  This provider does not
+// create a player, manager, channel table, decoder, or a second audio context.
+//
+// Verification-only observation/stop/override helpers are called only by the
+// generated test config; normal entry never calls them.  Test mute uses the
+// existing `audiomute.txt` convention and zeroes only this instance's own
+// BGM/voice/SE lane buffers before play.
+
+var OTAExtAudioVersion = 'ota-extended-audio-native/1';
+var OTAExtAudioStatus = 'op119_se_lane_resource_playback';
+var OTAExtAudioInstalled = 0;
+var OTAExtAudioInstallCount = 0;
+var OTAExtAudioDispatchCount = 0;
+var OTAExtAudioPlayCount = 0;
+var OTAExtAudioStopCount = 0;
+var OTAExtAudioLastLane = -1;
+var OTAExtAudioLastPath = '';
+var OTAExtAudioLastSource = '';
+var OTAExtAudioLastVolumeRaw = 0;
+var OTAExtAudioLastVolume = 0;
+var OTAExtAudioLastMute = 0;
+var OTAExtAudioLastError = '';
+var OTAExtAudioOriginalActionFor = void;
+var OTAExtAudioTestTimer = void;
+var OTAExtAudioTestPhase = 0;
+var OTAExtAudioTestOverridePath = '';
+
+function OTAExtAudioMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAExtAudioText(v) {
+    if (OTAExtAudioMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAExtAudioErrorText(e) {
+    if (OTAExtAudioMissing(e)) return 'void';
+    try { if (!OTAExtAudioMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAExtAudioLog(line) {
+    try { Debug.message('[OTA][AUDIO] ' + line); } catch (eLog) {}
+}
+
+function OTAExtAudioByteChar(b) {
+    var fn = void;
+    try { fn = global.OTAObjByteChar; } catch (e0) { fn = void; }
+    if (OTAExtAudioMissing(fn))
+        throw new global.Exception('OTA_EXT_AUDIO_BYTE_CHAR_MISSING');
+    return fn(b);
+}
+
+function OTAExtAudioRead8(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead8; } catch (e0) { fn = void; }
+    if (OTAExtAudioMissing(fn)) fn = global.RSourceTextRecordMemRead8;
+    if (OTAExtAudioMissing(fn)) throw new global.Exception('OTA_EXT_AUDIO_READ8_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTAExtAudioRead32(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTAExtAudioMissing(fn)) fn = global.RSourceTextRecordMemRead32;
+    if (OTAExtAudioMissing(fn)) throw new global.Exception('OTA_EXT_AUDIO_READ32_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAExtAudioReadString(world, address, limit) {
+    var out = '';
+    if (address == 0) return out;
+    for (var i = 0; i < limit; i = i + 1) {
+        var b = OTAExtAudioRead8(world, (address + i) & 0xffffffff);
+        if (b == 0) break;
+        out = out + OTAExtAudioByteChar(b);
+    }
+    return out;
+}
+
+function OTAExtAudioFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTAExtAudioMissing(frame) && !OTAExtAudioMissing(frame.param_base) &&
+        !OTAExtAudioMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTAExtAudioMissing(fn))
+        throw new global.Exception('OTA_EXT_AUDIO_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTAExtAudioCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTAExtAudioMissing(cx) && !OTAExtAudioMissing(cx.frame)) {
+        try {
+            if (!OTAExtAudioMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_EXT_AUDIO_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTAExtAudioMuteEnabled() {
+    var mute = false;
+    try { mute = Storages.isExistentStorage('audiomute.txt') ? true : false; }
+    catch (e0) { mute = false; }
+    return mute ? 1 : 0;
+}
+
+function OTAExtAudioMuteBuffers(lane) {
+    try { if (!OTAExtAudioMissing(UIAudioBgm)) UIAudioBgm.volume = 0; } catch (e0) {}
+    try { if (!OTAExtAudioMissing(UIAudioVoice)) UIAudioVoice.volume = 0; } catch (e1) {}
+    try { if (!OTAExtAudioMissing(UIStageSe)) UIStageSe.volume = 0; } catch (e2) {}
+    try {
+        if (!OTAExtAudioMissing(UIAudioSe) && lane >= 0 &&
+            !OTAExtAudioMissing(UIAudioSe[lane]))
+            UIAudioSe[lane].volume = 0;
+    } catch (e3) {}
+}
+
+function OTAExtAudioEnsureLane(lane) {
+    var fn = void;
+    try { fn = global.uiAudioSeEnsure; } catch (e0) { fn = void; }
+    if (OTAExtAudioMissing(fn)) return 0;
+    var b = void;
+    try { b = fn(lane); } catch (e1) { b = void; }
+    return OTAExtAudioMissing(b) ? 0 : 1;
+}
+
+function OTAExtAudioNormalizePath(rel) {
+    var s = '' + rel;
+    var out = '';
+    for (var i = 0; i < s.length; i = i + 1) {
+        var c = s.charAt(i);
+        out = out + ((c == '\\') ? '/' : c);
+    }
+    while (out.length >= 2 && out.substring(0, 2) == './')
+        out = out.substring(2);
+    return out;
+}
+
+function OTAExtAudioMapPath(rel) {
+    var raw = OTAExtAudioNormalizePath(rel);
+    if (raw == '') return '';
+    var slash = -1;
+    for (var i = 0; i < raw.length; i = i + 1) {
+        var c = raw.charAt(i);
+        if (c == '/') slash = i;
+    }
+    var name = (slash >= 0) ? raw.substring(slash + 1) : raw;
+    if (name == '') return '';
+    var lower = name.toLowerCase();
+    if (lower.substring(0, 3) == 'se_') lower = lower.substring(3);
+    var candidates = [
+        'audio_assets_ota/se/' + lower,
+        'se/' + lower,
+        lower
+    ];
+    for (var j = 0; j < candidates.count; j = j + 1) {
+        var ok = false;
+        try { ok = Storages.isExistentStorage(candidates[j]) ? true : false; }
+        catch (e0) { ok = false; }
+        if (ok) return candidates[j];
+    }
+    return '';
+}
+
+function OTAExtAudioVolumeOf(raw) {
+    var v = 0 + raw;
+    if (v < 0) v = 0;
+    if (v > 1000) v = 1000;
+    return Math.floor(v * 100);
+}
+
+function OTAExtAudioAction119(a, b, c, d, e) {
+    var cx = OTAExtAudioFrameContext(a, b, c, d, e);
+    OTAExtAudioCheckOpcode(cx, 119);
+    var world = cx.world;
+    if (OTAExtAudioMissing(world) || OTAExtAudioMissing(world.memory))
+        throw new global.Exception('OTA_EXT_AUDIO_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var src = OTAExtAudioRead32(world, (pb + 4) & 0xffffffff);
+    var source = OTAExtAudioReadString(world, src, 0x80);
+    if (source == '')
+        throw new global.Exception('OTA_EXT_AUDIO_SOURCE_EMPTY');
+    var volumeRaw = OTAExtAudioRead32(world, (pb + 0x0c) & 0xffffffff);
+    var laneRaw = OTAExtAudioRead32(world, (pb + 0x14) & 0xffffffff);
+    var flag = OTAExtAudioRead32(world, (pb + 0x1c) & 0xffffffff);
+    var lane = 0 + laneRaw;
+    if (lane < 0 || lane >= 12)
+        throw new global.Exception('OTA_EXT_AUDIO_LANE_OUT_OF_RANGE:' + lane);
+    if (flag != 0)
+        throw new global.Exception('OTA_EXT_AUDIO_FLAG_UNPROVEN:' + flag);
+
+    var mapped = OTAExtAudioMapPath(source);
+    if (mapped == '')
+        throw new global.Exception('OTA_EXT_AUDIO_RESOURCE_MISSING:' + source);
+    var mute = OTAExtAudioMuteEnabled();
+    if (mute == 1) {
+        OTAExtAudioEnsureLane(lane);
+        OTAExtAudioMuteBuffers(lane);
+    }
+    var play = void;
+    try { play = global.uiAudioPlaySe; } catch (e0) { play = void; }
+    if (OTAExtAudioMissing(play))
+        throw new global.Exception('OTA_EXT_AUDIO_SE_SURFACE_MISSING');
+    var ok = false;
+    try { ok = play(mapped, lane, void); }
+    catch (e1) {
+        OTAExtAudioLastError = 'PLAY:' + OTAExtAudioErrorText(e1);
+        throw new global.Exception('OTA_EXT_AUDIO_PLAY_FAILED:' +
+            OTAExtAudioErrorText(e1));
+    }
+    if (ok != true)
+        throw new global.Exception('OTA_EXT_AUDIO_PLAY_REJECTED:' + mapped);
+
+    var volume = OTAExtAudioVolumeOf(volumeRaw);
+    if (mute == 1) volume = 0;
+    try {
+        if (!OTAExtAudioMissing(UIAudioSe) && !OTAExtAudioMissing(UIAudioSe[lane]))
+            UIAudioSe[lane].volume = volume;
+    } catch (e2) {
+        OTAExtAudioLastError = 'VOLUME:' + OTAExtAudioErrorText(e2);
+    }
+    if (mute == 1) OTAExtAudioMuteBuffers(lane);
+
+    OTAExtAudioDispatchCount = OTAExtAudioDispatchCount + 1;
+    OTAExtAudioPlayCount = OTAExtAudioPlayCount + 1;
+    OTAExtAudioLastLane = lane;
+    OTAExtAudioLastPath = mapped;
+    OTAExtAudioLastSource = source;
+    OTAExtAudioLastVolumeRaw = 0 + volumeRaw;
+    OTAExtAudioLastVolume = volume;
+    OTAExtAudioLastMute = mute;
+    var status = '';
+    var count = -1;
+    try { status = OTAExtAudioText(UIAudioSe[lane].status); } catch (e3) { status = ''; }
+    try { count = 0 + UIAudioSeCount; } catch (e4) { count = -1; }
+    OTAExtAudioLog('[AUDIO][119] source=' + source + ' mapped=' + mapped +
+        ' lane=' + lane + ' native_channel=' + (lane + 7) +
+        ' volume_raw=' + volumeRaw + ' volume=' + volume +
+        ' flag=' + flag + ' mute=' + mute +
+        ' status=' + status + ' count=' + count + ' dispatch=' +
+        OTAExtAudioDispatchCount);
+    return 0;
+}
+
+function OTAExtAudioTestObserve(label) {
+    var lane = OTAExtAudioLastLane;
+    var path = '';
+    var volume = -1;
+    var status = '';
+    var count = -1;
+    try { path = '' + UIAudioSeCur[lane]; } catch (e0) { path = ''; }
+    try { volume = 0 + UIAudioSe[lane].volume; } catch (e1) { volume = -1; }
+    try { status = OTAExtAudioText(UIAudioSe[lane].status); } catch (e2) { status = ''; }
+    try { count = 0 + UIAudioSeCount; } catch (e3) { count = -1; }
+    OTAExtAudioLog('[AUDIO][OBSERVE] label=' + ('' + label) +
+        ' lane=' + lane + ' path=' + path + ' volume=' + volume +
+        ' status=' + status + ' count=' + count);
+    return 0;
+}
+
+function OTAExtAudioTestStop() {
+    var lane = OTAExtAudioLastLane;
+    var stop = void;
+    try { stop = global.uiAudioStopSe; } catch (e0) { stop = void; }
+    if (OTAExtAudioMissing(stop))
+        throw new global.Exception('OTA_EXT_AUDIO_STOP_SURFACE_MISSING');
+    var r = false;
+    try { r = stop(lane); } catch (e1) {
+        throw new global.Exception('OTA_EXT_AUDIO_STOP_FAILED:' +
+            OTAExtAudioErrorText(e1));
+    }
+    OTAExtAudioStopCount = OTAExtAudioStopCount + 1;
+    var path = '';
+    try { path = '' + UIAudioSeCur[lane]; } catch (e2) { path = ''; }
+    OTAExtAudioLog('[AUDIO][STOP] lane=' + lane + ' ok=' + ((r == true) ? 1 : 0) +
+        ' current=' + path + ' stop_count=' + OTAExtAudioStopCount);
+    return 0;
+}
+
+function OTAExtAudioTestOverride(path) {
+    var lane = OTAExtAudioLastLane;
+    var play = void;
+    try { play = global.uiAudioPlaySe; } catch (e0) { play = void; }
+    if (OTAExtAudioMissing(play))
+        throw new global.Exception('OTA_EXT_AUDIO_SE_SURFACE_MISSING');
+    var mapped = OTAExtAudioMapPath(path);
+    if (mapped == '')
+        throw new global.Exception('OTA_EXT_AUDIO_OVERRIDE_RESOURCE_MISSING:' + path);
+    var mute = OTAExtAudioMuteEnabled();
+    if (mute == 1) {
+        OTAExtAudioEnsureLane(lane);
+        OTAExtAudioMuteBuffers(lane);
+    }
+    var ok = play(mapped, lane, void);
+    if (ok != true)
+        throw new global.Exception('OTA_EXT_AUDIO_OVERRIDE_REJECTED:' + mapped);
+    if (mute == 1) OTAExtAudioMuteBuffers(lane);
+    var current = '';
+    try { current = '' + UIAudioSeCur[lane]; } catch (e2) { current = ''; }
+    OTAExtAudioLog('[AUDIO][OVERRIDE] lane=' + lane + ' mapped=' + mapped +
+        ' current=' + current + ' mute=' + mute);
+    return 0;
+}
+
+function OTAExtAudioTestTick() {
+    if (OTAExtAudioDispatchCount < 1) return;
+    if (OTAExtAudioTestPhase != 0) return;
+    OTAExtAudioTestPhase = 1;
+    try {
+        OTAExtAudioTestObserve('after_source');
+        OTAExtAudioTestStop();
+        OTAExtAudioTestObserve('after_stop');
+        OTAExtAudioTestOverride(OTAExtAudioTestOverridePath);
+        OTAExtAudioTestObserve('after_override');
+        OTAExtAudioTestStop();
+        OTAExtAudioTestObserve('after_override_stop');
+        OTAExtAudioLog('[AUDIO][TEST] plan complete');
+    } catch (eT) {
+        OTAExtAudioLog('[AUDIO][TEST][ERR] ' + OTAExtAudioErrorText(eT));
+    }
+    try {
+        if (!OTAExtAudioMissing(OTAExtAudioTestTimer))
+            OTAExtAudioTestTimer.enabled = false;
+    } catch (eOff) {}
+}
+
+function OTAExtAudioTestStart(overridePath) {
+    OTAExtAudioTestOverridePath = '' + overridePath;
+    if (!OTAExtAudioMissing(OTAExtAudioTestTimer)) return 1;
+    try {
+        OTAExtAudioTestTimer = new Timer(OTAExtAudioTestTick, '');
+        OTAExtAudioTestTimer.interval = 100;
+        OTAExtAudioTestTimer.enabled = true;
+        OTAExtAudioLog('[AUDIO][TEST] timer started override=' +
+            OTAExtAudioTestOverridePath);
+        return 1;
+    } catch (eT) {
+        OTAExtAudioLog('[AUDIO][TEST][ERR] timer: ' +
+            OTAExtAudioErrorText(eT));
+        return 0;
+    }
+}
+
+function OTAExtAudioActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 119) return OTAExtAudioAction119;
+    return void;
+}
+
+function OTAExtAudioActionWrapper(op) {
+    var fn = OTAExtAudioActionForOpcode(op);
+    if (!OTAExtAudioMissing(fn)) return fn;
+    if (OTAExtAudioMissing(OTAExtAudioOriginalActionFor))
+        throw new global.Exception('OTA_EXT_AUDIO_ACTION_FALLBACK_MISSING');
+    return OTAExtAudioOriginalActionFor(0 + op);
+}
+
+function OTAExtAudioInstall() {
+    if (OTAExtAudioInstalled == 1) return 1;
+    var play = void;
+    var stop = void;
+    try { play = global.uiAudioPlaySe; } catch (e0) { play = void; }
+    try { stop = global.uiAudioStopSe; } catch (e1) { stop = void; }
+    if (OTAExtAudioMissing(play) || OTAExtAudioMissing(stop))
+        throw new global.Exception('OTA_EXT_AUDIO_SE_SURFACE_MISSING');
+    if (OTAExtAudioMissing(global.OTAActionForOpcode))
+        throw new global.Exception('OTA_EXT_AUDIO_ACTION_MAP_MISSING');
+    if (OTAExtAudioMissing(OTAExtAudioOriginalActionFor)) {
+        OTAExtAudioOriginalActionFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTAExtAudioActionWrapper;
+    }
+    OTAExtAudioInstalled = 1;
+    OTAExtAudioInstallCount = OTAExtAudioInstallCount + 1;
+    OTAExtAudioLog('[AUDIO][INSTALL] action=119 installed=1 mute=' +
+        OTAExtAudioMuteEnabled() + ' play=1 stop=1');
+    return 1;
+}
+
+function OTAExtAudioDescribe() {
+    return %[
+        schema: 'ota-extended-audio-native/1',
+        version: OTAExtAudioVersion,
+        status: OTAExtAudioStatus,
+        installed: OTAExtAudioInstalled,
+        actions: [119],
+        dispatch_count: OTAExtAudioDispatchCount,
+        play_count: OTAExtAudioPlayCount,
+        stop_count: OTAExtAudioStopCount,
+        last_lane: OTAExtAudioLastLane,
+        last_path: OTAExtAudioLastPath,
+        last_source: OTAExtAudioLastSource,
+        last_volume_raw: OTAExtAudioLastVolumeRaw,
+        last_volume: OTAExtAudioLastVolume,
+        last_mute: OTAExtAudioLastMute,
+        last_error: OTAExtAudioLastError
+    ];
+}

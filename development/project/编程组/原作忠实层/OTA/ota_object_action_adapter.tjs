@@ -1,0 +1,429 @@
+// OTA After Story object-action adapter (H39).
+//
+// Connects the independent object/resource backend to the H35H read-only
+// action contract without modifying H35H:
+//   * wraps global.OTAActionForOpcode so opcode 34 resolves to this module;
+//   * registers the op34 action with RSceneEngineHostRegisterAction;
+//   * wraps OTABridgePrepareWorld so the two native-sized object instances are
+//     installed into the guest ctx before real dispatch.
+//
+// The H35H param marshaller is reused as-is: op34 reads param+4 (source string
+// pointer) and param+0xc (object index byte), exactly as the native handler
+// 0x4405D0 -> 0x439FE0 does.
+//
+// Public API:
+//   OTAAction34ObjectName(a,b,c,d,e)   action callback (returns 0)
+//   OTAObjectActionInstall(register)   install/wrap action resolution
+//   OTAObjectActionInstallBridge()     wrap prepare_world and install
+//   OTAObjectActionDescribe()          dictionary
+
+var OTAObjectActionVersion = 'ota-object-action-adapter/2';
+var OTAObjectActionReady = 0;
+var OTAObjectActionInstallCount = 0;
+var OTAObjectActionLast = '';
+var OTAObjectActionLastError = '';
+var OTAObjectActionDispatchCount = 0;
+var OTAObjectActionReturnZeroCount = 0;
+var OTAObjectOriginalActionFor = void;
+var OTAObjectOriginalPrepareWorld = void;
+var OTAObjectOriginalParamMarshal = void;
+var OTAObjectParamMarshalCorrectedCount = 0;
+var OTAObjectActionSelfCheckDone = 0;
+var OTAObjectActionSelfCheckResult = void;
+var OTAObjectFamilyInstallCount = 0;
+var OTAObjectFamilyLastError = '';
+var OTAObjectFamilyLastResult = void;
+
+function OTAObjActMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAObjActText(v) {
+    if (OTAObjActMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAObjActErrorText(e) {
+    if (OTAObjActMissing(e)) return 'void';
+    try { if (!OTAObjActMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAObjActLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTAObjActRead8(world, address) {
+    return global.RSceneMemRead8(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTAObjActRead32(world, address) {
+    return global.RSceneMemRead32(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAObjActReadString(world, address, limit) {
+    var out = '';
+    if (address == 0) return out;
+    for (var i = 0; i < limit; i = i + 1) {
+        var b = OTAObjActRead8(world, (address + i) & 0xffffffff);
+        if (b == 0) break;
+        out = out + OTAObjByteChar(b);
+    }
+    return out;
+}
+
+function OTAObjActFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTAObjActMissing(frame) && !OTAObjActMissing(frame.param_base) &&
+        !OTAObjActMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTAObjActMissing(fn))
+        throw new global.Exception('OTA_OBJECT_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTAObjActCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTAObjActMissing(cx) && !OTAObjActMissing(cx.frame)) {
+        try {
+            if (!OTAObjActMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_OBJECT_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTAObjActWrite8(world, address, value) {
+    global.RSceneMemWrite8(world.memory, address & 0xffffffff, value & 0xff);
+}
+
+function OTAObjActWrite32(world, address, value) {
+    global.RSceneMemWrite32(world.memory, address & 0xffffffff, value & 0xffffffff);
+}
+
+// H35H's OTAParamHexNibble uses single-char string subtraction.  In TJS2 that
+// yields 0 for letters (e.g. 'c' - 'a'), so letters in source data_hex were
+// written as nibble 0x0A.  This corrected marshaller keeps H35H's exact slot
+// layout (tag at +0, value at +4, string scratch at ctx+0xB000) and fixes only
+// the nibble decode.  H35H files are not edited.
+function OTAObjActHexNibble(ch) {
+    var i = '0123456789abcdef'.indexOf(ch);
+    if (i < 0) i = '0123456789ABCDEF'.indexOf(ch);
+    if (i < 0) throw new global.Exception('OTA_OBJECT_PARAM_HEX_INVALID');
+    return i;
+}
+
+function OTAObjActWriteHex(world, address, hex) {
+    var s = OTAObjActText(hex);
+    var n = s.length / 2;
+    for (var i = 0; i < n; i = i + 1) {
+        var hi = OTAObjActHexNibble(s.charAt(i * 2));
+        var lo = OTAObjActHexNibble(s.charAt(i * 2 + 1));
+        OTAObjActWrite8(world, (address + i) & 0xffffffff, hi * 16 + lo);
+    }
+    return n;
+}
+
+function OTAObjectParamMarshalCorrected(world, desc, ctx) {
+    if (OTAObjActMissing(desc) || OTAObjActMissing(desc.items))
+        throw new global.Exception('OTA_OBJECT_PARAM_DESC_MISSING');
+    var items = desc.items;
+    var base = (ctx + 0xA000) & 0xffffffff;
+    var scratch = (ctx + 0xB000) & 0xffffffff;
+    for (var i = 0; i < items.count; i = i + 1) {
+        var it = items[i];
+        var slot = (base + i * 8) & 0xffffffff;
+        var tag = 0;
+        if (!OTAObjActMissing(it.tag)) tag = it.tag & 0xffffffff;
+        OTAObjActWrite32(world, slot, tag);
+        var value = 0;
+        var kind = OTAObjActMissing(it.kind) ? '' : ('' + it.kind);
+        if (kind == 'string' && !OTAObjActMissing(it.data_hex) &&
+            ('' + it.data_hex).length > 0) {
+            var n = OTAObjActWriteHex(world, scratch, '' + it.data_hex);
+            OTAObjActWrite8(world, (scratch + n) & 0xffffffff, 0);
+            value = scratch;
+            scratch = (scratch + ((n + 4) & ~3)) & 0xffffffff;
+        } else if (!OTAObjActMissing(it.value)) {
+            value = it.value & 0xffffffff;
+        }
+        OTAObjActWrite32(world, (slot + 4) & 0xffffffff, value);
+    }
+    OTAObjectParamMarshalCorrectedCount = OTAObjectParamMarshalCorrectedCount + 1;
+    try {
+        Debug.message('[OTA][OBJECT] param marshal corrected items=' + items.count +
+            ' base=' + base + ' scratch_end=' + scratch);
+    } catch (eLog) {}
+    return base;
+}
+
+function OTAObjectParamMarshalInstall() {
+    var originalMarshal = void;
+    try { originalMarshal = global.OTAParamMarshal; }
+    catch (eMissingMarshal) { originalMarshal = void; }
+    if (OTAObjActMissing(originalMarshal)) return 0;
+    if (!OTAObjActMissing(OTAObjectOriginalParamMarshal)) return 1;
+    OTAObjectOriginalParamMarshal = originalMarshal;
+    global.OTAParamMarshal = OTAObjectParamMarshalCorrected;
+    OTAObjActLog('[OTA][OBJECT] param marshal wrapper installed (hex letters corrected)');
+    return 1;
+}
+
+
+// opcode 34: eax=[param+4]; dl=byte [param+0xc]; push edx; push eax;
+// call 0x439FE0; return 0.  The native callee copies the string into the
+// object name (limit 0x20), resets the constructor fields, parses the BG type,
+// and attaches a bitmap surface.
+function OTAAction34ObjectName(a, b, c, d, e) {
+    var cx = OTAObjActFrameContext(a, b, c, d, e);
+    if (OTAObjActMissing(cx) || OTAObjActMissing(cx.world) ||
+        OTAObjActMissing(cx.ctx) || OTAObjActMissing(cx.param_base))
+        throw new global.Exception('OTA_OBJECT_CALL_CONTEXT_INVALID');
+    OTAObjActCheckOpcode(cx, 34);
+    var world = cx.world;
+    if (OTAObjActMissing(world.memory))
+        throw new global.Exception('OTA_OBJECT_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var src = OTAObjActRead32(world, (pb + 4) & 0xffffffff);
+    var index = OTAObjActRead8(world, (pb + 0x0c) & 0xffffffff);
+    var name = OTAObjActReadString(world, src, 0x20);
+    if (name == '')
+        throw new global.Exception('OTA_OBJECT_SOURCE_NAME_EMPTY');
+
+    var mgr = OTAObjectManagerForWorld(world);
+    var result = OTAObjectSetName(mgr, index, name);
+    var dump = result.dump;
+    if (dump == '') dump = OTAObjectDump(mgr, index, 'dispatch34');
+    var state = OTAObjectState(mgr, OTAObjectAcquire(mgr, index));
+    if (OTAObjectActionSelfCheckDone == 0) {
+        OTAObjectActionSelfCheckDone = 1;
+        try {
+            OTAObjectActionSelfCheckResult = OTAObjectLifecycleSelfCheck(mgr);
+        } catch (eSelf) {
+            OTAObjectActionSelfCheckResult = %[ok: 0, failed: 1,
+                detail: OTAObjActErrorText(eSelf)];
+            OTAObjActLog('[OTA][OBJECT] selfcheck result=FAIL detail=' +
+                OTAObjActErrorText(eSelf));
+        }
+    }
+    var ret = 0;
+    OTAObjectActionDispatchCount = OTAObjectActionDispatchCount + 1;
+    OTAObjectActionReturnZeroCount = OTAObjectActionReturnZeroCount + 1;
+    OTAObjectActionLast = 'op34 index=' + index + ' name=' + name +
+        ' status=' + OTAObjActText(result.resource_status);
+    OTAObjActLog('[OTA][OBJECT] op34 dispatch index=' + index +
+        ' src=' + src + ' name=' + name +
+        ' name_len=' + state.name_len +
+        ' bg_type=' + state.bg_type +
+        ' resource_status=' + OTAObjActText(result.resource_status) +
+        ' surface=' + state.surface_width + 'x' + state.surface_height +
+        ' png_sha256=' + state.resource_png_sha256 +
+        ' original_sha256=' + state.resource_original_sha256 +
+        ' dump=' + dump +
+        ' ret=' + ret);
+    return ret;
+}
+
+function OTAObjectActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 34) return OTAAction34ObjectName;
+    if (OTAObjActMissing(OTAObjectOriginalActionFor))
+        throw new global.Exception('OTA_OBJECT_ACTION_FALLBACK_MISSING');
+    return OTAObjectOriginalActionFor(0 + op);
+}
+
+function OTAObjectActionInstall(register) {
+    var reg = register;
+    if (OTAObjActMissing(reg)) {
+        try { reg = global.RSceneEngineHostRegisterAction; } catch (e) { reg = void; }
+    }
+    var originalActionFor = void;
+    try { originalActionFor = global.OTAActionForOpcode; }
+    catch (eMissingActionMap) { originalActionFor = void; }
+    if (OTAObjActMissing(originalActionFor))
+        throw new global.Exception('OTA_OBJECT_ACTION_MAP_MISSING');
+    if (OTAObjActMissing(OTAObjectOriginalActionFor)) {
+        OTAObjectOriginalActionFor = originalActionFor;
+        global.OTAActionForOpcode = OTAObjectActionForOpcode;
+    }
+    if (!OTAObjActMissing(reg)) {
+        var rc = reg('ota34_object_name', OTAAction34ObjectName);
+        if (rc == 0)
+            throw new global.Exception('OTA_OBJECT_ACTION_REGISTER_FAILED');
+    }
+    OTAObjectActionInstallCount = OTAObjectActionInstallCount + 1;
+    OTAObjectActionReady = 1;
+    OTAObjActLog('[OTA][OBJECT] action install op34 register=' +
+        (OTAObjActMissing(reg) ? 0 : 1) +
+        ' wrapped=' + (OTAObjActMissing(OTAObjectOriginalActionFor) ? 0 : 1));
+    return 1;
+}
+
+function OTAObjectActionRegisterHost() {
+    var reg = void;
+    try { reg = global.RSceneEngineHostRegisterAction; } catch (e) { reg = void; }
+    if (OTAObjActMissing(reg)) return 0;
+    var rc = reg('ota34_object_name', OTAAction34ObjectName);
+    OTAObjActLog('[OTA][OBJECT] host register=' + rc);
+    return rc;
+}
+
+// Install the frozen public presentation families that are layered on this
+// owner: op39 object move (ota_remaining_presentation) and the op42
+// bitmap/layer extension.  Both adapters are idempotent and are also installed
+// at their own load time; this call only makes the world owner re-check them
+// before source dispatch.  Missing modules leave installed=0 instead of a fake
+// success.
+function OTAObjectFamilyMember(name) {
+    try { return global[name]; } catch (eMember) { return void; }
+}
+
+function OTAObjectFamilyCallable(value) {
+    if (OTAObjActMissing(value)) return 0;
+    try { if (typeof value == 'Function') return 1; } catch (eType) {}
+    try { if (value instanceof 'Function') return 1; } catch (eInstance) {}
+    return 0;
+}
+
+function OTAObjectFamilyInstallShared() {
+    var installed = 0;
+    var errors = '';
+    var presentationInstall = OTAObjectFamilyMember('OTAPresentationAdapterInstall');
+    var bitmapInstall = OTAObjectFamilyMember('OTABitmapEffectAdapterInstall');
+    if (OTAObjectFamilyCallable(presentationInstall)) {
+        try {
+            presentationInstall();
+            installed = installed + 1;
+        } catch (ePresentation) {
+            errors = errors + 'presentation:' + OTAObjActErrorText(ePresentation) + ';';
+        }
+    }
+    if (OTAObjectFamilyCallable(bitmapInstall)) {
+        try {
+            bitmapInstall();
+            installed = installed + 1;
+        } catch (eBitmap) {
+            errors = errors + 'bitmap_layer:' + OTAObjActErrorText(eBitmap) + ';';
+        }
+    }
+    OTAObjectFamilyInstallCount = OTAObjectFamilyInstallCount + installed;
+    OTAObjectFamilyLastError = errors;
+    OTAObjectFamilyLastResult = %[
+        ok:(errors == '') ? 1 : 0,
+        installed:installed,
+        presentation:OTAObjectFamilyCallable(presentationInstall) ? 1 : 0,
+        bitmap_layer:OTAObjectFamilyCallable(bitmapInstall) ? 1 : 0,
+        error:errors
+    ];
+    OTAObjActLog('[OTA][OBJECT] shared family install installed=' + installed +
+        ' error=' + errors);
+    return OTAObjectFamilyLastResult;
+}
+
+// Load and register the 0x42B250/0x469FE0 constructor family.  The module is
+// independent; this call only makes the existing manager/action owner know it.
+// A missing deployment stays a recorded failure, never a fake installed=1.
+function OTAObjectConstructorFamilyInstall() {
+    var loaded = 0;
+    var route = 0;
+    var error = '';
+    if (!(global.OTAObjectConstructorInvoke instanceof 'Function')) {
+        try { Scripts.execStorage('ota_object_constructor_native.tjs'); }
+        catch (e0) {
+            try { Scripts.execStorage('ota_system_probe/ota_object_constructor_native.tjs'); }
+            catch (e1) {
+                error = 'OTA_OBJECT_CONSTRUCTOR_LOAD_FAILED:'
+                    + OTAObjActErrorText(e0) + ':' + OTAObjActErrorText(e1);
+            }
+        }
+    }
+    if (global.OTAObjectConstructorInstall instanceof 'Function') {
+        try { global.OTAObjectConstructorInstall(); loaded = 1; }
+        catch (eInstall) {
+            error = 'OTA_OBJECT_CONSTRUCTOR_INSTALL_FAILED:' + OTAObjActErrorText(eInstall);
+        }
+    }
+    if (global.OTAObjectConstructorInstallSystemRoute instanceof 'Function') {
+        try { route = 0 + global.OTAObjectConstructorInstallSystemRoute(); }
+        catch (eRoute) {
+            error = error + ';ROUTE:' + OTAObjActErrorText(eRoute);
+        }
+    }
+    if (route != 0) route = 1;
+    if (error != '') OTAObjectActionLastError = error;
+    OTAObjActLog('[OTA][OBJECT] constructor family load=' + loaded
+        + ' route=' + route + ' error=' + error);
+    return %[ok:(loaded == 1) ? 1 : 0, loaded:loaded, route:route, error:error];
+}
+
+function OTAObjectPrepareWorldWrapper(session, world) {
+    var r = OTAObjectOriginalPrepareWorld(session, world);
+    try {
+        var mgr = OTAObjectManagerInstall(world);
+        OTAObjActLog('[OTA][OBJECT] prepare_world installed ctx=' + mgr.ctx +
+            ' slots=' + mgr.slot_count + ' table=' + mgr.table);
+        OTAObjectActionRegisterHost();
+        OTAObjectFamilyInstallShared();
+        var ctor = OTAObjectConstructorFamilyInstall();
+        OTAObjActLog('[OTA][OBJECT] prepare_world constructor loaded=' +
+            (OTAObjActMissing(ctor) ? -1 : ctor.loaded) + ' route=' +
+            (OTAObjActMissing(ctor) ? -1 : ctor.route));
+    } catch (e) {
+        OTAObjectActionLastError = OTAObjActErrorText(e);
+        OTAObjActLog('[OTA][OBJECT] prepare_world install failed: ' +
+            OTAObjectActionLastError);
+        throw e;
+    }
+    return r;
+}
+
+function OTAObjectActionInstallBridge() {
+    var bridge = void;
+    try { bridge = global.OTABridgePrepareWorld; } catch (e0) { bridge = void; }
+    if (!OTAObjActMissing(bridge) && OTAObjActMissing(OTAObjectOriginalPrepareWorld)) {
+        OTAObjectOriginalPrepareWorld = bridge;
+        global.OTABridgePrepareWorld = OTAObjectPrepareWorldWrapper;
+    }
+    if (!OTAObjActMissing(global.OTAObjectResourceData) &&
+        (OTAObjActMissing(global.OTAResourceData) ||
+         OTAObjActMissing(global.OTAResourceData.entries)))
+        OTAResourceInstall(global.OTAObjectResourceData);
+    OTAObjectParamMarshalInstall();
+    OTAObjectActionInstall();
+    try { OTAObjectConstructorFamilyInstall(); }
+    catch (eCtor) { OTAObjectActionLastError = OTAObjActErrorText(eCtor); }
+    OTAObjActLog('[OTA][OBJECT] adapter ready version=' + OTAObjectActionVersion +
+        ' bridge=' + (OTAObjActMissing(OTAObjectOriginalPrepareWorld) ? 0 : 1) +
+        ' resource_schema=' + (OTAObjActMissing(global.OTAResourceData)
+            ? '' : OTAObjActText(global.OTAResourceData.schema)));
+    return 1;
+}
+
+function OTAObjectActionDescribe() {
+    var mgr = global.OTAObjectManagerCurrent;
+    return %[
+        schema: 'ota-object-action/1',
+        version: OTAObjectActionVersion,
+        ready: 0 + OTAObjectActionReady,
+        installed: 0 + OTAObjectActionInstallCount,
+        dispatch_count: 0 + OTAObjectActionDispatchCount,
+        return_zero_count: 0 + OTAObjectActionReturnZeroCount,
+        last: OTAObjActText(OTAObjectActionLast),
+        last_error: OTAObjActText(OTAObjectActionLastError),
+        shared_family_installs: 0 + OTAObjectFamilyInstallCount,
+        shared_family_error: OTAObjActText(OTAObjectFamilyLastError),
+        shared_family: OTAObjectFamilyLastResult,
+        constructor_family: (global.OTAObjectConstructorDescribe instanceof 'Function')
+            ? global.OTAObjectConstructorDescribe() : %[installed:0],
+        manager: (OTAObjActMissing(mgr) ? %[ok: 0] : OTAObjectManagerDescribe(mgr))
+    ];
+}
+
+// Load-time installation.  The file is loaded after H35H's provider and bridge
+// (see ota_config.tjs), so the wraps apply before the product session starts.
+OTAObjectActionInstallBridge();
+OTAObjectFamilyInstallShared();

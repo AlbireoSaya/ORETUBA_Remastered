@@ -1,0 +1,471 @@
+// audio_reuse_probe.tjs
+// Synthetic OGG smoke for the unchanged production ui_audio.tjs.
+// Volume is forced to 0 by UISettingGet to avoid noise; this proves load and
+// real status/position/count transitions only, never acoustic audibility.
+//
+// krkrZ SoundBufferBaseIntf::GetStatusString returns play/stop/unload strings
+// (never a number), so status is compared as a string; unknown or missing is
+// an explicit failure.
+//
+// Waiting is one real Timer (~40 ms) that drives a bounded async state machine.
+// There is no busy wait, reentrant event pump, sleep fallback or Date fallback.
+// System.getTickCount() drives phase elapsed. Cold setup before the first tick
+// has a separate bounded budget; active phases keep the original 2.5 s budget.
+// All engine handles below are global strong references.
+
+global.C0Win = null;
+var globalTimer = null;
+var globalFinished = false;
+var globalStartTick = 0;
+var globalPhase = 0;
+var globalPhaseAt = 0;
+var globalPhaseDelay = 0;
+var globalLimitMs = 2500;
+// Cold setup is measured from begin to the first tick; active timeout starts there.
+var globalActiveStartTick = 0;
+var globalLastTick = 0;
+var globalMaxGapMs = 0;
+var globalColdSetupMs = -1;
+var globalColdLimitMs = 10000;
+
+var globalVoiceTrack = 'audio_reuse_probe.ogg';
+var globalBgmTrack = 'audio_reuse_probe.ogg';
+
+var globalInitOk = false;
+var globalVoicePlay = false;
+var globalBgmPlay = false;
+var globalVoiceStatusStart = 'missing';
+var globalBgmStatusStart = 'missing';
+var globalVoiceStartPos = -1;
+var globalVoiceStartCount = -1;
+var globalVoiceStartLast = '';
+var globalBgmCurStart = '';
+var globalBgmBefore = -1;
+
+var UIAudioProbePassed = 0;
+var UIAudioProbeFailed = 0;
+
+function UISettingGet(key)
+{
+	if(key == 'vol_voice') return 0;
+	if(key == 'vol_bgm') return 0;
+	if(key == 'mute_vol_voice') return 'off';
+	if(key == 'mute_vol_bgm') return 'off';
+	return 0;
+}
+
+function uiProbeFlag(value)
+{
+	return value ? 1 : 0;
+}
+
+function uiProbeIsTrue(value)
+{
+	if(value === true) return true;
+	if(value === 1) return true;
+	return false;
+}
+
+function uiProbeExists(buf)
+{
+	if(buf === null) return 0;
+	if(buf === void) return 0;
+	return 1;
+}
+
+function uiProbeStatus(buf)
+{
+	if(buf === null || buf === void) return 'missing';
+	try
+	{
+		var value = buf.status;
+		if(value === void) return 'missing';
+		return '' + value;
+	}
+	catch(e)
+	{
+		return 'missing';
+	}
+}
+
+function uiProbeKnownStatus(value)
+{
+	if(value == 'play') return true;
+	if(value == 'stop') return true;
+	if(value == 'unload') return true;
+	return false;
+}
+
+function uiProbePosition(buf)
+{
+	if(buf === null || buf === void) return -1;
+	try
+	{
+		var value = buf.position;
+		if(value === void) return -1;
+		var number = Math.floor(value);
+		if(number < 0) return -1;
+		return number;
+	}
+	catch(e)
+	{
+		return -1;
+	}
+}
+
+function uiProbeNow()
+{
+	try { return System.getTickCount(); } catch(e) { }
+	return -1;
+}
+
+function uiProbeErrorText(e)
+{
+	try { return '' + e.message; } catch(e1) { }
+	try { return '' + e; } catch(e2) { }
+	return 'unknown';
+}
+
+function uiProbeActiveMs()
+{
+	if(globalActiveStartTick <= 0) return -1;
+	var now = uiProbeNow();
+	if(now < 0) return -1;
+	return now - globalActiveStartTick;
+}
+
+function uiProbeTiming()
+{
+	Debug.message('C0_TIMING ' + global.C0Nonce
+		+ ' coldSetupMs=' + globalColdSetupMs
+		+ ' coldLimitMs=' + globalColdLimitMs
+		+ ' activeMs=' + uiProbeActiveMs()
+		+ ' activeLimitMs=' + globalLimitMs
+		+ ' maxGapMs=' + globalMaxGapMs
+		+ ' phase=' + globalPhase);
+}
+
+function uiProbeInfo(step)
+{
+	Debug.message('C0_INFO ' + global.C0Nonce + ' step=' + step
+		+ ' voiceStatus=' + uiProbeStatus(UIAudioVoice)
+		+ ' voicePos=' + uiProbePosition(UIAudioVoice)
+		+ ' bgmStatus=' + uiProbeStatus(UIAudioBgm)
+		+ ' bgmPos=' + uiProbePosition(UIAudioBgm)
+		+ ' bgmBefore=' + globalBgmBefore
+		+ ' voiceCount=' + UIAudioVoiceCount
+		+ ' lastVoice=' + UIAudioLastVoice
+		+ ' bgmCur=' + UIAudioBgmCur
+		+ ' voiceExists=' + uiProbeExists(UIAudioVoice)
+		+ ' bgmExists=' + uiProbeExists(UIAudioBgm)
+		+ ' linked=' + uiProbeFlag(UIAudioLinked)
+		+ ' voiceOk=' + uiProbeFlag(UIAudioVoiceOk)
+		+ ' bgmOk=' + uiProbeFlag(UIAudioBgmOk)
+		+ ' voicePlay=' + uiProbeFlag(globalVoicePlay)
+		+ ' bgmPlay=' + uiProbeFlag(globalBgmPlay)
+		+ ' tick=' + uiProbeNow());
+}
+
+function uiProbeCase(name, ok, detail)
+{
+	if(ok) UIAudioProbePassed++;
+	else UIAudioProbeFailed++;
+	Debug.message('C0_CASE ' + global.C0Nonce + ' ' + name + ' '
+		+ (ok ? 'PASS' : 'FAIL') + ' ' + detail);
+}
+
+function uiProbeSchedule(delay)
+{
+	globalPhase++;
+	globalPhaseAt = uiProbeNow();
+	globalPhaseDelay = delay;
+}
+
+function uiProbeAbort(reason)
+{
+	if(globalFinished) return;
+	globalFinished = true;
+	uiProbeTiming();
+	Debug.message('C0_VERDICT ' + global.C0Nonce + ' FAIL abort='
+		+ reason + ' ' + UIAudioProbePassed + '/5');
+	try { uiAudioStopVoice(); } catch(a1) { }
+	try { uiAudioStopBgm(); } catch(a2) { }
+	try { if(globalTimer !== null) globalTimer.enabled = false; } catch(a3) { }
+	System.exit();
+}
+
+function uiProbeFinish()
+{
+	if(globalFinished) return;
+	globalFinished = true;
+	try { uiAudioStopVoice(); } catch(f1) { }
+	try { uiAudioStopBgm(); } catch(f2) { }
+	try { if(globalTimer !== null) globalTimer.enabled = false; } catch(f3) { }
+	var state = 'FAIL';
+	if(UIAudioProbePassed == 5 && UIAudioProbeFailed == 0) state = 'PASS';
+	uiProbeTiming();
+	Debug.message('C0_VERDICT ' + global.C0Nonce + ' ' + state + ' '
+		+ UIAudioProbePassed + '/5');
+	System.exit();
+}
+
+function uiProbePhaseInit()
+{
+	var initOk = false;
+	try
+	{
+		uiAudioInit();
+		initOk = (uiProbeFlag(UIAudioLinked) == 1
+			&& uiProbeFlag(UIAudioVoiceOk) == 1
+			&& uiProbeFlag(UIAudioBgmOk) == 1
+			&& uiProbeExists(UIAudioVoice) == 1
+			&& uiProbeExists(UIAudioBgm) == 1);
+	}
+	catch(e0)
+	{
+		initOk = false;
+		Debug.message('[PROBE] init exception: ' + uiProbeErrorText(e0));
+	}
+	globalInitOk = initOk;
+	var voiceStatus = uiProbeStatus(UIAudioVoice);
+	var bgmStatus = uiProbeStatus(UIAudioBgm);
+	globalBgmBefore = -1;
+	uiProbeInfo('init');
+	var ok = (initOk
+		&& uiProbeKnownStatus(voiceStatus)
+		&& uiProbeKnownStatus(bgmStatus)
+		&& voiceStatus != 'play'
+		&& bgmStatus != 'play');
+	uiProbeCase('load_init', ok,
+		'linked=' + uiProbeFlag(UIAudioLinked)
+		+ ' voiceOk=' + uiProbeFlag(UIAudioVoiceOk)
+		+ ' bgmOk=' + uiProbeFlag(UIAudioBgmOk)
+		+ ' voice=' + voiceStatus + ' bgm=' + bgmStatus);
+	uiProbeSchedule(120);
+}
+
+function uiProbePhaseVoiceStart()
+{
+	globalVoicePlay = false;
+	try { globalVoicePlay = uiProbeIsTrue(uiAudioPlayVoice(globalVoiceTrack)); }
+	catch(e1) { globalVoicePlay = false; Debug.message('[PROBE] voice play exception: ' + uiProbeErrorText(e1)); }
+	globalVoiceStatusStart = uiProbeStatus(UIAudioVoice);
+	globalVoiceStartPos = uiProbePosition(UIAudioVoice);
+	globalVoiceStartCount = UIAudioVoiceCount;
+	globalVoiceStartLast = UIAudioLastVoice;
+	globalBgmBefore = -1;
+	uiProbeInfo('voice_start');
+	uiProbeSchedule(140);
+}
+
+function uiProbePhaseVoiceEmpty()
+{
+	var countBefore = UIAudioVoiceCount;
+	var lastBefore = UIAudioLastVoice;
+	var emptyRet = false;
+	try { emptyRet = uiProbeIsTrue(uiAudioPlayVoice('')); }
+	catch(e2) { emptyRet = false; Debug.message('[PROBE] empty voice exception: ' + uiProbeErrorText(e2)); }
+	globalBgmBefore = -1;
+	uiProbeInfo('voice_empty');
+	var status = uiProbeStatus(UIAudioVoice);
+	var pos = uiProbePosition(UIAudioVoice);
+	var ok = (globalVoicePlay
+		&& globalVoiceStatusStart == 'play'
+		&& emptyRet == false
+		&& status == 'play'
+		&& globalVoiceStartPos >= 0
+		&& pos >= globalVoiceStartPos
+		&& pos > 0
+		&& UIAudioVoiceCount == globalVoiceStartCount
+		&& UIAudioLastVoice == globalVoiceStartLast
+		&& countBefore == globalVoiceStartCount
+		&& lastBefore == globalVoiceStartLast);
+	uiProbeCase('voice_empty_keeps', ok,
+		'play=' + uiProbeFlag(globalVoicePlay)
+		+ ' ret=' + uiProbeFlag(emptyRet)
+		+ ' status=' + status
+		+ ' start=' + globalVoiceStartPos + ' pos=' + pos
+		+ ' count=' + UIAudioVoiceCount + '/' + globalVoiceStartCount);
+	uiProbeSchedule(100);
+}
+
+function uiProbePhaseBgmStart()
+{
+	globalBgmPlay = false;
+	try { globalBgmPlay = uiProbeIsTrue(uiAudioPlayBgm(globalBgmTrack)); }
+	catch(e3) { globalBgmPlay = false; Debug.message('[PROBE] bgm play exception: ' + uiProbeErrorText(e3)); }
+	globalBgmStatusStart = uiProbeStatus(UIAudioBgm);
+	globalBgmCurStart = UIAudioBgmCur;
+	globalBgmBefore = -1;
+	uiProbeInfo('bgm_start');
+	uiProbeSchedule(140);
+}
+
+function uiProbePhaseBgmRepeat()
+{
+	globalBgmBefore = uiProbePosition(UIAudioBgm);
+	var repeatRet = false;
+	try { repeatRet = uiProbeIsTrue(uiAudioPlayBgm(globalBgmTrack)); }
+	catch(e4) { repeatRet = false; Debug.message('[PROBE] bgm repeat exception: ' + uiProbeErrorText(e4)); }
+	uiProbeInfo('bgm_repeat');
+	var status = uiProbeStatus(UIAudioBgm);
+	var after = uiProbePosition(UIAudioBgm);
+	var ok = (globalBgmPlay
+		&& globalBgmStatusStart == 'play'
+		&& repeatRet
+		&& UIAudioBgmCur == globalBgmTrack
+		&& globalBgmCurStart == globalBgmTrack
+		&& status == 'play'
+		&& globalBgmBefore > 0
+		&& after >= globalBgmBefore
+		&& after > 0);
+	uiProbeCase('bgm_same_no_restart', ok,
+		'play=' + uiProbeFlag(globalBgmPlay)
+		+ ' ret=' + uiProbeFlag(repeatRet)
+		+ ' before=' + globalBgmBefore + ' after=' + after
+		+ ' cur=' + UIAudioBgmCur);
+	uiProbeSchedule(100);
+}
+
+function uiProbePhaseStopVoice()
+{
+	var bgmBefore = uiProbePosition(UIAudioBgm);
+	try { uiAudioStopVoice(); }
+	catch(e5) { Debug.message('[PROBE] stop voice exception: ' + uiProbeErrorText(e5)); }
+	globalBgmBefore = bgmBefore;
+	uiProbeInfo('stop_voice');
+	var voiceStatus = uiProbeStatus(UIAudioVoice);
+	var bgmStatus = uiProbeStatus(UIAudioBgm);
+	var bgmPos = uiProbePosition(UIAudioBgm);
+	var ok = (voiceStatus == 'stop'
+		&& bgmStatus == 'play'
+		&& bgmPos >= bgmBefore);
+	uiProbeCase('stop_voice_keeps_bgm', ok,
+		'voice=' + voiceStatus
+		+ ' bgm=' + bgmStatus
+		+ ' bgmBefore=' + bgmBefore + ' bgmPos=' + bgmPos);
+	uiProbeSchedule(100);
+}
+
+function uiProbePhaseStopBgm()
+{
+	try { uiAudioStopBgm(); }
+	catch(e6) { Debug.message('[PROBE] stop bgm exception: ' + uiProbeErrorText(e6)); }
+	globalBgmBefore = -1;
+	uiProbeInfo('stop_bgm');
+	var voiceStatus = uiProbeStatus(UIAudioVoice);
+	var bgmStatus = uiProbeStatus(UIAudioBgm);
+	var ok = (voiceStatus == 'stop' && bgmStatus == 'stop');
+	uiProbeCase('stop_bgm_stops_both', ok,
+		'voice=' + voiceStatus + ' bgm=' + bgmStatus);
+	uiProbeFinish();
+}
+
+function uiProbeTickBody()
+{
+	var now = uiProbeNow();
+	if(now < 0)
+	{
+		uiProbeAbort('tick_unavailable');
+		return;
+	}
+	if(globalStartTick <= 0) globalStartTick = now;
+	if(globalActiveStartTick <= 0)
+	{
+		globalColdSetupMs = now - globalStartTick;
+		globalActiveStartTick = now;
+		globalLastTick = now;
+		uiProbeTiming();
+		if(globalColdSetupMs > globalColdLimitMs)
+		{
+			uiProbeAbort('cold_setup_timeout:' + globalColdSetupMs);
+			return;
+		}
+	}
+	else
+	{
+		var gap = now - globalLastTick;
+		if(gap > globalMaxGapMs) globalMaxGapMs = gap;
+		globalLastTick = now;
+	}
+	if((now - globalActiveStartTick) > globalLimitMs)
+	{
+		uiProbeAbort('active_timeout:' + (now - globalActiveStartTick)
+			+ ':max_gap:' + globalMaxGapMs);
+		return;
+	}
+	if(globalPhaseAt <= 0) globalPhaseAt = now;
+	if((now - globalPhaseAt) < globalPhaseDelay) return;
+	if(globalPhase == 0) uiProbePhaseInit();
+	else if(globalPhase == 1) uiProbePhaseVoiceStart();
+	else if(globalPhase == 2) uiProbePhaseVoiceEmpty();
+	else if(globalPhase == 3) uiProbePhaseBgmStart();
+	else if(globalPhase == 4) uiProbePhaseBgmRepeat();
+	else if(globalPhase == 5) uiProbePhaseStopVoice();
+	else if(globalPhase == 6) uiProbePhaseStopBgm();
+	else uiProbeAbort('phase_overflow');
+}
+
+function uiProbeTick()
+{
+	if(globalFinished) return;
+	try
+	{
+		uiProbeTickBody();
+	}
+	catch(et)
+	{
+		uiProbeAbort('tick_exception:' + uiProbeErrorText(et));
+	}
+}
+
+function uiProbeBegin()
+{
+	UIAudioProbePassed = 0;
+	UIAudioProbeFailed = 0;
+	globalFinished = false;
+	globalInitOk = false;
+	globalVoicePlay = false;
+	globalBgmPlay = false;
+	globalVoiceStatusStart = 'missing';
+	globalBgmStatusStart = 'missing';
+	globalVoiceStartPos = -1;
+	globalVoiceStartCount = -1;
+	globalVoiceStartLast = '';
+	globalBgmCurStart = '';
+	globalBgmBefore = -1;
+	globalPhase = 0;
+	globalPhaseDelay = 0;
+	globalActiveStartTick = 0;
+	globalLastTick = 0;
+	globalMaxGapMs = 0;
+	globalColdSetupMs = -1;
+	Debug.message('C0_BEGIN ' + global.C0Nonce);
+	globalStartTick = uiProbeNow();
+	if(globalStartTick < 0)
+	{
+		uiProbeAbort('tick_unavailable');
+		return;
+	}
+	globalPhaseAt = globalStartTick;
+	if(global.C0Win === void || global.C0Win === null)
+	{
+		global.C0Win = new Window();
+		try { global.C0Win.visible = false; } catch(ew) { }
+	}
+	globalTimer = new Timer(uiProbeTick, '');
+	globalTimer.interval = 40;
+	globalTimer.enabled = true;
+}
+
+function UIAudioReuseProbeMain()
+{
+	try
+	{
+		uiProbeBegin();
+	}
+	catch(em)
+	{
+		uiProbeAbort('main_exception:' + uiProbeErrorText(em));
+	}
+}

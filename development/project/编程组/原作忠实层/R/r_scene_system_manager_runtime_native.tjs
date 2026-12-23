@@ -1,0 +1,427 @@
+// r_scene_system_manager_runtime_native.tjs
+// -----------------------------------------------------------------------------
+// Manager task producer -> poll -> completion -> removal -> draw runtime.
+//
+// Proven ABI facts used here:
+//   * 0x424D20/0x424E90 return the manager object pointer (handle), not a TJS
+//     descriptor (0x424E7C / 0x424FF4: mov eax, edi).  The source stores it and
+//     later uses it as the 0x41E3A0 key.
+//   * 0x41E3A0 reads frame[0] key and returns manager membership (tree +0x14).
+//   * The original source/draw-owner completion query 0x41EDB0 resolves a
+//     type-7..10 object and reads its vt+0x4C update byte; for the wrapped
+//     EyeCatch child that is the real 0x458210 getter / 0x458220 setter pair.
+//   * Manager removal is the proven list unlink (`remove(id)`), after which
+//     0x41E3A0 returns 0.
+//
+// This module does not invent a completion bit or a timer release.  The poll
+// completes only when the real source update getter returns 0; if the query or
+// draw backend is unavailable it returns pending/error, never zero.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemManagerRuntimeVersion = 'r-scene-system-manager-runtime-native/1';
+var RSceneSystemManagerRuntimeSchema = 'r-scene-system-manager-runtime-native/1';
+var RMRTUpdateGet = 0x458210;
+var RMRTUpdateSet = 0x458220;
+
+function RMRTMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RMRTFunction(v)
+{
+    if (RMRTMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RMRTU32(v) { return (0 + v) & 0xffffffff; }
+function RMRTText(e)
+{
+    if (RMRTMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RMRTLog(code, detail)
+{
+    try { Debug.message('[R][SYSTEM-MANAGER-RUNTIME] ' + ('' + code) + ' ' + ('' + detail)); }
+    catch (e) { }
+}
+function RMRTGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+function RMRTRead32(world, addr)
+{
+    var fn = RMRTGlobal('RMemoryRead32');
+    if (RMRTFunction(fn) != 1) throw new global.Exception('MANAGER_RUNTIME_READ_MISSING');
+    return RMRTU32(fn(world.memory, RMRTU32(addr)));
+}
+function RMRTWrite32(world, addr, value)
+{
+    var fn = RMRTGlobal('RMemoryWrite32');
+    if (RMRTFunction(fn) != 1) throw new global.Exception('MANAGER_RUNTIME_WRITE_MISSING');
+    fn(world.memory, RMRTU32(addr), RMRTU32(value));
+}
+function RMRTService(world)
+{
+    var fn = RMRTGlobal('RSceneSystemManagerFindService');
+    if (RMRTFunction(fn) != 1) return void;
+    try { return fn(world); } catch (e) { return void; }
+}
+function RMRTState(world, create)
+{
+    if (RMRTMissing(world) || typeof world != 'Object') return void;
+    var s = void;
+    try { s = world.system_manager_runtime; } catch (e0) { s = void; }
+    if (RMRTMissing(s))
+    {
+        if (create != 1) return void;
+        s = %[
+            schema:RSceneSystemManagerRuntimeSchema,
+            version:RSceneSystemManagerRuntimeVersion,
+            world:world,
+            installed:0,
+            polls:0,
+            completes:0,
+            pending_polls:0,
+            draw_ok:0,
+            draw_fail:0,
+            remove_ok:0,
+            remove_fail:0,
+            query_ok:0,
+            query_missing:0,
+            last_key:0,
+            last_poll:0,
+            last_update:-1,
+            last_handle:0,
+            last_error:''
+        ];
+        world.system_manager_runtime = s;
+    }
+    if (typeof s != 'Object' || s.schema != RSceneSystemManagerRuntimeSchema)
+        throw new global.Exception('MANAGER_RUNTIME_STATE_INVALID');
+    return s;
+}
+function RMRTTaskFacts(world, handle)
+{
+    var service = RMRTService(world);
+    if (RMRTMissing(service)) return %[ok:0, code:'MANAGER_RUNTIME_SERVICE_MISSING'];
+    var desc = void;
+    try { desc = service.find(RMRTU32(handle)); } catch (eFind) { desc = void; }
+    if (RMRTMissing(desc) || desc.removed == 1) return %[ok:0, code:'MANAGER_RUNTIME_TASK_MISSING'];
+    var obj = RMRTU32(desc.object);
+    var out = %[
+        ok:1, handle:RMRTU32(handle), object:obj,
+        source:RMRTU32(desc.source), bitmap:RMRTU32(desc.source_bitmap),
+        source_layer:RMRTU32(desc.source_layer), source_kind:desc.source_kind,
+        task_kind:RMRTMissing(desc.tag) ? '' : ('' + desc.tag),
+        id:RMRTU32(desc.id), active:0, registered:0,
+        arg30:0, arg34:0, field38:0, field4c:0, field4d:0, field4e:0,
+        field4f:0, field50:0, field54:0, field55:0
+    ];
+    try
+    {
+        out.active = RMRTRead32(world, obj + 0x14) & 0xff;
+        out.registered = RMRTRead32(world, obj + 0x2e) & 0xff;
+        out.arg30 = RMRTRead32(world, obj + 0x30);
+        out.arg34 = RMRTRead32(world, obj + 0x34);
+        out.field38 = RMRTRead32(world, obj + 0x38);
+        out.field4c = RMRTRead32(world, obj + 0x4c) & 0xff;
+        out.field4d = RMRTRead32(world, obj + 0x4d) & 0xff;
+        out.field4e = RMRTRead32(world, obj + 0x4e) & 0xff;
+        out.field4f = RMRTRead32(world, obj + 0x4f) & 0xff;
+        out.field50 = RMRTRead32(world, obj + 0x50) & 0xff;
+        out.field54 = RMRTRead32(world, obj + 0x54);
+        out.field55 = RMRTRead32(world, obj + 0x55) & 0xff;
+    }
+    catch (eFields)
+    {
+        return %[ok:0, code:'MANAGER_RUNTIME_TASK_UNREADABLE', detail:RMRTText(eFields),
+            handle:RMRTU32(handle)];
+    }
+    return out;
+}
+function RMRTSourceUpdate(world, source)
+{
+    if (RMRTU32(source) == 0) return %[ok:0, code:'MANAGER_RUNTIME_SOURCE_MISSING'];
+    var invoke = RMRTGlobal('RSceneSystemEyecatchObjectVirtualInvoke');
+    if (RMRTFunction(invoke) != 1)
+        return %[ok:0, code:'MANAGER_RUNTIME_SOURCE_UPDATE_BACKEND_MISSING'];
+    try
+    {
+        var value = invoke(world, RMRTUpdateGet, RMRTU32(source), []);
+        return %[ok:1, value:RMRTU32(value), source:RMRTU32(source),
+            getter_addr:RMRTUpdateGet];
+    }
+    catch (eQuery)
+    {
+        return %[ok:0, code:'MANAGER_RUNTIME_SOURCE_UPDATE_QUERY_FAILED',
+            detail:RMRTText(eQuery), source:RMRTU32(source)];
+    }
+}
+function RMRTSourceOwnerPending(world, source)
+{
+    var fn = RMRTGlobal('RSceneSystemSourceUpdatePending');
+    if (RMRTFunction(fn) != 1)
+        return %[ok:0, pending:0, code:'SOURCE_OWNER_UPDATE_BACKEND_MISSING'];
+    try { return fn(world, RMRTU32(source)); }
+    catch (ePending)
+    {
+        return %[ok:0, pending:0, code:'SOURCE_OWNER_UPDATE_PENDING_FAILED',
+            detail:RMRTText(ePending), source:RMRTU32(source)];
+    }
+}
+function RMRTDrawTask(world, facts)
+{
+    var draw = RMRTGlobal('RSceneSystemManagerDrawById');
+    if (RMRTFunction(draw) != 1)
+        return %[ok:0, code:'MANAGER_RUNTIME_DRAW_BACKEND_MISSING', handle:facts.handle];
+    try
+    {
+        var r = draw(world, facts.id, facts.bitmap, 0, facts.id, 1);
+        if (!RMRTMissing(r) && typeof r == 'Object' && r.ok == 0)
+            return %[ok:0, code:'MANAGER_RUNTIME_DRAW_REJECTED',
+                result:r, handle:facts.handle, id:facts.id];
+        return %[ok:1, result:r, handle:facts.handle, id:facts.id, bitmap:facts.bitmap];
+    }
+    catch (eDraw)
+    {
+        return %[ok:0, code:'MANAGER_RUNTIME_DRAW_FAILED',
+            detail:RMRTText(eDraw), handle:facts.handle, id:facts.id];
+    }
+}
+function RMRTRemoveTask(world, handle)
+{
+    var service = RMRTService(world);
+    if (RMRTMissing(service)) return %[ok:0, code:'MANAGER_RUNTIME_SERVICE_MISSING'];
+    var removed = 0;
+    try { removed = service.remove(RMRTU32(handle)); }
+    catch (eRemove)
+    {
+        return %[ok:0, code:'MANAGER_RUNTIME_REMOVE_FAILED', detail:RMRTText(eRemove)];
+    }
+    var present = 0;
+    try { present = service.contains(RMRTU32(handle)); } catch (eContains) { present = 1; }
+    if (removed != 1 || present != 0)
+        return %[ok:0, code:'MANAGER_RUNTIME_REMOVE_NOT_CONFIRMED',
+            removed:removed, present:present];
+    return %[ok:1, removed:1, present:0, handle:RMRTU32(handle)];
+}
+function RSceneSystemManagerRuntimeComplete(world, handle, options)
+{
+    var s = RMRTState(world, 1);
+    var facts = RMRTTaskFacts(world, handle);
+    if (facts.ok != 1)
+    {
+        s.last_error = facts.code;
+        return facts;
+    }
+    if (facts.task_kind != '424d20' && facts.task_kind != '424e90')
+    {
+        s.last_error = 'MANAGER_RUNTIME_NOT_NATIVE_TASK';
+        return %[ok:0, code:'MANAGER_RUNTIME_NOT_NATIVE_TASK',
+            task_kind:facts.task_kind, handle:facts.handle];
+    }
+    var requireUpdate = 0;
+    var draw = 1;
+    var reason = 'explicit';
+    if (!RMRTMissing(options) && typeof options == 'Object')
+    {
+        if (options.require_source_update == 1) requireUpdate = 1;
+        if (options.draw == 0) draw = 0;
+        if (!RMRTMissing(options.reason)) reason = '' + options.reason;
+    }
+    var ownerPending = RMRTSourceOwnerPending(world, facts.source);
+    if (ownerPending.ok == 1 && ownerPending.pending == 1)
+    {
+        s.last_error = 'MANAGER_RUNTIME_SOURCE_OWNER_UPDATE_PENDING';
+        return %[ok:0, code:'MANAGER_RUNTIME_SOURCE_OWNER_UPDATE_PENDING',
+            owner_pending:ownerPending, handle:facts.handle, reason:reason];
+    }
+    if (requireUpdate == 1)
+    {
+        var q = RMRTSourceUpdate(world, facts.source);
+        if (q.ok != 1)
+        {
+            s.query_missing = s.query_missing + 1;
+            s.last_error = q.code;
+            return %[ok:0, code:'MANAGER_RUNTIME_SOURCE_UPDATE_UNAVAILABLE',
+                detail:q.code, query:q, handle:facts.handle];
+        }
+        s.query_ok = s.query_ok + 1;
+        s.last_update = q.value;
+        if (q.value != 0)
+        {
+            s.last_error = 'MANAGER_RUNTIME_SOURCE_UPDATE_PENDING';
+            return %[ok:0, code:'MANAGER_RUNTIME_SOURCE_UPDATE_PENDING',
+                value:q.value, handle:facts.handle, reason:reason];
+        }
+    }
+    var drawResult = void;
+    if (draw == 1)
+    {
+        drawResult = RMRTDrawTask(world, facts);
+        if (drawResult.ok != 1)
+        {
+            s.draw_fail = s.draw_fail + 1;
+            s.last_error = drawResult.code;
+            return %[ok:0, code:'MANAGER_RUNTIME_DRAW_REQUIRED_BUT_FAILED',
+                draw:drawResult, handle:facts.handle];
+        }
+        s.draw_ok = s.draw_ok + 1;
+    }
+    var removeResult = RMRTRemoveTask(world, facts.handle);
+    if (removeResult.ok != 1)
+    {
+        s.remove_fail = s.remove_fail + 1;
+        s.last_error = removeResult.code;
+        return %[ok:0, code:'MANAGER_RUNTIME_REMOVE_FAILED',
+            remove:removeResult, draw:drawResult, handle:facts.handle];
+    }
+    s.remove_ok = s.remove_ok + 1;
+    s.completes = s.completes + 1;
+    s.last_handle = facts.handle;
+    s.last_key = facts.handle;
+    RMRTLog('COMPLETE', 'handle=' + facts.handle + ' id=' + facts.id
+        + ' source=' + facts.source + ' bitmap=' + facts.bitmap
+        + ' reason=' + reason + ' draw=' + ((draw == 1) ? 'yes' : 'no'));
+    return %[ok:1, completed:1, draw:drawResult, remove:removeResult,
+        handle:facts.handle, id:facts.id];
+}
+function RSceneSystemManagerRuntimePoll(world, key)
+{
+    var s = RMRTState(world, 1);
+    var k = RMRTU32(key);
+    var service = RMRTService(world);
+    if (RMRTMissing(service))
+        return %[handled:0, code:'MANAGER_RUNTIME_SERVICE_MISSING'];
+    var present = 0;
+    try { present = service.contains(k); } catch (ePresent) { present = 0; }
+    if (present != 1)
+    {
+        s.polls = s.polls + 1;
+        s.last_key = k;
+        s.last_poll = 0;
+        return %[handled:1, value:0, key:k, present:0, completed:0];
+    }
+    var facts = RMRTTaskFacts(world, k);
+    if (facts.ok != 1)
+    {
+        s.pending_polls = s.pending_polls + 1;
+        s.last_key = k;
+        s.last_poll = 1;
+        return %[handled:1, value:1, key:k, present:1, pending:'task-unreadable',
+            code:facts.code];
+    }
+    if (facts.task_kind != '424d20' && facts.task_kind != '424e90')
+    {
+        // A normal manager object is not a native task.  Keep original
+        // membership; do not remove/draw it from the poll hook.
+        s.pending_polls = s.pending_polls + 1;
+        s.polls = s.polls + 1;
+        s.last_key = k;
+        s.last_poll = 1;
+        if (s.polls == 1 || (s.polls % 100) == 0)
+            RMRTLog('POLL', 'key=' + k + ' present=1 task_kind=' + facts.task_kind
+                + ' pending=not-native-task polls=' + s.polls);
+        return %[handled:1, value:1, key:k, present:1, pending:'not-native-task',
+            task_kind:facts.task_kind];
+    }
+    var ownerPending = RMRTSourceOwnerPending(world, facts.source);
+    if (ownerPending.ok == 1 && ownerPending.pending == 1)
+    {
+        s.polls = s.polls + 1;
+        s.pending_polls = s.pending_polls + 1;
+        s.last_key = k;
+        s.last_poll = 1;
+        if (s.polls == 1 || (s.polls % 100) == 0)
+            RMRTLog('POLL', 'key=' + k + ' present=1 task_kind=' + facts.task_kind
+                + ' pending=owner-update source=' + facts.source
+                + ' polls=' + s.polls);
+        return %[handled:1, value:1, key:k, present:1,
+            pending:'owner-update', owner_pending:ownerPending,
+            source:facts.source];
+    }
+    var q = RMRTSourceUpdate(world, facts.source);
+    s.polls = s.polls + 1;
+    s.last_key = k;
+    if (q.ok != 1)
+    {
+        // No supported consumer: preserve membership, never fake completion.
+        s.query_missing = s.query_missing + 1;
+        s.pending_polls = s.pending_polls + 1;
+        s.last_poll = 1;
+        s.last_error = q.code;
+        return %[handled:1, value:1, key:k, present:1, pending:'update-backend',
+            code:q.code, source:facts.source];
+    }
+    s.query_ok = s.query_ok + 1;
+    s.last_update = q.value;
+    if (s.polls == 1 || (s.polls % 100) == 0)
+        RMRTLog('POLL', 'key=' + k + ' present=1 task_kind=' + facts.task_kind
+            + ' update=' + q.value + ' source=' + facts.source + ' polls=' + s.polls);
+    if (q.value != 0)
+    {
+        s.pending_polls = s.pending_polls + 1;
+        s.last_poll = 1;
+        return %[handled:1, value:1, key:k, present:1, pending:'source-update',
+            update:q.value, source:facts.source];
+    }
+    var completed = RSceneSystemManagerRuntimeComplete(world, k,
+        %[require_source_update:1, draw:1, reason:'source-update-zero']);
+    if (completed.ok != 1)
+    {
+        s.pending_polls = s.pending_polls + 1;
+        s.last_poll = 1;
+        return %[handled:1, value:1, key:k, present:1, pending:'complete-blocked',
+            code:completed.code, complete:completed];
+    }
+    s.last_poll = 0;
+    return %[handled:1, value:0, key:k, present:1, completed:1,
+        complete:completed];
+}
+function RSceneSystemManagerRuntimeTick(world, nowMs, options)
+{
+    // 0x424E90 stores the point-array pointer at +0x34 in this ABI; it is not
+    // a duration.  No timer/completion bit is invented here.  The supported
+    // update path is the real source update getter in RuntimePoll.
+    return %[ok:0, code:'MANAGER_RUNTIME_TASK_TIMER_UNPROVEN',
+        detail:'+0x34 is the point-array pointer for the 0x424E90 task ABI'];
+}
+function RSceneSystemManagerRuntimeInstall(world, options)
+{
+    var service = RMRTService(world);
+    if (RMRTMissing(service))
+    {
+        var install = RMRTGlobal('RSceneSystemManagerInstall');
+        if (RMRTFunction(install) != 1)
+            return %[ok:0, code:'MANAGER_RUNTIME_MANAGER_MISSING'];
+        var opts = void;
+        if (!RMRTMissing(options) && typeof options == 'Object') opts = options.manager_options;
+        try { var r = install(world, opts); if (RMRTMissing(r) || r.ok != 1) return r; }
+        catch (eInstall)
+        {
+            return %[ok:0, code:'MANAGER_RUNTIME_MANAGER_INSTALL_FAILED',
+                detail:RMRTText(eInstall)];
+        }
+        service = RMRTService(world);
+    }
+    var s = RMRTState(world, 1);
+    s.installed = 1;
+    return %[ok:1, installed:1, manager:service.status()];
+}
+function RSceneSystemManagerRuntimeStatus(world)
+{
+    var s = RMRTState(world, 0);
+    if (RMRTMissing(s)) return %[ok:0, code:'MANAGER_RUNTIME_STATE_MISSING'];
+    var service = RMRTService(world);
+    var manager = void;
+    if (!RMRTMissing(service)) { try { manager = service.status(); } catch (e) { manager = void; } }
+    return %[ok:1, version:RSceneSystemManagerRuntimeVersion,
+        installed:s.installed, polls:s.polls, completes:s.completes,
+        pending_polls:s.pending_polls, draw_ok:s.draw_ok, draw_fail:s.draw_fail,
+        remove_ok:s.remove_ok, remove_fail:s.remove_fail,
+        query_ok:s.query_ok, query_missing:s.query_missing,
+        last_key:s.last_key, last_poll:s.last_poll, last_update:s.last_update,
+        last_handle:s.last_handle, last_error:s.last_error, manager:manager,
+        claims:%[arbitrary_completion:0, timer_release:0, source_update_getter:1] ];
+}

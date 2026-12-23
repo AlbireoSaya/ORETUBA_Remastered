@@ -1,0 +1,952 @@
+// ota_system_state_input_native.tjs
+// -----------------------------------------------------------------------------
+// This-version 0x41EA60 system state/input native contract.
+//
+// PE evidence (OT_AFTER_CN.EXE sha256 92FCE0231FCBCEEB00D13544DCEA6C7A...):
+//   0x41EA60  esi = frame; eax = frame[0]; if (eax > 9) return 1;
+//             jmp dword ptr [0x41EBB8 + eax*4]
+//   case 8    0x41EB50: ecx = [0x529BEC]; if (!ecx) return 0;
+//             call 0x434C10; return 0 (frame[1] is ignored)
+//   0x434C10: if byte[ecx+0x85AA] != 0, clear it and call
+//             0x413810(1); return 1; otherwise return 0.
+//   case 9    0x41EB63: ecx = [0x529BEC]; if (!ecx) return 0;
+//             eax = frame[1]; if (eax > 3) return 0;
+//             jmp dword ptr [0x41EBE0 + eax*4]
+//   subop 3   0x41EBA2: al = byte[ecx+0x4F1]; dl = byte[ecx+0x4F0];
+//             return (al | dl) & 0xff
+//   subop 0..2 call 0x4B4760 / 0x4B47E0 / 0x4B4870 on the
+//             [ecx+0x440]/[ecx+0x43C] container.  This child reaches only
+//             subop 3; the container methods are not claimed here.
+//
+// Host state contract (existing frontend globals, no new metadata):
+//   +0x4F0 = UI dialog auto mode   <- UIDlgAutoMode   (ui_dialog.tjs)
+//   +0x4F1 = UI story skip driver  <- UIStorySkipOn   (ui_story.tjs)
+//   UIDlgSkipMode is captured as the UI display tag, not as the driver.
+//   The two source globals are read at call time.  If either is absent the
+//   call throws; there is no zero/default substitution, no PC skip, no bank
+//   clear and no fabricated return value.
+//
+// The case-8 singleton slot and its event-notify path are not part of the
+// current runtime memory projection. Its null and pending-clear branches are
+// modeled only when their real bytes are readable; an unmapped slot or a set
+// latch stays typed because 0x413810's host-side effects are not bound here.
+// Case 9's native result is the OR of the two bytes, so both raw values are
+// recorded without inventing byte order significance.
+// -----------------------------------------------------------------------------
+
+var OTASystemStateInputVersion = 'ota-system-state-input-native/6-case8';
+var OTASystemStateInputHandler = 0x41ea60;
+var OTASystemStateInputCalls = 0;
+var OTASystemStateInputHandled = 0;
+var OTASystemStateInputBlocked = 0;
+var OTASystemStateInputLast = void;
+var OTASystemStateInputLastError = '';
+var OTASystemStateInputRows = [];
+
+// 0x417870/0x4177A0 are the paired this-version app config getter/setter.
+// PE app initializer 0x410730..0x41075A: xor ebx,ebx; mov byte[esi+0xE7D],bl
+// => the real initial app+0xE7D boolean is 0.  Setter 0x4177A0 selector 1
+// stores (frame[1] != 0) into app+0xE7D and app+0x19B6; getter 0x417870
+// selector 1 reads app+0xE7D back.  This contract models that pair as a real
+// cell, not a constant: a script setter call updates the value the getter sees.
+var OTASystemConfigGetterHandler = 0x417870;
+var OTASystemConfigSetterHandler = 0x4177a0;
+var OTASystemConfigE7D = 0;
+var OTASystemConfigCalls = 0;
+var OTASystemConfigHandled = 0;
+var OTASystemConfigBlocked = 0;
+var OTASystemConfigLast = void;
+var OTASystemConfigLastError = '';
+var OTASystemConfigRows = [];
+
+// 0x418920 is the this-version system message-pump native.  The child VM
+// (opcode 5) calls it and writes its 32-bit return to 0x5355C0.  The original
+// 0x413230 target checks the system/reentrancy words, then calls the user32
+// message-pump pair; its observed synchronous no-message result is 2.  This
+// consumer keeps the child's raw frame and returns that host-state result; it
+// does not write the state slot itself (the VM's own post-call wr32 does).
+var OTASystemPumpHandler = 0x418920;
+var OTASystemPumpCalls = 0;
+var OTASystemPumpHandled = 0;
+var OTASystemPumpBlocked = 0;
+var OTASystemPumpActive = 0;
+var OTASystemPumpLast = void;
+var OTASystemPumpLastError = '';
+var OTASystemPumpRows = [];
+
+// 0x41A810/0x41A830 are the two selector getters on the UIStoryWin singleton
+// rooted at [0x5299D8].  PE shape (OT_AFTER_CN.EXE):
+//   0x41A810: mov ecx,[0x5299d8]; push 0; mov eax,[ecx]; call [eax+8]; and eax,0xff; ret
+//   0x41A830: same with push 1.
+// The existing H137 state/input contract already binds the two frontend
+// UIStoryWin flag cells to UIDlgAutoMode (+0x4F0) and UIStorySkipOn (+0x4F1).
+// These getters read those existing TJS values at call time; a missing global
+// throws, there is no zero/default substitution.
+var OTASystemStoryFlagHandler0 = 0x41a810;
+var OTASystemStoryFlagHandler1 = 0x41a830;
+var OTASystemStoryFlagCalls = 0;
+var OTASystemStoryFlagRows = [];
+
+function OTASSIMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTASSIIsInteger(v)
+{
+    return (typeof v == 'Integer') || (typeof v == 'integer');
+}
+
+function OTASSIGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTASSILog(line)
+{
+    try { OTASceneLog('[OTA][STATE-INPUT] ' + line); }
+    catch (e0)
+    {
+        try { Debug.message('[OTA][STATE-INPUT] ' + line); }
+        catch (e1) { }
+    }
+}
+
+function OTASSIErrorText(e)
+{
+    if (OTASSIMissing(e)) return 'void';
+    try { if (!OTASSIMissing(e.message)) return '' + e.message; } catch (e1) { }
+    return '' + e;
+}
+
+function OTASSIRead32(world, address)
+{
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTASSIMissing(fn)) fn = OTASSIGlobal('RSceneSystemManagerRead32');
+    if (OTASSIMissing(fn))
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_READ32_MISSING');
+    if (OTASSIMissing(world) || OTASSIMissing(world.memory))
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_WORLD_MISSING');
+    return 0 + fn(world.memory, address & 0xffffffff);
+}
+
+function OTASSIRead8(world, address)
+{
+    var fn = void;
+    try { fn = global.RSceneMemRead8; } catch (e0) { fn = void; }
+    if (OTASSIMissing(fn)) fn = OTASSIGlobal('RSceneSystemManagerRead8');
+    if (OTASSIMissing(fn))
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_READ8_MISSING');
+    if (OTASSIMissing(world) || OTASSIMissing(world.memory))
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_WORLD_MISSING');
+    return 0 + fn(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTASSIBoolByte(name)
+{
+    var v = OTASSIGlobal(name);
+    if (OTASSIMissing(v))
+        return %[ok:0, value:0, raw:'', code:'OTA_SYSTEM_STATE_INPUT_HOST_FLAG_MISSING:' + name];
+    var b = 0;
+    if (v === true) b = 1;
+    else if (v === false) b = 0;
+    else
+    {
+        try { b = (0 + v) ? 1 : 0; }
+        catch (e) { return %[ok:0, value:0, raw:('' + v), code:'OTA_SYSTEM_STATE_INPUT_HOST_FLAG_TYPE:' + name]; }
+    }
+    return %[ok:1, value:b, raw:('' + v), code:''];
+}
+
+function OTASSIHostFlags()
+{
+    var auto = OTASSIBoolByte('UIDlgAutoMode');
+    if (auto.ok != 1) return %[ok:0, code:auto.code, source:'ui_dialog.UIDlgAutoMode'];
+    var skip = OTASSIBoolByte('UIStorySkipOn');
+    if (skip.ok != 1) return %[ok:0, code:skip.code, source:'ui_story.UIStorySkipOn'];
+    var tag = OTASSIBoolByte('UIDlgSkipMode');
+    return %[
+        ok:1, code:'',
+        f0:auto.value, f1:skip.value,
+        auto:auto.value, skip:skip.value,
+        skip_tag:((tag.ok == 1) ? tag.value : -1),
+        source:'ui_dialog.UIDlgAutoMode+ui_story.UIStorySkipOn',
+        raw_auto:auto.raw, raw_skip:skip.raw
+    ];
+}
+
+// PE case 8 polls a real singleton and a one-shot latch.  A null singleton or
+// clear latch returns zero exactly.  When the latch is set, the PE clears it
+// and calls 0x413810(1); this callback reaches the app input-notify service,
+// whose target-owned state has no current host binding.  Keep that case typed
+// before mutating the latch rather than dropping the notification.
+function OTASSICase8(world, row)
+{
+    var object = 0;
+    try { object = OTASSIRead32(world, 0x529bec) & 0xffffffff; }
+    catch (eSlot)
+    {
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_CASE8_GLOBAL_SLOT_UNMAPPED:0x529bec:'
+            + OTASSIErrorText(eSlot));
+    }
+    row.object_ptr = object;
+    row.source = 'pe-0x41eb50-global-0x529bec';
+    if (object == 0)
+    {
+        row.pending = 0;
+        row.value = 0;
+        row.source = 'pe-0x41eb50-null-singleton';
+        return %[value:0, source:row.source, object_ptr:0, pending:0];
+    }
+    var pending = 0;
+    try { pending = OTASSIRead8(world, (object + 0x85aa) & 0xffffffff); }
+    catch (eLatch)
+    {
+        throw new global.Exception('OTA_SYSTEM_STATE_INPUT_CASE8_LATCH_UNMAPPED:'
+            + object + ':0x85aa:' + OTASSIErrorText(eLatch));
+    }
+    row.pending = pending;
+    if (pending == 0)
+    {
+        row.value = 0;
+        row.source = 'pe-0x434c10-clear-latch-return';
+        return %[value:0, source:row.source,
+            object_ptr:object, pending:pending];
+    }
+    throw new global.Exception(
+        'OTA_SYSTEM_STATE_INPUT_CASE8_PENDING_NOTIFY_UNBOUND:'
+        + object + ':0x85aa');
+}
+
+function OTASSIChildPc(world)
+{
+    try
+    {
+        var frames = world.system_sob_frames;
+        if (OTASSIMissing(frames) || frames.count == 0) return -1;
+        var frame = frames[frames.count - 1];
+        if (OTASSIMissing(frame) || OTASSIMissing(frame.vm_ctx)) return -1;
+        return OTASSIRead32(world, (0 + frame.vm_ctx + 8) & 0xffffffff) & 0xffffffff;
+    }
+    catch (e)
+    {
+        return -1;
+    }
+}
+
+function OTASSIPumpFrameWords(world, frame)
+{
+    var words = [];
+    var i = 0;
+    while (i < 8)
+    {
+        words.push(OTASSIRead32(world, (frame + i * 4) & 0xffffffff) & 0xffffffff);
+        i = i + 1;
+    }
+    return words;
+}
+
+// 0x418920 consumer.  The child's opcode-5 call passes the raw frame pointer;
+// the original function ignores that frame and returns the message-pump state
+// (0/1/2).  The host is already inside the TVP message loop for this
+// synchronous VM step, so the real no-pending-message result is 2.  The value
+// is recorded with its source; no input is synthesized and the state slot is
+// not written here.
+function OTASystemPumpInvoke(world, frame, payload)
+{
+    OTASystemPumpCalls = (0 + OTASystemPumpCalls) + 1;
+    var row = %[
+        schema:'ota-system-pump-row/1',
+        frame:(OTASSIMissing(frame) ? -1 : (0 + frame)),
+        words:[], value:-1,
+        source:'', reentrant:0, code:''
+    ];
+    try
+    {
+        if (OTASSIMissing(frame) || !OTASSIIsInteger(frame) || (0 + frame) == 0)
+            throw new global.Exception('OTA_SYSTEM_PUMP_FRAME_INVALID');
+        var f = 0 + frame;
+        row.frame = f;
+        row.words = OTASSIPumpFrameWords(world, f);
+        if (OTASystemPumpActive == 1)
+        {
+            row.value = 1;
+            row.reentrant = 1;
+            row.source = 'host_reentrant_message_pump';
+            OTASystemPumpHandled = (0 + OTASystemPumpHandled) + 1;
+            OTASystemPumpLast = row;
+            OTASystemPumpRows.push(row);
+            OTASSILog('pump reentrant frame=' + f + ' value=1 source=' + row.source);
+            return %[handled:1, value:1, case_id:-1, subop:-1,
+                     flags:%[source:row.source], row:row];
+        }
+        OTASystemPumpActive = 1;
+        // The TVP application owns the Windows message queue and pumps it
+        // between script steps.  This synchronous VM step has no separate
+        // pending message for the child to dispatch.  The original 0x413230
+        // returns 2 for that state (no message); that is the value the child
+        // writes to 0x5355C0.
+        var value = 2;
+        var source = 'host_synchronous_tvp_no_pending_message';
+        OTASystemPumpActive = 0;
+        row.value = value;
+        row.source = source;
+        OTASystemPumpHandled = (0 + OTASystemPumpHandled) + 1;
+        OTASystemPumpLast = row;
+        OTASystemPumpRows.push(row);
+        OTASSILog('pump frame=' + f + ' value=' + value + ' source=' + source
+            + ' words=' + row.words[0] + ',' + row.words[1] + ',' + row.words[2]
+            + ',' + row.words[3] + ',' + row.words[4] + ',' + row.words[5]
+            + ',' + row.words[6] + ',' + row.words[7]);
+        return %[handled:1, value:value, case_id:-1, subop:-1,
+                 flags:%[source:source], row:row];
+    }
+    catch (e)
+    {
+        OTASystemPumpActive = 0;
+        row.code = OTASSIErrorText(e);
+        OTASystemPumpBlocked = (0 + OTASystemPumpBlocked) + 1;
+        OTASystemPumpLastError = row.code;
+        OTASystemPumpLast = row;
+        OTASystemPumpRows.push(row);
+        OTASSILog('pump blocked ' + row.code + ' frame=' + row.frame);
+        throw e;
+    }
+}
+
+// Entry point for 0x41EA60.  frame is the raw native argument frame pointer
+// from the VM (the same pointer observed at run 38).
+function OTASystemInput41EA60(world, frame, payload)
+{
+    OTASystemStateInputCalls = (0 + OTASystemStateInputCalls) + 1;
+    var row = %[
+        schema:'ota-system-state-input-row/1',
+        case_id:-1, subop:-1, frame:(0 + frame),
+        child_pc:-1, f0:-1, f1:-1, auto:-1, skip:-1, skip_tag:-1,
+        value:-1, object_ptr:-1, pending:-1, source:'', code:''
+    ];
+    try
+    {
+        if (OTASSIMissing(frame) || !OTASSIIsInteger(frame) || (0 + frame) == 0)
+            throw new global.Exception('OTA_SYSTEM_STATE_INPUT_FRAME_INVALID');
+        var f = 0 + frame;
+        row.frame = f;
+        row.child_pc = OTASSIChildPc(world);
+        var c = OTASSIRead32(world, f) & 0xffffffff;
+        var s = OTASSIRead32(world, (f + 4) & 0xffffffff) & 0xffffffff;
+        row.case_id = c;
+        row.subop = s;
+        if (c == 8)
+        {
+            var eventState = OTASSICase8(world, row);
+            row.value = 0;
+            row.source = eventState.source;
+            OTASystemStateInputHandled =
+                (0 + OTASystemStateInputHandled) + 1;
+            OTASystemStateInputLast = row;
+            OTASystemStateInputRows.push(row);
+            OTASSILog('case=8 subop=' + s + ' frame=' + f
+                + ' child_pc=' + row.child_pc + ' object=' + row.object_ptr
+                + ' pending=' + row.pending + ' value=0 source=' + row.source);
+            return %[handled:1, value:0, case_id:8, subop:s,
+                flags:%[source:row.source], row:row];
+        }
+        if (c != 9)
+            throw new global.Exception('OTA_SYSTEM_STATE_INPUT_CASE_UNPROVEN:' + c);
+        if (s != 3)
+            throw new global.Exception('OTA_SYSTEM_STATE_INPUT_SUBOP_UNPROVEN:' + s);
+        var flags = OTASSIHostFlags();
+        if (flags.ok != 1)
+            throw new global.Exception(flags.code);
+        var value = (flags.f0 | flags.f1) & 0xff;
+        row.f0 = flags.f0;
+        row.f1 = flags.f1;
+        row.auto = flags.auto;
+        row.skip = flags.skip;
+        row.skip_tag = flags.skip_tag;
+        row.value = value;
+        row.source = flags.source;
+        OTASystemStateInputHandled = (0 + OTASystemStateInputHandled) + 1;
+        OTASystemStateInputLast = row;
+        OTASystemStateInputRows.push(row);
+        OTASSILog('case=9 subop=3 frame=' + f + ' child_pc=' + row.child_pc
+            + ' f0=' + row.f0 + ' f1=' + row.f1 + ' value=' + value
+            + ' source=' + row.source);
+        return %[handled:1, value:value, case_id:9, subop:3, flags:flags, row:row];
+    }
+    catch (e)
+    {
+        row.code = OTASSIErrorText(e);
+        OTASystemStateInputBlocked = (0 + OTASystemStateInputBlocked) + 1;
+        OTASystemStateInputLastError = row.code;
+        OTASystemStateInputLast = row;
+        OTASystemStateInputRows.push(row);
+        OTASSILog('blocked ' + row.code + ' frame=' + row.frame
+            + ' child_pc=' + row.child_pc + ' case_id=' + row.case_id + ' subop=' + row.subop);
+        throw e;
+    }
+}
+
+// 0x417870 selector 1: return app+0xE7D.  The real initial value is the PE
+// app initializer's zero; the paired setter updates the same cell.
+function OTASystemConfigGetterInvoke(world, frame, payload)
+{
+    OTASystemConfigCalls = (0 + OTASystemConfigCalls) + 1;
+    var row = %[schema:'ota-system-config-getter-row/1', selector:-1,
+                value:-1, field:'', source:'', code:''];
+    try
+    {
+        if (OTASSIMissing(frame) || !OTASSIIsInteger(frame) || (0 + frame) == 0)
+            throw new global.Exception('OTA_SYSTEM_CONFIG_GETTER_FRAME_INVALID');
+        var f = 0 + frame;
+        var sel = OTASSIRead32(world, f) & 0xffffffff;
+        row.selector = sel;
+        if (sel == 1)
+        {
+            var v = OTASystemConfigE7D & 0xff;
+            row.value = v;
+            row.field = '0xe7d';
+            row.source = 'pe-app-initializer:0x41075A+setter:0x4177A0';
+            OTASystemConfigHandled = (0 + OTASystemConfigHandled) + 1;
+            OTASystemConfigLast = row;
+            OTASystemConfigRows.push(row);
+            OTASSILog('config-get selector=1 field=0xe7d value=' + v
+                + ' frame=' + f + ' source=' + row.source);
+            return %[handled:1, value:v, case_id:-1, subop:-1,
+                     flags:%[source:row.source], row:row];
+        }
+        if (sel > 13)
+        {
+            row.value = 0;
+            row.field = 'out-of-range';
+            row.source = 'pe:0x417931';
+            OTASystemConfigHandled = (0 + OTASystemConfigHandled) + 1;
+            OTASystemConfigLast = row;
+            OTASystemConfigRows.push(row);
+            OTASSILog('config-get selector=' + sel + ' out-of-range -> 0');
+            return %[handled:1, value:0, case_id:-1, subop:-1,
+                     flags:%[source:row.source], row:row];
+        }
+        throw new global.Exception('OTA_SYSTEM_CONFIG_GETTER_SELECTOR_UNPROVEN:' + sel);
+    }
+    catch (e)
+    {
+        row.code = OTASSIErrorText(e);
+        OTASystemConfigBlocked = (0 + OTASystemConfigBlocked) + 1;
+        OTASystemConfigLastError = row.code;
+        OTASystemConfigLast = row;
+        OTASystemConfigRows.push(row);
+        OTASSILog('config-get blocked ' + row.code + ' selector=' + row.selector);
+        throw e;
+    }
+}
+
+// 0x4177A0 selector 1: app+0xE7D = (frame[1] != 0), and the same value is
+// stored at app+0x19B6 by the original.  Return is always 0.
+function OTASystemConfigSetterInvoke(world, frame, payload)
+{
+    OTASystemConfigCalls = (0 + OTASystemConfigCalls) + 1;
+    var row = %[schema:'ota-system-config-setter-row/1', selector:-1,
+                stored:-1, field:'', source:'', code:''];
+    try
+    {
+        if (OTASSIMissing(frame) || !OTASSIIsInteger(frame) || (0 + frame) == 0)
+            throw new global.Exception('OTA_SYSTEM_CONFIG_SETTER_FRAME_INVALID');
+        var f = 0 + frame;
+        var sel = OTASSIRead32(world, f) & 0xffffffff;
+        var val = OTASSIRead32(world, (f + 4) & 0xffffffff) & 0xffffffff;
+        row.selector = sel;
+        if (sel == 1)
+        {
+            var b = (val != 0) ? 1 : 0;
+            OTASystemConfigE7D = b;
+            row.stored = b;
+            row.field = '0xe7d';
+            row.source = 'pe:0x4177C4';
+            OTASystemConfigHandled = (0 + OTASystemConfigHandled) + 1;
+            OTASystemConfigLast = row;
+            OTASystemConfigRows.push(row);
+            OTASSILog('config-set selector=1 field=0xe7d stored=' + b + ' frame=' + f);
+            return %[handled:1, value:0, case_id:-1, subop:-1,
+                     flags:%[source:row.source], row:row];
+        }
+        throw new global.Exception('OTA_SYSTEM_CONFIG_SETTER_SELECTOR_UNPROVEN:' + sel);
+    }
+    catch (e)
+    {
+        row.code = OTASSIErrorText(e);
+        OTASystemConfigBlocked = (0 + OTASystemConfigBlocked) + 1;
+        OTASystemConfigLastError = row.code;
+        OTASystemConfigLast = row;
+        OTASystemConfigRows.push(row);
+        OTASSILog('config-set blocked ' + row.code + ' selector=' + row.selector);
+        throw e;
+    }
+}
+
+var OTASystemBucket4EnterHandler = 0x41a3e0;
+
+// The PE installs the mode-2 keyboard object by default: scene initializer
+// 0x48F196 writes byte [this+0xD83]=2, and 0x490A74 forwards that value to
+// 0x449DD0, which allocates the 0x314-byte mode-2 object and installs vtable
+// 0x513374 (+8 predicate 0x484610).  The other d83 write, 0x490A61=1, is only
+// reachable after the 0x449BE0 DirectInput constructor fails starting from
+// d83=0; the initializer makes that path unreachable.  0x44A480 calls the
+// installed keyboard's +0x28 once per frame; for mode 2 that is 0x4846E0,
+// which clears the old phase nibble and toggles +0x310.  0x484610 is a pure
+// read of the current phase bit, so repeated queries in one RScenePlayerRun
+// are stable and non-consuming.  0x4847C0 (key-up) only clears the held
+// marker at +0x105+key, so a down/up between runs still leaves the phase
+// edge visible for exactly the next run.  Read that latched event edge, not
+// the sampled held state: a quick tap is a real mode-2 edge even when
+// enter_down has already returned to 0.
+function OTASystemBucket4ReadEnterState(world)
+{
+    var ecState = OTASSIGlobal('ECState');
+    if (OTASSIMissing(ecState) || typeof ecState != 'Object')
+        throw new global.Exception('OTA_BUCKET4_EVENT_STATE_SOURCE_MISSING');
+    var s = void;
+    try { s = ecState(world, 1); } catch (eState) { s = void; }
+    if (OTASSIMissing(s))
+        throw new global.Exception('OTA_BUCKET4_EVENT_STATE_MISSING');
+    var src = void;
+    try { src = s.sources.keyboard; } catch (eSrc) { src = void; }
+    if (OTASSIMissing(src))
+        throw new global.Exception('OTA_BUCKET4_EVENT_STATE_KEYBOARD_MISSING');
+    var rawEdge = src.enter_event_edge;
+    if (OTASSIMissing(rawEdge))
+        throw new global.Exception('OTA_BUCKET4_EVENT_EDGE_MISSING');
+    var edge = 0 + rawEdge;
+    if (edge != 0 && edge != 1)
+        throw new global.Exception('OTA_BUCKET4_ENTER_EDGE_VALUE_INVALID');
+    var down = -1;
+    var sampled = -1;
+    try { down = 0 + src.enter_down; } catch (eDown) { down = -1; }
+    try { sampled = 0 + src.enter_sampled_down; } catch (eSampled) { sampled = -1; }
+    return %[edge:edge, down:down, sampled:sampled];
+}
+
+function OTASystemBucket4Enter(world)
+{
+    var state = OTASystemBucket4ReadEnterState(world);
+    var value = state.edge;
+    var row = %[
+        address:OTASystemBucket4EnterHandler,
+        value:value,
+        source:'mode2 vtable 0x513374 slot +8 / 0x484610 phase-latched VK_RETURN edge',
+        query_semantics:'non-consuming; stable through one RScenePlayerRun; event latch cleared by post-run Advance',
+        phase_model:'mode2-event-edge',
+        enter_down:state.down,
+        enter_sampled_down:state.sampled
+    ];
+    return %[handled:1, value:value, case_id:-1, subop:-1,
+        flags:%[source:row.source], row:row];
+}
+
+function OTASystemStoryFlagInvoke(world, selector)
+{
+    var sel = (0 + selector) & 0xffffffff;
+    if (sel != 0 && sel != 1)
+        throw new global.Exception('OTA_SYSTEM_STORY_FLAG_SELECTOR_UNPROVEN:' + sel);
+    var name = (sel == 0) ? 'UIDlgAutoMode' : 'UIStorySkipOn';
+    var flag = OTASSIBoolByte(name);
+    if (flag.ok != 1)
+        throw new global.Exception(flag.code);
+    var value = flag.value & 0xff;
+    var addr = (sel == 0) ? OTASystemStoryFlagHandler0 : OTASystemStoryFlagHandler1;
+    var row = %[
+        schema:'ota-system-story-flag-row/1',
+        address:addr,
+        selector:sel,
+        value:value,
+        source:(sel == 0) ? 'ui_dialog.UIDlgAutoMode' : 'ui_story.UIStorySkipOn',
+        raw:flag.raw,
+        query_semantics:'non-consuming UIStoryWin singleton selector getter; host flag equivalence from H137 +0x4F0/+0x4F1 contract'
+    ];
+    OTASystemStoryFlagCalls = (0 + OTASystemStoryFlagCalls) + 1;
+    OTASystemStoryFlagRows.push(row);
+    OTASSILog('story_flag addr=' + addr + ' selector=' + sel +
+        ' value=' + value + ' source=' + row.source);
+    return %[handled:1, value:value, case_id:-1, subop:sel,
+        flags:%[source:row.source], row:row];
+}
+
+// 0x4180D0 app state getter switch, all real cases/subranges.
+// PE: 0x4180D0 reads arg->[0] case (0..8), arg->[4] sub; case jump
+// table 0x4184D8, per-case sub tables 0x4184FC/0x418534/0x418554/
+// 0x418578/0x4185B8/0x4185D0/0x4185F4; default 0x4184D4 returns 0.
+// Scalar values come from the real app constructor defaults at
+// 0x410730..0x410A8E; the paired setter 0x417BA0 updates the same
+// case/sub fields. Other config/preset writes are external and remain
+// runtime-state-unproven; they throw, never default to zero.
+// case2/sub0 returns app+0xEB0, the MS Gothic font buffer pointer; host
+// pointer/string bridge is not invented.
+var OTAAppGetter4180D0Handler = 0x4180d0;
+var OTAAppStateBase4180D0 = 0xE90;
+var OTAAppGetter4180D0Cases = 9;
+var OTAAppGetter4180D0Rows = 101;
+var OTAAppStateDefaults4180D0 = [
+    %[off:0xE94, value:0x1, width:1],
+    %[off:0xE95, value:0x1, width:1],
+    %[off:0xE97, value:0x1, width:1],
+    %[off:0xE99, value:0x1, width:1],
+    %[off:0xE9D, value:0x1, width:1],
+    %[off:0xEA0, value:0x2EE, width:4],
+    %[off:0xEA6, value:0x1E, width:1],
+    %[off:0xEA7, value:0x1, width:1],
+    %[off:0xEA8, value:0x1E, width:1],
+    %[off:0xEAA, value:0x64, width:1],
+    %[off:0xEAB, value:0x1, width:1],
+    %[off:0xEAC, value:0x3E8, width:4],
+    %[off:0xED0, value:0x1, width:1],
+    %[off:0xED2, value:0x2, width:1],
+    %[off:0xED5, value:0x1, width:1],
+    %[off:0xED6, value:0x8C, width:1],
+    %[off:0xEDD, value:0x1, width:1],
+    %[off:0xEDE, value:0x1, width:1],
+    %[off:0xEDF, value:0x1, width:1],
+    %[off:0xEE0, value:0x1, width:1],
+    %[off:0xEE4, value:0x96, width:4],
+    %[off:0xEE8, value:0x100, width:4],
+    %[off:0xEEC, value:0xC8, width:4],
+    %[off:0xEF0, value:0x100, width:4],
+    %[off:0xEF4, value:0x1, width:1],
+    %[off:0xEF9, value:0x41, width:1],
+    %[off:0xEFA, value:0x2C, width:1],
+    %[off:0xEFB, value:0x2D, width:1],
+    %[off:0xEFC, value:0x1E, width:1],
+    %[off:0xEFD, value:0x41, width:1],
+    %[off:0xEFE, value:0x42, width:1],
+    %[off:0xEFF, value:0x43, width:1],
+    %[off:0xF00, value:0x44, width:1],
+    %[off:0xF01, value:0x39, width:1],
+    %[off:0xF02, value:0x32, width:1],
+    %[off:0xF03, value:0x2E, width:1],
+    %[off:0xF04, value:0xD2, width:1],
+    %[off:0xF05, value:0x1F, width:1],
+    %[off:0xF06, value:0xE, width:1],
+    %[off:0xF07, value:0x14, width:1],
+    %[off:0xF08, value:0xC9, width:1],
+    %[off:0xF09, value:0xD1, width:1],
+    %[off:0xF0A, value:0x1, width:1],
+    %[off:0xF1D, value:0x1, width:1],
+    %[off:0xF21, value:0x1, width:1],
+    %[off:0xF27, value:0x1, width:1],
+    %[off:0xF28, value:0x1, width:1],
+    %[off:0xF29, value:0x1, width:1],
+    %[off:0xF2C, value:0x100, width:4],
+    %[off:0xF30, value:0x1, width:1],
+    %[off:0xF32, value:0x1, width:1],
+    %[off:0xF33, value:0x1, width:1],
+    %[off:0xF44, value:0x1, width:1]
+];
+var OTAAppStateExternal4180D0List = [0xE90,0xE91,0xE92,0xE9A,0xE9D,0xEA0,0xEAA,0xEAB,0xEFA,0xF0A,0xF0B,0xF0C,0xF0D,0xF1D,0xF1E,0xF1F,0xF20,0xF21,0xF22,0xF23,0xF24,0xF25,0xF26,0xF27,0xF28,0xF29,0xF2C,0xF3A,0xF44,0xF48,0xF49,0xF4A,0xF4B,0xF4C,0xF50];
+
+function OTAAppStateBuild4180D0()
+{
+    var a = [];
+    var i = 0;
+    while (i < 0x100) { a.push(0); i = i + 1; }
+    var n = 0;
+    while (n < OTAAppStateDefaults4180D0.count) {
+        var f = OTAAppStateDefaults4180D0[n];
+        var p = (f.off - OTAAppStateBase4180D0) & 0xff;
+        if (f.width == 4) {
+            a[p] = f.value & 0xff;
+            a[p + 1] = (f.value >> 8) & 0xff;
+            a[p + 2] = (f.value >> 16) & 0xff;
+            a[p + 3] = (f.value >> 24) & 0xff;
+        } else {
+            a[p] = f.value & 0xff;
+        }
+        n = n + 1;
+    }
+    return a;
+}
+
+var OTAAppStateBytes4180D0 = OTAAppStateBuild4180D0();
+
+function OTAAppStateGet4180D0(off, width)
+{
+    var p = (off - OTAAppStateBase4180D0) & 0xff;
+    if (width == 4) {
+        return (OTAAppStateBytes4180D0[p]
+            | (OTAAppStateBytes4180D0[p + 1] << 8)
+            | (OTAAppStateBytes4180D0[p + 2] << 16)
+            | (OTAAppStateBytes4180D0[p + 3] << 24)) & 0xffffffff;
+    }
+    return OTAAppStateBytes4180D0[p] & 0xff;
+}
+
+function OTAAppStateSet4180D0(off, value, width)
+{
+    var p = (off - OTAAppStateBase4180D0) & 0xff;
+    if (width == 4) {
+        OTAAppStateBytes4180D0[p] = value & 0xff;
+        OTAAppStateBytes4180D0[p + 1] = (value >> 8) & 0xff;
+        OTAAppStateBytes4180D0[p + 2] = (value >> 16) & 0xff;
+        OTAAppStateBytes4180D0[p + 3] = (value >> 24) & 0xff;
+    } else {
+        OTAAppStateBytes4180D0[p] = value & 0xff;
+    }
+}
+
+function OTAAppStateExternal4180D0(off, width)
+{
+    var i = 0;
+    while (i < OTAAppStateExternal4180D0List.count) {
+        var m = 0 + OTAAppStateExternal4180D0List[i];
+        if (m >= off && m < off + width) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function OTAAppField4180D0(caseId, subId)
+{
+    var c = 0 + caseId;
+    var s = 0 + subId;
+    if (c == 0) {
+        if (s >= 0 && s <= 6) return %[kind:'scalar', off:0xE93 + s, width:1];
+        if (s == 8) return %[kind:'scalar', off:0xE9A, width:1];
+        if (s == 9) return %[kind:'scalar', off:0xE9B, width:1];
+        if (s == 10) return %[kind:'scalar', off:0xE9C, width:1];
+        if (s == 11) return %[kind:'scalar', off:0xE9D, width:1];
+        if (s == 12) return %[kind:'scalar', off:0xEA0, width:4];
+        if (s == 13) return %[kind:'scalar', off:0xEA4, width:1];
+        return %[kind:'default'];
+    }
+    if (c == 1) {
+        if (s >= 0 && s <= 6) return %[kind:'scalar', off:0xEA5 + s, width:1];
+        if (s == 7) return %[kind:'scalar', off:0xEAC, width:4];
+        return %[kind:'default'];
+    }
+    if (c == 2) {
+        if (s == 0) return %[kind:'pointer_string', off:0xEB0, width:1];
+        if (s >= 1 && s <= 7) return %[kind:'scalar', off:0xED0 + s - 1, width:1];
+        if (s == 8) return %[kind:'scalar', off:0xED8, width:4];
+        return %[kind:'default'];
+    }
+    if (c == 3) {
+        if (s >= 0 && s <= 4) return %[kind:'scalar', off:0xEDC + s, width:1];
+        if (s >= 5 && s <= 8) return %[kind:'scalar', off:0xEE4 + (s - 5) * 4, width:4];
+        if (s >= 9 && s <= 14) return %[kind:'scalar', off:0xEF4 + s - 9, width:1];
+        if (s == 15) return %[kind:'scalar', off:0xEE1, width:1];
+        return %[kind:'default'];
+    }
+    if (c == 4) {
+        if (s == 0) return %[kind:'scalar', off:0xF0A, width:1];
+        if (s == 1) return %[kind:'scalar', off:0xF0B, width:1];
+        if (s >= 2 && s <= 17) return %[kind:'scalar', off:0xEFA + s - 2, width:1];
+        return %[kind:'default'];
+    }
+    if (c == 5) {
+        if (s == 0) return %[kind:'scalar', off:0xF0C, width:1];
+        if (s >= 1 && s <= 5) return %[kind:'scalar', off:0xF1D + s - 1, width:1];
+        if (s >= 6 && s <= 21) return %[kind:'scalar', off:0xF0D + s - 6, width:1];
+        return %[kind:'default'];
+    }
+    if (c == 6) {
+        if (s == 0) return %[kind:'scalar', off:0xF32, width:1];
+        if (s == 1) return %[kind:'scalar', off:0xF33, width:1];
+        if (s == 2) return %[kind:'scalar', off:0xF26, width:1];
+        if (s == 3) return %[kind:'scalar', off:0xF27, width:1];
+        if (s == 4) return %[kind:'scalar', off:0xF28, width:1];
+        if (s == 5) return %[kind:'scalar', off:0xF2C, width:4];
+        if (s == 6) return %[kind:'scalar', off:0xF30, width:1];
+        if (s == 7) return %[kind:'scalar', off:0xF31, width:1];
+        if (s == 8) return %[kind:'scalar', off:0xF29, width:1];
+        return %[kind:'default'];
+    }
+    if (c == 7) {
+        if (s == 0) return %[kind:'scalar', off:0xF40, width:1];
+        return %[kind:'default'];
+    }
+    if (c == 8) {
+        if (s >= 0 && s <= 4) return %[kind:'scalar', off:0xF41 + s, width:1];
+        return %[kind:'default'];
+    }
+    return %[kind:'default'];
+}
+
+function OTAAppSetterInvoke4180D0(world, frame, payload)
+{
+    if (OTASSIMissing(frame) || !OTASSIIsInteger(frame) || (0 + frame) == 0)
+        throw new global.Exception('OTA_APP_SETTER_417BA0_FRAME_INVALID');
+    var f = 0 + frame;
+    var c = OTASSIRead32(world, f) & 0xffffffff;
+    var s = OTASSIRead32(world, (f + 4) & 0xffffffff) & 0xff;
+    var value = OTASSIRead32(world, (f + 8) & 0xffffffff) & 0xffffffff;
+    var field = OTAAppField4180D0(c, s);
+    if (field.kind == 'default') {
+        var defaultValue = (c <= 5) ? 0xffffffff : 0;
+        var defaultSource = (c <= 5)
+            ? 'pe-0x417eb6-default-minus-one' : 'pe-0x417f96-default-zero';
+        var defRow = %[
+            schema:'ota-app-setter-417ba0-row/1',
+            case_id:c, subop:s, kind:'default', offset:-1, width:0,
+            value:defaultValue, source:defaultSource
+        ];
+        return %[handled:1, value:defaultValue, case_id:c, subop:s,
+            flags:%[source:defaultSource], row:defRow];
+    }
+    if (field.kind == 'pointer_string') {
+        throw new global.Exception(
+            'OTA_APP_SETTER_417BA0_POINTER_UNPROVEN:2:0:0xEB0');
+    }
+    OTAAppStateSet4180D0(field.off, value, field.width);
+    var row = %[
+        schema:'ota-app-setter-417ba0-row/1',
+        case_id:c, subop:s, kind:'scalar',
+        offset:field.off, width:field.width, value:value,
+        source:'pe-paired-setter-0x417ba0'
+    ];
+    return %[handled:1, value:0, case_id:c, subop:s,
+        flags:%[source:row.source], row:row];
+}
+
+function OTAAppGetterInvoke4180D0(world, frame, payload)
+{
+    if (OTASSIMissing(frame) || !OTASSIIsInteger(frame) || (0 + frame) == 0)
+        throw new global.Exception('OTA_APP_GETTER_4180D0_FRAME_INVALID');
+    var f = 0 + frame;
+    var c = OTASSIRead32(world, f) & 0xffffffff;
+    var s = OTASSIRead32(world, (f + 4) & 0xffffffff) & 0xff;
+    var field = OTAAppField4180D0(c, s);
+    if (field.kind == 'default') {
+        var defRow = %[
+            schema:'ota-app-getter-4180d0-row/1',
+            case_id:c, subop:s, kind:'default', offset:-1, width:0,
+            value:0, source:'pe-0x4184d4-default-zero'
+        ];
+        return %[handled:1, value:0, case_id:c, subop:s,
+            flags:%[source:defRow.source], row:defRow];
+    }
+    if (field.kind == 'pointer_string') {
+        throw new global.Exception(
+            'OTA_APP_GETTER_4180D0_POINTER_UNPROVEN:2:0:0xEB0');
+    }
+    if (OTAAppStateExternal4180D0(field.off, field.width) == 1) {
+        throw new global.Exception(
+            'OTA_APP_GETTER_4180D0_RUNTIME_STATE_UNPROVEN:'
+            + c + ':' + s + ':' + field.off);
+    }
+    var value = OTAAppStateGet4180D0(field.off, field.width);
+    var row = %[
+        schema:'ota-app-getter-4180d0-row/1',
+        case_id:c, subop:s, kind:'scalar',
+        offset:field.off, width:field.width, value:value,
+        source:'pe-app-constructor-0x410730'
+    ];
+    return %[handled:1, value:value, case_id:c, subop:s,
+        flags:%[source:row.source], row:row];
+}
+
+
+// 0x41A5C0: app+0xF0A selects Ctrl (DIK 0x1D/0x9D) vs Shift
+// (DIK 0x2A/0x36); the native then queries the current input object's
+// vtable+4 for either key.  The TJS ECState keyboard map is keyed by VK
+// (enter=0x0D is the existing evidence), so the host-equivalent query is
+// VK_CONTROL 0x11 or VK_SHIFT 0x10.  A missing/empty key map means "not down",
+// not a fabricated success.  The app+F0A byte is the modeled app state field;
+// external config/preset mutation of F0A remains explicit residual.
+function OTAInputSkipKeyInvoke(world, payload)
+{
+    var ecState = OTASSIGlobal('ECState');
+    if (OTASSIMissing(ecState) || typeof ecState != 'Object')
+        throw new global.Exception('OTA_INPUT_SKIP_KEY_ECSTATE_MISSING');
+    var s = void;
+    try { s = ecState(world, 1); } catch (eState) { s = void; }
+    if (OTASSIMissing(s))
+        throw new global.Exception('OTA_INPUT_SKIP_KEY_STATE_MISSING');
+    var src = void;
+    try { src = s.sources.keyboard; } catch (eSrc) { src = void; }
+    if (OTASSIMissing(src))
+        throw new global.Exception('OTA_INPUT_SKIP_KEY_KEYBOARD_MISSING');
+    var keys = src.keys;
+    if (OTASSIMissing(keys))
+        throw new global.Exception('OTA_INPUT_SKIP_KEY_MAP_MISSING');
+    var mode = OTAAppStateGet4180D0(0xF0A, 1) & 0xff;
+    var vk = (mode != 0) ? 0x11 : 0x10;
+    var down = 0;
+    var raw = keys['' + vk];
+    if (!OTASSIMissing(raw)) down = 0 + raw;
+    var value = (down != 0) ? 1 : 0;
+    var row = %[
+        schema:'ota-input-skip-key-row/1',
+        handler:0x41A5C0,
+        mode:mode, mode_source:'app+0xF0A constructor/paired state',
+        vk:vk, down:down, value:value,
+        source:'ECState.keyboard.keys[VK] (enter=0x0D evidence); PE DIK 0x1D/0x9D/0x2A/0x36 mapped to VK Ctrl/Shift'
+    ];
+    return %[handled:1, value:value, case_id:-1, subop:vk,
+        flags:%[source:row.source], row:row];
+}
+
+function OTASystemStateInputInvoke(addr, world, frame, payload)
+{
+    var a = 0 + addr;
+    if (a == 0x41a3e0) return OTASystemBucket4Enter(world);
+    if (a == 0x41a810) return OTASystemStoryFlagInvoke(world, 0);
+    if (a == 0x41a830) return OTASystemStoryFlagInvoke(world, 1);
+    if (a == 0x417ba0) return OTAAppSetterInvoke4180D0(world, frame, payload);
+    if (a == 0x41a5c0) return OTAInputSkipKeyInvoke(world, payload);
+    if (a == 0x4180d0) return OTAAppGetterInvoke4180D0(world, frame, payload);
+    if (a == 0x41ea60) return OTASystemInput41EA60(world, frame, payload);
+    if (a == 0x417870) return OTASystemConfigGetterInvoke(world, frame, payload);
+    if (a == 0x4177a0) return OTASystemConfigSetterInvoke(world, frame, payload);
+    if (a == 0x418920) return OTASystemPumpInvoke(world, frame, payload);
+    throw new global.Exception('OTA_SYSTEM_STATE_INPUT_ADDR_UNPROVEN:' + a);
+}
+
+function OTASystemStateInputDescribe()
+{
+    return %[
+        schema:'ota-system-state-input-native/2',
+        version:OTASystemStateInputVersion,
+        handler:OTASystemStateInputHandler,
+        input_case8_policy:'PE case 8 ignores frame[1], reads [0x529BEC], then 0x434C10 tests/clears object+0x85AA and may call app notify 0x413810(1); null/clear returns 0, unmapped and pending-notify paths remain typed',
+        bucket4_enter_handler:OTASystemBucket4EnterHandler,
+        bucket4_enter_policy:'per-world UIStoryWin VK_RETURN event edge; mode2 phase-latched non-consuming read; quick down/up remains visible for one run; post-run Advance clears the event latch',
+        story_flag_handler0:OTASystemStoryFlagHandler0,
+        story_flag_handler1:OTASystemStoryFlagHandler1,
+        story_flag_calls:OTASystemStoryFlagCalls,
+        story_flag_rows:OTASystemStoryFlagRows,
+        app_getter_handler:OTAAppGetter4180D0Handler,
+        app_setter_handler:0x417BA0,
+        app_getter_cases:OTAAppGetter4180D0Cases,
+        app_getter_rows:OTAAppGetter4180D0Rows,
+        app_getter_proven:79,
+        app_getter_runtime_unproven:21,
+        app_getter_pointer_unproven:1,
+        skip_key_handler:0x41A5C0,
+        skip_key_policy:'app+0xF0A selects Ctrl/Shift; ECState VK key map; no key means 0, no fabrication',
+        calls:OTASystemStateInputCalls,
+        handled:OTASystemStateInputHandled,
+        blocked:OTASystemStateInputBlocked,
+        last:OTASystemStateInputLast,
+        last_error:OTASystemStateInputLastError,
+        rows:OTASystemStateInputRows,
+        config_calls:OTASystemConfigCalls,
+        config_handled:OTASystemConfigHandled,
+        config_blocked:OTASystemConfigBlocked,
+        config_last:OTASystemConfigLast,
+        config_last_error:OTASystemConfigLastError,
+        config_rows:OTASystemConfigRows,
+        pump_handler:OTASystemPumpHandler,
+        pump_calls:OTASystemPumpCalls,
+        pump_handled:OTASystemPumpHandled,
+        pump_blocked:OTASystemPumpBlocked,
+        pump_active:OTASystemPumpActive,
+        pump_last:OTASystemPumpLast,
+        pump_last_error:OTASystemPumpLastError,
+        pump_rows:OTASystemPumpRows,
+        policy:'PE 0x41EA60 case 8 reads the real 0x529BEC singleton and 0x434C10 pending byte; null/clear returns 0, while pending notification through 0x413810(1) stays typed until the app service is bound. Case 9 subop 3 reads +0x4F1|+0x4F0 (existing UIDlgAutoMode/UIStorySkipOn); PE 0x41A810/0x41A830 are the UIStoryWin singleton selector 0/1 getters and read those same existing host flags; PE 0x417870/0x4177A0 selector 1 is the paired app+0xE7D boolean; 0x418920 is the 0x413230 message-pump wrapper and returns the host synchronous no-message state 2 (the child VM writes that return to 0x5355C0); 0x4180D0 app getter reads the real app+0xE90 case/sub fields; 0x417BA0 is the paired setter; constructor defaults + paired setter state are modeled; external config/preset mutations and the case2/sub0 font-buffer pointer stay explicit unproven; 0x41A5C0 skip-key getter uses app+0xF0A mode and the ECState VK keyboard map; missing/unproven selectors block; no default/PC skip'
+    ];
+}
+
+global.OTASystemStateInputInvoke = OTASystemStateInputInvoke;
+global.OTASystemStateInputDescribe = OTASystemStateInputDescribe;
+global.OTASystemStateInputHandler = OTASystemStateInputHandler;

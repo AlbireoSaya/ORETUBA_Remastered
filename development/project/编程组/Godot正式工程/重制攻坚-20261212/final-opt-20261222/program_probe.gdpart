@@ -1,0 +1,164 @@
+func _instruction_delta(original:Dictionary, projected:Dictionary)->Array:
+	var steps:Array=original.steps
+	var lookup:={}
+	for i:int in steps.size():lookup[steps[i].id]=i
+	var code:=PackedInt32Array()
+	var extra:=[]
+	for step:Dictionary in projected.steps:
+		var n:int=lookup.get(step.id,-1)
+		if n>=0 and is_same(step,steps[n]):
+			code.append(n)
+		else:
+			extra.append(step)
+			code.append(-extra.size())
+	return [code,extra,projected.cue_leading,projected.cue_revision]
+
+
+func _programs()->void:
+	var root:String=setup.game.path_join("formal_data")
+	var game=load("res://formal/session.gd").new()
+	var store=game._store
+	var cues=game._cues
+	var manuscript=game.Manuscript
+	var manifest_path:=root.path_join("执行稿/r07/manifest.json")
+	var manifest:Dictionary=data.document(manifest_path)
+	if not _check(store.open_manifest(manifest_path,root.path_join("text")),"manifest"):return
+	if not _check(cues.configure(root,manifest) and cues._catalog!=null,"catalog"):return
+	var bake:=mode=="program"
+	var stream:=FileAccess.open(output.path_join("instructions.dat"),FileAccess.WRITE) if bake else null
+	var book:={}
+	var rows:={}
+	var total:=0
+	var baseline:=0
+	var fast:=0
+	var inputs:=0
+	var branches:=0
+	var bytes:=0
+	var reused:=0
+	var applied:=0
+	var fresh:=0
+	var failed:=[]
+	var retention:={"observed":0,"tested":0,"withheld":0,"guarded":0,"fresh_us":0,"check_us":0,"take_us":0}
+	var scope:Dictionary={}
+	var plans:Array=[cues.whole_plan,cues.inherited_plan,cues.opening_plan]
+	for name:String in game.OPTIONAL_INITIAL_TAIL_TARGETS:
+		var route:Dictionary=cues.whole_plan.scene_pin(name).get("initial_source_route",{})
+		scope[name]=route.get("disabled_prelude_actual_tail",{}).get("previous_scene","")
+	var specs:=[]
+	for plan in plans:specs.append([plan.plan_sha,plan.program_sha])
+	var registrar=load("res://fast/route.gd") if not bake else null
+	for source:String in ["OT","OTR","OTV"]:
+		for name:String in store._scene_files[source]:
+			var ref:={"source":source,"scene":name}
+			var start:=Time.get_ticks_usec()
+			var original:Dictionary=store.load_scene(source,name)
+			var pin:String=store._scene_files[source][name].sha256
+			var supplement:Dictionary=manuscript.supplement(name,pin) if source=="OT" else {}
+			if not _check(not original.is_empty() and manuscript.last_error.is_empty() and store.last_error.is_empty(),"scene "+name):return
+			inputs+=Time.get_ticks_usec()-start
+			var options:=[false]
+			if source=="OT":
+				for i:int in 3:
+					if plans[i].rows.has(name):options.append([true,"inherited","opening"][i])
+			for option:Variant in options:
+				var key:=source+":"+name+":"+str(option)
+				start=Time.get_ticks_usec()
+				var result_doc:Dictionary=cues.apply(original,option,supplement)
+				baseline+=Time.get_ticks_usec()-start
+				if result_doc.is_empty():
+					failed.append([key,cues.last_error.left(96)])
+					continue
+				if not result_doc.has("cue_revision"):
+					_check(result_doc==original,"unmapped "+key)
+					continue
+				var delta:=_instruction_delta(original,result_doc)
+				var bin:=var_to_bytes(delta)
+				var item:=var_to_bytes(result_doc)
+				bytes+=item.size()
+				for step:Dictionary in result_doc.steps:
+					if step.get("kind")=="choice":branches+=1
+				reused+=delta[0].size()-delta[1].size()
+				total+=delta[0].size()
+				applied+=1
+				if bake:
+					var zip:=bin.compress(FileAccess.COMPRESSION_ZSTD)
+					rows[key]=[pin,data.sha(var_to_bytes(supplement)),original.steps.size(),stream.get_position(),zip.size(),bin.size(),data.sha(bin),data.sha(item)]
+					stream.store_buffer(zip)
+					continue
+				# Run both a fresh and a repeat call, then mutate one new step.
+				# The original scene, source graph and future loads must be isolated.
+				start=Time.get_ticks_usec()
+				var compiled:Dictionary=registrar.lookup(cues,original,pin,option,supplement)
+				fast+=Time.get_ticks_usec()-start
+				if not _check(not compiled.is_empty() and compiled==result_doc and var_to_bytes(compiled)==item,"direct "+key):return
+				var again:Dictionary=game._load_target_scene(ref,option)
+				if not _check(again==result_doc and var_to_bytes(again)==item,"installed "+key):return
+				again.steps[0]["temporary_probe"]=true
+				var repeat:Dictionary=game._load_target_scene(ref,option)
+				if not _check(var_to_bytes(repeat)==item,"isolation "+key):return
+				if not _check(registrar.lookup(cues,original,pin+"0",option,supplement).is_empty(),"wrong revision "+key):return
+				if not _check(registrar.lookup(cues,original,pin,option,{"wrong":true}).is_empty(),"wrong supplement "+key):return
+				if source=="OT" and game.has_method("_same_view"):
+					if not _review_doc(game,ref,option,item,retention):return
+				fresh+=1
+			if not _check(store.last_error.is_empty(),"load "+name):return
+	if bake:
+		book={"rows":rows,"predecessors":scope,"plans":specs,"catalog":cues.Catalog.SHA256,"manuscript":manuscript.Pin.SUPPLEMENT_SHA,"abi":Engine.get_version_info().hash}
+		var f:=FileAccess.open(output.path_join("instructions.json"),FileAccess.WRITE)
+		f.store_string(JSON.stringify(book))
+		f.close()
+		stream.close()
+	else:
+		_check(registrar.PREDECESSORS==scope and registrar.version(cues),"positive predecessor and version")
+	result.instructions={"count":applied,"source_us":inputs,"original_us":baseline,"compiled_us":fast,"copied":reused,"steps":total,"choices":branches,"bytes":bytes,"compare":fresh,"errors":failed.slice(0,4)}
+	_check(failed.is_empty() and applied>300,"all applications")
+	if not bake and game.has_method("_same_view"):
+		result.review=retention
+		_check(retention.tested>150 and retention.guarded>=retention.tested*4,"transfer coverage")
+
+
+func _review_doc(game:RefCounted,ref:Dictionary,option:Variant,item:PackedByteArray,stats:Dictionary)->bool:
+	game._reviewed={}
+	stats.observed+=1
+	var start:=Time.get_ticks_usec()
+	var first:Dictionary=game._load_target_scene(ref,option,false,null,true)
+	stats.fresh_us+=Time.get_ticks_usec()-start
+	if not _check(var_to_bytes(first)==item,"snapshot first"):return false
+	if game._reviewed.is_empty():
+		stats.withheld+=1
+		return true
+	var key:String=game._reviewed.key
+	var data_row:Array=game.FastRoute._rows[key]
+	var meta:Dictionary=game._store._scene_files.OT[ref.scene]
+	var original:String=meta.sha256
+	meta.sha256="wrong"
+	_check(game._same_view(ref,option,false).is_empty(),"scene revision")
+	meta.sha256=original
+	var root:String=game._store._pack_root
+	game._store._pack_root=output.path_join("absent/formal_data/执行稿/r07")
+	_check(game._same_view(ref,option,false).is_empty(),"current script bytes")
+	game._store._pack_root=root
+	var proof:String=game._reviewed.projection
+	game._reviewed.projection="wrong"
+	_check(game._same_view(ref,option,false).is_empty(),"cue proof")
+	game._reviewed.projection=proof
+	var other:Variant=true if typeof(option)!=TYPE_BOOL else not option
+	_check(game._same_view(ref,other,false).is_empty(),"other view")
+	_check(game._same_view({"source":"OTR","scene":ref.scene},option,false).is_empty(),"source owner")
+	stats.guarded+=5
+	start=Time.get_ticks_usec()
+	var next:Dictionary=game._load_target_scene(ref,option,false,null,true)
+	stats.check_us+=Time.get_ticks_usec()-start
+	if not _check(is_same(next,first) and var_to_bytes(next)==item,"snapshot second "+key):return false
+	var third:Dictionary=game._load_target_scene(ref,option)
+	if not _check(not is_same(first,third) and var_to_bytes(third)==item,"fresh consumer"):return false
+	third.steps[0]["test_only"]=true
+	start=Time.get_ticks_usec()
+	var take:Dictionary=game._load_target_scene(ref,option,false,null,false,true)
+	stats.take_us+=Time.get_ticks_usec()-start
+	if not _check(is_same(take,first) and var_to_bytes(take)==item and game._reviewed.is_empty(),"one transfer "+key):return false
+	take.steps[0]["test_only"]=true
+	var afterwards:Dictionary=game._load_target_scene(ref,option,false,null,false,true)
+	if not _check(var_to_bytes(afterwards)==item and not is_same(afterwards,take),"no alias "+key):return false
+	stats.tested+=1
+	return true

@@ -1,0 +1,107 @@
+// This operation completes on the target buffer's status, in the existing source frame.
+var OTA3217SeWait=void, OTA3217SeWaitActionBase=void, OTA3217SeWaitPollBase=void;
+
+function OTA3217WaitSeInput(world){
+    // This is the present wire shape (0,0,1). It checks the selected skip
+    // key, 434D40 mode 1, then the source story auto/skip flags.
+    if(OTAInputSkipKeyInvoke(world,void).value==1)return true;
+    if(RSceneMemRead8(world.memory,world.ctx+0x4f4)!=0&&OTAAppStateGet4180D0(0xf45,1)!=0&&
+       (OTASystemStoryFlagInvoke(world,0).value!=0||OTASystemBucket4ReadEnterState(world).edge!=0))return true;
+    return RSceneMemRead8(world.memory,world.ctx+0x4f0)!=0||RSceneMemRead8(world.memory,world.ctx+0x4f1)!=0;
+}
+
+function OTA3217WaitSeStop(lane){
+    var old=OTA3217SeFade[lane], sound=OTA3217SePlay[lane];
+    OTA3217SeFade[lane]=void;
+    if(!UOTAMissing(sound))sound.alive=false;
+    uiAudioStopSe(lane);
+    if(!UOTAMissing(old))old.buffer.volume=old.restore;
+}
+
+function OTA3217Action124(a,b,c,d,e){
+    var cx=OTAExtAudioFrameContext(a,b,c,d,e),w=cx.world, owner=OTANormalRequire();
+    if(w!==owner.world||!UOTAMissing(w.pending_wait)||!UOTAMissing(OTA3217SeWait))
+        throw new Exception('OTA3217_SE_WAIT_OWNER_MISMATCH');
+    if(OTA3217Read(cx,0)!=0||OTA3217Read(cx,1)!=0||OTA3217Read(cx,2)!=1)
+        throw new Exception('OTA3217_SE_WAIT_WIRE_UNPROVEN');
+    var lane=0,buffer=UIAudioSe[lane],offset=OTA3217SourceOffset(cx);
+    // Loop and fade-in calls set the corresponding tracked slot in the source.
+    var sound=OTA3217SePlay[lane],fade=OTA3217SeFade[lane];
+    var tracked=!UOTAMissing(sound)&&sound.alive&&(buffer.looping||
+        (!UOTAMissing(fade)&&!fade.stop));
+    if(tracked||OTA3217WaitSeInput(w)){
+        OTA3217WaitSeStop(lane);
+        OTA3217Log('SE_WAIT_IMMEDIATE','offset='+offset+' lane=0 kind='+(tracked?'tracked-stop':'input')+
+            ' wait=0 native_result='+ (tracked?2:1));
+        return 0;
+    }
+    if(UOTAMissing(buffer)||buffer.status!='play'){
+        OTA3217Log('SE_WAIT_IMMEDIATE','offset='+offset+' lane=0 kind=idle wait=0 native_result=0');
+        return 0;
+    }
+    var next=-1;
+    for(var i=0;i<w.bundle.records.count;i++){
+        var row=w.bundle.records[i];
+        if(row.start==offset){
+            next=row.next_cursor;
+            break;
+        }
+    }
+    if(next<=offset||w.source_base+next>w.source_end)throw new Exception('OTA3217_SE_WAIT_TARGET_INVALID');
+    var token=RScenePlayerRequestWait(w.owner,w.id,0,'ota3217_se_wait');
+    if(UOTAMissing(token))throw new Exception('OTA3217_SE_WAIT_TOKEN_EMPTY');
+    OTA3217SeWait=%[owner:owner,lane:lane,buffer:buffer,tick:OTA3217Now(),offset:offset,next:next,
+        token:token,sample_position:buffer.position];
+    OTA3217Log('SE_WAIT_REQUEST','offset='+offset+' next='+next+' lane=0 token='+token+
+        ' status='+buffer.status+' position='+buffer.position);
+    return 0;
+}
+
+function OTA3217SeWaitPoll(w,now){
+    var f=OTA3217SeWait;
+    if(UOTAMissing(f))return OTA3217SeWaitPollBase(w,now);
+    var owner=OTANormalRequire(),pending=w.pending_wait;
+    if(owner!==f.owner||w!==owner.world||w.cursor-w.source_base!=f.offset||
+        UOTAMissing(pending)||pending.token!==f.token||UIAudioSe[f.lane]!==f.buffer)
+        throw new Exception('OTA3217_SE_WAIT_STALE');
+    var cancel=OTA3217WaitSeInput(w),elapsed=OTA3217Elapsed(now,f.tick);
+    if(!cancel&&f.buffer.status=='play'){
+        OTA3217Log('SE_WAIT_BUSY','offset='+f.offset+' elapsed='+elapsed+' position='+f.buffer.position+
+            ' wait='+w.waiting+' token='+f.token);
+        return %[handled:1,completed:0];
+    }
+    if(cancel)OTA3217WaitSeStop(f.lane);
+    var session=owner.session;
+    if(RSceneProductSessionSetNow(session,now)!=1||
+        RSceneProductSessionEnsureWaitRegistered(session)!==f.token)
+        throw new Exception('OTA3217_SE_WAIT_REGISTER');
+    var token=session.scheduler.token_index[f.token];
+    if(UOTAMissing(token)||token.status!='active'||token.generation!==session.generation)
+        throw new Exception('OTA3217_SE_WAIT_TOKEN_IDENTITY');
+    pending.resume_cursor=w.source_base+f.next;
+    var count=session.resume_count, raw=K05EventSchedulerClockRead(session.scheduler,void);
+    var effective=K05EventSchedulerEffectiveAt(session.scheduler,raw);
+    var status=K05EventSchedulerResolveToken(session.scheduler,token,'complete','ota-se-wait',void,effective);
+    if(status.resolved!=1||status.status!='done'||w.cursor-w.source_base!=f.next||
+        !UOTAMissing(w.pending_wait)||session.resume_count!=count+1)
+        throw new Exception('OTA3217_SE_WAIT_PARENT_RESUME');
+    RSceneProductSessionRefreshDerived(session,0);
+    OTA3217SeWait=void;
+    OTA3217Log('SE_WAIT_RESUME','offset='+f.offset+' next='+f.next+' elapsed='+elapsed+
+        ' status='+f.buffer.status+' reason='+(cancel?'input-stop':'natural-eof')+
+        ' native_result='+(cancel?1:0)+' token='+f.token);
+    return %[handled:1,completed:1];
+}
+
+function OTA3217SeWaitActionFor(op){
+    if(op==124)return OTA3217Action124;
+    return OTA3217SeWaitActionBase(op);
+}
+
+function OTA3217InstallSeWait(){
+    if(!UOTAMissing(OTA3217SeWaitActionBase))throw new Exception('OTA3217_SE_WAIT_ALREADY_INSTALLED');
+    OTA3217SeWaitActionBase=global.OTAActionForOpcode;
+    OTA3217SeWaitPollBase=global.OTANormalPagePoll;
+    global.OTAActionForOpcode=OTA3217SeWaitActionFor;
+    global.OTANormalPagePoll=OTA3217SeWaitPoll;
+}

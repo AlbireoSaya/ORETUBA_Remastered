@@ -1,0 +1,288 @@
+// OT native request dispatcher, original ORE_TUBA.EXE 0x4252F0 family.
+// Reuses the existing OT guest memory / SOB loader / 47-op VM. No second VM.
+// State2 is dispatched only after the real op0 yield, not from the H0 call.
+var OTCallHost = void;
+var OTCallPendingState = 0;
+var OTCallPendingHash = 0;
+var OTCallPendingName = "";
+var OTCallFrames = [];
+var OTCallSlots = [];
+var OTCallCurrentSlot = -1;
+var OTCallCount = 0;
+var OTCallReturns = 0;
+var OTCallReplaceCount = 0;
+var OTCallYieldCount = 0;
+var OTCallState = "ready";
+var OTCallReason = "";
+var OTCallNativeDepth=0x503724;
+var OTCallNativeName=0x503728;
+var OTCallNativeState=0x50382C;
+function OTCallSetState(value)
+{
+    OTCallPendingState=value;OTK10SceneRequestState=value;
+    OTK10Write32(OTCallNativeState,value);
+}
+var OTCallGlobals = [
+    "OTK10Bundle","OTK10ModuleBase","OTK10SceneSize","OTK10ActiveScene",
+    "OTK10SourceLoadedHash","OTK10SourceLoadedBundleId","OTK10SourceLoadStatus",
+    "OTK10SourcePreparedHash","OTK10SourceScenePhase","OTK10SourceMapInstallResult",
+    "OTK10VMWaitPc","OTK10TextLines","OTK10CurrentTextObject","OTK10VMCallStack",
+    "OTK10TextMap","OTK10TextInfo","OTK10SourceMapHash","OTK10SourceMapStatus",
+    "OTK10SourceTextStatus","OTK10SourceVoiceStatus","OTK10SourceNameStatus",
+    "OTK10SourceSceneMapMeta","OTK10SourceSceneTextMap","OTK10SourceSceneTextInfo",
+    "OTK10SourceSceneTextKeys","OTK10SourceSceneTextSites","OTK10SourceSceneNameMap",
+    "OTK10SourceSceneNameKeys","OTK10SourceSceneVoiceMap","OTK10SourceSceneVoiceKeys"
+];
+
+function OTCallLog(code, detail) { OTK10Log("CALL_" + code, detail); }
+function OTCallFail(reason)
+{
+    OTCallState = "blocked"; OTCallReason = reason;
+    OTCallLog("BLOCKED", "reason=" + reason + " depth=" + OTCallFrames.count);
+    throw new Exception("OTCALL_GAP:" + reason);
+}
+function OTCallCapture()
+{
+    var data = %[];
+    for (var i = 0; i < OTCallGlobals.count; i++) data[OTCallGlobals[i]] = global[OTCallGlobals[i]];
+    return %[data:data,slot:OTCallCurrentSlot];
+}
+function OTCallRestore(frame)
+{
+    for (var i = 0; i < OTCallGlobals.count; i++) global[OTCallGlobals[i]] = frame.data[OTCallGlobals[i]];
+    OTCallCurrentSlot = frame.slot;
+}
+function OTCallRefreshRequest()
+{
+    var hash=0,name="",length=0;
+    var ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    var hex="0123456789ABCDEF";
+    for (var i = 0; i < 260; i++)
+    {
+        var b = OTK10Read8(OTCallNativeName+i);
+        if (b == 0) break;
+        length++;
+        if(b>=32 && b<=126)name+=ascii.substr(b-32,1);
+        else name+="\\x"+hex.substr(b>>4,1)+hex.substr(b&15,1);
+        hash = ((hash*33)+b)&0xffffffff;
+        if (i == 259) OTCallFail("request_name_capacity_source_buffer260");
+    }
+    OTCallPendingHash = hash; OTCallPendingName = name;
+    OTK10SceneRequestHash = hash;OTK10SceneRequestLength=length;
+}
+function OTCallRequest(framePtr, state)
+{
+    // Native copies bytes only. Dispatcher refreshes its conversion key from
+    // these mapped bytes again after VM/other owners may have modified them.
+    OTCallSetState(state);
+    var ptr=OTK10Read32(framePtr);
+    for(var i=0;i<260;i++)
+    {
+        var b=OTK10Read8(ptr+i);OTK10Write8(OTCallNativeName+i,b);
+        if(b==0)break;
+        if(i==259)OTCallFail("request_name_capacity_source_buffer260");
+    }
+    OTCallRefreshRequest();
+    OTCallLog("REQUEST", "state="+state+" hash="+OTCallPendingHash+" name="+OTCallPendingName+" module="+OTK10Bundle.scene.module+" pc="+OTK10Read32(OTK10Context+8));
+    return 0;
+}
+function OTCallH0(framePtr) { return OTCallRequest(framePtr,2); }
+function OTCallH1(framePtr) { return OTCallRequest(framePtr,1); }
+function OTCallH2(framePtr)
+{
+    OTCallSetState(3);
+    OTCallLog("REQUEST","state=3"); return 0;
+}
+function OTCallAllocate(sourceBytes, memoryBytes)
+{
+    if (sourceBytes > 0x80000 || memoryBytes > 0x80000) OTCallFail("module_capacity_exceeded");
+    for (var i=0;i<64;i++)
+    {
+        var slot=OTCallSlots[i];
+        if (slot === void)
+        {
+            var base=0x70000000+i*0x100000;
+            slot=%[busy:0,source:OTK10AddSegment(base,0x80000),memory:OTK10AddSegment(base+0x80000,0x80000)];
+            OTCallSlots[i]=slot;
+        }
+        if (slot.busy==0) { slot.busy=1; return i; }
+    }
+    OTCallFail("module_slot_capacity_exceeded");
+}
+function OTCallRelease(slotIndex)
+{
+    if (slotIndex < 0) return;
+    var slot=OTCallSlots[slotIndex];
+    slot.source.bytes=[]; slot.memory.bytes=[]; slot.busy=0;
+}
+function OTCallDecimal(text)
+{
+    var n=0,digits="0123456789";
+    for(var i=0;i<text.length;i++)
+    {
+        var digit=digits.indexOf(text.substr(i,1));
+        if(digit<0)OTCallFail("map_key_not_decimal");
+        n=n*10+digit;
+    }
+    return n;
+}
+function OTCallRebaseMaps()
+{
+    var delta=OTK10ModuleBase-OTK10SourceSceneMapMeta.module_base;
+    if (delta==0) return;
+    // Text keys are guest pointers. Name keys are literal actor labels and
+    // must retain their original strings; they are not addresses.
+    var maps=["OTK10SourceSceneTextMap","OTK10SourceSceneTextInfo","OTK10SourceSceneTextSites"];
+    var lists=["OTK10SourceSceneTextKeys","OTK10SourceSceneTextKeys","OTK10SourceSceneTextKeys"];
+    var textKeys=OTK10SourceSceneTextKeys;
+    for(var m=0;m<maps.count;m++)
+    {
+        var keys=global[lists[m]], old=global[maps[m]], rebased=%[];
+        for(var k=0;k<keys.count;k++) rebased[""+(OTCallDecimal(keys[k])+delta)]=old[keys[k]];
+        global[maps[m]]=rebased;
+    }
+    var nextText=[];
+    for(var t=0;t<textKeys.count;t++) nextText.push(""+(OTCallDecimal(textKeys[t])+delta));
+    OTK10SourceSceneTextKeys=nextText;
+    OTK10SourceSceneMapMeta.module_base=OTK10ModuleBase;
+    if(OTK10SourceSceneMapMeta.text_entries>0)
+    { OTK10TextMap=OTK10SourceSceneTextMap; OTK10TextInfo=OTK10SourceSceneTextInfo; }
+}
+function OTCallLoad(hash)
+{
+    if(OTK10SourceLoadBundle(hash)!=1) OTCallFail("bundle_load:"+OTK10SourceLoadStatus+":"+hash);
+    var bundle=OTK10Bundle2;
+    var index=OTCallAllocate(bundle.scene.size,bundle.scene.se),slot=OTCallSlots[index];
+    OTCallCurrentSlot=index;
+    OTK10LoadWords(bundle.scene.source_words,bundle.scene.size,slot.source.base);
+    var desc=RSobContainerRead(OTK10Read8,OTK10Read32,slot.source.base,bundle.scene.size);
+    if(desc.ss!=bundle.scene.ss || desc.se!=bundle.scene.se) OTCallFail("source_container_identity");
+    RSobCopyRelocate(OTK10Read32,OTK10Write32,OTK10Read8,OTK10Write8,desc,slot.memory.base,OTK10FunctionBase,OTK10Vectors);
+    bundle.bases.module=slot.memory.base; bundle.bases.module_source=slot.source.base;
+    OTK10Bundle=bundle; OTK10ModuleBase=slot.memory.base; OTK10SceneSize=bundle.scene.se;
+    OTK10ActiveScene=0; OTK10TextLines=0; OTK10VMCallStack=[]; OTK10CurrentTextObject=0;
+    OTK10SourceMapInstallResult=OTK10SourceMapInstall(hash,OTK10SourceLoadedBundleId,bundle.scene.module);
+    if(OTK10SourceMapInstallResult!="complete" && OTK10SourceMapInstallResult!="empty_text")
+        OTCallFail("source_map:"+OTK10SourceMapInstallResult);
+    OTCallRebaseMaps();
+    RVMEntry(OTK10Read32,OTK10Write32,OTK10Context,OTK10ModuleBase+bundle.entry.codeoffset,0);
+    OTCallCurrentSlot=index;
+    OTCallSetState(0); OTK10SceneRequestHash=0;
+    OTK10InputPending=0; OTK10AdvanceRequested=0; OTK10Status="running";
+    OTK10SourceScenePhase="running";
+    OTCallLog("LOAD","hash="+hash+" module="+bundle.scene.module+" base="+OTK10ModuleBase+" sp="+OTK10Read32(OTK10Context+12)+" depth="+OTCallFrames.count);
+}
+// Return1: execute next real VM step; return2: yield to common host; return0:
+// the existing root story/input behavior is unchanged.
+function OTCallControl(control,lastPc)
+{
+    // Original dispatcher observes the mapped globals after VM returns; a
+    // cached scalar/native event is not authoritative source state.
+    OTCallPendingState=OTK10Read32(OTCallNativeState);
+    OTK10SceneRequestState=OTCallPendingState;
+    if(OTK10Read32(OTCallNativeDepth)!=OTCallFrames.count)
+        OTCallFail("depth_without_owned_module_frames");
+    if(OTCallPendingState==1 || OTCallPendingState==2)OTCallRefreshRequest();
+    if(OTCallPendingState>3 || OTCallPendingState<0)
+    {
+        // The original unsigned default branch clears the raw request state
+        // and re-enters VM at its already advanced PC, even after a yield.
+        OTCallSetState(0);return 1;
+    }
+    if(OTCallPendingState==3)
+    {
+        OTCallState="source_stop";OTK10Status="source_stop";OTCallReason="request_state3";return 2;
+    }
+    if(OTCallPendingState==2)
+    {
+        if(control!=1) OTCallFail("state2_requires_yield");
+        var frame=OTCallCapture(),sp=OTK10Read32(OTK10Context+12),resume=OTK10Read32(OTK10Context+8),hash=OTCallPendingHash;
+        OTK10Write32(sp,resume);OTK10Write32(OTK10Context+12,sp+4);
+        OTCallFrames.push(frame);OTCallCount++;
+        OTCallLog("PUSH","resume_pc="+resume+" sp="+sp+" depth="+OTCallFrames.count);
+        try { OTCallLoad(hash); }
+        catch(eLoad)
+        {
+            if(OTCallCurrentSlot!=frame.slot)OTCallRelease(OTCallCurrentSlot);
+            OTCallRestore(OTCallFrames.pop());
+            OTK10Write32(OTK10Context+12,sp);OTK10Write32(OTK10Context+8,resume);
+            OTCallSetState(0);
+            OTCallState="blocked";OTCallReason="state2_load_failed_original_code4:"+OTK10ExceptionText(eLoad);
+            OTK10Status="dispatch_load_failed";
+            OTCallLog("LOAD_ROLLBACK","resume_pc="+resume+" sp="+sp+" depth="+OTCallFrames.count);
+            return 2;
+        }
+        OTK10Write32(OTCallNativeDepth,OTCallFrames.count);
+        return 1;
+    }
+    if(OTCallPendingState==1)
+    {
+        if(control!=0) OTCallFail("state1_requires_return");
+        var replace=OTCallPendingHash;
+        OTCallRelease(OTCallCurrentSlot);OTCallReplaceCount++;
+        try{OTCallLoad(replace);}
+        catch(eReplace)
+        {
+            // Original code3 leaves the old module unloaded. Do not fabricate
+            // a caller rollback or continue from its released code bytes.
+            OTCallState="blocked";OTCallReason="state1_load_failed_original_code3:"+OTK10ExceptionText(eReplace);
+            OTK10Status="dispatch_replace_failed";return 2;
+        }
+        return 1;
+    }
+    if(control==0 && OTCallFrames.count>0)
+    {
+        var closed=OTK10Bundle.scene.module;
+        OTK10Write32(OTCallNativeDepth,OTCallFrames.count-1);
+        OTCallRelease(OTCallCurrentSlot);
+        var sp=OTK10Read32(OTK10Context+12)-4,resume=OTK10Read32(sp);
+        OTK10Write32(OTK10Context+12,sp);
+        OTCallRestore(OTCallFrames.pop());OTK10Write32(OTK10Context+8,resume);
+        OTK10Status="running";OTK10SourceScenePhase="running";OTCallReturns++;
+        OTCallLog("RETURN","closed="+closed+" caller="+OTK10Bundle.scene.module+" resume_pc="+resume+" sp="+sp+" depth="+OTCallFrames.count);
+        return 1;
+    }
+    if(control==1 && OTCallFrames.count>0)
+    {
+        // Original app re-enters the same context on a later frame. Keep the
+        // already-prefetched next PC; never add4 again or invent user input.
+        OTK10VMWaitPc=lastPc;OTK10Status="waiting_system";OTK10SourceScenePhase="waiting_system";
+        OTCallYieldCount++;return 2;
+    }
+    return 0;
+}
+function OTCallAfterCover()
+{
+    OTK10TransitionState="covered";
+    OTCallLog("COVER","request dispatch belongs to original VM yield/RET boundary");
+}
+function OTCallInstall(host,request)
+{
+    OTCallHost=host;OTCallControllerReady=1;
+    // Original BSS request fields, separate from the source app pointer slot.
+    // Keep genuine bytes/state observable without mapping unrelated globals.
+    if(OTK10Missing(OTK10SegmentAt(OTCallNativeDepth,0x10C)))OTK10AddSegment(OTCallNativeDepth,0x10C);
+    OTK10Write32(OTCallNativeDepth,0);OTCallSetState(0);
+    OTK10NativeHandlers["4334032"]=OTCallH0;
+    OTK10NativeHandlers["4334000"]=OTCallH1;
+    OTK10NativeHandlers["4334064"]=OTCallH2;
+    OTK10TransitionAfterCover=OTCallAfterCover;
+    OTK10SeamProviderMissing=0;OTK10SeamActive=0;
+    OTCallLog("INSTALL","original=0x4252F0 vm=existing-47op same_stack=1 bank_restore=0");
+}
+function OTCallPoll(host)
+{
+    if(OTK10Status=="waiting_system")
+    {
+        OTK10Status="running";
+        OTK10RunLoop(OTK10Read32(OTK10Context+8));
+    }
+    var pc=OTK10Read32(OTK10Context+8),info=OTK10ModuleOf(pc);
+    var position=info.name+"+"+info.offset+" active="+OTK10Bundle.scene.module+" pc="+pc+" texts="+OTK10TextLines+" calls="+OTCallCount+" returns="+OTCallReturns+" depth="+OTCallFrames.count+" yields="+OTCallYieldCount+" source_done=0";
+    if(OTCallState=="blocked" || OTK10Status=="vm_error" || OTK10Status=="blocked_first_native" || OTK10Status=="runtime_check_failed")
+        return %[state:"blocked",reason:"OT-system-family:"+OTK10Status+":"+OTCallReason,position:position];
+    if(OTCallState=="source_stop")return %[state:"completed",reason:"source_request_state3_only",position:position];
+    if(OTK10Status=="waiting_input")return %[state:"waiting",reason:"source_pending_input",position:position];
+    if(OTK10Status=="waiting_system" || OTK10Status=="running")return %[state:"running",reason:"source_system_yield",position:position];
+    return %[state:"blocked",reason:"source_boundary:"+OTK10Status,position:position];
+}

@@ -1,0 +1,1108 @@
+// OTA legal state/control family.
+//
+// The frozen 39F bridge exposed the target bank groups as an explicit unknown.
+// This module never substitutes zero for an unbound bank and never turns a
+// standalone native helper at address 0 into a fake success.  It provides the
+// shared resolution interface, a source-requested next-scene map, and explicit
+// state reports for the same family of source scripts.
+
+var OTAStateVersion = 'ota-state-control/1';
+var OTAStateInstalled = 0;
+var OTAStateSnapshot = void;
+var OTAStateResolveCount = 0;
+var OTAStateUnboundCount = 0;
+var OTAStateHelperCount = 0;
+var OTAStateLastUnbound = '';
+var OTAStateConditionReports = 0;
+
+// Source op8 strings observed by the local bundle reader.  These are source
+// requests, not generated-table `next` shortcuts.  The IDs are derived local
+// scene IDs; the original raw string is not written here.
+var OTAStateEntryMap = %[
+    s13_4f: %[source_next: '13_4g', generated_next: 'ota_13_4g'],
+    s13_4g: %[source_next: '13_5a', generated_next: 'ota_13_5a'],
+    s13_5a: %[source_next: '13_5b', generated_next: 'ota_13_5b'],
+    s13_5b: %[source_next: '53_1', generated_next: 'ota_53_1']
+];
+
+function OTAStateMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function OTAStateError(e) {
+    if (OTAStateMissing(e)) return 'void';
+    try { if (!OTAStateMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+function OTAStateLog(s) { try { OTASceneLog(s); } catch (e) { try { Debug.message(s); } catch (e2) {} } }
+
+function OTAStateInstallSnapshot(snapshot) {
+    if (OTAStateMissing(snapshot) || OTAStateMissing(snapshot.groups))
+        throw new global.Exception('OTA_STATE_SNAPSHOT_INVALID');
+    // Only explicitly captured groups are accepted.  A group is valid only
+    // when bound=1 and its words array is present.  No default/zero fill.
+    var keys = ['g1', 'g2', 'g3'];
+    var ki = 0;
+    while (ki < keys.count) {
+        var key = keys[ki];
+        var row = snapshot.groups[key];
+        if (!OTAStateMissing(row) &&
+            (OTAStateMissing(row.words) || (0 + row.bound) != 1))
+            throw new global.Exception('OTA_STATE_SNAPSHOT_GROUP_UNBOUND:' + key);
+        ki = ki + 1;
+    }
+    OTAStateSnapshot = snapshot;
+    OTAStateLog('[OTA][STATE] snapshot installed groups=' + snapshot.groups.count);
+    return 1;
+}
+
+function OTAStateGroupWords(group) {
+    if (group == 0) return global.OTASceneBankWords;
+    if (OTAStateMissing(OTAStateSnapshot) || OTAStateMissing(OTAStateSnapshot.groups))
+        return void;
+    var key = 'g' + group;
+    var row = void;
+    try { row = OTAStateSnapshot.groups[key]; } catch (e) { row = void; }
+    if (OTAStateMissing(row) || OTAStateMissing(row.words) || (0 + row.bound) != 1)
+        return void;
+    return row.words;
+}
+
+function OTAStateResolveBank(rd, group, index) {
+    OTAStateResolveCount = OTAStateResolveCount + 1;
+    var words = OTAStateGroupWords(group);
+    if (!OTAStateMissing(words) && index >= 0 && index < words.count)
+        return 0 + words[index];
+    OTAStateUnboundCount = OTAStateUnboundCount + 1;
+    OTAStateLastUnbound = 'group=' + group + ' index=' + index;
+    OTAStateLog('[OTA][STATE] bank_unbound ' + OTAStateLastUnbound +
+        ' reason=NO_DECLARED_OR_CAPTURED_BANK');
+    throw new global.Exception('OTA_STATE_BANK_UNBOUND:' + group + ':' + index);
+}
+
+function OTAStateHelperAddress(addr) {
+    OTAStateHelperCount = OTAStateHelperCount + 1;
+    if ((0 + addr) == 0) {
+        OTAStateLog('[OTA][STATE] helper_unbound addr=0 reason=NO_SOURCE_HELPER_BINDING');
+        throw new global.Exception('OTA_STATE_HELPER_ADDR0_UNBOUND');
+    }
+    return 0 + addr;
+}
+
+// The condition at 13_5b op8 is not evaluated through a zero bank.  The source
+// parser's condition value/end are retained as metadata, but without a bound
+// expression bank the branch is an explicit unknown, not a legal entry.
+function OTAStateConditionReport(scene, offset, parsed) {
+    OTAStateConditionReports = OTAStateConditionReports + 1;
+    var r = %[scene: '' + scene, offset: 0 + offset,
+             status: 'unknown', reason: 'EXPRESSION_BANK_UNBOUND',
+             parsed_value: (OTAStateMissing(parsed) ? -1 : (0 + parsed.condition_value)),
+             parsed_end: (OTAStateMissing(parsed) ? -1 : (0 + parsed.condition_end))];
+    OTAStateLog('[OTA][STATE] condition_unknown scene=' + r.scene +
+        ' offset=' + r.offset + ' parsed_value=' + r.parsed_value +
+        ' parsed_end=' + r.parsed_end);
+    return r;
+}
+
+function OTAStateEntryFor(scene) {
+    var key = 's' + scene;
+    try {
+        if (!OTAStateMissing(OTAStateEntryMap[key])) return OTAStateEntryMap[key];
+    } catch (e) {}
+    return void;
+}
+
+function OTAStateInstall() {
+    if (OTAStateInstalled == 1) return 1;
+    if (OTAStateMissing(global.OTASceneBankWords))
+        OTASceneLog('[OTA][STATE] group0 words not yet projected; lazy install');
+    global.OTAStateResolveBank = OTAStateResolveBank;
+    global.OTAStateHelperAddress = OTAStateHelperAddress;
+    global.OTAStateConditionReport = OTAStateConditionReport;
+    global.OTAStateEntryFor = OTAStateEntryFor;
+    OTAStateInstalled = 1;
+    OTAStateLog('[OTA][STATE] install version=' + OTAStateVersion +
+        ' policy=NO_ZERO_FOR_UNBOUND');
+    return 1;
+}
+
+// Group 0 keeps the OTA cold-declaration projection.  Group 1 uses the normal
+// native-handler registration bank produced by ota_expression_bank_native.tjs.
+// Group 2 uses the target-owned named-symbol cells produced by
+// ota_expression_bank2_native.tjs.  Group 3 is the existing FUNC_LIB body base
+// mirrored by the system-SOB loader; this consumer keeps its snapshot override
+// and does not invent a base.  No group is zero-filled, no boot-title heap
+// snapshot is used, and the R generic getter's 0x5355EC path is not used.
+var OTAStateOriginalBankWord = void;
+// Normal group-1 producer: global.OTAExprBank1Word(index) -> handler VA.
+var OTAStateNormalBankWord = void;
+var OTAStateNormalBankWordSource = 'unset';
+// Normal group-2 producer: global.OTAExprBank2Word(index) -> named-symbol cell.
+var OTAStateNormalBank2Word = void;
+var OTAStateNormalBank2WordSource = 'unset';
+var OTAStateGroup1Index0Reported = 0;
+var OTAStateGroup2Index0Reported = 0;
+var OTAStateBankWordInstalled = 0;
+var OTAStateBankWordCalls = 0;
+
+function OTAStateBankWord(rd, group, index) {
+    OTAStateBankWordCalls = (0 + OTAStateBankWordCalls) + 1;
+    var g = 0 + group;
+    if (g == 0) {
+        var original0 = OTAStateOriginalBankWord;
+        if (OTAStateMissing(original0))
+            throw new global.Exception('OTA_STATE_BANK_WORD_ORIGINAL_MISSING');
+        return original0(rd, group, index);
+    }
+    if (g == 1) {
+        // Explicit snapshot rows remain the highest-priority test override.
+        var words1 = OTAStateGroupWords(g);
+        if (!OTAStateMissing(words1) && index >= 0 && index < words1.count)
+            return 0 + words1[index];
+        // Normal source: the constructor-registration handler vector.
+        var normal1 = OTAStateNormalBankWord;
+        if (!OTAStateMissing(normal1)) {
+            try {
+                var value1 = normal1(index);
+                if ((0 + index) == 0 && OTAStateGroup1Index0Reported == 0) {
+                    OTAStateGroup1Index0Reported = 1;
+                    OTAStateLog('[OTA][STATE] bank_producer_word group=1 index=0 value=' + value1 +
+                        ' source=' + OTAStateNormalBankWordSource);
+                }
+                return 0 + value1;
+            } catch (eNormal1) {
+                if ((0 + index) == 0 && OTAStateGroup1Index0Reported == 0) {
+                    OTAStateGroup1Index0Reported = 1;
+                    OTAStateLog('[OTA][STATE] bank_producer_word_failed group=1 index=0' +
+                        ' source=' + OTAStateNormalBankWordSource + ' cause=' + OTAStateError(eNormal1));
+                }
+                throw eNormal1;
+            }
+        }
+        OTAStateUnboundCount = OTAStateUnboundCount + 1;
+        OTAStateLastUnbound = 'group=' + group + ' index=' + index;
+        OTAStateLog('[OTA][STATE] bank_unbound ' + OTAStateLastUnbound +
+            ' reason=NO_NORMAL_PRODUCER');
+        throw new global.Exception('OTA_STATE_BANK_UNBOUND:' + group + ':' + index);
+    }
+    if (g == 2) {
+        // Explicit snapshot rows remain the highest-priority test override.
+        var words2 = OTAStateGroupWords(g);
+        if (!OTAStateMissing(words2) && index >= 0 && index < words2.count)
+            return 0 + words2[index];
+        // Normal source: target-owned named-symbol cells (word0 = cell pointer).
+        var normal2 = OTAStateNormalBank2Word;
+        if (!OTAStateMissing(normal2)) {
+            try {
+                var value2 = normal2(index);
+                if ((0 + index) == 0 && OTAStateGroup2Index0Reported == 0) {
+                    OTAStateGroup2Index0Reported = 1;
+                    OTAStateLog('[OTA][STATE] bank2_producer_word group=2 index=0 value=' + value2 +
+                        ' source=' + OTAStateNormalBank2WordSource);
+                }
+                return 0 + value2;
+            } catch (eNormal2) {
+                if ((0 + index) == 0 && OTAStateGroup2Index0Reported == 0) {
+                    OTAStateGroup2Index0Reported = 1;
+                    OTAStateLog('[OTA][STATE] bank2_producer_word_failed group=2 index=0' +
+                        ' source=' + OTAStateNormalBank2WordSource + ' cause=' + OTAStateError(eNormal2));
+                }
+                throw eNormal2;
+            }
+        }
+        OTAStateUnboundCount = OTAStateUnboundCount + 1;
+        OTAStateLastUnbound = 'group=' + group + ' index=' + index;
+        OTAStateLog('[OTA][STATE] bank2_unbound ' + OTAStateLastUnbound +
+            ' reason=NO_NORMAL_BANK2_PRODUCER');
+        throw new global.Exception('OTA_STATE_BANK_UNBOUND:' + group + ':' + index);
+    }
+    if (g == 3) {
+        // Group 3 is the existing FUNC_LIB body base, mirrored by the system-SOB
+        // loader to the target world's 0x5355E4.  The relocation resolver reads
+        // that mirror directly; this path only accepts an explicit snapshot.
+        var words3 = OTAStateGroupWords(g);
+        if (!OTAStateMissing(words3) && index >= 0 && index < words3.count)
+            return 0 + words3[index];
+        OTAStateUnboundCount = OTAStateUnboundCount + 1;
+        OTAStateLastUnbound = 'group=' + group + ' index=' + index;
+        OTAStateLog('[OTA][STATE] bank3_unbound ' + OTAStateLastUnbound +
+            ' reason=NO_FUNC_LIB_BINDING');
+        throw new global.Exception('OTA_STATE_BANK_UNBOUND:' + group + ':' + index);
+    }
+    throw new global.Exception('OTA_STATE_BANK_GROUP_UNSUPPORTED:' + group + ':' + index);
+}
+
+function OTAStateGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+function OTAStateIsFunction(v) {
+    if (OTAStateMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+
+// The OTA source is TOB0.  The canonical R root bootstrap already parses TOB0
+// (RTOBHeader accepts 0x30424F54) and publishes the real script-root object,
+// vector, ctx+8/12/20/24/42c.  This module only supplies the missing world
+// lifecycle call and a target-owned arena inside the existing writable ota_ctx
+// region.  It does not copy R values, synthesize an object, or fill ctx+0x20
+// with a constant.  Unknown ctx bytes still use the bridge's throwing reader.
+var OTAStateCtxRootVersion = 'ota-state-ctx-root/1';
+var OTAStateCtxRootArenaOffset = 0x7000;
+var OTAStateCtxRootArenaSize = 0x1000;
+var OTAStateCtxRootWrapped = 0;
+var OTAStateCtxRootBootstrapCount = 0;
+var OTAStateCtxRootLast = void;
+
+function OTAStateEnsureRRootDependency(globalName, storageName) {
+    if (OTAStateIsFunction(OTAStateGlobal(globalName)) == 1) return 1;
+    try { UOTAExecStorage(storageName); }
+    catch (eLoad) {
+        throw new global.Exception('OTA_STATE_CTX_ROOT_DEP_LOAD_FAILED:'
+            + storageName + ':' + OTAStateError(eLoad));
+    }
+    if (OTAStateIsFunction(OTAStateGlobal(globalName)) != 1)
+        throw new global.Exception('OTA_STATE_CTX_ROOT_DEP_MISSING:' + globalName);
+    return 1;
+}
+
+function OTAStateEnsureRRootBootstrap() {
+    OTAStateEnsureRRootDependency('RMemoryFind', 'r_memory_find.tjs');
+    OTAStateEnsureRRootDependency('RMemoryRead32', 'r_memory_read.tjs');
+    OTAStateEnsureRRootDependency('RMemoryWrite8', 'r_memory_write8.tjs');
+    OTAStateEnsureRRootDependency('RMemoryWrite32', 'r_memory_write32.tjs');
+    OTAStateEnsureRRootDependency('RTOBHeader', 'r_tob_header.tjs');
+    OTAStateEnsureRRootDependency('RScriptNewObject', 'r_script_new_object.tjs');
+    OTAStateEnsureRRootDependency('RScriptPublishFields', 'r_script_publish_fields.tjs');
+    OTAStateEnsureRRootDependency('RScriptStart', 'r_script_start.tjs');
+    OTAStateEnsureRRootDependency('RSceneRootBootstrapInstall', 'r_scene_root_bootstrap.tjs');
+    return 1;
+}
+
+function OTAStateCtxRootBootstrap(world) {
+    if (OTAStateMissing(world) || OTAStateMissing(world.memory)
+        || OTAStateMissing(world.ctx))
+        throw new global.Exception('OTA_STATE_CTX_ROOT_WORLD_INVALID');
+    if (!OTAStateMissing(world.ota_state_ctx_root_bootstrapped)
+        && (0 + world.ota_state_ctx_root_bootstrapped) == 1)
+        return 1;
+    var ctx = (0 + world.ctx) & 0xffffffff;
+    var arenaBase = (ctx + OTAStateCtxRootArenaOffset) & 0xffffffff;
+    var arenaLimit = (arenaBase + OTAStateCtxRootArenaSize) & 0xffffffff;
+    OTAStateEnsureRRootBootstrap();
+    var install = OTAStateGlobal('RSceneRootBootstrapInstall');
+    if (OTAStateIsFunction(install) != 1)
+        throw new global.Exception('OTA_STATE_CTX_ROOT_BOOTSTRAP_MISSING');
+    var result = install(world, %[mode: 'new', index: 0, name: ''],
+        %[base: arenaBase, size: OTAStateCtxRootArenaSize,
+          next: arenaBase, limit: arenaLimit]);
+    if (OTAStateMissing(result) || OTAStateMissing(result.ok)
+        || (0 + result.ok) != 1 || OTAStateMissing(result.installed)
+        || (0 + result.installed) != 1) {
+        throw new global.Exception('OTA_STATE_CTX_ROOT_BOOTSTRAP_FAILED:'
+            + (OTAStateMissing(result) ? 'void'
+               : (OTAStateMissing(result.code) ? 'no_code' : ('' + result.code))));
+    }
+    world.ota_state_ctx_root_bootstrapped = 1;
+    world.ota_state_ctx_root = result;
+    OTAStateCtxRootBootstrapCount = (0 + OTAStateCtxRootBootstrapCount) + 1;
+    OTAStateCtxRootLast = result;
+    OTAStateLog('[OTA][CTX-ROOT] installed count=' + OTAStateCtxRootBootstrapCount
+        + ' ctx=' + ctx + ' arena=' + arenaBase + ' object=' + result.object
+        + ' vector=' + result.vector + ' body_offset=' + result.header.body_offset
+        + ' source=' + world.bundle.id + ' provenance=' + result.provenance);
+    return 1;
+}
+
+function OTAStateInitReaderContextWrapper(world) {
+    var original = OTAStateGlobal('OTAStateOriginalInitReaderContext');
+    var result = void;
+    if (OTAStateIsFunction(original) == 1) {
+        result = original(world);
+    } else {
+        OTAStateLog('[OTA][CTX-ROOT] skipped reason=ORIGINAL_INIT_READER_CONTEXT_MISSING');
+        return result;
+    }
+    try { OTAStateRegisterInitRegionProducers(world); }
+    catch (eRegInit) {
+        OTAStateLog('[OTA][LOW-RUNTIME] init_region_register_failed cause='
+            + OTAStateError(eRegInit));
+    }
+    try { OTAStateCtxRootBootstrap(world); }
+    catch (eRoot) {
+        OTAStateLog('[OTA][CTX-ROOT] failed cause=' + OTAStateError(eRoot));
+    }
+    return result;
+}
+
+function OTAStateInstallCtxRoot() {
+    if (OTAStateCtxRootWrapped == 1) return 1;
+    var original = OTAStateGlobal('OTAInitReaderContext');
+    if (OTAStateIsFunction(original) != 1) {
+        OTAStateLog('[OTA][CTX-ROOT] install_skipped reason=OTAInitReaderContext_MISSING');
+        return 0;
+    }
+    global.OTAStateOriginalInitReaderContext = original;
+    global.OTAInitReaderContext = OTAStateInitReaderContextWrapper;
+    OTAStateCtxRootWrapped = 1;
+    OTAStateLog('[OTA][CTX-ROOT] wrapper installed version=' + OTAStateCtxRootVersion);
+    return 1;
+}
+
+// The canonical low-control service builds its script runtime only on
+// select/load/push.  The 13_5a scene-switch cleanup (0x4acd20) reaches
+// RSceneProductLowControlScriptCleanup first, so script_runtime is still 0 and
+// the cleanup error masks the real state.  Build the same canonical runtime
+// with the actual ctx/root before that cleanup, then restore the actual root
+// object.  This is not a default runtime and not a swallowed cleanup: stack,
+// arena, constants and list come from RSceneProductLowControlEnsureScriptRuntime.
+var OTAStateLowRuntimeVersion = 'ota-state-low-runtime/1';
+var OTAStateLowRuntimeWrapped = 0;
+var OTAStateLowRuntimeEnsureWrapped = 0;
+var OTAStateLowRuntimeBuildCount = 0;
+var OTAStateLowRuntimeSplitCount = 0;
+var OTAStateRegionNormalizeCount = 0;
+var OTAStateRegionProducers = [];
+var OTAStateProjectionProducerWrapped = 0;
+var OTAStateRegionCopyWrapped = 0;
+var OTAStateMemoryCreateWrapped = 0;
+var OTAStateMetadataRestoreCount = 0;
+var OTAStateReadByteIds = [];
+
+function OTAStateRegionSameReadByte(a, b) {
+    if (OTAStateMissing(a) || OTAStateMissing(b)) return 0;
+    try { return (a === b) ? 1 : 0; } catch (e) { return 0; }
+}
+
+function OTAStateReadByteId(fn) {
+    if (OTAStateMissing(fn)) return -1;
+    var i = 0;
+    while (i < OTAStateReadByteIds.count) {
+        if (OTAStateRegionSameReadByte(OTAStateReadByteIds[i], fn) == 1) return i;
+        i = i + 1;
+    }
+    OTAStateReadByteIds.push(fn);
+    return OTAStateReadByteIds.count - 1;
+}
+
+function OTAStateRegionListText(regions) {
+    var s = '';
+    if (OTAStateMissing(regions) || OTAStateMissing(regions.count)) return s;
+    var i = 0;
+    while (i < regions.count) {
+        var r = regions[i];
+        var kind = '';
+        try { kind = '' + r.kind; } catch (e) { kind = ''; }
+        s = s + '[' + r.base + '+' + r.size + ':' + kind
+            + ':rb' + OTAStateReadByteId(r.read_byte) + ']';
+        i = i + 1;
+    }
+    return s;
+}
+
+function OTAStateCopyRegionMetadata(src, dst) {
+    if (OTAStateMissing(src) || OTAStateMissing(dst)) return 0;
+    var kind = '';
+    try { kind = '' + src.kind; } catch (eKind) { kind = ''; }
+    if (kind == '') return 0;
+    var dstKind = '';
+    try { dstKind = '' + dst.kind; } catch (eDst) { dstKind = ''; }
+    if (dstKind != '') return 0;
+    dst.kind = kind;
+    if (!OTAStateMissing(src.owner) && src.owner != '') dst.owner = src.owner;
+    if (!OTAStateMissing(src.region_name) && src.region_name != '') dst.region_name = src.region_name;
+    if (!OTAStateMissing(src.producer) && src.producer != '') dst.producer = src.producer;
+    OTAStateMetadataRestoreCount = (0 + OTAStateMetadataRestoreCount) + 1;
+    OTAStateLog('[OTA][LOW-RUNTIME] copy_metadata base=' + dst.base
+        + ' size=' + dst.size + ' kind=' + kind
+        + ' count=' + OTAStateMetadataRestoreCount);
+    return 1;
+}
+
+// The canonical copy API intentionally returns only base/size/read_byte/
+// writable; OTA owner identity is metadata on the same actual region object,
+// not a new owner or a synthetic field.  Preserve it through both copy entry
+// points the target uses, so later service.memory normalization sees the real
+// producer kind instead of a lost empty string.
+function OTAStateRegionCopyWrapper(r) {
+    var original = OTAStateGlobal('OTAStateOriginalRegionCopy');
+    if (OTAStateIsFunction(original) != 1)
+        throw new global.Exception('OTA_STATE_REGION_COPY_MISSING');
+    var out = original(r);
+    OTAStateCopyRegionMetadata(r, out);
+    return out;
+}
+
+function OTAStateMemoryCreateWrapper(regions) {
+    var original = OTAStateGlobal('OTAStateOriginalMemoryCreate');
+    if (OTAStateIsFunction(original) != 1)
+        throw new global.Exception('OTA_STATE_MEMORY_CREATE_MISSING');
+    var mem = original(regions);
+    try {
+        if (!OTAStateMissing(mem) && !OTAStateMissing(mem.regions)
+            && !OTAStateMissing(regions) && !OTAStateMissing(regions.count)) {
+            var i = 0;
+            while (i < mem.regions.count) {
+                var dst = mem.regions[i];
+                var j = 0;
+                while (j < regions.count) {
+                    var src = regions[j];
+                    if (!OTAStateMissing(dst) && !OTAStateMissing(src)
+                        && (0 + dst.base) == (0 + src.base)
+                        && (0 + dst.size) == (0 + src.size)
+                        && OTAStateRegionSameReadByte(dst.read_byte, src.read_byte) == 1) {
+                        OTAStateCopyRegionMetadata(src, dst);
+                        break;
+                    }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+        }
+    } catch (eRestore) {
+        OTAStateLog('[OTA][LOW-RUNTIME] create_metadata_failed cause='
+            + OTAStateError(eRestore));
+    }
+    return mem;
+}
+
+function OTAStateInstallMemoryMetadata() {
+    var copyFn = OTAStateGlobal('RMemoryRegionCopy');
+    if (OTAStateRegionCopyWrapped != 1 && OTAStateIsFunction(copyFn) == 1) {
+        global.OTAStateOriginalRegionCopy = copyFn;
+        global.RMemoryRegionCopy = OTAStateRegionCopyWrapper;
+        OTAStateRegionCopyWrapped = 1;
+    }
+    var createFn = OTAStateGlobal('RMemoryCreate');
+    if (OTAStateMemoryCreateWrapped != 1 && OTAStateIsFunction(createFn) == 1) {
+        global.OTAStateOriginalMemoryCreate = createFn;
+        global.RMemoryCreate = OTAStateMemoryCreateWrapper;
+        OTAStateMemoryCreateWrapped = 1;
+    }
+    if (OTAStateRegionCopyWrapped == 1 || OTAStateMemoryCreateWrapped == 1) {
+        OTAStateLog('[OTA][LOW-RUNTIME] metadata wrappers installed copy='
+            + OTAStateRegionCopyWrapped + ' create=' + OTAStateMemoryCreateWrapped);
+        return 1;
+    }
+    return 0;
+}
+
+function OTAStateRegisterRegionProducer(reg, producer) {
+    if (OTAStateMissing(reg) || OTAStateMissing(reg.base)
+        || OTAStateMissing(reg.size) || OTAStateMissing(reg.read_byte))
+        return 0;
+    var kind = '';
+    try { kind = '' + reg.kind; } catch (eKind) { kind = ''; }
+    if (kind == '') return 0;
+    var i = 0;
+    while (i < OTAStateRegionProducers.count) {
+        var e = OTAStateRegionProducers[i];
+        if ((0 + e.base) == (0 + reg.base) && (0 + e.size) == (0 + reg.size)
+            && OTAStateRegionSameReadByte(e.read_byte, reg.read_byte) == 1) {
+            if (e.kind == '') e.kind = kind;
+            return 1;
+        }
+        i = i + 1;
+    }
+    OTAStateRegionProducers.push(%[
+        base: reg.base, size: reg.size, writable: reg.writable,
+        read_byte: reg.read_byte, read_byte_id: OTAStateReadByteId(reg.read_byte),
+        region: reg, kind: kind,
+        owner: (OTAStateMissing(reg.owner) ? '' : reg.owner),
+        region_name: (OTAStateMissing(reg.region_name) ? '' : reg.region_name),
+        producer: '' + producer]);
+    OTAStateLog('[OTA][LOW-RUNTIME] producer_region base=' + reg.base
+        + ' size=' + reg.size + ' kind=' + kind
+        + ' rb=' + OTAStateReadByteId(reg.read_byte)
+        + ' producer=' + producer);
+    return 1;
+}
+
+function OTAStateRegisterInitRegionProducers(world) {
+    if (OTAStateMissing(world) || OTAStateMissing(world.init)) return 0;
+    var init = world.init;
+    var lists = [];
+    try { if (!OTAStateMissing(init.memory) && !OTAStateMissing(init.memory.count)) lists.push(init.memory); } catch (e1) {}
+    try { if (!OTAStateMissing(init.shared_memory) && !OTAStateMissing(init.shared_memory.regions)) lists.push(init.shared_memory.regions); } catch (e2) {}
+    try { if (!OTAStateMissing(init.memory) && !OTAStateMissing(init.memory.regions)) lists.push(init.memory.regions); } catch (e3) {}
+    var li = 0;
+    while (li < lists.count) {
+        var list = lists[li];
+        var i = 0;
+        while (i < list.count) {
+            OTAStateRegisterRegionProducer(list[i], 'world.init');
+            i = i + 1;
+        }
+        li = li + 1;
+    }
+    return 1;
+}
+
+function OTAStateNormalizeRegionOwner(service, reg) {
+    if (OTAStateMissing(reg)) return '';
+    var current = '';
+    try { current = '' + reg.kind; } catch (eK) { current = ''; }
+    if (current != '') return current;
+    var oi = 0;
+    while (oi < OTAStateRegionProducers.count) {
+        var oe = OTAStateRegionProducers[oi];
+        if (oe.region === reg) {
+            reg.kind = oe.kind;
+            if (!OTAStateMissing(oe.owner) && oe.owner != '') reg.owner = oe.owner;
+            if (!OTAStateMissing(oe.region_name) && oe.region_name != '') reg.region_name = oe.region_name;
+            if (!OTAStateMissing(oe.producer) && oe.producer != '') reg.producer = oe.producer;
+            OTAStateRegionNormalizeCount = (0 + OTAStateRegionNormalizeCount) + 1;
+            OTAStateLog('[OTA][LOW-RUNTIME] normalize_object base=' + reg.base
+                + ' size=' + reg.size + ' kind=' + oe.kind
+                + ' producer=' + oe.producer);
+            return oe.kind;
+        }
+        oi = oi + 1;
+    }
+    var i = 0;
+    while (i < OTAStateRegionProducers.count) {
+        var e = OTAStateRegionProducers[i];
+        if ((0 + e.base) == (0 + reg.base) && (0 + e.size) == (0 + reg.size)
+            && OTAStateRegionSameReadByte(e.read_byte, reg.read_byte) == 1) {
+            reg.kind = e.kind;
+            if (!OTAStateMissing(e.owner) && e.owner != '') reg.owner = e.owner;
+            if (!OTAStateMissing(e.region_name) && e.region_name != '') reg.region_name = e.region_name;
+            if (!OTAStateMissing(e.producer) && e.producer != '') reg.producer = e.producer;
+            OTAStateRegionNormalizeCount = (0 + OTAStateRegionNormalizeCount) + 1;
+            OTAStateLog('[OTA][LOW-RUNTIME] normalize_owner base=' + reg.base
+                + ' size=' + reg.size + ' kind=' + e.kind
+                + ' producer=' + e.producer + ' count=' + OTAStateRegionNormalizeCount);
+            return e.kind;
+        }
+        i = i + 1;
+    }
+    // A producer may have created the region before the wrapper was installed;
+    // recover the same read_byte/base/size identity from the world init object.
+    if (!OTAStateMissing(service) && !OTAStateMissing(service.world)) {
+        var init = service.world.init;
+        if (OTAStateMissing(init)) return '';
+        var lists = [];
+        try { if (!OTAStateMissing(init.memory) && !OTAStateMissing(init.memory.count)) lists.push(init.memory); } catch (e1) {}
+        try { if (!OTAStateMissing(init.shared_memory) && !OTAStateMissing(init.shared_memory.regions)) lists.push(init.shared_memory.regions); } catch (e2) {}
+        var li = 0;
+        while (li < lists.count) {
+            var list = lists[li];
+            var j = 0;
+            while (j < list.count) {
+                var src = list[j];
+                var sk = '';
+                try { sk = '' + src.kind; } catch (e3) { sk = ''; }
+                if (sk != '' && (0 + src.base) == (0 + reg.base)
+                    && (0 + src.size) == (0 + reg.size)
+                    && OTAStateRegionSameReadByte(src.read_byte, reg.read_byte) == 1) {
+                    reg.kind = sk;
+                    if (!OTAStateMissing(src.owner)) reg.owner = src.owner;
+                    if (!OTAStateMissing(src.region_name)) reg.region_name = src.region_name;
+                    reg.producer = 'world.init';
+                    OTAStateRegionNormalizeCount = (0 + OTAStateRegionNormalizeCount) + 1;
+                    OTAStateLog('[OTA][LOW-RUNTIME] normalize_owner base=' + reg.base
+                        + ' size=' + reg.size + ' kind=' + sk
+                        + ' producer=world.init count=' + OTAStateRegionNormalizeCount);
+                    return sk;
+                }
+                j = j + 1;
+            }
+            li = li + 1;
+        }
+    }
+    var rbId = OTAStateReadByteId(reg.read_byte);
+    var regs = '';
+    var k = 0;
+    while (k < OTAStateRegionProducers.count) {
+        var pe = OTAStateRegionProducers[k];
+        regs = regs + '[' + pe.base + '+' + pe.size + ':' + pe.kind
+            + ':rb' + pe.read_byte_id + ']';
+        k = k + 1;
+    }
+    var sameMemory = 0;
+    try { sameMemory = (service.memory === service.world.memory) ? 1 : 0; } catch (eSame) {}
+    OTAStateLog('[OTA][LOW-RUNTIME] normalize_miss base=' + reg.base
+        + ' size=' + reg.size + ' rb=' + rbId + ' registry=' + OTAStateRegionProducers.count
+        + ' same_memory=' + sameMemory + ' entries=' + regs);
+    return '';
+}
+
+function OTAStateProjectionProducerWrapper() {
+    var original = OTAStateGlobal('OTAStateOriginalProjectionProducer');
+    if (OTAStateIsFunction(original) != 1)
+        throw new global.Exception('OTA_STATE_PROJECTION_PRODUCER_MISSING');
+    var regions = original();
+    var registered = 0;
+    try {
+        if (!OTAStateMissing(regions) && !OTAStateMissing(regions.count)) {
+            var i = 0;
+            while (i < regions.count) {
+                registered = registered + OTAStateRegisterRegionProducer(regions[i],
+                    'ota_first_scene_actions.OTASceneMakeProjectionRegions');
+                i = i + 1;
+            }
+        }
+    } catch (eReg) {
+        OTAStateLog('[OTA][LOW-RUNTIME] producer_register_failed cause='
+            + OTAStateError(eReg));
+    }
+    OTAStateLog('[OTA][LOW-RUNTIME] producer_called regions='
+        + (OTAStateMissing(regions) ? -1 : regions.count)
+        + ' registered=' + registered);
+    return regions;
+}
+
+function OTAStateInstallProjectionProducer() {
+    if (OTAStateProjectionProducerWrapped == 1) return 1;
+    var original = OTAStateGlobal('OTASceneMakeProjectionRegions');
+    if (OTAStateIsFunction(original) != 1) return 0;
+    global.OTAStateOriginalProjectionProducer = original;
+    global.OTASceneMakeProjectionRegions = OTAStateProjectionProducerWrapper;
+    OTAStateProjectionProducerWrapped = 1;
+    OTAStateLog('[OTA][LOW-RUNTIME] projection producer wrapper installed');
+    return 1;
+}
+
+function OTAStateProjectionSpanRead(offset) {
+    var o = this;
+    return o.src.read_byte(o.delta + (0 + offset));
+}
+
+function OTAStateProjectionHoleOffset(off) {
+    var holes = [[0x518180, 0x18], [0x5181dc, 4], [0x518f44, 0x20]];
+    var i = 0;
+    while (i < holes.count) {
+        if (off >= holes[i][0] && off < (holes[i][0] + holes[i][1])) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// aa/ab proved same_memory=1, four real projection spans, and a second full
+// 0x518000+0x1000 empty region (plus an adjacent zero 4K region) with a
+// different read_byte id.  The full region is a zero placeholder over the
+// already split coverage, not the producer owner.  Drop it only when the four
+// spans cover every non-hole byte and the candidate is zero on all 4096 bytes;
+// otherwise keep the typed conflict.  No owner metadata is invented and no
+// target byte is rewritten.
+function OTAStateDropDuplicateProjection(service, base, size) {
+    if (OTAStateMissing(service) || OTAStateMissing(service.memory)
+        || OTAStateMissing(service.memory.regions)) return 0;
+    var regions = service.memory.regions;
+    var spans = [];
+    var i = 0;
+    while (i < regions.count) {
+        var r = regions[i];
+        var kind = '';
+        try { kind = '' + r.kind; } catch (e) { kind = ''; }
+        if (kind.indexOf('ota_native_global_projection_span') == 0
+            && (0 + r.base) >= base && ((0 + r.base) + (0 + r.size)) <= (base + size))
+            spans.push(r);
+        i = i + 1;
+    }
+    if (spans.count == 0) return 0;
+    var dropped = 0;
+    i = regions.count - 1;
+    while (i >= 0) {
+        var cand = regions[i];
+        var ck = '';
+        try { ck = '' + cand.kind; } catch (e2) { ck = ''; }
+        if (ck == '' && (0 + cand.base) == base && (0 + cand.size) == size
+            && !OTAStateMissing(cand.read_byte)) {
+            var zeroOnly = 1;
+            var covered = 0;
+            var off = 0;
+            while (off < size) {
+                if ((0 + cand.read_byte(off)) != 0) {
+                    OTAStateLog('[OTA][LOW-RUNTIME] duplicate_nonzero base=' + base
+                        + ' off=' + off + ' value=' + (0 + cand.read_byte(off)));
+                    zeroOnly = 0;
+                    break;
+                }
+                var addr = base + off;
+                var inSpan = 0;
+                var si = 0;
+                while (si < spans.count) {
+                    if (addr >= spans[si].base && addr < (spans[si].base + spans[si].size)) {
+                        inSpan = 1;
+                        break;
+                    }
+                    si = si + 1;
+                }
+                if (inSpan == 1) covered = covered + 1;
+                else if (OTAStateProjectionHoleOffset(off) != 1) { zeroOnly = 0; break; }
+                off = off + 1;
+            }
+            if (zeroOnly == 1 && covered > 0) {
+                regions.erase(i);
+                dropped = dropped + 1;
+                OTAStateLog('[OTA][LOW-RUNTIME] drop_duplicate_projection base='
+                    + base + ' size=' + size + ' spans=' + spans.count
+                    + ' covered=' + covered + ' zero=1 dropped=' + dropped);
+            }
+        }
+        i = i - 1;
+    }
+    return dropped;
+}
+
+// The 0x518000..0x519000 global projection is the real OTA scene expression
+// window.  The canonical system-SOB reconciler frees 0x518180/0x5181dc/0x518f44
+// only on the service-install world; a service reused across source/world
+// identity can still hold the original 0x518000 region.  Split only that
+// target-owned projection around the low-control constants hole, preserving
+// every other byte through a nested read_byte owner.  A non-projection owner is
+// never moved/overwritten: it stays an explicit typed ownership conflict.
+function OTAStateLowRuntimeSplitHole(service, holeBase, holeSize, label) {
+    if (OTAStateMissing(service) || OTAStateMissing(service.memory)
+        || OTAStateMissing(service.memory.regions))
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_MEMORY_INVALID');
+    var regions = service.memory.regions;
+    var sameMemory = 0;
+    var worldRegions = void;
+    try { worldRegions = service.world.memory.regions; } catch (eWorldMem) {}
+    try { sameMemory = (service.memory === service.world.memory) ? 1 : 0; } catch (eSameMem) {}
+    OTAStateLog('[OTA][LOW-RUNTIME] memory_identity hole=' + label
+        + ' same=' + sameMemory + ' service=' + OTAStateRegionListText(regions)
+        + ' world=' + OTAStateRegionListText(worldRegions));
+    OTAStateDropDuplicateProjection(service, 0x518000, 0x1000);
+    var holeEnd = (holeBase + holeSize) & 0xffffffff;
+    var guard = 0;
+    while (guard < 16) {
+        var index = -1;
+        var reg = void;
+        var i = 0;
+        while (i < regions.count) {
+            var r = regions[i];
+            if (!OTAStateMissing(r) && typeof r.base == 'Integer'
+                && typeof r.size == 'Integer'
+                && holeBase < ((r.base + r.size) & 0xffffffff)
+                && (r.base & 0xffffffff) < holeEnd) {
+                index = i;
+                reg = r;
+                break;
+            }
+            i = i + 1;
+        }
+        if (index < 0) return 1;
+        var kind = '';
+        try { kind = '' + reg.kind; } catch (eKind) { kind = ''; }
+        if (kind == '') kind = OTAStateNormalizeRegionOwner(service, reg);
+        var base = 0 + reg.base;
+        var size = 0 + reg.size;
+        if (kind.indexOf('ota_native_global_projection') != 0) {
+            OTAStateLog('[OTA][LOW-RUNTIME] region_owner_conflict hole=' + label
+                + ' kind=' + kind + ' base=' + base + ' size=' + size
+                + ' rb=' + OTAStateReadByteId(reg.read_byte)
+                + ' same_memory=' + sameMemory + ' service=' + OTAStateRegionListText(regions)
+                + ' world=' + OTAStateRegionListText(worldRegions));
+            throw new global.Exception('LOW_CONTROL_REGION_OWNER:' + label
+                + ':' + kind + ':' + base + ':' + size);
+        }
+        var end = base + size;
+        var pieces = [];
+        if (holeBase > base) pieces.push([base, holeBase]);
+        if (holeEnd < end) pieces.push([holeEnd, end]);
+        regions.erase(index);
+        var p = 0;
+        while (p < pieces.count) {
+            var sb = pieces[p][0];
+            var se = pieces[p][1];
+            if (se > sb) {
+                var owner = %[src: reg, delta: (sb - base) & 0xffffffff];
+                owner.read_byte = OTAStateProjectionSpanRead incontextof owner;
+                regions.push(%[base: sb, size: se - sb,
+                    writable: reg.writable,
+                    read_byte: owner.read_byte,
+                    kind: 'ota_native_global_projection_span']);
+            }
+            p = p + 1;
+        }
+        OTAStateLowRuntimeSplitCount = (0 + OTAStateLowRuntimeSplitCount) + 1;
+        OTAStateLog('[OTA][LOW-RUNTIME] split_projection hole=' + label
+            + ' source=' + base + '+' + size
+            + ' pieces=' + pieces.count + ' count=' + OTAStateLowRuntimeSplitCount);
+        guard = guard + 1;
+    }
+    throw new global.Exception('LOW_CONTROL_REGION_SPLIT_GUARD:' + label);
+}
+
+function OTAStateLowRuntimeFreeConstants(service) {
+    var reconcile = OTAStateGlobal('OTASystemSobReconcileGlobalProjection');
+    if (OTAStateIsFunction(reconcile) == 1 && !OTAStateMissing(service.world)) {
+        try { reconcile(service.world); }
+        catch (eReconcile) {
+            OTAStateLog('[OTA][LOW-RUNTIME] reconcile_skipped cause='
+                + OTAStateError(eReconcile));
+        }
+    }
+    return OTAStateLowRuntimeSplitHole(service, 0x518180, 0x18, 'script_constants');
+}
+
+function OTAStateLowRuntimeEnsureWrapper(service, ctx) {
+    var original = OTAStateGlobal('OTAStateOriginalLowRuntimeEnsure');
+    if (OTAStateIsFunction(original) != 1)
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_ENSURE_MISSING');
+    OTAStateLowRuntimeFreeConstants(service);
+    return original(service, ctx);
+}
+
+function OTAStateLowRuntimeRead32(service, addr) {
+    var fn = OTAStateGlobal('RMemoryRead32');
+    if (OTAStateIsFunction(fn) != 1)
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_READER_MISSING');
+    return fn(service.memory, addr & 0xffffffff);
+}
+function OTAStateLowRuntimeWrite32(service, addr, value) {
+    var fn = OTAStateGlobal('RMemoryWrite32');
+    if (OTAStateIsFunction(fn) != 1)
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_WRITER_MISSING');
+    fn(service.memory, addr & 0xffffffff, value & 0xffffffff);
+}
+
+function OTAStateLowRuntimeBuild(service, ctx) {
+    if (OTAStateMissing(service) || OTAStateMissing(service.memory)
+        || typeof ctx != 'Integer')
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_SERVICE_INVALID');
+    if (typeof service.ctx == 'Integer' && (0 + service.ctx) != (0 + ctx))
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_CTX_MISMATCH:'
+            + service.ctx + ':' + ctx);
+    if (!OTAStateMissing(service.script_runtime)
+        && (0 + service.script_runtime) == 1)
+        return 1;
+    var ensure = OTAStateGlobal('RSceneProductLowControlEnsureScriptRuntime');
+    if (OTAStateIsFunction(ensure) != 1)
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_ENSURE_MISSING');
+    var rootObj = 0;
+    var rootSentinel = 0xffffffff;
+    var rootBody = 0;
+    try { rootObj = OTAStateLowRuntimeRead32(service, ctx + 0x20) & 0xffffffff; }
+    catch (eRoot) { rootObj = 0; }
+    try { rootSentinel = OTAStateLowRuntimeRead32(service, ctx + 0x24) & 0xffffffff; }
+    catch (eSentinel) { rootSentinel = 0xffffffff; }
+    try { rootBody = OTAStateLowRuntimeRead32(service, ctx + 0x42c) & 0xffffffff; }
+    catch (eBody) { rootBody = 0; }
+    if (rootObj != 0 && rootBody == 0) {
+        try {
+            var rawBase = OTAStateLowRuntimeRead32(service, rootObj) & 0xffffffff;
+            var bodyOff = OTAStateLowRuntimeRead32(service, rootObj + 12) & 0xffffffff;
+            rootBody = (rawBase + bodyOff) & 0xffffffff;
+        } catch (eBody2) { rootBody = 0; }
+    }
+    OTAStateLowRuntimeFreeConstants(service);
+    // The root bootstrap's ctx+8/12 are its vector begin/end.  The low
+    // runtime's ctx+8/12 are stack begin/end, so release the vector slots before
+    // EnsureScriptRuntime; the real root object stays at ctx+0x20 and is
+    // restored below.  This forces a real stack/list allocation, not a
+    // zero-length vector masquerading as a stack.
+    OTAStateLowRuntimeWrite32(service, ctx + 8, 0);
+    OTAStateLowRuntimeWrite32(service, ctx + 12, 0);
+    var status = ensure(service, ctx);
+    if (!OTAStateMissing(service.script_runtime)
+        && (0 + service.script_runtime) != 1)
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_NOT_BUILT');
+    if (!OTAStateMissing(rootObj) && rootObj != 0) {
+        OTAStateLowRuntimeWrite32(service, ctx + 0x20, rootObj);
+        OTAStateLowRuntimeWrite32(service, ctx + 0x24,
+            (rootSentinel == 0 ? 0xffffffff : rootSentinel));
+        if (rootBody != 0)
+            OTAStateLowRuntimeWrite32(service, ctx + 0x42c, rootBody);
+    }
+    OTAStateLowRuntimeBuildCount = (0 + OTAStateLowRuntimeBuildCount) + 1;
+    var sourceId = 'unknown';
+    try {
+        if (!OTAStateMissing(service.world)
+            && !OTAStateMissing(service.world.bundle)
+            && !OTAStateMissing(service.world.bundle.id))
+            sourceId = '' + service.world.bundle.id;
+    } catch (eSource) { sourceId = 'unknown'; }
+    OTAStateLog('[OTA][LOW-RUNTIME] built cleanup count='
+        + OTAStateLowRuntimeBuildCount + ' ctx=' + ctx
+        + ' root=' + rootObj + ' stack=' + status.stack_base
+        + '+' + status.stack_size + ' head=' + status.head
+        + ' body=' + rootBody + ' source=' + sourceId);
+    return 1;
+}
+
+function OTAStateLowRuntimeDispatchScript(service, target, ctx, args, payload) {
+    var original = OTAStateGlobal('OTAStateOriginalLowRuntimeDispatchScript');
+    if (OTAStateIsFunction(original) != 1)
+        throw new global.Exception('OTA_STATE_LOW_RUNTIME_DISPATCH_MISSING');
+    var a = 0;
+    try { a = target & 0xffffffff; } catch (eTarget) { a = 0; }
+    if (!OTAStateMissing(service) && !OTAStateMissing(service.memory)) {
+        try { OTAStateLowRuntimeFreeConstants(service); }
+        catch (eFree) {
+            OTAStateLog('[OTA][LOW-RUNTIME] control_region_failed cause='
+                + OTAStateError(eFree));
+            throw eFree;
+        }
+    }
+    if (a == 0x4acd20) {
+        try { OTAStateLowRuntimeBuild(service, ctx); }
+        catch (eBuild) {
+            OTAStateLog('[OTA][LOW-RUNTIME] cleanup_build_failed cause='
+                + OTAStateError(eBuild));
+            throw eBuild;
+        }
+    }
+    return original(service, target, ctx, args, payload);
+}
+
+function OTAStateInstallLowRuntime() {
+    if (OTAStateLowRuntimeWrapped == 1) return 1;
+    var original = OTAStateGlobal('RSceneProductLowControlDispatchScript');
+    var ensure = OTAStateGlobal('RSceneProductLowControlEnsureScriptRuntime');
+    if (OTAStateIsFunction(original) != 1 || OTAStateIsFunction(ensure) != 1) {
+        OTAStateLog('[OTA][LOW-RUNTIME] install_skipped reason=dispatch_or_ensure_missing');
+        return 0;
+    }
+    global.OTAStateOriginalLowRuntimeDispatchScript = original;
+    global.RSceneProductLowControlDispatchScript = OTAStateLowRuntimeDispatchScript;
+    OTAStateLowRuntimeWrapped = 1;
+    if (OTAStateLowRuntimeEnsureWrapped != 1) {
+        var ensureNow = OTAStateGlobal('RSceneProductLowControlEnsureScriptRuntime');
+        if (OTAStateIsFunction(ensureNow) == 1) {
+            global.OTAStateOriginalLowRuntimeEnsure = ensureNow;
+            global.RSceneProductLowControlEnsureScriptRuntime = OTAStateLowRuntimeEnsureWrapper;
+            OTAStateLowRuntimeEnsureWrapped = 1;
+        }
+    }
+    OTAStateLog('[OTA][LOW-RUNTIME] wrapper installed version=' + OTAStateLowRuntimeVersion);
+    return 1;
+}
+
+function OTAStateInstallBankWord() {
+    try { OTAStateInstallCtxRoot(); }
+    catch (eCtxInstall) {
+        OTAStateLog('[OTA][CTX-ROOT] install_failed cause=' + OTAStateError(eCtxInstall));
+    }
+    try { OTAStateInstallLowRuntime(); }
+    catch (eLowInstall) {
+        OTAStateLog('[OTA][LOW-RUNTIME] install_failed cause=' + OTAStateError(eLowInstall));
+    }
+    try { OTAStateInstallProjectionProducer(); }
+    catch (eProducerInstall) {
+        OTAStateLog('[OTA][LOW-RUNTIME] producer_install_failed cause='
+            + OTAStateError(eProducerInstall));
+    }
+    try { OTAStateInstallMemoryMetadata(); }
+    catch (eMetadataInstall) {
+        OTAStateLog('[OTA][LOW-RUNTIME] metadata_install_failed cause='
+            + OTAStateError(eMetadataInstall));
+    }
+    if (OTAStateBankWordInstalled == 1) return 1;
+    var current = void;
+    try { current = global.RLiveBankWord; } catch (e0) { current = void; }
+    if (OTAStateMissing(current)) {
+        OTAStateLog('[OTA][STATE] bank_word_install_skipped reason=RLiveBankWord_MISSING');
+        return 0;
+    }
+    OTAStateOriginalBankWord = current;
+
+    // Normal group-1 producer.  The module is generated from the original
+    // initializer's registration order; it is not the boot-title heap capture.
+    var normal = void;
+    var normalSource = 'unset';
+    try { normal = global.OTAExprBank1Word; } catch (e1) { normal = void; }
+    if (OTAStateMissing(normal)) {
+        try { UOTAExecStorage('ota_expression_bank_native.tjs'); }
+        catch (eLoad) {
+            OTAStateLog('[OTA][STATE] expr_bank1_load_failed cause=' + OTAStateError(eLoad));
+        }
+        try { normal = global.OTAExprBank1Word; } catch (e2) { normal = void; }
+    }
+    if (!OTAStateMissing(normal)) {
+        try {
+            if (global.OTAExprBank1Ensure() == 1)
+                normalSource = 'OTAExprBank1Registrations';
+        } catch (e3) {
+            OTAStateLog('[OTA][STATE] expr_bank1_ensure_failed cause=' + OTAStateError(e3));
+            normal = void;
+        }
+    }
+    OTAStateNormalBankWord = normal;
+    OTAStateNormalBankWordSource = normalSource;
+
+    // Normal group-2 producer: target-owned named-symbol cells.  The accessor
+    // is installed here; the cells are allocated lazily on the active world.
+    var normal2 = void;
+    var normal2Source = 'unset';
+    try { normal2 = global.OTAExprBank2Word; } catch (e4) { normal2 = void; }
+    if (OTAStateMissing(normal2)) {
+        try { UOTAExecStorage('ota_expression_bank2_native.tjs'); }
+        catch (eLoad2) {
+            OTAStateLog('[OTA][STATE] expr_bank2_load_failed cause=' + OTAStateError(eLoad2));
+        }
+        try { normal2 = global.OTAExprBank2Word; } catch (e5) { normal2 = void; }
+    }
+    if (!OTAStateMissing(normal2))
+        normal2Source = 'OTAExprBank2NamedSymbols';
+    OTAStateNormalBank2Word = normal2;
+    OTAStateNormalBank2WordSource = normal2Source;
+
+    // Group-3 producer: wrap the existing FUNC_LIB relocation resolver.  The
+    // wrapper builds/reuses the real FUNC_LIB binding only when a group-3 site
+    // is resolved, and mirrors the target body base to 0x5355E4.  A missing
+    // binding remains an explicit OTA_EXPR_BANK3_UNBOUND, never a synthetic base.
+    var bank3Install = void;
+    try { bank3Install = global.OTAExprBank3Install; } catch (e6) { bank3Install = void; }
+    if (OTAStateMissing(bank3Install)) {
+        try { UOTAExecStorage('ota_expression_bank3_native.tjs'); }
+        catch (eLoad3) {
+            OTAStateLog('[OTA][STATE] expr_bank3_load_failed cause=' + OTAStateError(eLoad3));
+        }
+        try { bank3Install = global.OTAExprBank3Install; } catch (e7) { bank3Install = void; }
+    }
+    var bank3Installed = 0;
+    if (!OTAStateMissing(bank3Install)) {
+        try { bank3Installed = 0 + bank3Install(); }
+        catch (e8) {
+            OTAStateLog('[OTA][STATE] expr_bank3_install_failed cause=' + OTAStateError(e8));
+        }
+    }
+    global.RLiveBankWord = OTAStateBankWord;
+    global.OTAStateInstallBankWord = OTAStateInstallBankWord;
+    OTAStateBankWordInstalled = 1;
+    OTAStateLog('[OTA][STATE] bank_word_install group0=existing_projection' +
+        ' group1_reader=' + normalSource + ' groups2_3=bank2_producer_or_snapshot' +
+        ' group1_producer=' + (OTAStateMissing(normal) ? 'none' : 'bound') +
+        ' group2_reader=' + normal2Source +
+        ' group2_producer=' + (OTAStateMissing(normal2) ? 'none' : 'bound') +
+        ' group3_reader=FUNC_LIB_mirror' +
+        ' group3_install=' + bank3Installed);
+    return 1;
+}
+
+function OTAStateDescribe() {
+    return %[schema: 'ota-state-control/1', version: OTAStateVersion,
+        installed: OTAStateInstalled, resolve_count: OTAStateResolveCount,
+        unbound_count: OTAStateUnboundCount, helper_count: OTAStateHelperCount,
+        last_unbound: OTAStateLastUnbound,
+        condition_reports: OTAStateConditionReports,
+        bank_word_installed: OTAStateBankWordInstalled,
+        bank_word_calls: OTAStateBankWordCalls,
+        group1_producer_source: OTAStateNormalBankWordSource,
+        group1_producer_bound: (OTAStateMissing(OTAStateNormalBankWord) ? 0 : 1),
+        group2_producer_source: OTAStateNormalBank2WordSource,
+        group2_producer_bound: (OTAStateMissing(OTAStateNormalBank2Word) ? 0 : 1),
+        policy: 'unbound=blocked; no zero/default/helper-success'];
+}
+
+try { OTAStateInstallCtxRoot(); }
+catch (eCtxRootInstall) {
+    OTAStateLog('[OTA][CTX-ROOT] load_install_failed cause=' + OTAStateError(eCtxRootInstall));
+}
+try { OTAStateInstallLowRuntime(); }
+catch (eLowRootInstall) {
+    OTAStateLog('[OTA][LOW-RUNTIME] load_install_failed cause=' + OTAStateError(eLowRootInstall));
+}
+try { OTAStateInstallProjectionProducer(); }
+catch (eProducerRootInstall) {
+    OTAStateLog('[OTA][LOW-RUNTIME] load_producer_install_failed cause='
+        + OTAStateError(eProducerRootInstall));
+}
+try { OTAStateInstallMemoryMetadata(); }
+catch (eMetadataRootInstall) {
+    OTAStateLog('[OTA][LOW-RUNTIME] load_metadata_install_failed cause='
+        + OTAStateError(eMetadataRootInstall));
+}

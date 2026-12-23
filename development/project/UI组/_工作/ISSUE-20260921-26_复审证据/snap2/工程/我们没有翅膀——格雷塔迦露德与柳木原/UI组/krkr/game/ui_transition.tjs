@@ -1,0 +1,135 @@
+// ============================================================
+// ui_transition.tjs —— 遮罩转场（M2 · UI 组）
+//
+// 结论先行（实测依据见 _工作\M2_证据\报告_实测结论.md）：
+//   * krkr **自带** `universal` 转场，且其 options 支持 `rule` 字段——
+//     引擎会把 rule 图片按 **8bpp（灰度）** 载入并缩放到目标尺寸，
+//     作为逐像素阈值表参与混合 ⇒ **rule*.png 灰度遮罩转场可直接用引擎内建实现**，
+//     不需要自写像素合成，也不需要 setMaskImage（krkr 没有该 API）。
+//     依据：krkrz 1.4.0r2 源码 visual/TransIntf.cpp:777 附近
+//           （options->GetAsString("rule") → imagepro->LoadImage(rulename, 8, 0x02ffffff, w, h, &scpro)）
+//   * `beginTransition(name, withchildren, transsrc, options)` 的 transsrc 是"起始画面"，
+//     目标层的**当前内容**是"结束画面" ⇒ 用法：先把旧画面拷进 snap 层，再画新画面，
+//     最后 beginTransition(..., snap, ...)。
+//     依据：visual/LayerIntf.cpp:7788、:6180（StartTransition）
+//
+// 降级策略（都不崩、都记日志）：
+//   ① rule 图缺件  → 退化为内建 crossfade（仍是可见转场）
+//   ② 转场整体失败 → 记 [UI][TRANS][MISS] 并跳过，画面仍是新屏
+// ============================================================
+
+var UITransPending   = false;   // 已取快照，等下一次重画后启动转场
+var UITransRuleAsset = "";      // 本次使用的 rule 素材（layout 里的 asset 串）
+var UITransTimeMs    = 0;
+var UITransVague     = 0;
+var UITransOK        = 0;
+var UITransFail      = 0;
+var UITransDegrade   = 0;
+var UITransLastNote  = "未使用";
+
+// ------------------------------------------------------------
+// 取快照：把 stage 当前画面原样拷进 snap 层
+//   copyRect 是「原样覆盖」（含 alpha），正是快照要的语义
+// ------------------------------------------------------------
+function uiTransSnapshot(stage, snap, w, h)
+{
+	try
+	{
+		snap.setImageSize(w, h);
+		snap.setSizeToImageSize();
+		snap.copyRect(0, 0, stage, 0, 0, w, h);
+		return true;
+	}
+	catch(e)
+	{
+		UITransLastNote = "快照失败：" + e.message;
+		Debug.message("[UI][TRANS][MISS] " + UITransLastNote);
+		return false;
+	}
+}
+
+// ------------------------------------------------------------
+// 排定一次转场
+//   调用顺序（由 startup.tjs 的重画流程保证）：
+//     ① 屏 id 变了 → uiTransSnapshot(stage, snap, w, h)   （stage 里还是旧画面）
+//     ② uiTransSetPending(ruleAsset, timeMs, vague)
+//     ③ 清屏 + 画新屏
+//     ④ uiTransAfterDraw(stage, snap)                    （新画面已就位，启动过渡）
+// ------------------------------------------------------------
+function uiTransSetPending(ruleAsset, timeMs, vague)
+{
+	UITransRuleAsset = (ruleAsset === void) ? "" : ("" + ruleAsset);
+	UITransTimeMs    = timeMs;
+	UITransVague     = vague;
+	UITransPending   = true;
+	return true;
+}
+
+// ------------------------------------------------------------
+// 真正启动转场（在"新画面画完之后"调用）
+// ------------------------------------------------------------
+function uiTransAfterDraw(stage, snap)
+{
+	if(!UITransPending) return false;
+	UITransPending = false;
+
+	var timeMs = UITransTimeMs;
+	var vague  = UITransVague;
+
+	// ① 先试 rule 遮罩（内建 universal + rule 选项）
+	if(UITransRuleAsset != "")
+	{
+		var loc = uiAssetLocate(UITransRuleAsset);
+		if(loc.found)
+		{
+			try
+			{
+				stage.beginTransition("universal", true, snap,
+					%[ time: timeMs, vague: vague, rule: loc.name ]);
+				UITransOK++;
+				UITransLastNote = "universal+rule OK : " + loc.name
+					+ " time=" + timeMs + " vague=" + vague;
+				Debug.message("[UI][TRANS] " + UITransLastNote);
+				return true;
+			}
+			catch(e)
+			{
+				UITransFail++;
+				UITransLastNote = "universal+rule 失败：" + e.message;
+				Debug.message("[UI][TRANS][MISS] " + UITransLastNote);
+			}
+		}
+		else
+		{
+			UITransDegrade++;
+			UITransLastNote = "rule 缺件（试过 " + loc.tried.join(" / ") + "），降级 crossfade";
+			Debug.message("[UI][TRANS][MISS] " + UITransLastNote);
+		}
+	}
+
+	// ② 降级：内建 crossfade
+	try
+	{
+		stage.beginTransition("crossfade", true, snap, %[ time: timeMs ]);
+		UITransOK++;
+		UITransDegrade++;
+		UITransLastNote = "crossfade OK（降级）time=" + timeMs;
+		Debug.message("[UI][TRANS] " + UITransLastNote);
+		return true;
+	}
+	catch(e2)
+	{
+		UITransFail++;
+		UITransLastNote = "crossfade 也失败：" + e2.message;
+		Debug.message("[UI][TRANS][MISS] " + UITransLastNote);
+	}
+
+	// ③ 彻底放弃转场：画面已是新屏，不阻塞
+	return false;
+}
+
+function uiTransSummary()
+{
+	return "转场 成功 " + UITransOK + " / 失败 " + UITransFail + " / 降级 " + UITransDegrade
+		+ " | 最近：" + UITransLastNote;
+}

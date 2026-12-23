@@ -1,0 +1,198 @@
+# In-memory, metadata-only observation of a cold restored voice. The baseline has no voice gate.
+var _clock_label:String=""
+var _which_frame:int=0
+var _cold_book:Dictionary={}
+var _cold_watched:Array=[]
+var _cold_fast:bool=false
+var _cold_case:String=""
+
+func _cold_watch(n:Node)->void:
+	if _clock_label.is_empty() or not n is AudioStreamPlayer or n.bus!=&"FormalVoice" or n.stream==null:return
+	var p:AudioStreamPlayer=n
+	_cold_watched.append(weakref(p))
+	data.added.append({"time":Time.get_ticks_usec(),"op":_clock_label,"voice":str(p.get_instance_id()),
+		"stream":str(p.stream.get_instance_id()),"start":p.get_meta("start_frame",-1),"offset":p.get_meta("start_offset",-1.0)})
+
+func _cold_stamp(label:String)->void:
+	if _clock_label.is_empty():return
+	var now:int=Time.get_ticks_usec()
+	var wall:float=Time.get_unix_time_from_system()
+	var host:Variant=game._presentation
+	var v:AudioStreamPlayer=host._audio.get("voice")
+	var bridge:Node=game.get_node_or_null("MotionBridge")
+	var row:Dictionary={"op":_clock_label,"label":label,"time":now,"wall":wall,"frame":Engine.get_process_frames(),
+		"drawn":Engine.get_frames_drawn(),"step":_step(),"where":_scene(),"kind":game._state.get("kind",""),
+		"epoch":game._state.get("epoch"),"paused":host._paused,"restoring":game._restoring,
+		"generation":host._generation,"mode":game._ui.mode,"path":host._audio_paths.get("voice",""),
+		"bridge":{},"active_ids":[],"shadow":false,"voice":{}}
+	if is_instance_valid(v) and v.stream!=null:
+		row.voice=_channel(v)
+		row.voice["player"]=str(v.get_instance_id())
+		row.voice["offset"]=v.get_meta("start_offset",-1.0)
+		row.voice["on_resume"]=v.has_meta("play_on_resume")
+		row.voice["resume"]=v.get_meta("play_on_resume",-1.0)
+	if _cold_case=="bridge":
+		var pending:Dictionary=host._portrait_voice
+		row.bridge={"held":not pending.is_empty(),"offset":pending.get("offset"),"generation":pending.get("generation"),
+			"mask":bridge.get("_portrait_drawn")}
+	for w:WeakRef in _cold_watched:
+		var voice:AudioStreamPlayer=w.get_ref()
+		if is_instance_valid(voice) and voice.playing:
+			row.active_ids.append(str(voice.get_instance_id()))
+			if v!=voice:row.shadow=true
+	var pose:Dictionary=_pose()
+	row["actors"]=pose.actor_count
+	row["mesh"]=pose.active_mesh
+	row["live"]=pose.live_nodes
+	row["eyes"]=[]
+	for a:Dictionary in pose.actors:
+		row.eyes.append([a.get("id"),a.get("target"),a.get("mode"),a.get("blink"),a.get("mouth"),a.get("ready")])
+	data.ticks.append(row)
+	row["cost"]=Time.get_ticks_usec()-now
+
+func _cold_deferred(which:String,at:int)->void:
+	if _clock_label==which:_cold_stamp("deferred-"+str(at))
+
+func _cold_before()->void:
+	if not _clock_label.is_empty() and _which_frame<3:_cold_stamp("pre-"+str(_which_frame))
+
+func _cold_after()->void:
+	if _clock_label.is_empty():return
+	if _which_frame<3:
+		_cold_stamp("post-"+str(_which_frame))
+		_cold_deferred.call_deferred(_clock_label,_which_frame)
+	_which_frame+=1
+
+func _cold_update(state:Dictionary)->void:
+	if _clock_label.is_empty():return
+	_cold_stamp("publish")
+	if _cold_fast and state.get("kind")=="line" and _step()!="line-415":
+		data.fast["mode_at_new"]=game._ui.mode
+		data.fast["stop_frame"]=Engine.get_process_frames()
+		_cold_fast=false
+		game._ui.stop_fast_reading.call_deferred()
+
+func _cold_open(tag:String)->void:
+	_clock_label=tag
+	_which_frame=0
+	_cf_begin(tag)
+	_cold_stamp("begin")
+
+func _cold_close()->void:
+	_cold_stamp("before-card")
+	_cf_end()
+	_clock_label=""
+
+func _cold_issue(key:String)->bool:
+	var rows:Dictionary=game._read_slot(key)
+	_cold_stamp("slot-read")
+	var b:Dictionary=rows.get("payload",{}).get("bookmark",{})
+	var ref:Dictionary=b.get("runtime",{}).get("reference",{})
+	if [ref.get("source"),ref.get("scene"),ref.get("step")]!=["OT","s03_03e.sob","line-415"] or not _allowed(b.get("presentation",{}).get("stage",{})):return false
+	var cue:Dictionary=b.get("presentation",{}).get("sounds",{}).get("voice",{})
+	if not game._restore_slot(key,rows):return false
+	_measuring["accepted"]=Time.get_ticks_usec()
+	_cold_stamp("accepted")
+	data.loaded.append({"key":key,"op":_clock_label,"cue":cue})
+	return true
+
+func _cold_load(key:String,tag:String,repeat:bool=false)->bool:
+	_cold_open(tag)
+	if not _cold_issue(key):return false
+	if tag=="anchor":
+		var began:int=Time.get_ticks_usec()
+		_cold_book=game._bookmark()
+		data.snap_cost=Time.get_ticks_usec()-began
+		data.snap=_cold_book.get("presentation",{}).get("sounds",{}).get("voice",{})
+		_cold_stamp("snapshot")
+	if repeat and not _cold_issue(key):return false
+	if not await wait_until(func()->bool:return _line() and _location()==["OT","s03_03e.sob","line-415"],12000):return false
+	await wait_s(.75)
+	_cold_close()
+	return await _cf_card(tag)
+
+func _cold_enter_voice()->bool:
+	_cold_open("advance-ban")
+	var landed:bool=await _advance_to("OT:s03_03e.sob","line-424",.72)
+	_cold_close()
+	if not landed or _audio().get("voice")!=_BAN_FILE:return false
+	return await _cf_card("spoken")
+
+func _cold_fast_forward()->void:
+	_cold_fast=true
+	data.fast={}
+	_cold_open("fast")
+	var button:Control=game._ui.actions._buttons[3]
+	data.fast["available"]=button.is_visible_in_tree() and not button.disabled
+	if data.fast.available:await click(button.get_global_rect().get_center())
+	var limit:int=Time.get_ticks_msec()+4500
+	while _cold_fast and Time.get_ticks_msec()<limit and _scene()=="OT:s03_03e.sob":
+		await get_tree().process_frame
+	if _cold_fast:
+		data.fast["timeout"]=true
+		_cold_fast=false
+	if game._ui.mode=="快进":game._ui.stop_fast_reading()
+	await wait_s(.38)
+	_cold_close()
+	data.fast["end"]=_location()
+	data.fast["ended_mode"]=game._ui.mode
+
+func _cold_trace()->void:
+	data.timeline=[]
+	data.ticks=[]
+	data.loaded=[]
+	data.added=[]
+	_cold_case=OS.get_environment("STORY_COLD_CASE")
+	if not check(_cold_case in ["reference","shader","bridge","joint"] and run_mode=="live","authority"):return
+	game.state_changed.connect(_cf_state)
+	RenderingServer.frame_post_draw.connect(_cf_draw)
+	if not check(await _cf_fresh(),"first-page"):return
+	game.state_changed.connect(_cold_update)
+	get_tree().node_added.connect(_cold_watch)
+	RenderingServer.frame_pre_draw.connect(_cold_before)
+	RenderingServer.frame_post_draw.connect(_cold_after)
+	if not check(await _cold_load("slot-02","anchor"),"first-restore"):return
+	data.initialized_asset=_OriginAsset.available()
+	if not check(not _OriginStore.has_revision("slot-31") and not _cold_book.is_empty() and game.all_ages_enabled() and game._navigation._history.progress_mode=="cleared","clean-slot"):return
+	var actual:Dictionary=game._write_slot("slot-31",_cold_book)
+	if not check(actual.get("status")=="saved" and actual.get("slot_written",false),"saved-first-snapshot"):return
+	if not check(await _cold_enter_voice(),"new-voice"):return
+	if not check(await _cold_load("slot-31","readback"),"readback"):return
+	if not check(await _cold_load("slot-02","hot"),"same-restore"):return
+	if _cold_case in ["bridge","joint"]:
+		_cold_open("pause")
+		data.pause_good=await _pause_resume()
+		_cold_close()
+		if not check(_line() and _step()=="line-415" and game._overlay==null,"closed-panel"):return
+		if not check(await _cold_load("slot-02","twice",true),"double-read"):return
+		await _cold_fast_forward()
+		if not check(_scene()=="OT:s03_03e.sob" and _allowed(game._presentation._stage.snapshot()),"fast-domain"):return
+	_cold_open("home")
+	if not await home():return
+	_cold_close()
+	game.state_changed.disconnect(_cold_update)
+	get_tree().node_added.disconnect(_cold_watch)
+	RenderingServer.frame_pre_draw.disconnect(_cold_before)
+	RenderingServer.frame_post_draw.disconnect(_cold_after)
+	game.state_changed.disconnect(_cf_state)
+	RenderingServer.frame_post_draw.disconnect(_cf_draw)
+	report()
+	var pin:String=OS.get_environment("STORY_COLD_QA")
+	if not pin.is_empty():await _cold_tail(pin)
+
+func _cold_tail(pin:String)->void:
+	var path:String=OS.get_executable_path().get_base_dir().path_join("coldqa.gd")
+	if not check(pin.length()==64 and FileAccess.get_sha256(path)==pin and not game._playing and game._overlay==null \
+			and game.all_ages_enabled() and game._ui.artwork.is_visible_in_tree() and game._presentation._catalog!=null and data.checks.get("home",false),"fixture-guard"):return
+	var prior:String=folder.path_join("cold-prior.json")
+	var handle:FileAccess=FileAccess.open(prior,FileAccess.WRITE)
+	if handle==null:
+		check(false,"prior-open")
+		return
+	handle.store_string(JSON.stringify(data,"\t",true,true))
+	handle.close()
+	var job:Variant=load("res://coldqa.gd")
+	if not check(job!=null and job.can_instantiate(),"fixture-loaded"):return
+	var result:Dictionary=await job.new().execute(self,game)
+	data["fixture"]={"script":pin,"prior":FileAccess.get_sha256(prior),"test":result}
+	check(result.get("ok",false) and game.all_ages_enabled() and not game._playing,"fixture")

@@ -1,0 +1,413 @@
+// U2804 OTA adapter. Common U/game is the only Window and entry point.
+// r14 source semantics are retained; object construction joins common ownership.
+var UOTAVersion = 'unified-ota-adapter/1.0-r09-dev2';
+var UOTAHost = void;
+var UOTAStopping = 0;
+var UOTARoot = 'file://./e/zcode workspace/galgame/工程/我们没有翅膀——格雷塔迦露德与柳木原/编程组/统一运行底座/adapters/ota/runtime/';
+var UOTAStage = void;
+var UOTAStarted = 0;
+var UOTALastPosition = '';
+var UOTAInputCount = 0;
+var UOTACreated = %[timer:0,audio:0,layer:0,video:0];
+var UOTAObjects = [];
+var UOTAProbeDone = 0;
+var UOTALastSourceTick = 0;
+var UOTALayersDisposed = 0;
+var UOTALifecycleProbeDone = 0;
+
+function UOTAMissing(v) { var t=typeof v; return v===null || t=='void' || t=='undefined' || t=='Undefined'; }
+function UOTAGet(o,k,d) { if(UOTAMissing(o)) return d; var v=o[k]; return UOTAMissing(v)?d:v; }
+function UOTAG(k) { try { return global[k]; } catch(e) { return void; } }
+function UOTAStorageName(value) {
+    var name=''+value;
+    if(name.indexOf('://')>=0) return name;
+    if(name.indexOf('story/')==0) return UOTAHost.services.resolve('story',name.substring(6));
+    if(name.indexOf('story_assets/')==0) return UOTAHost.services.resolve('story_assets',name.substring(13));
+    if(name.length>2 && name.charAt(1)==':') {
+        var p='';
+        for(var i=0;i<name.length;i++) p+=(name.charAt(i)=='\\')?'/':name.charAt(i);
+        return 'file://./'+p.charAt(0).toLowerCase()+p.substring(2);
+    }
+    return UOTARoot+name;
+}
+function UOTAExecStorage(name) { return Scripts.execStorage(UOTAStorageName(name)); }
+function UOTAExistsStorage(name) {
+    try { return Storages.isExistentStorage(UOTAStorageName(name)); }
+    catch(e) { return false; }
+}
+function UOTAReleaseLayer(layer,reason) {
+    if(UOTAMissing(layer)) return 0;
+    var owned=false;
+    for(var i=0;i<UOTAObjects.count;i++)
+        if(UOTAObjects[i].kind=='layer' && UOTAObjects[i].object===layer) owned=true;
+    if(!owned) throw new Exception('OTA_LAYER_RELEASE_NOT_OWNED:'+reason);
+    // Resource handles and model objects can alias the same native Layer.
+    // Invalidation is idempotent at this owner boundary; never parent=null.
+    if(!(isvalid layer)) return 1;
+    layer.stopTransition();
+    layer.visible=false;
+    invalidate layer;
+    if(isvalid layer) throw new Exception('OTA_LAYER_INVALIDATION_FAILED:'+reason);
+    UOTALayersDisposed++;
+    UOTALog('LAYER_RELEASED','reason='+reason+' disposed='+UOTALayersDisposed);
+    return 1;
+}
+function UOTAReleaseObjectSurface(manager,index,obj) {
+    // Effects/patches must release while their source surface is still valid.
+    var release=UOTAG('OTAObjectLayerRelease');
+    if(!UOTAMissing(release)) release(manager,index);
+    if(!UOTAMissing(obj.resource)) OTAResourceRelease(obj.resource);
+    UOTAReleaseLayer(obj.layer,'object_surface:'+index);
+}
+function UOTALog(code,detail) { UOTAHost.services.log('OTA_'+code,detail); }
+function UOTAOwn(o,kind) {
+    if(UOTAStopping==1) throw new Exception('OTA_CONSTRUCTION_AFTER_STOP:'+kind);
+    UOTAHost.services.own(o,kind);
+    UOTAObjects.push(%[object:o,kind:kind]);
+    UOTACreated[kind]=UOTACreated[kind]+1;
+    return o;
+}
+function UOTANewTimer(fn,method) { return UOTAOwn(new Timer(fn,method),'timer'); }
+function UOTANewAudio(legacyWindow) { return UOTAOwn(new WaveSoundBuffer(UOTAHost.window),'audio'); }
+function UOTANewLayer(win,parent) {
+    if(win!==UOTAHost.window) throw new Exception('OTA_LAYER_WINDOW_NOT_SHARED');
+    return UOTAOwn(new Layer(win,parent),'layer');
+}
+function UOTANewVideo(win) {
+    if(win!==UOTAHost.window) throw new Exception('OTA_VIDEO_WINDOW_NOT_SHARED');
+    return UOTAOwn(new VideoOverlay(win),'video');
+}
+function uiExec(name) {
+    // Only the formal snapshot participates in relative module loading.
+    Scripts.execStorage(UOTARoot+name);
+    return true;
+}
+function UOTARepaint() {
+    if(UOTAStopping==1 || UOTAMissing(UOTAStage)) return;
+    UOTAStage.fillRect(0,0,1920,1080,0xff000000);
+    uiScreenDraw(UOTAStage);
+    UOTAHost.source.redraws=UOTAGet(UOTAHost.source,'redraws',0)+1;
+}
+function UOTAExportPng(label,index) {
+    var target=UOTAGet(UOTAHost.request,'capturePath','');
+    if(target=='') return false;
+    UOTARepaint();
+    var bmp=new Bitmap();
+    UOTAStage.copyToBitmapFromMainImage(bmp);
+    bmp.save(target,'png');
+    invalidate bmp;
+    UOTALog('CAPTURE','internal_layer_only|'+label+'|'+target);
+    return true;
+}
+function UOTANoUiTransition() { return false; }
+function UOTATypeTick() {
+    if(UOTAStopping==1 || uiScreenCurrent()!='dialog' || !UIDlgTyping) return;
+    uiDialogTickType(); UOTARepaint();
+}
+function UOTABlinkTick() {
+    if(UOTAStopping==1) return;
+    UIBlinkTicks++;
+    UIScrBlinkPhase=(UIScrBlinkPhase>0.5)?0.0:1.0;
+    UIDlgCursorOn=(UIScrBlinkPhase<0.5);
+    uiScreenRevealTick(); UOTARepaint();
+}
+function UOTAPrepare(host,request) {
+    UOTAHost=host; UOTAStopping=0;
+    host.source=%[redraws:0,input_count:0,cleanup:void,sample:'13_4f'];
+    if(UOTAGet(request,'sample','13_4f')!='13_4f') throw new Exception('OTA_SAMPLE_NOT_MIGRATED');
+    if(host.width!=1920 || host.height!=1080) throw new Exception('OTA_LEGACY_CANVAS_REQUIRES_1920x1080');
+    // Add the formal module/resource namespace, never a historical game root.
+    Storages.addAutoPath(UOTARoot);
+    // Source imports/device paths are made explicit by UOTAStorageName.
+    // addAutoPath/currentPath cannot resolve all directory-bearing imports.
+    host.services.resolve('runtime','ota_config.tjs');
+    global.UI_W=1920; global.UI_H=1080;
+    global.UI_IGNORE_INPUT_MS=0;
+    global.UI_TRANS_ENABLE=false;
+    global.UI_TRANS_RULE='ui/x_mask_rule000_full.png';
+    global.UI_TRANS_MS=420; global.UI_TRANS_VAGUE=64;
+    global.UI_TITLE_MAIN='我们没有翅膀——格雷塔迦露德与柳木原';
+    global.UI_MOUSE_LEFT=0; global.UI_MOUSE_RIGHT=1; global.UI_MOUSE_MIDDLE=2;
+    global.UIBlinkTicks=0;
+    var ui=['ui_layout.tjs','ui_theme.tjs','ota_ui_story_asset_bindings.tjs',
+        'ui_asset.tjs','ui_settings.tjs','ui_widget.tjs','ui_demo_script.tjs',
+        'ui_dialog.tjs','ui_state.tjs','ui_transition.tjs','ui_screens.tjs',
+        'ui_flow_data.tjs','ui_flow.tjs','ui_fragment.tjs'];
+    for(var i=0;i<ui.count;i++) uiExec(ui[i]);
+    // This module is a source library and does not instantiate a Window.
+    uiExec('k09_product_boot.tjs');
+    UOTALog('NAVIGATION','legacy_story_index='+UIStoryIndex.count+' intro='+UIIntroKeys.count
+        +' acts='+UIActLabels.count+' music='+UIMusicNames.count+' scope=legacy_generated_ui_catalog_not_native_route');
+    global.UIStoryWin=host.window;
+    global.UIBootWindow=host.window;
+    UOTAStage=UOTANewLayer(host.window,host.stage);
+    UOTAStage.setImageSize(1920,1080); UOTAStage.setSizeToImageSize();
+    UOTAStage.type=ltAlpha; UOTAStage.visible=true;
+    host.window.stageLayer=UOTAStage;
+    host.window.primLayer=host.stage;
+    host.window.snapLayer=UOTANewLayer(host.window,host.stage);
+    host.window.snapLayer.setImageSize(1920,1080);
+    host.window.snapLayer.setSizeToImageSize(); host.window.snapLayer.visible=false;
+    host.window.redraw=UOTARepaint;
+    host.window.exportPng=UOTAExportPng;
+    host.window.uiTransInFlight=UOTANoUiTransition;
+    host.window.typeTimer=UOTANewTimer(UOTATypeTick,'');
+    host.window.typeTimer.interval=60; host.window.typeTimer.enabled=true;
+    host.window.blinkTimer=UOTANewTimer(UOTABlinkTick,'');
+    host.window.blinkTimer.interval=120; host.window.blinkTimer.enabled=true;
+    host.window.setInnerSize(1280,720);
+    host.window.setZoom(2,3);
+    uiThemeProbeFace(UOTAStage);
+    uiAssetInit(host.window,host.stage);
+    uiStateInit();
+    uiDialogReset(); uiScreenReset('dialog');
+    uiStagingEnsureSlots();
+    // Deliberately do not call uiStoryWindowInit: it installs old Window input
+    // callbacks/menu/movie boot. All events continue through common UHDispatch.
+    uiExec('k09_boot.tjs');
+    uiExec('ota_2706_product_bootstrap_r01.tjs');
+    global.E2706ProductTargetMode='13_4f';
+    global.E2706PriorityHostMode='product';
+    host.window.caption=UI_TITLE_MAIN+' · 统一运行底座 · OTA 来自个人汉化者AlbireoSaya 模型&工具:Deepseek v4.1 flash+ZCode';
+    UOTALog('PREPARED','window_shared=1 stage_parent_shared=1 input=UHDispatch isolation=process source=r14');
+    return %[source:'ota',ready:1,canvas:'1920x1080'];
+}
+function UOTAStart(host,request) {
+    UOTAExecStorage('ota_wait_scheduler_native.tjs');
+    UOTAExecStorage('ota_source_frame_native.tjs');
+    var bootStarted=System.getTickCount();
+    var boot=E2706ProductBoot();
+    // Historical prefix auto-input is a test driver, not a product service.
+    var stopFast=UOTAG('OTAPF_Stop');
+    if(!UOTAMissing(stopFast)) stopFast('unified_common_input_only');
+    global.OTA155TestTextWake=0;
+    if(UOTAGet(boot,'ready',0)!=1)
+        throw new Exception('OTA_PRODUCT_BOOT_NOT_READY:'+UOTAGet(boot,'error',''));
+    if(global.UIStoryWin!==host.window || global.UIBootWindow!==host.window)
+        throw new Exception('OTA_PRODUCT_WINDOW_IDENTITY_MISMATCH');
+    // The common poll retains the existing target source tick at50ms.
+    // This is not a claim about the original frame rate/message pump. A deferred source Window input hook must not replace UHDispatch.
+    var legacyTick=UOTAG('K09ProductTimer');
+    if(!UOTAMissing(legacyTick)) legacyTick.enabled=false;
+    var legacyInput=UOTAG('H09InputInstallTimer');
+    if(!UOTAMissing(legacyInput)) legacyInput.enabled=false;
+    Scripts.execStorage(host.services.resolve('rank2911','ota_story_effect_semantics_2911_rank.tjs'));
+    OTA2911RankInstall();
+    OTASourceFrameConfig=UOTAGet(request,'sourceFrameConfig',void);
+    if(UOTAGet(request,'waitFamilyProbe',false)!=true && UOTAGet(request,'clockConsumerProbe',false)!=true) {
+        OTASourceFrameInstall(E2706ProductWorld,System.getTickCount()-16,OTASourceFrameConfig);
+        OTASourceFrameInitializeClocks(E2706ProductWorld);
+        OTASourceFrameEnabled=1;
+    }
+    var desc=E2706ProductDescribe();
+    host.source.product=desc;
+    host.source.systemSob=%[resume:UOTAG('OTAContSystemSobAfterResume'),scope:'existing OTA callback; no new SOB semantics'];
+    UOTARepaint();
+    UOTAStarted=System.getTickCount();
+    UOTALastSourceTick=UOTAStarted-50;
+    UOTALog('STARTED','bundle='+desc.bundle_id+' world='+desc.world_id+' entry='+desc.entry_offset+' app_ready='+desc.ready+' diagnostic_priority=0 boot_ms='+(UOTAStarted-bootStarted)+' pump=common_poll_50ms');
+    if(UOTAGet(request,'serviceProbe',false)==true) {
+        // Explicit adjunct diagnostic, after the same real source session boot.
+        Scripts.execStorage(host.services.resolve('diagnostics','priority_probe_r01.tjs'));
+        UOTAProbeDone=1;
+        UOTALog('SERVICE_PROBE','checks='+E2706PPRows.count+' failed='+E2706PPFailed+' os_priority_claim=0 scene_claim=0');
+    }
+    if(UOTAGet(request,'inputReplay',false)==true)
+        Scripts.execStorage(host.services.resolve('diagnostics','input-replay-r01.tjs'));
+    if(UOTAGet(request,'clockConsumerProbe',false)==true) {
+        var revision=UOTAGet(request,'clockConsumerRevision',1);
+        if(revision!=1 && revision!=2) throw new Exception('OTA_CLOCK_PROBE_REVISION_INVALID');
+        Scripts.execStorage(host.services.resolve('diagnostics',revision==2?'clock-consumer-r02.tjs':'clock-consumer-r01.tjs'));
+    }
+    if(UOTAGet(request,'waitFamilyProbe',false)==true)
+        Scripts.execStorage(host.services.resolve('diagnostics','wait-family-probe-r01.tjs'));
+    if(UOTAGet(request,'sourceFrameProbe',false)==true)
+        Scripts.execStorage(host.services.resolve('diagnostics','source-frame-probe-r01.tjs'));
+    return desc;
+}
+function UOTAPosition(st) {
+    var world=UOTAG('E2706ProductWorld');
+    return 'bundle='+UOTAGet(UOTAG('E2706ProductDescribe')(),'bundle_id','')
+        +'|offset='+UOTAGet(st,'source_offset',-1)+'|cursor='+UOTAGet(world,'cursor',-1)
+        +'|steps='+UOTAGet(world,'steps',-1)+'|ticks='+UOTAGet(st,'tick_count',-1)+'|terminal='+UOTAGet(st,'terminal','');
+}
+function UOTAPoll(host) {
+    if(UOTAGet(host.request,'waitFamilyProbe',false)==true) return UOTAWaitFamilyPoll(host);
+    if(UOTAGet(host.request,'clockConsumerProbe',false)==true) return UOTAClockConsumerPoll(host);
+    if(UOTAGet(host.request,'sourceFrameProbe',false)==true) {
+        var probeResult=UOTAFrameProbePoll(host);
+        if(!UOTAMissing(probeResult)) return probeResult;
+    }
+    if(UOTAProbeDone!=1 && System.getTickCount()-UOTALastSourceTick>=50) {
+        UOTALastSourceTick=System.getTickCount();
+        var frameWorld=E2706ProductWorld;
+        if(OTAYieldMissing(frameWorld.ota_source_frame))
+            OTASourceFrameInstall(frameWorld,System.getTickCount()-16,OTASourceFrameConfig);
+        var sourceFrame=OTASourceFrameBegin(frameWorld,System.getTickCount());
+        if(sourceFrame.ready==1) {
+            try {
+                var systemRun=OTASourceFramePumpSystem(frameWorld);
+                if(UOTAGet(host.request,'sourceFrameProbe',false)==true)
+                    UOTAFrameProbeOnFrame(frameWorld,systemRun);
+                else if(UOTAGet(systemRun,'handled',0)!=1 || UOTAGet(systemRun,'completed',0)==1)
+                    OTAContProductTick();
+            }
+            catch(eFrame) {OTASourceFrameEnd(frameWorld);throw eFrame;}
+            OTASourceFrameEnd(frameWorld);
+        }
+        var legacyTick=UOTAG('K09ProductTimer');
+        if(!UOTAMissing(legacyTick)) legacyTick.enabled=false;
+        var waitFn=UOTAG('RSceneSystemInputContinuationWaiting');
+        var installFn=UOTAG('RSceneSystemInputContinuationInstall');
+        if(!UOTAMissing(waitFn) && !UOTAMissing(installFn)
+            && waitFn()==1 && UOTAGet(global,'RSceneSystemInputContinuationWrapped',0)!=1)
+            installFn();
+    }
+    var st=K09SessionStatus();
+    if(UOTAMissing(st)) return %[state:'failed',reason:'OTA_SESSION_STATUS_MISSING'];
+    if(UOTAGet(host.request,'inputReplay',false)==true) {
+        UOTAReplayTick(host,st);
+        st=K09SessionStatus();
+    }
+    var pos=UOTAPosition(st);
+    if(UOTAGet(host.request,'lifecycleProbe',false)==true && UOTALifecycleProbeDone!=1
+        && UOTAGet(UOTAG('E2706ProductWorld'),'steps',0)>0) {
+        UOTARunLifecycleDeltaProbe();
+        UOTALifecycleProbeDone=1;
+    }
+    host.source.status=st;
+    if(pos!=UOTALastPosition) {
+        UOTALastPosition=pos;
+        UOTALog('POSITION',pos+'|waiting='+UOTAGet(st,'waiting',0)+'|redraws='+host.source.redraws);
+    }
+    if(UOTAProbeDone==1) return %[state:(E2706PPFailed==0 && E2706PPRows.count==23)?'completed':'failed',
+        reason:'OTA_SERVICE_PROBE_ONLY_SCENE_NOT_ACCEPTED',position:pos];
+    if(UOTAGet(st,'blocked',0)==1) {
+        var fb=UOTAGet(st,'first_block',%[]);
+        return %[state:'blocked',reason:UOTAGet(fb,'code',UOTAGet(st,'code','OTA_SOURCE_BLOCKED')),position:pos,source_status:st];
+    }
+    var activeWorld=E2706ProductWorld;
+    if(activeWorld.blocked==1)
+        return %[state:'blocked',reason:UOTAGet(activeWorld.block,'code','OTA_SOURCE_WORLD_BLOCKED'),position:pos,source_status:st];
+    if(!UOTAMissing(activeWorld.system_sob_frames) && activeWorld.system_sob_frames.count>0)
+        return %[state:'waiting',reason:'OTA_SOURCE_SYSTEM_FRAME_PENDING',position:pos,source_status:st];
+    if(UOTAGet(st,'natural_eof',0)==1) {
+        // Input can reach EOF between 50ms source ticks. The declared source
+        // continuation owns the next step; a 20ms host poll must not preempt it.
+        // Opt-in discovery retains the default single-sample completion scope.
+        if(UOTAGet(host.request,'continueSourceEOF',false)==true) {
+            if(UOTAGet(global,'OTAContBoundaryDone',0)==1)
+                return %[state:'blocked',reason:'OTA_SOURCE_CONTINUATION_BOUNDARY_UNPROVEN',
+                    boundary:UOTAGet(global,'OTAContBoundaryId',''),position:pos,source_status:st];
+            return %[state:'running',reason:'OTA_SOURCE_CONTINUATION_PENDING',position:pos];
+        }
+        return %[state:'completed',reason:'OTA_SAMPLE_NATURAL_EOF_ONLY',position:pos,source_status:st];
+    }
+    if(UOTAGet(st,'stopped',0)==1) return %[state:'stopped',reason:'OTA_SOURCE_STOPPED',position:pos];
+    var duration=UOTAGet(host.request,'sampleDurationMs',0);
+    if(duration>0 && System.getTickCount()-UOTAStarted>=duration)
+        return %[state:'blocked',reason:'OTA_BOUNDED_SAMPLE_END',position:pos,source_status:st];
+    return %[state:(UOTAGet(st,'waiting',0)==1)?'waiting':'running',
+        reason:(UOTAGet(st,'waiting',0)==1)?'OTA_SOURCE_INPUT_OR_EVENT_WAIT':'',position:pos];
+}
+function UOTARunLifecycleDeltaProbe() {
+    var world=E2706ProductWorld,manager=OTAObjectManagerForWorld(world);
+    var cursor=world.cursor,steps=world.steps;
+    var sourceObject=OTAObjectAcquire(manager,1),realLayer=sourceObject.layer;
+    var object=OTAObjectAcquire(manager,0),base=object.base;
+    var parent=OTAResHostLayer(UOTAHost.window),before=parent.children.count;
+    var first=OTAObjectSetName(manager,0,'PIC\\BG18B.ELG');
+    var layer=object.layer,handle=object.resource;
+    if(first.resource_status!='loaded' || !(isvalid layer)) throw new Exception('OTA_LIFECYCLE_PROBE_LOAD_FAILED');
+    var withFirst=parent.children.count;
+    OTAObjectRelease(manager,0);
+    var after=parent.children.count;
+    if(isvalid layer) throw new Exception('OTA_LIFECYCLE_PROBE_OLD_LAYER_STILL_VALID');
+    OTAObjectRelease(manager,0);
+    var again=OTAObjectSetName(manager,0,'PIC\\BG18B.ELG'),replacement=object.layer;
+    var fresh=(isvalid replacement) && replacement!==layer && object.base==base;
+    OTAObjectRelease(manager,0);
+    var finalCount=parent.children.count;
+    if(!fresh || (isvalid replacement) || after!=before || finalCount!=before || withFirst!=before+1)
+        throw new Exception('OTA_LIFECYCLE_PROBE_REUSE_OR_DETACH_FAILED');
+    if(world.cursor!=cursor || world.steps!=steps || sourceObject.layer!==realLayer || !(isvalid realLayer))
+        throw new Exception('OTA_LIFECYCLE_PROBE_SOURCE_OBJECT_CHANGED');
+    var rejected='';
+    try { UOTAReleaseLayer(UOTAHost.stage,'controlled_shared_stage_negative'); }
+    catch(e) { rejected=''+e.message; }
+    if(rejected.indexOf('OTA_LAYER_RELEASE_NOT_OWNED:')!=0 || !(isvalid UOTAHost.stage))
+        throw new Exception('OTA_LIFECYCLE_PROBE_SHARED_STAGE_NOT_PROTECTED');
+    UOTALog('LIFECYCLE_PROBE','checks=7 failed=0 old_invalid=1 repeated_release=1 fresh_rebind=1 shared_stage_rejected=1'
+        +' parent_children='+before+','+withFirst+','+after+','+finalCount
+        +' source_cursor_preserved=1 source_object1_preserved=1');
+}
+function UOTAInput(host,event) {
+    var kind=UOTAGet(event,'kind','');
+    var keyboard=0;
+    if(kind=='keyDown' || kind=='keyUp')
+        keyboard=OTAWaitRecordKeyboard(UOTAG('E2706ProductWorld'),UOTAGet(event,'key',0),
+            kind=='keyDown'?8:4,(UOTAGet(event,'shift',0)&0x80)!=0);
+    if(UOTAGet(host.request,'waitFamilyProbe',false)==true || UOTAGet(host.request,'sourceFrameProbe',false)==true)
+        return %[ok:1,recorded:keyboard,scope:'source keyboard for explicit semantic consumer'];
+    var accept=(kind=='mouseUp' && UOTAGet(event,'button',-1)==0)
+        || (kind=='keyDown' && (event.key==13 || event.key==32));
+    if(!accept) return %[ok:keyboard,recorded:keyboard,ignored:keyboard==1?0:1,code:'OTA_SOURCE_KEY_STATE_ONLY'];
+    UOTAInputCount++; host.source.input_count=UOTAInputCount;
+    var waiting=UOTAG('RSceneSystemInputContinuationWaiting');
+    var consume=UOTAG('RSceneSystemInputContinuationConsume');
+    if(!UOTAMissing(waiting) && !UOTAMissing(consume) && waiting()==1 && consume('dialog')==1) {
+        UOTALog('INPUT','common_event='+kind+' source_system_wait_consumed=1 count='+UOTAInputCount);
+        return %[ok:1,consumed:1,scope:'existing source system-input continuation'];
+    }
+    var result=K09ProductDialogAdvance();
+    UOTALog('INPUT','common_event='+kind+' action='+UOTAGet(result,'action','')+' count='+UOTAInputCount);
+    UOTARepaint();
+    return result;
+}
+function UOTAStop(host,reason) {
+    if(UOTAStopping==1) return host.source.cleanup;
+    UOTAStopping=1;
+    var errors=[];
+    var waitStop=UOTAG('UOTAWaitFamilyStop');
+    if(UOTAGet(host.request,'waitFamilyProbe',false)==true && !UOTAMissing(waitStop)) {
+        try { waitStop(reason); } catch(eWait) { errors.push('source-wait:'+eWait.message); }
+    }
+    var frameCancel=UOTAG('OTASourceFrameCancel');
+    if(!UOTAMissing(frameCancel)) {
+        try {frameCancel(UOTAG('E2706ProductWorld'),reason);}
+        catch(eFrameStop) {errors.push('source-frame:'+eFrameStop.message);}
+    }
+    var sourceProbeStop=UOTAG('UOTAFrameProbeStop');
+    if(UOTAGet(host.request,'sourceFrameProbe',false)==true && !UOTAMissing(sourceProbeStop)) {
+        try {sourceProbeStop(reason);}
+        catch(eSourceProbe) {errors.push('source-frame-probe:'+eSourceProbe.message);}
+    }
+    var stop=UOTAG('K09ProductStop');
+    if(!UOTAMissing(stop)) { try { stop('unified:'+reason); } catch(e0) { errors.push('session:'+e0.message); } }
+    var keyClear=UOTAG('OTAWaitClearKeyboard');
+    if(!UOTAMissing(keyClear)) {
+        try { keyClear(UOTAG('E2706ProductWorld')); } catch(eKey) { errors.push('source-keys:'+eKey.message); }
+    }
+    var cancel=UOTAG('RSceneEngineHostCancelWaits');
+    if(!UOTAMissing(cancel)) { try { cancel(); } catch(e1) { errors.push('waits:'+e1.message); } }
+    var timers=0,audio=0,videos=0,layers=0;
+    for(var i=0;i<UOTAObjects.count;i++) {
+        var r=UOTAObjects[i],o=r.object;
+        try {
+            if(isvalid o) {
+                if(r.kind=='timer') { o.enabled=false; timers++; }
+                else if(r.kind=='audio') { o.stop(); audio++; }
+                else if(r.kind=='video') { o.stop(); o.close(); o.visible=false; videos++; }
+                else if(r.kind=='layer') { try{o.stopTransition();}catch(e2){} o.visible=false; layers++; }
+            }
+        } catch(e3) { errors.push(r.kind+':'+e3.message); }
+    }
+    host.source.cleanup=%[timers_disabled:timers,audio_stopped:audio,videos_closed:videos,
+        layers_hidden:layers,errors:errors,window_closed:0,common_invalidation_pending:1];
+    UOTALog('STOP','timers='+timers+' audio='+audio+' video='+videos+' layers='+layers+' errors='+errors.count+' shared_window_closed=0');
+    if(errors.count>0) throw new Exception('OTA_SOURCE_CLEANUP_ERRORS:'+errors.join('|'));
+    return host.source.cleanup;
+}
+UHRegisterAdapter(%[id:'ota',version:UOTAVersion,isolation:'process',
+    capabilities:%[save:false,restore:false,scope:'OTA r14 declared diagnostic 13_4f input; no complete-state restore claim'],
+    prepare:UOTAPrepare,start:UOTAStart,poll:UOTAPoll,input:UOTAInput,stop:UOTAStop]);

@@ -1,0 +1,847 @@
+// ot_text_voice_map_loader.tjs
+// OT K10 source text/name/voice map installer and lookup layer.
+//
+// Owns only the sidecar install/validation and the map-keyed lookups.  It
+// reuses the existing h462 presentation handler (OTK10H462Real) and the
+// existing character speaker call; it does not implement a renderer, a VM,
+// an IR, a player, a registry or a second text pipeline.
+//
+// Install contract:
+//   OTK10SourceMapRoot/ot_text_voice_catalog.tjs     (one data catalog)
+//   OTK10SourceMapRoot/modules/<stem>/ot_text_voice_map.tjs
+//
+// A scene is runnable only when its text map is complete (or the module has
+// no h462 site).  Missing/blocked maps do not replace the active text globals;
+// archive-only voices stay non-playable; names stay source tags without an
+// invented image.
+
+var OTK10SourceMapRoot = "ot_maps";
+var OTK10SourceMapCatalogReady = 0;
+var OTK10SourceMapCatalog = %[];
+var OTK10SourceMapMeta = %[];
+var OTK10SourceMapHash = 0;
+var OTK10SourceMapStatus = "idle";
+var OTK10SourceTextStatus = "none";
+var OTK10SourceVoiceStatus = "none";
+var OTK10SourceNameStatus = "none";
+var OTK10SourcePrevTextHandler = void;
+var OTK10SourceConsumerBound = 0;
+var OTK10SourceStaticTextMap = void;
+var OTK10SourceStaticTextInfo = void;
+var OTK10SourceStaticMapSaved = 0;
+
+// 40S request-scoped voice binding state.  A token is added to the existing
+// OTK10VoiceCatalog only when its exact exported path exists or when the
+// request materializer has written the identity-named cache file.  The
+// previous catalog value is saved so scene end restores the static catalog.
+var OTK10SourceVoiceBound = %[];
+var OTK10SourceVoiceBoundKeys = [];
+var OTK10SourceVoicePrev = %[];
+var OTK10SourceVoicePrevExists = %[];
+var OTK10SourceVoiceBoundCount = 0;
+var OTK10SourceVoiceReadyExported = 0;
+var OTK10SourceVoiceReadyMaterialized = 0;
+var OTK10SourceVoiceArchiveOnly = 0;
+var OTK10SourceVoiceBlocked = 0;
+var OTK10SourceVoiceDemandCount = 0;
+var OTK10SourceVoiceDemandReady = 0;
+var OTK10SourceVoiceDemandFailed = 0;
+var OTK10SourceVoiceDemandModule = 0;
+var OTK10SourceVoicePlayWrapped = 0;
+var OTK10SourceVoicePrevPlayToken = void;
+var OTK10SourceVoiceTokenWrapped = 0;
+var OTK10SourceVoicePrevTokenOf = void;
+
+// Predeclared for the data catalogs/sidecars, which use assignment (not var)
+// so the same sidecar can be installed for more than one scene.
+var OTK10SourceTextVoiceCatalog = %[];
+var OTK10SourceTextVoiceByModule = %[];
+var OTK10SourceTextVoiceMeta = %[];
+var OTK10SourceSceneMapMeta = %[];
+var OTK10SourceSceneTextMap = %[];
+var OTK10SourceSceneTextInfo = %[];
+var OTK10SourceSceneTextKeys = [];
+var OTK10SourceSceneTextSites = %[];
+var OTK10SourceSceneNameMap = %[];
+var OTK10SourceSceneNameKeys = [];
+var OTK10SourceSceneVoiceMap = %[];
+var OTK10SourceSceneVoiceKeys = [];
+
+function OTK10SourceMapMissing(value)
+{
+    var kind = typeof value;
+    return (kind == "void" || kind == "undefined" || kind == "Undefined" || value === null);
+}
+
+function OTK10SourceMapLog(code, message)
+{
+    OTK10Log(code, "[MAP] " + message);
+}
+
+function OTK10SourceMapEnsureCatalog()
+{
+    if (OTK10SourceMapCatalogReady == 1) return 1;
+    var path = OTK10SourceMapRoot + "/ot_text_voice_catalog.tjs";
+    try { OTUExec(path); }
+    catch (eLoad)
+    {
+        OTK10SourceMapStatus = "catalog_load_failed";
+        OTK10SourceMapLog("CATALOG_BLOCKED", "path=" + path +
+                          " error=" + eLoad.message);
+        return 0;
+    }
+    if (OTK10SourceMapMissing(OTK10SourceTextVoiceMeta) ||
+        OTK10SourceMapMissing(OTK10SourceTextVoiceMeta.scenes) ||
+        OTK10SourceTextVoiceMeta.scenes <= 0 ||
+        OTK10SourceMapMissing(OTK10SourceTextVoiceCatalog))
+    {
+        OTK10SourceMapStatus = "catalog_invalid";
+        OTK10SourceMapLog("CATALOG_BLOCKED", "path=" + path + " reason=invalid");
+        return 0;
+    }
+    OTK10SourceMapCatalog = OTK10SourceTextVoiceCatalog;
+    OTK10SourceMapMeta = OTK10SourceTextVoiceMeta;
+    OTK10SourceMapCatalogReady = 1;
+    OTK10SourceMapStatus = "catalog_ready";
+    OTK10SourceMapLog("CATALOG_READY", "scenes=" + OTK10SourceMapMeta.scenes +
+                      " modules=" + OTK10SourceMapMeta.modules +
+                      " text=" + OTK10SourceMapMeta.text_entries);
+    return 1;
+}
+
+function OTK10SourceMapDescribe(hash)
+{
+    if (OTK10SourceMapEnsureCatalog() != 1) return void;
+    var entry = OTK10SourceMapCatalog["" + hash];
+    if (OTK10SourceMapMissing(entry)) return void;
+    return entry;
+}
+
+function OTK10SourceMapClear(reason)
+{
+    if (OTK10IsFunction(OTK10SourceVoiceUnbindAll))
+        OTK10SourceVoiceUnbindAll();
+    OTK10SourceMapHash = 0;
+    OTK10SourceMapStatus = "cleared";
+    OTK10SourceTextStatus = "none";
+    OTK10SourceVoiceStatus = "none";
+    OTK10SourceNameStatus = "none";
+    OTK10SourceMapLog("MAP_CLEAR", "reason=" + reason);
+    return 0;
+}
+
+function OTK10SourceMapSaveStatic()
+{
+    if (OTK10SourceStaticMapSaved == 1) return 0;
+    // The static OT text map is optional; this host has no ot_text_map.tjs.
+    // TJS2 throws on an undeclared global even through typeof, so keep the
+    // optional save inside a guard and treat absence as "nothing to save".
+    try
+    {
+        if (typeof OTK10TextMap != "void")
+        {
+            OTK10SourceStaticTextMap = OTK10TextMap;
+            OTK10SourceStaticTextInfo = OTK10TextInfo;
+            OTK10SourceStaticMapSaved = 1;
+        }
+    }
+    catch (eStaticMap) { }
+    return 0;
+}
+
+function OTK10SourceMapRestoreStatic()
+{
+    if (OTK10SourceStaticMapSaved == 1)
+    {
+        OTK10TextMap = OTK10SourceStaticTextMap;
+        OTK10TextInfo = OTK10SourceStaticTextInfo;
+    }
+    OTK10SourceMapClear("restore-static");
+    return 1;
+}
+
+function OTK10SourceMapValidateText()
+{
+    var count = OTK10SourceSceneTextKeys.count;
+    for (var i = 0; i < count; i++)
+    {
+        var key = OTK10SourceSceneTextKeys[i];
+        if (OTK10SourceMapMissing(OTK10SourceSceneTextMap[key])) return 0;
+        if (OTK10SourceMapMissing(OTK10SourceSceneTextInfo[key])) return 0;
+        if (OTK10SourceMapMissing(OTK10SourceSceneTextSites[key])) return 0;
+    }
+    return 1;
+}
+
+function OTK10SourceMapValidateNames()
+{
+    var count = OTK10SourceSceneNameKeys.count;
+    for (var i = 0; i < count; i++)
+    {
+        var key = OTK10SourceSceneNameKeys[i];
+        if (OTK10SourceMapMissing(OTK10SourceSceneNameMap[key])) return 0;
+    }
+    return 1;
+}
+
+function OTK10SourceMapValidateVoices()
+{
+    var count = OTK10SourceSceneVoiceKeys.count;
+    for (var i = 0; i < count; i++)
+    {
+        var key = OTK10SourceSceneVoiceKeys[i];
+        if (OTK10SourceMapMissing(OTK10SourceSceneVoiceMap[key])) return 0;
+    }
+    return 1;
+}
+
+function OTK10SourceVoiceResolverReady()
+{
+    return (OTK10IsFunction(OTK10SourceVoiceResolvePath) &&
+            OTK10IsFunction(OTK10SourceVoiceCachePath)) ? 1 : 0;
+}
+
+function OTK10SourceVoiceEnsureResolver()
+{
+    if (OTK10SourceVoiceResolverReady() == 1) return 1;
+    try { OTUExec("ot_source_voice_resolver.tjs"); }
+    catch (eResolver)
+    {
+        OTK10SourceMapLog("RESOLVER_LOAD_FAILED", "error=" + eResolver.message);
+    }
+    return OTK10SourceVoiceResolverReady();
+}
+
+function OTK10SourceVoiceEnsureDemand()
+{
+    var loaded = 0;
+    if (typeof OTK10SourceAudioDemand != "void" &&
+        typeof OTK10SourceAudioDemand != "undefined")
+        loaded = OTK10IsFunction(OTK10SourceAudioDemand);
+    if (loaded == 1)
+    {
+        OTK10SourceVoiceDemandModule = 1;
+        return 1;
+    }
+    try { OTUExec("ot_source_audio_demand_native.tjs"); }
+    catch (eDemand)
+    {
+        OTK10SourceMapLog("DEMAND_LOAD_FAILED",
+                          "error=" + eDemand.message);
+    }
+    loaded = 0;
+    if (typeof OTK10SourceAudioDemand != "void" &&
+        typeof OTK10SourceAudioDemand != "undefined")
+        loaded = OTK10IsFunction(OTK10SourceAudioDemand);
+    OTK10SourceVoiceDemandModule = loaded;
+    if (OTK10SourceVoiceDemandModule == 1 &&
+        typeof OTK10SourceAudioInstall != "void" &&
+        typeof OTK10SourceAudioInstall != "undefined" &&
+        OTK10IsFunction(OTK10SourceAudioInstall))
+    {
+        try { OTK10SourceAudioInstall(); }
+        catch (eDemandInstall)
+        {
+            OTK10SourceMapLog("DEMAND_INSTALL_FAILED",
+                              "error=" + eDemandInstall.message);
+        }
+    }
+    return OTK10SourceVoiceDemandModule;
+}
+
+function OTK10SourceVoiceSavePrevious(token)
+{
+    var key = "" + token;
+    if (OTK10SourceVoicePrevExists[key] == 1) return 0;
+    var had = 0;
+    var value = void;
+    if (typeof OTK10VoiceCatalog != "void")
+    {
+        try { value = OTK10VoiceCatalog[key]; } catch (ePrev) { value = void; }
+        if (!OTK10SourceMapMissing(value)) had = 1;
+    }
+    OTK10SourceVoicePrevExists[key] = had;
+    if (had == 1) OTK10SourceVoicePrev[key] = value;
+    return 1;
+}
+
+function OTK10SourceVoiceBindToken(token, row)
+{
+    var key = "" + token;
+    if (OTK10SourceVoiceValidToken(key) != 1) return 0;
+    if (OTK10SourceVoiceBound[key] == 1) return 1;
+    var path = "";
+    if (OTK10SourceVoiceResolverReady() == 1)
+    {
+        path = OTK10SourceVoiceResolvePath(key, row);
+    }
+    else if (!OTK10SourceMapMissing(row) && row.exported == 1 &&
+             !OTK10SourceMapMissing(row.path) && "" + row.path != "")
+    {
+        var exists = 0;
+        try { exists = Storages.isExistentStorage(row.path) ? 1 : 0; }
+        catch (eExists) { exists = 0; }
+        if (exists == 1) path = row.path;
+    }
+    if (path == "") return 0;
+    OTK10SourceVoiceSavePrevious(key);
+    if (typeof OTK10VoiceCatalog == "void") OTK10VoiceCatalog = %[];
+    OTK10VoiceCatalog[key] = path;
+    OTK10SourceVoiceBound[key] = 1;
+    OTK10SourceVoiceBoundKeys.push(key);
+    OTK10SourceVoiceBoundCount = OTK10SourceVoiceBoundCount + 1;
+    return 1;
+}
+
+function OTK10SourceVoiceUnbindAll()
+{
+    var count = OTK10SourceVoiceBoundKeys.count;
+    for (var i = 0; i < count; i++)
+    {
+        var key = "" + OTK10SourceVoiceBoundKeys[i];
+        if (OTK10SourceVoicePrevExists[key] == 1)
+        {
+            try { OTK10VoiceCatalog[key] = OTK10SourceVoicePrev[key]; }
+            catch (eRestore) { }
+        }
+        else if (typeof OTK10VoiceCatalog != "void")
+        {
+            try { OTK10VoiceCatalog[key] = void; } catch (eClear) { }
+        }
+    }
+    OTK10SourceVoiceBound = %[];
+    OTK10SourceVoiceBoundKeys = [];
+    OTK10SourceVoicePrev = %[];
+    OTK10SourceVoicePrevExists = %[];
+    OTK10SourceVoiceBoundCount = 0;
+    OTK10SourceVoiceReadyExported = 0;
+    OTK10SourceVoiceReadyMaterialized = 0;
+    OTK10SourceVoiceArchiveOnly = 0;
+    OTK10SourceVoiceBlocked = 0;
+    OTK10SourceVoiceDemandCount = 0;
+    OTK10SourceVoiceDemandReady = 0;
+    OTK10SourceVoiceDemandFailed = 0;
+    if (count > 0)
+        OTK10SourceMapLog("VOICE_UNBIND", "tokens=" + count);
+    return count;
+}
+
+function OTK10SourceVoiceCoverage()
+{
+    return %[rows: OTK10SourceSceneVoiceKeys.count,
+             ready_exported: OTK10SourceVoiceReadyExported,
+             ready_materialized: OTK10SourceVoiceReadyMaterialized,
+             archive_only: OTK10SourceVoiceArchiveOnly,
+             blocked: OTK10SourceVoiceBlocked,
+             bound: OTK10SourceVoiceBoundCount,
+             demand: OTK10SourceVoiceDemandCount,
+             demand_ready: OTK10SourceVoiceDemandReady,
+             demand_failed: OTK10SourceVoiceDemandFailed,
+             demand_module: OTK10SourceVoiceDemandModule,
+             resolver: OTK10SourceVoiceResolverReady()];
+}
+
+function OTK10SourceVoiceBindScene()
+{
+    OTK10SourceVoiceReadyExported = 0;
+    OTK10SourceVoiceReadyMaterialized = 0;
+    OTK10SourceVoiceArchiveOnly = 0;
+    OTK10SourceVoiceBlocked = 0;
+    for (var i = 0; i < OTK10SourceSceneVoiceKeys.count; i++)
+    {
+        var key = "" + OTK10SourceSceneVoiceKeys[i];
+        var row = OTK10SourceSceneVoiceMap[key];
+        if (OTK10SourceMapMissing(row) ||
+            OTK10SourceVoiceValidToken(key) != 1)
+        {
+            OTK10SourceVoiceBlocked = OTK10SourceVoiceBlocked + 1;
+            continue;
+        }
+        var path = "";
+        if (OTK10SourceVoiceResolverReady() == 1)
+            path = OTK10SourceVoiceResolvePath(key, row);
+        else if (row.exported == 1 && !OTK10SourceMapMissing(row.path) &&
+                 "" + row.path != "")
+            path = row.path;
+        if (path != "")
+        {
+            if (OTK10SourceVoiceBindToken(key, row) == 1)
+            {
+                var isExported = 0;
+                if (row.exported == 1)
+                {
+                    if (OTK10IsFunction(OTK10SourceVoiceExportedPath))
+                    {
+                        if (OTK10SourceVoiceExportedPath(row) != "")
+                            isExported = 1;
+                    }
+                    else if (!OTK10SourceMapMissing(row.path) &&
+                             path == row.path)
+                    {
+                        isExported = 1;
+                    }
+                }
+                if (isExported == 1)
+                    OTK10SourceVoiceReadyExported = OTK10SourceVoiceReadyExported + 1;
+                else
+                    OTK10SourceVoiceReadyMaterialized = OTK10SourceVoiceReadyMaterialized + 1;
+            }
+            else
+            {
+                OTK10SourceVoiceBlocked = OTK10SourceVoiceBlocked + 1;
+            }
+        }
+        else if (row.status == "archive_entry")
+        {
+            OTK10SourceVoiceArchiveOnly = OTK10SourceVoiceArchiveOnly + 1;
+        }
+        else
+        {
+            OTK10SourceVoiceBlocked = OTK10SourceVoiceBlocked + 1;
+        }
+    }
+    var coverage = OTK10SourceVoiceCoverage();
+    var coverageText = "rows=" + coverage.rows +
+                       " exported=" + coverage.ready_exported +
+                       " materialized=" + coverage.ready_materialized +
+                       " archive_only=" + coverage.archive_only +
+                       " blocked=" + coverage.blocked +
+                       " bound=" + coverage.bound;
+    if (OTK10IsFunction(OTK10SourceVoiceCoverageText))
+        coverageText = OTK10SourceVoiceCoverageText(coverage);
+    OTK10SourceMapLog("VOICE_COVERAGE", coverageText +
+                      " map=" + OTK10SourceMapHash);
+    return coverage;
+}
+
+function OTK10SourceVoiceDemand(token)
+{
+    var key = "" + token;
+    var row = OTK10SourceVoiceLookup(key);
+    if (OTK10SourceMapMissing(row) || row.status != "archive_entry")
+        return 0;
+    OTK10SourceVoiceDemandCount = OTK10SourceVoiceDemandCount + 1;
+    OTK10SourceMapLog("VOICE_DEMAND", "token=" + key +
+                      " entry_offset=" + row.entry_offset +
+                      " stored_bytes=" + row.stored_bytes +
+                      " plain_bytes=" + row.plain_bytes);
+    if (OTK10SourceVoiceEnsureDemand() != 1)
+    {
+        OTK10SourceVoiceDemandFailed = OTK10SourceVoiceDemandFailed + 1;
+        OTK10SourceMapLog("VOICE_DEMAND_MODULE_MISSING", "token=" + key +
+                          " playable=0");
+        return 0;
+    }
+    var ready = 0;
+    try { ready = OTK10SourceAudioDemand(key); }
+    catch (eDemand)
+    {
+        OTK10SourceVoiceDemandFailed = OTK10SourceVoiceDemandFailed + 1;
+        OTK10SourceMapLog("VOICE_DEMAND_EXCEPTION", "token=" + key +
+                          " error=" + eDemand.message + " playable=0");
+        return 0;
+    }
+    if (ready == 1)
+    {
+        OTK10SourceVoiceDemandReady = OTK10SourceVoiceDemandReady + 1;
+        OTK10SourceMapLog("VOICE_DEMAND_READY", "token=" + key +
+                          " playable=1");
+        return 1;
+    }
+    OTK10SourceVoiceDemandFailed = OTK10SourceVoiceDemandFailed + 1;
+    OTK10SourceMapLog("VOICE_DEMAND_NOT_READY", "token=" + key +
+                      " playable=0");
+    return 0;
+}
+
+function OTK10SourceVoiceTokenMapped(text)
+{
+    if (!OTK10IsFunction(OTK10SourceVoicePrevTokenOf)) return "";
+    var token = "" + OTK10SourceVoicePrevTokenOf(text);
+    if (token == "") return "";
+    if (OTK10SourceVoiceValidToken(token) != 1) return "";
+    return token;
+}
+
+function OTK10SourceVoiceWrapTokenOf()
+{
+    if (OTK10SourceVoiceTokenWrapped == 1) return 1;
+    if (!OTK10IsFunction(OTK10VoiceTokenOf)) return 0;
+    OTK10SourceVoicePrevTokenOf = OTK10VoiceTokenOf;
+    global.OTK10VoiceTokenOf = function(text)
+    {
+        return OTK10SourceVoiceTokenMapped(text);
+    };
+    OTK10SourceVoiceTokenWrapped = 1;
+    return 1;
+}
+
+function OTK10SourceVoicePlayMapped(token)
+{
+    if (!OTK10IsFunction(OTK10SourceVoicePrevPlayToken)) return 0;
+    if (OTK10SourceMapHash == 0 || OTK10ActiveScene != 0)
+        return OTK10SourceVoicePrevPlayToken(token);
+    var key = "" + token;
+    if (OTK10SourceVoiceValidToken(key) != 1)
+    {
+        if (OTK10IsFunction(OTK10VoiceStop)) OTK10VoiceStop("source-text-only");
+        OTK10SourceMapLog("VOICE_TEXT_ONLY", "token_len=" + key.length);
+        return 0;
+    }
+    var row = OTK10SourceSceneVoiceMap[key];
+    if (OTK10SourceMapMissing(row))
+    {
+        OTK10SourceMapLog("VOICE_SOURCE_UNMAPPED", "token=" + key +
+                          " playable=0");
+        return 0;
+    }
+    if (row.status == "archive_entry")
+    {
+        if (OTK10SourceVoiceBindToken(key, row) != 1)
+        {
+            if (OTK10SourceVoiceDemand(key) != 1 ||
+                OTK10SourceVoiceBindToken(key, row) != 1)
+            {
+                if (OTK10IsFunction(OTK10VoiceStop))
+                    OTK10VoiceStop("source-archive-only");
+                OTK10SourceMapLog("VOICE_ARCHIVE_ONLY", "token=" + key +
+                                  " entry_offset=" + row.entry_offset +
+                                  " stored_bytes=" + row.stored_bytes +
+                                  " playable=0");
+                return 0;
+            }
+            OTK10SourceMapLog("VOICE_DEMAND_BIND", "token=" + key +
+                              " path_len=" +
+                              ("" + OTK10VoiceCatalog[key]).length);
+        }
+        else
+        {
+            OTK10SourceMapLog("VOICE_MATERIALIZED_BIND", "token=" + key +
+                              " path_len=" +
+                              ("" + OTK10VoiceCatalog[key]).length);
+        }
+    }
+    var catalogPath = "";
+    if (typeof OTK10VoiceCatalog != "void")
+    {
+        try { catalogPath = "" + OTK10VoiceCatalog[key]; }
+        catch (eCatalogPath) { catalogPath = ""; }
+    }
+    if (catalogPath == "")
+    {
+        OTK10SourceMapLog("VOICE_SOURCE_NOT_BOUND", "token=" + key +
+                          " status=" + row.status + " playable=0");
+        return 0;
+    }
+    return OTK10SourceVoicePrevPlayToken(key);
+}
+
+function OTK10SourceVoiceWrapPlayToken()
+{
+    if (OTK10SourceVoicePlayWrapped == 1) return 1;
+    if (!OTK10IsFunction(OTK10VoicePlayToken)) return 0;
+    OTK10SourceVoicePrevPlayToken = OTK10VoicePlayToken;
+    OTK10VoicePlayToken = function(token)
+    {
+        return OTK10SourceVoicePlayMapped(token);
+    };
+    OTK10SourceVoicePlayWrapped = 1;
+    return 1;
+}
+
+function OTK10SourceVoiceWrapConsumers()
+{
+    var tokenWrapped = OTK10SourceVoiceWrapTokenOf();
+    var playWrapped = OTK10SourceVoiceWrapPlayToken();
+    if (tokenWrapped != 1 || playWrapped != 1)
+        OTK10SourceMapLog("VOICE_WRAP_PARTIAL", "token=" + tokenWrapped +
+                          " play=" + playWrapped);
+    return (tokenWrapped == 1 && playWrapped == 1) ? 1 : 0;
+}
+
+function OTK10SourceMapBindConsumer()
+{
+    if (!OTK10IsFunction(OTK10H462Real)) return 0;
+    if (!OTK10IsFunction(OTK10H462SourceMapped)) return 0;
+    if (OTK10SourceConsumerBound == 0)
+    {
+        // Capture the current consumer once.  In the normal startup order this
+        // is the real presentation handler, or the 46 story-object wrapper
+        // when that provider was installed first.  Never recapture on a later
+        // install: that would capture our own wrapper and recurse.
+        var current = OTK10NativeHandlers["" + 4398752];
+        if (OTK10IsFunction(current)) OTK10SourcePrevTextHandler = current;
+        OTK10SourceConsumerBound = 1;
+    }
+    OTK10NativeHandlers["" + 4398752] = OTK10H462SourceMapped;
+    OTK10SourceVoiceWrapConsumers();
+    return 1;
+}
+
+function OTK10SourceMapInstall(hash, bundleId, module)
+{
+    if (OTK10SourceMapEnsureCatalog() != 1) return "catalog_missing";
+    var entry = OTK10SourceMapCatalog["" + hash];
+    if (OTK10SourceMapMissing(entry))
+    {
+        OTK10SourceMapStatus = "catalog_missing";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash + " reason=catalog_missing");
+        return "catalog_missing";
+    }
+    if (entry.module != module)
+    {
+        OTK10SourceMapStatus = "module_mismatch";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " reason=module_mismatch");
+        return "module_mismatch";
+    }
+    if (entry.bundle_id != bundleId)
+    {
+        OTK10SourceMapStatus = "bundle_id_mismatch";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " reason=bundle_id_mismatch");
+        return "bundle_id_mismatch";
+    }
+    var path = OTK10SourceMapRoot + "/" + entry.map;
+    try { OTUExec(path); }
+    catch (eMap)
+    {
+        OTK10SourceMapStatus = "map_load_failed";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " path=" + path + " error=" + eMap.message);
+        return "map_load_failed";
+    }
+    var meta = OTK10SourceSceneMapMeta;
+    if (OTK10SourceMapMissing(meta) || meta.schema != "ot-text-voice-scene-map/1" ||
+        meta.hash != ("" + hash) || meta.module != module ||
+        meta.bundle_id != bundleId || meta.map_sha256 != entry.map_sha256)
+    {
+        OTK10SourceMapStatus = "map_binding_mismatch";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " reason=map_binding_mismatch");
+        return "map_binding_mismatch";
+    }
+    if (OTK10SourceSceneTextKeys.count != meta.text_entries ||
+        OTK10SourceSceneNameKeys.count != meta.name_entries ||
+        OTK10SourceSceneVoiceKeys.count != meta.voice_entries)
+    {
+        OTK10SourceMapStatus = "map_count_mismatch";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " reason=map_count_mismatch");
+        return "map_count_mismatch";
+    }
+    if (OTK10SourceMapValidateText() != 1 ||
+        OTK10SourceMapValidateNames() != 1 ||
+        OTK10SourceMapValidateVoices() != 1)
+    {
+        OTK10SourceMapStatus = "map_entry_mismatch";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " reason=map_entry_mismatch");
+        return "map_entry_mismatch";
+    }
+    if (meta.text_status == "blocked")
+    {
+        OTK10SourceMapStatus = "text_blocked";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash + " reason=text_blocked");
+        return "text_blocked";
+    }
+    if (OTK10SourceVoiceEnsureResolver() != 1)
+    {
+        OTK10SourceMapStatus = "resolver_missing";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash +
+                          " reason=resolver_missing");
+        return "resolver_missing";
+    }
+    if (meta.text_entries > 0 && OTK10SourceMapBindConsumer() != 1)
+    {
+        OTK10SourceMapStatus = "consumer_missing";
+        OTK10SourceMapLog("INSTALL_BLOCKED", "hash=" + hash + " reason=consumer_missing");
+        return "consumer_missing";
+    }
+    // Optional demand capability.  Its absence leaves exported/materialized
+    // binding intact and is reported; it never fails the scene install.
+    var demandModule = OTK10SourceVoiceEnsureDemand();
+    OTK10SourceMapLog("VOICE_DEMAND_MODULE", "ready=" + demandModule);
+
+    OTK10SourceMapSaveStatic();
+    OTK10SourceMapHash = hash;
+    OTK10SourceTextStatus = meta.text_status;
+    OTK10SourceVoiceStatus = meta.voice_status;
+    OTK10SourceNameStatus = meta.name_status;
+    if (meta.text_entries > 0)
+    {
+        OTK10TextMap = OTK10SourceSceneTextMap;
+        OTK10TextInfo = OTK10SourceSceneTextInfo;
+    }
+
+    if (typeof OTK10VoiceCatalog == "void") OTK10VoiceCatalog = %[];
+    OTK10SourceVoiceWrapConsumers();
+    var coverage = OTK10SourceVoiceBindScene();
+
+    OTK10SourceMapStatus = "installed";
+    var result = "complete";
+    if (meta.text_status == "no_text_sites") result = "empty_text";
+    OTK10SourceMapLog("INSTALLED", "hash=" + hash + " module=" + module +
+                      " text=" + meta.text_entries + " names=" + meta.name_entries +
+                      " voices=" + meta.voice_entries + " text_status=" + meta.text_status +
+                      " voice_status=" + meta.voice_status +
+                      " name_status=" + meta.name_status + " result=" + result +
+                      " voice_ready=" + (coverage.ready_exported +
+                                          coverage.ready_materialized) +
+                      " voice_archive_only=" + coverage.archive_only +
+                      " voice_blocked=" + coverage.blocked +
+                      " cache_roots=" +
+                      (OTK10IsFunction(OTK10SourceVoiceCacheRootsText) ?
+                       OTK10SourceVoiceCacheRootsText() : "unavailable"));
+    return result;
+}
+
+function OTK10SourceTextLookup(ptr)
+{
+    if (OTK10SourceMapHash == 0) return void;
+    return OTK10SourceSceneTextMap["" + ptr];
+}
+
+function OTK10SourceTextInfoLookup(ptr)
+{
+    if (OTK10SourceMapHash == 0) return void;
+    return OTK10SourceSceneTextInfo["" + ptr];
+}
+
+function OTK10SourceNameLookup(tag)
+{
+    if (OTK10SourceMapHash == 0) return void;
+    return OTK10SourceSceneNameMap["" + tag];
+}
+
+function OTK10SourceVoiceLookup(token)
+{
+    var row = void;
+    if (OTK10SourceMapHash != 0)
+        row = OTK10SourceSceneVoiceMap["" + token];
+    if (OTK10SourceMapMissing(row))
+    {
+        return %[token: "" + token, status: "unresolved_voice", path: "",
+                 archive: "", entry: "", entry_offset: 0, stored_bytes: 0,
+                 plain_bytes: 0, exported: 0, module_bound: 0, sites: []];
+    }
+    return row;
+}
+
+function OTK10SourceVoicePath(token)
+{
+    var key = "" + token;
+    if (typeof OTK10VoiceCatalog != "void")
+    {
+        try
+        {
+            var bound = OTK10VoiceCatalog[key];
+            if (!OTK10SourceMapMissing(bound) && "" + bound != "") return bound;
+        }
+        catch (eBound) { }
+    }
+    var row = OTK10SourceVoiceLookup(key);
+    if (OTK10SourceMapMissing(row)) return "";
+    if (OTK10SourceVoiceResolverReady() == 1)
+        return OTK10SourceVoiceResolvePath(key, row);
+    if (row.exported == 1) return row.path;
+    return "";
+}
+
+function OTK10SourceVoiceTokenOf(text)
+{
+    if (text.indexOf("#") != 0) return "";
+    var slash = text.indexOf("\\");
+    if (slash < 0) return "";
+    var rest = text.substring(slash + 1);
+    while (rest.indexOf("\\") == 0) rest = rest.substring(1);
+    var dollar = rest.indexOf("$");
+    if (dollar >= 0) rest = rest.substring(0, dollar);
+    if (rest == "" || rest == "0") return "";
+    var allowed = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+    for (var i = 0; i < rest.length; i++)
+    {
+        if (allowed.indexOf(rest.charAt(i)) < 0) return "";
+    }
+    if (rest.length > 32) return "";
+    return rest;
+}
+
+function OTK10H462SourceMapped(framePtr)
+{
+    var ptr = OTK10Read32(framePtr);
+    var text = "";
+    var token = "";
+    if (OTK10ActiveScene == 0 && OTK10SourceMapHash != 0)
+    {
+        text = OTK10SourceSceneTextMap["" + ptr];
+        if (OTK10SourceMapMissing(text))
+            throw new Exception("OTK10_TEXT_UNMAPPED:" + ptr);
+        token = OTK10SourceVoiceTokenOf(text);
+        if (token != "")
+        {
+            var voice = OTK10SourceSceneVoiceMap["" + token];
+            if (OTK10SourceMapMissing(voice))
+                throw new Exception("OTK10_VOICE_UNMAPPED:" + token);
+            if (voice.status == "unresolved_voice" ||
+                voice.status == "voice_lpk_mismatch" ||
+                voice.status == "voice_lpk_missing" ||
+                voice.status == "archive_bounds_invalid" ||
+                voice.status == "exported_payload_missing")
+            {
+                throw new Exception("OTK10_VOICE_BLOCKED:" + token + ":" + voice.status);
+            }
+            if (voice.status == "archive_entry")
+            {
+                if (OTK10SourceVoiceBindToken(token, voice) == 1)
+                {
+                    OTK10SourceMapLog("VOICE_MATERIALIZED_BIND", "token=" + token +
+                                      " path_len=" +
+                                      ("" + OTK10VoiceCatalog[token]).length);
+                }
+                else if (OTK10SourceVoiceDemand(token) == 1 &&
+                         OTK10SourceVoiceBindToken(token, voice) == 1)
+                {
+                    OTK10SourceMapLog("VOICE_DEMAND_BIND", "token=" + token +
+                                      " path_len=" +
+                                      ("" + OTK10VoiceCatalog[token]).length);
+                }
+                else
+                {
+                    OTK10SourceMapLog("VOICE_ARCHIVE_ONLY", "token=" + token +
+                                      " entry_offset=" + voice.entry_offset +
+                                      " stored_bytes=" + voice.stored_bytes +
+                                      " playable=0");
+                }
+            }
+        }
+    }
+
+    var result = 0;
+    if (OTK10IsFunction(OTK10SourcePrevTextHandler))
+        result = OTK10SourcePrevTextHandler(framePtr);
+    else if (OTK10IsFunction(OTK10H462Real))
+        result = OTK10H462Real(framePtr);
+    else
+        throw new Exception("OTK10_TEXT_CONSUMER_MISSING");
+
+    if (OTK10ActiveScene == 0 && OTK10SourceMapHash != 0 && text != "")
+    {
+        var tag = OTK10NameTagOf(text);
+        if (tag != "")
+        {
+            // The character consumer already supports a source-tag fallback
+            // when no name-map row exists (it displays the tag itself and only
+            // uses the row for optional image/offset data).  Do not turn an
+            // absent optional row into a VM stop; log the fallback instead.
+            var nameRow = OTK10SourceSceneNameMap["" + tag];
+            if (OTK10SourceMapMissing(nameRow))
+                OTK10SourceMapLog("NAME_SOURCE_FALLBACK", "tag_len=" + tag.length);
+            if (OTK10IsFunction(OTK10CharacterSetSpeaker))
+                OTK10CharacterSetSpeaker(tag, token);
+            else
+                OTK10Log("NAME_CONSUMER_MISSING", "len=" + tag.length);
+        }
+    }
+    return result;
+}

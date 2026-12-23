@@ -1,0 +1,2318 @@
+// r_scene_media_events.tjs
+// K07 media event adapter / media lifecycle candidate.
+// TJS2 native only: explicit owner dictionaries, quoted dictionary keys with =>,
+// no closures, no JS call/apply/bind, no for-in, no finally, no private clock/timer.
+// All media paths are injected through a resolver and an existing-backend device.
+// This module never opens a decoder, never writes a VM PC, and never emits media bytes.
+
+var RSceneMediaEventsVersion = 'r-scene-media-events/1';
+var RSceneMediaEventsMaxChannels = 32;
+var RSceneMediaEventsMaxFades = 8;
+var RSceneMediaEventsVolumeMax = 1000;
+
+function RSMEIsMissing(v)
+{
+	var t = typeof v;
+	return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSMEString(v)
+{
+	if(RSMEIsMissing(v)) return '';
+	return '' + v;
+}
+
+function RSMEIsNumberValue(v)
+{
+	if(RSMEIsMissing(v)) return 0;
+	var n = 0;
+	try { n = 0 + v; } catch(e) { return 0; }
+	if(n != n) return 0;
+	return 1;
+}
+
+function RSMEIsInt(v)
+{
+	if(!RSMEIsNumberValue(v)) return 0;
+	var n = 0 + v;
+	try { if(Math.floor(n) != n) return 0; } catch(e) { return 0; }
+	return 1;
+}
+
+function RSMEInt(v, def)
+{
+	if(!RSMEIsNumberValue(v)) return def;
+	var n = 0 + v;
+	try { return Math.floor(n); } catch(e) { return def; }
+}
+
+function RSMELower(v)
+{
+	var s = RSMEString(v);
+	try { return s.toLowerCase(); } catch(e) { return s; }
+}
+
+function RSMEIsHex(v)
+{
+	var s = RSMEString(v);
+	if(s.length < 8 || s.length > 128) return 0;
+	var h = '0123456789abcdefABCDEF';
+	for(var i = 0; i < s.length; i++)
+	{
+		if(h.indexOf(s.charAt(i)) < 0) return 0;
+	}
+	return 1;
+}
+
+function RSMEIsId(v)
+{
+	var s = RSMEString(v);
+	if(s.length < 1 || s.length > 96) return 0;
+	var ok = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.';
+	for(var i = 0; i < s.length; i++)
+	{
+		if(ok.indexOf(s.charAt(i)) < 0) return 0;
+	}
+	return 1;
+}
+
+function RSMEIsText(v, maxLen)
+{
+	if(RSMEIsMissing(v)) return 0;
+	var s = RSMEString(v);
+	if(s.length < 1 || s.length > maxLen) return 0;
+	return 1;
+}
+
+function RSMEStateValid(state)
+{
+	if(RSMEIsMissing(state)) return 0;
+	if(RSMEIsMissing(state.ok)) return 0;
+	if(state.ok != 1) return 0;
+	return 1;
+}
+
+function RSMEFail(code, detail)
+{
+	return %['ok' => 0, 'status' => 'blocked', 'code' => RSMEString(code), 'detail' => RSMEString(detail)];
+}
+
+function RSMECap(state, kind, feature)
+{
+	if(RSMEIsMissing(state) || RSMEIsMissing(state.device)) return 0;
+	var caps = state.device.caps;
+	if(RSMEIsMissing(caps)) return 0;
+	var ck = caps[kind];
+	if(RSMEIsMissing(ck)) return 0;
+	var v = ck[feature];
+	if(RSMEIsMissing(v)) return 0;
+	try { if((0 + v) == 1) return 1; } catch(e) { return 0; }
+	return 0;
+}
+
+function RSMECapsEmpty()
+{
+	return %[
+		'voice' => %['play' => 0, 'stop' => 0, 'volume' => 0, 'loop' => 0, 'seek' => 0, 'end' => 0, 'fade' => 0],
+		'se' => %['play' => 0, 'stop' => 0, 'volume' => 0, 'loop' => 0, 'seek' => 0, 'end' => 0, 'overlap' => 0, 'fade' => 0],
+		'bgm' => %['play' => 0, 'stop' => 0, 'volume' => 0, 'loop' => 0, 'seek' => 0, 'end' => 0, 'fade' => 0, 'crossfade' => 0, 'multi' => 0],
+		'movie' => %['play' => 0, 'stop' => 0, 'skip' => 0, 'end' => 0, 'volume' => 0, 'seek' => 0, 'loop' => 0]
+	];
+}
+
+function RSMEClampVolume(v)
+{
+	var n = RSMEInt(v, 0);
+	if(n < 0) n = 0;
+	if(n > RSceneMediaEventsVolumeMax) n = RSceneMediaEventsVolumeMax;
+	return n;
+}
+
+function RSMEArgVolume(args)
+{
+	if(RSMEIsMissing(args) || RSMEIsMissing(args.volume)) return %['ok' => 1, 'present' => 0, 'value' => -1];
+	if(!RSMEIsInt(args.volume)) return %['ok' => 0, 'code' => 'VOLUME_INVALID'];
+	var v = 0 + args.volume;
+	if(v < 0 || v > RSceneMediaEventsVolumeMax) return %['ok' => 0, 'code' => 'VOLUME_RANGE'];
+	return %['ok' => 1, 'present' => 1, 'value' => Math.floor(v)];
+}
+
+function RSMEArgFlag(args, name)
+{
+	if(RSMEIsMissing(args) || RSMEIsMissing(args[name])) return %['ok' => 1, 'present' => 0, 'value' => 0];
+	if(!RSMEIsNumberValue(args[name])) return %['ok' => 0, 'code' => 'FLAG_INVALID', 'detail' => name];
+	var v = 0 + args[name];
+	if(v != 0 && v != 1) return %['ok' => 0, 'code' => 'FLAG_INVALID', 'detail' => name];
+	return %['ok' => 1, 'present' => 1, 'value' => Math.floor(v)];
+}
+
+function RSMEArgIntValue(args, name)
+{
+	if(RSMEIsMissing(args) || RSMEIsMissing(args[name])) return %['ok' => 1, 'present' => 0, 'value' => 0];
+	if(!RSMEIsInt(args[name])) return %['ok' => 0, 'code' => 'ARG_INT_INVALID', 'detail' => name];
+	return %['ok' => 1, 'present' => 1, 'value' => 0 + args[name]];
+}
+
+function RSMEArgText(args, name)
+{
+	if(RSMEIsMissing(args) || RSMEIsMissing(args[name])) return %['ok' => 1, 'present' => 0, 'value' => ''];
+	return %['ok' => 1, 'present' => 1, 'value' => RSMEString(args[name])];
+}
+
+function RSMENormalizeAction(v)
+{
+	var a = RSMEString(v);
+	if(a == 'play_voice' || a == 'voice_play') return 'voice';
+	if(a == 'play_se' || a == 'se_play') return 'se';
+	if(a == 'play_bgm' || a == 'bgm_play') return 'bgm';
+	if(a == 'stop_voice' || a == 'stop_se' || a == 'stop_bgm' || a == 'media_stop') return 'stop';
+	if(a == 'movie_play' || a == 'play_movie') return 'movie';
+	if(a == 'movie_stop') return 'stop';
+	if(a == 'movie_skip') return 'movie_skip';
+	if(a == 'voice_wait' || a == 'movie_wait') return 'wait';
+	return a;
+}
+
+function RSMEKindAllowed(k)
+{
+	if(k == 'voice' || k == 'se' || k == 'bgm' || k == 'movie' || k == 'all') return 1;
+	return 0;
+}
+
+function RSMEBaseResult(event, state)
+{
+	var r = %[
+		'ok' => 0, 'status' => 'blocked', 'code' => '', 'detail' => '',
+		'version' => RSceneMediaEventsVersion, 'event_id' => '', 'source_ref' => void,
+		'task_id' => '', 'logical_time' => -1, 'object_or_channel' => void, 'action' => '',
+		'normalized_action' => '', 'commit_group' => '', 'generation' => 0,
+		'channel' => '', 'handle' => '', 'resource' => void, 'device_time' => void,
+		'token' => void, 'completed' => 0, 'capability' => ''
+	];
+	if(!RSMEIsMissing(state)) r.generation = RSMEInt(state.generation, 0);
+	if(!RSMEIsMissing(event))
+	{
+		if(!RSMEIsMissing(event.event_id)) r.event_id = RSMEString(event.event_id);
+		if(!RSMEIsMissing(event.source_ref)) r.source_ref = event.source_ref;
+		if(!RSMEIsMissing(event.task_id)) r.task_id = RSMEString(event.task_id);
+		if(!RSMEIsMissing(event.logical_time)) r.logical_time = RSMEInt(event.logical_time, -1);
+		if(!RSMEIsMissing(event.object_or_channel)) r.object_or_channel = event.object_or_channel;
+		if(!RSMEIsMissing(event.action)) r.action = RSMEString(event.action);
+		if(!RSMEIsMissing(event.commit_group)) r.commit_group = event.commit_group;
+		if(!RSMEIsMissing(event.object_or_channel) && !RSMEIsMissing(event.object_or_channel.channel)) r.channel = RSMEString(event.object_or_channel.channel);
+	}
+	return r;
+}
+
+function RSMEBlockedResult(state, res, code, detail)
+{
+	res.ok = 0;
+	res.status = 'blocked';
+	res.code = RSMEString(code);
+	res.detail = RSMEString(detail);
+	if(!RSMEIsMissing(state) && !RSMEIsMissing(state.stats)) state.stats.blocked = state.stats.blocked + 1;
+	return res;
+}
+
+function RSMEUnsupportedResult(state, res, capability)
+{
+	res.ok = 0;
+	res.status = 'unsupported';
+	res.code = 'UNSUPPORTED_CAPABILITY';
+	res.capability = RSMEString(capability);
+	res.detail = RSMEString(capability);
+	if(!RSMEIsMissing(state) && !RSMEIsMissing(state.stats)) state.stats.unsupported = state.stats.unsupported + 1;
+	return res;
+}
+
+function RSMEFailedResult(state, res, code, detail)
+{
+	res.ok = 0;
+	res.status = 'failed';
+	res.code = RSMEString(code);
+	res.detail = RSMEString(detail);
+	if(!RSMEIsMissing(state) && !RSMEIsMissing(state.stats)) state.stats.device_errors = state.stats.device_errors + 1;
+	return res;
+}
+
+function RSMEGetChannel(state, id)
+{
+	if(RSMEIsMissing(state) || RSMEIsMissing(state.channels)) return void;
+	return state.channels[id];
+}
+
+function RSMENewChannelRecord(state, id, kind, scope)
+{
+	return %[
+		'id' => id, 'kind' => kind, 'scope' => scope,
+		'generation' => state.generation, 'started_generation' => state.generation, 'bindable_generation' => state.generation,
+		'active' => 0, 'status' => 'idle', 'handle' => '', 'source_ref' => void,
+		'event_id' => '', 'task_id' => '', 'commit_group' => '',
+		'path' => '', 'archive' => '', 'entry' => '', 'hash' => '', 'size' => -1,
+		'volume' => -1, 'base_volume' => -1, 'loop' => -1,
+		'start_logical_time' => -1, 'token_id' => '', 'skip_requested' => 0,
+		'overwrite_count' => 0, 'last_status' => '', 'last_reason' => '',
+		'device_time' => %['logical_start' => -1, 'logical_last' => -1, 'device_start_ms' => -1, 'device_last_ms' => -1, 'duration_ms' => -1, 'seek_base_ms' => 0, 'max_abs_drift_ms' => 0, 'mapping' => 'none']
+	];
+}
+
+function RSMEKindActiveIds(state, kind)
+{
+	var out = [];
+	if(RSMEIsMissing(state) || RSMEIsMissing(state.channel_order)) return out;
+	for(var i = 0; i < state.channel_order.count; i++)
+	{
+		var ch = state.channels[state.channel_order[i]];
+		if(RSMEIsMissing(ch)) continue;
+		if(ch.kind == kind && ch.active == 1) out.push(ch.id);
+	}
+	return out;
+}
+
+function RSMEBgmActiveIds(state)
+{
+	return RSMEKindActiveIds(state, 'bgm');
+}
+
+function RSMEBgmFindSame(state, ids, resource)
+{
+	for(var i = 0; i < ids.count; i++)
+	{
+		var ch = state.channels[ids[i]];
+		if(RSMEIsMissing(ch)) continue;
+		if(ch.hash == resource.hash && ch.path == resource.path) return ch;
+	}
+	return void;
+}
+
+function RSMESEChannelId(id)
+{
+	var s = RSMEString(id);
+	if(s == 'se') return 1;
+	if(s.length < 3) return 0;
+	if(s.substring(0, 2) != 'se') return 0;
+	var d = '0123456789';
+	for(var i = 2; i < s.length; i++)
+	{
+		if(d.indexOf(s.charAt(i)) < 0) return 0;
+	}
+	return 1;
+}
+
+function RSMEDeviceResult(r, fallback)
+{
+	if(RSMEIsMissing(r)) return %['ok' => 0, 'code' => fallback, 'detail' => 'device returned void'];
+	if(RSMEIsMissing(r.ok)) return %['ok' => 0, 'code' => fallback, 'detail' => 'device result has no ok'];
+	var ok = 0;
+	try { if((0 + r.ok) == 1) ok = 1; } catch(e) { ok = 0; }
+	if(ok != 1) return %['ok' => 0, 'code' => (RSMEIsMissing(r.code) ? fallback : RSMEString(r.code)), 'detail' => RSMEString(r.detail)];
+	return r;
+}
+
+// TJS2: a function value read from a dictionary has no implicit owner;
+// device entry points are therefore invoked with an explicit incontextof.
+function RSMEDevicePlay(state, kind, channel, resource, opts)
+{
+	var d = state.device;
+	if(RSMEIsMissing(d) || RSMEIsMissing(d.play)) return %['ok' => 0, 'code' => 'DEVICE_PLAY_MISSING'];
+	var r = void;
+	try
+	{
+		var call = d.play incontextof d;
+		r = call(kind, channel, resource.path, opts);
+	}
+	catch(e) { return %['ok' => 0, 'code' => 'DEVICE_PLAY_EXCEPTION', 'detail' => '' + e]; }
+	r = RSMEDeviceResult(r, 'DEVICE_PLAY_FAILED');
+	if(r.ok != 1) return r;
+	if(RSMEIsMissing(r.handle) || RSMEString(r.handle) == '') return %['ok' => 0, 'code' => 'DEVICE_HANDLE_MISSING'];
+	return r;
+}
+
+function RSMEDeviceStop(state, kind, channel, handle)
+{
+	var d = state.device;
+	if(RSMEIsMissing(d) || RSMEIsMissing(d.stop)) return %['ok' => 0, 'code' => 'DEVICE_STOP_MISSING'];
+	var r = void;
+	try
+	{
+		var call = d.stop incontextof d;
+		r = call(kind, channel, handle);
+	}
+	catch(e) { return %['ok' => 0, 'code' => 'DEVICE_STOP_EXCEPTION', 'detail' => '' + e]; }
+	return RSMEDeviceResult(r, 'DEVICE_STOP_FAILED');
+}
+
+function RSMEDeviceVolume(state, kind, channel, handle, volume)
+{
+	var d = state.device;
+	if(RSMEIsMissing(d) || RSMEIsMissing(d.setVolume)) return %['ok' => 0, 'code' => 'DEVICE_VOLUME_MISSING'];
+	var r = void;
+	try
+	{
+		var call = d.setVolume incontextof d;
+		r = call(kind, channel, handle, volume);
+	}
+	catch(e) { return %['ok' => 0, 'code' => 'DEVICE_VOLUME_EXCEPTION', 'detail' => '' + e]; }
+	return RSMEDeviceResult(r, 'DEVICE_VOLUME_FAILED');
+}
+
+function RSMEDeviceSeek(state, kind, channel, handle, ms)
+{
+	var d = state.device;
+	if(RSMEIsMissing(d) || RSMEIsMissing(d.seek)) return %['ok' => 0, 'code' => 'DEVICE_SEEK_MISSING'];
+	var r = void;
+	try
+	{
+		var call = d.seek incontextof d;
+		r = call(kind, channel, handle, ms);
+	}
+	catch(e) { return %['ok' => 0, 'code' => 'DEVICE_SEEK_EXCEPTION', 'detail' => '' + e]; }
+	return RSMEDeviceResult(r, 'DEVICE_SEEK_FAILED');
+}
+
+function RSMEDeviceSkip(state, kind, channel, handle)
+{
+	var d = state.device;
+	if(RSMEIsMissing(d) || RSMEIsMissing(d.skip)) return %['ok' => 0, 'code' => 'DEVICE_SKIP_MISSING'];
+	var r = void;
+	try
+	{
+		var call = d.skip incontextof d;
+		r = call(kind, channel, handle);
+	}
+	catch(e) { return %['ok' => 0, 'code' => 'DEVICE_SKIP_EXCEPTION', 'detail' => '' + e]; }
+	return RSMEDeviceResult(r, 'DEVICE_SKIP_FAILED');
+}
+
+function RSMEStartMs(r)
+{
+	if(RSMEIsMissing(r) || RSMEIsMissing(r.start_ms)) return -1;
+	return RSMEInt(r.start_ms, -1);
+}
+
+function RSMEDurationMs(r)
+{
+	if(RSMEIsMissing(r) || RSMEIsMissing(r.duration_ms)) return -1;
+	return RSMEInt(r.duration_ms, -1);
+}
+
+function RSMEResourceView(resource)
+{
+	if(RSMEIsMissing(resource)) return void;
+	return %[
+		'path' => resource.path, 'archive' => resource.archive, 'entry' => resource.entry,
+		'hash' => resource.hash, 'size' => resource.size,
+		'source_profile' => resource.source_profile, 'source_sha' => resource.source_sha
+	];
+}
+
+function RSMEDeactivateChannel(state, ch, status, reason, cancelToken)
+{
+	if(RSMEIsMissing(ch)) return;
+	if(cancelToken == 1 && ch.token_id != '') RSMECancelTokenById(state, ch.token_id, reason);
+	if(ch.active == 1)
+	{
+		if(status == 'ended' || status == 'skipped') state.stats.ended = state.stats.ended + 1;
+		else if(status == 'overwritten') state.stats.overwritten = state.stats.overwritten + 1;
+		else if(status == 'scene_changed') state.stats.scene_stopped = state.stats.scene_stopped + 1;
+		else state.stats.stopped = state.stats.stopped + 1;
+	}
+	ch.active = 0;
+	ch.status = status;
+	ch.last_status = status;
+	ch.last_reason = RSMEString(reason);
+	ch.handle = '';
+	ch.token_id = '';
+	ch.skip_requested = 0;
+	ch.bindable_generation = -1;
+}
+
+function RSMEClearChannelFades(state, channelId, reason)
+{
+	for(var i = 0; i < state.fades.count; i++)
+	{
+		var f = state.fades[i];
+		if(f.active == 1 && f.channel == channelId)
+		{
+			f.active = 0;
+			f.status = reason;
+		}
+	}
+}
+
+function RSMEDeviceTimeStart(state, r, seekMs)
+{
+	var startMs = RSMEStartMs(r);
+	return %[
+		'logical_start' => state.logical_time, 'logical_last' => state.logical_time,
+		'device_start_ms' => startMs, 'device_last_ms' => startMs,
+		'duration_ms' => RSMEDurationMs(r), 'seek_base_ms' => seekMs,
+		'max_abs_drift_ms' => 0, 'mapping' => 'injected logical_time vs device_ms'
+	];
+}
+
+function RSMEActivateChannel(state, ch, event, resource, r, opts, token)
+{
+	ch.active = 1;
+	ch.status = opts.status;
+	ch.handle = RSMEString(r.handle);
+	ch.generation = state.generation;
+	ch.started_generation = state.generation;
+	ch.bindable_generation = state.generation;
+	ch.source_ref = event.source_ref;
+	ch.event_id = RSMEString(event.event_id);
+	ch.task_id = RSMEString(event.task_id);
+	ch.commit_group = event.commit_group;
+	ch.path = resource.path;
+	ch.archive = resource.archive;
+	ch.entry = resource.entry;
+	ch.hash = resource.hash;
+	ch.size = resource.size;
+	ch.volume = opts.volume;
+	ch.base_volume = opts.volume;
+	ch.loop = opts.loop;
+	ch.start_logical_time = state.logical_time;
+	ch.device_time = RSMEDeviceTimeStart(state, r, opts.seek_ms);
+	ch.token_id = '';
+	ch.skip_requested = 0;
+	if(!RSMEIsMissing(token))
+	{
+		var br = RSMETokenBind(state, token, ch, event);
+		if(br.ok != 1)
+		{
+			RSMEDeviceStop(state, ch.kind, ch.id, ch.handle);
+			RSceneMediaEventsCancelToken(state, token.token_id, 'bind_failed');
+			ch.active = 0;
+			ch.status = 'bind_failed';
+			ch.handle = '';
+			ch.bindable_generation = -1;
+			return %['ok' => 0, 'code' => br.code, 'detail' => br.detail];
+		}
+	}
+	state.stats.started = state.stats.started + 1;
+	return %['ok' => 1];
+}
+
+function RSMEPrepareChannel(state, event, kind, channelId, scope)
+{
+	if(!RSMEIsId(channelId)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'CHANNEL_ID_INVALID'];
+	var ch = RSMEGetChannel(state, channelId);
+	if(!RSMEIsMissing(ch) && ch.kind != kind) return %['ok' => 0, 'status' => 'blocked', 'code' => 'CHANNEL_KIND_CONFLICT'];
+	if(RSMEIsMissing(ch))
+	{
+		if(state.channel_order.count >= RSceneMediaEventsMaxChannels) return %['ok' => 0, 'status' => 'blocked', 'code' => 'CHANNEL_LIMIT'];
+		ch = RSMENewChannelRecord(state, channelId, kind, scope);
+		state.channels[channelId] = ch;
+		state.channel_order.push(channelId);
+	}
+	ch.scope = scope;
+	if(ch.active == 1)
+	{
+		if(!RSMECap(state, kind, 'stop')) return %['ok' => 0, 'status' => 'unsupported', 'code' => 'UNSUPPORTED_CAPABILITY', 'capability' => kind + '.stop'];
+		var oldToken = ch.token_id;
+		var oldSource = ch.source_ref;
+		var oldEvent = ch.event_id;
+		var sr = RSMEDeviceStop(state, kind, ch.id, ch.handle);
+		if(sr.ok != 1)
+		{
+			state.stats.device_errors = state.stats.device_errors + 1;
+			return %['ok' => 0, 'status' => 'failed', 'code' => sr.code, 'detail' => sr.detail];
+		}
+		if(oldToken != '') RSceneMediaEventsCancelToken(state, oldToken, 'overwritten');
+		RSMEDeactivateChannel(state, ch, 'overwritten', 'overwritten', 0);
+		RSMEClearChannelFades(state, ch.id, 'overwritten');
+		ch.overwrite_count = ch.overwrite_count + 1;
+		RSMEEmit(state, 'media_overwritten', %['event_id' => event.event_id, 'channel' => ch.id, 'token_id' => oldToken, 'status' => 'overwritten', 'source_ref' => oldSource, 'detail' => oldEvent]);
+	}
+	RSMEClearChannelFades(state, ch.id, 'restart');
+	ch.status = 'starting';
+	return %['ok' => 1, 'channel' => ch];
+}
+
+function RSMETokenView(t)
+{
+	if(RSMEIsMissing(t)) return void;
+	return %[
+		'token_id' => t.token_id, 'task_id' => t.task_id, 'reason' => t.reason,
+		'completion_or_cancel_condition' => t.completion_or_cancel_condition,
+		'generation' => t.generation, 'state' => t.state, 'completion' => t.completion,
+		'cancel_reason' => t.cancel_reason, 'channel' => t.channel, 'handle' => t.handle,
+		'commit_group' => t.commit_group, 'source_ref' => t.source_ref,
+		'created_logical_time' => t.created_logical_time, 'completed_logical_time' => t.completed_logical_time
+	];
+}
+
+function RSMETokenBind(state, token, ch, event)
+{
+	if(RSMEIsMissing(token)) return %['ok' => 0, 'code' => 'TOKEN_REQUIRED'];
+	if(token.state != 'pending') return %['ok' => 0, 'code' => 'TOKEN_NOT_PENDING'];
+	if(token.channel != '') return %['ok' => 0, 'code' => 'TOKEN_ALREADY_BOUND'];
+	if(token.generation != state.generation) return %['ok' => 0, 'code' => 'TOKEN_GENERATION_MISMATCH'];
+	if(ch.bindable_generation != state.generation) return %['ok' => 0, 'code' => 'CHANNEL_FROM_OLD_GENERATION'];
+	token.channel = ch.id;
+	token.handle = ch.handle;
+	token.commit_group = event.commit_group;
+	token.source_ref = event.source_ref;
+	token.event_id = RSMEString(event.event_id);
+	ch.token_id = token.token_id;
+	return %['ok' => 1];
+}
+
+function RSMETokenComplete(state, token, completion, event)
+{
+	if(RSMEIsMissing(token)) return %['ok' => 0, 'completed' => 0, 'code' => 'TOKEN_REQUIRED'];
+	if(token.state != 'pending') return %['ok' => 1, 'status' => 'already_' + token.state, 'completed' => 0, 'token' => RSMETokenView(token)];
+	token.state = 'completed';
+	token.completion = RSMEString(completion);
+	token.completed_logical_time = state.logical_time;
+	if(token.channel != '')
+	{
+		var ch = RSMEGetChannel(state, token.channel);
+		if(!RSMEIsMissing(ch) && ch.token_id == token.token_id) ch.token_id = '';
+	}
+	state.stats.completed_tokens = state.stats.completed_tokens + 1;
+	RSMEEmit(state, 'token_completed', %['token_id' => token.token_id, 'channel' => token.channel, 'status' => 'completed', 'detail' => token.completion, 'source_ref' => token.source_ref]);
+	return %['ok' => 1, 'status' => 'completed', 'completed' => 1, 'token' => RSMETokenView(token)];
+}
+
+function RSMECancelTokenById(state, id, reason)
+{
+	if(RSMEString(id) == '') return %['ok' => 1, 'status' => 'none', 'canceled' => 0];
+	return RSceneMediaEventsCancelToken(state, id, reason);
+}
+
+function RSMEValidateTokenSpec(state, args, event)
+{
+	var spec = void;
+	var bindId = '';
+	if(!RSMEIsMissing(args) && !RSMEIsMissing(args.token)) spec = args.token;
+	if(!RSMEIsMissing(args) && !RSMEIsMissing(args.wait_token)) spec = args.wait_token;
+	if(!RSMEIsMissing(args) && !RSMEIsMissing(args.bind_token_id)) bindId = RSMEString(args.bind_token_id);
+	if(!RSMEIsMissing(spec) && bindId != '') return %['ok' => 0, 'code' => 'WAIT_TOKEN_AMBIGUOUS', 'detail' => 'token and bind_token_id'];
+	if(!RSMEIsMissing(spec))
+	{
+		var tid = '';
+		var task = '';
+		var reason = '';
+		var cond = '';
+		if(RSMEIsMissing(spec.token_id)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'token_id'];
+		tid = RSMEString(spec.token_id);
+		if(!RSMEIsId(tid)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'token_id'];
+		if(RSMEIsMissing(spec.task_id)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'task_id'];
+		task = RSMEString(spec.task_id);
+		if(!RSMEIsId(task)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'task_id'];
+		if(RSMEIsMissing(spec.reason)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'reason'];
+		reason = RSMEString(spec.reason);
+		if(!RSMEIsText(reason, 256)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'reason'];
+		if(RSMEIsMissing(spec.completion_or_cancel_condition)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'completion_or_cancel_condition'];
+		cond = RSMEString(spec.completion_or_cancel_condition);
+		if(!RSMEIsText(cond, 512)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'completion_or_cancel_condition'];
+		if(RSMEIsMissing(spec.generation)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'generation'];
+		if(!RSMEIsInt(spec.generation)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_FIELD', 'detail' => 'generation'];
+		if((0 + spec.generation) != state.generation) return %['ok' => 0, 'code' => 'WAIT_TOKEN_GENERATION_MISMATCH', 'detail' => 'generation'];
+		if(!RSMEIsMissing(state.tokens[tid])) return %['ok' => 0, 'code' => 'WAIT_TOKEN_DUPLICATE', 'detail' => tid];
+		return %['ok' => 1, 'present' => 1, 'spec' => spec, 'token' => void];
+	}
+	if(bindId != '')
+	{
+		var t = state.tokens[bindId];
+		if(RSMEIsMissing(t)) return %['ok' => 0, 'code' => 'WAIT_TOKEN_NOT_FOUND', 'detail' => bindId];
+		if(t.state != 'pending') return %['ok' => 0, 'code' => 'WAIT_TOKEN_NOT_PENDING', 'detail' => bindId];
+		if(t.generation != state.generation) return %['ok' => 0, 'code' => 'WAIT_TOKEN_GENERATION_MISMATCH', 'detail' => bindId];
+		if(t.channel != '') return %['ok' => 0, 'code' => 'WAIT_TOKEN_ALREADY_BOUND', 'detail' => bindId];
+		return %['ok' => 1, 'present' => 1, 'spec' => void, 'token' => t];
+	}
+	var wf = RSMEArgFlag(args, 'wait');
+	if(wf.ok != 1) return %['ok' => 0, 'code' => wf.code, 'detail' => wf.detail];
+	if(wf.present == 1 && wf.value == 1) return %['ok' => 0, 'code' => 'WAIT_TOKEN_REQUIRED', 'detail' => 'wait=1'];
+	return %['ok' => 1, 'present' => 0, 'spec' => void, 'token' => void];
+}
+
+function RSMECreateValidatedToken(state, ts, event)
+{
+	if(ts.present != 1) return %['ok' => 1, 'token' => void, 'created' => 0];
+	if(!RSMEIsMissing(ts.token)) return %['ok' => 1, 'token' => ts.token, 'created' => 0];
+	var cr = RSceneMediaEventsCreateWaitToken(state, ts.spec);
+	if(cr.ok != 1) return cr;
+	return %['ok' => 1, 'token' => cr.token, 'created' => 1];
+}
+
+function RSMECallResolver(state, event, kind, channel)
+{
+	var req = %[
+		'profile' => state.profile, 'kind' => kind, 'channel' => channel,
+		'source_ref' => event.source_ref, 'event_id' => event.event_id,
+		'task_id' => event.task_id, 'commit_group' => event.commit_group
+	];
+	var r = void;
+	try
+	{
+		var fn = state.resolver incontextof state;
+		r = fn(req);
+	}
+	catch(e) { return %['ok' => 0, 'code' => 'RESOLVER_EXCEPTION', 'detail' => '' + e]; }
+	if(RSMEIsMissing(r)) return %['ok' => 0, 'code' => 'RESOLVER_EMPTY'];
+	if(RSMEIsMissing(r.ok) || (0 + r.ok) != 1)
+	{
+		var c = 'RESOURCE_MISSING';
+		if(!RSMEIsMissing(r) && !RSMEIsMissing(r.code)) c = RSMEString(r.code);
+		return %['ok' => 0, 'code' => c, 'detail' => (RSMEIsMissing(r) ? '' : RSMEString(r.detail))];
+	}
+	var path = '';
+	var archive = '';
+	var entry = '';
+	var hash = '';
+	var sp = '';
+	var ss = '';
+	if(RSMEIsMissing(r.path) || RSMEIsMissing(r.archive) || RSMEIsMissing(r.entry) || RSMEIsMissing(r.hash)) return %['ok' => 0, 'code' => 'RESOURCE_IDENTITY_INCOMPLETE'];
+	path = RSMEString(r.path);
+	archive = RSMEString(r.archive);
+	entry = RSMEString(r.entry);
+	hash = RSMEString(r.hash);
+	if(path == '' || archive == '' || entry == '' || hash == '') return %['ok' => 0, 'code' => 'RESOURCE_IDENTITY_INCOMPLETE'];
+	if(!RSMEIsHex(hash)) return %['ok' => 0, 'code' => 'RESOURCE_HASH_INVALID'];
+	if(RSMEIsMissing(r.source_profile) || RSMEIsMissing(r.source_sha)) return %['ok' => 0, 'code' => 'RESOURCE_SOURCE_MISSING'];
+	sp = RSMEString(r.source_profile);
+	ss = RSMEString(r.source_sha);
+	if(sp != state.profile || sp != event.source_ref.profile) return %['ok' => 0, 'code' => 'SOURCE_PROFILE_MISMATCH', 'detail' => sp];
+	if(RSMELower(ss) != RSMELower(event.source_ref.source_sha)) return %['ok' => 0, 'code' => 'SOURCE_SHA_MISMATCH', 'detail' => ss];
+	return %['ok' => 1, 'path' => path, 'archive' => archive, 'entry' => entry, 'hash' => hash, 'size' => RSMEInt(r.size, -1), 'source_profile' => sp, 'source_sha' => ss];
+}
+
+function RSMEFadeView(f)
+{
+	if(RSMEIsMissing(f)) return void;
+	return %[
+		'fade_id' => f.fade_id, 'channel' => f.channel, 'generation' => f.generation,
+		'active' => f.active, 'status' => f.status, 'from' => f.from, 'to' => f.to,
+		'duration_ms' => f.duration_ms, 'start_logical' => f.start_logical,
+		'last_logical' => f.last_logical, 'last_volume' => f.last_volume,
+		'on_complete' => f.on_complete, 'event_id' => f.event_id, 'last_error' => f.last_error
+	];
+}
+
+function RSMEFadeCanAlloc(state, need)
+{
+	var free = 0;
+	for(var i = 0; i < state.fades.count; i++)
+	{
+		if(state.fades[i].active == 0) free = free + 1;
+	}
+	free = free + (RSceneMediaEventsMaxFades - state.fades.count);
+	if(free >= need) return 1;
+	return 0;
+}
+
+function RSMEFadeAlloc(state, event, ch, from, to, duration, onComplete)
+{
+	if(!RSMEFadeCanAlloc(state, 1)) return %['ok' => 0, 'code' => 'FADE_LIMIT'];
+	var slot = -1;
+	for(var i = 0; i < state.fades.count; i++)
+	{
+		if(state.fades[i].active == 0) { slot = i; break; }
+	}
+	if(slot < 0)
+	{
+		state.fades.push(%['fade_id' => '', 'active' => 0]);
+		slot = state.fades.count - 1;
+	}
+	state.fade_seq = state.fade_seq + 1;
+	var f = %[
+		'fade_id' => 'fade-' + state.fade_seq, 'channel' => ch.id, 'generation' => ch.generation,
+		'active' => 1, 'status' => 'active', 'from' => RSMEClampVolume(from), 'to' => RSMEClampVolume(to),
+		'duration_ms' => duration, 'start_logical' => state.logical_time, 'last_logical' => state.logical_time,
+		'last_volume' => RSMEClampVolume(from), 'on_complete' => onComplete,
+		'event_id' => event.event_id, 'source_ref' => event.source_ref, 'last_error' => ''
+	];
+	state.fades[slot] = f;
+	return %['ok' => 1, 'fade' => f];
+}
+
+function RSMEEmit(state, type, fields)
+{
+	if(!RSMEStateValid(state)) return void;
+	var base = %[
+		'type' => type, 'generation' => state.generation, 'logical_time' => state.logical_time,
+		'event_id' => '', 'channel' => '', 'token_id' => '', 'status' => '', 'code' => '', 'detail' => '', 'source_ref' => void
+	];
+	if(!RSMEIsMissing(fields))
+	{
+		if(!RSMEIsMissing(fields.event_id)) base.event_id = fields.event_id;
+		if(!RSMEIsMissing(fields.channel)) base.channel = fields.channel;
+		if(!RSMEIsMissing(fields.token_id)) base.token_id = fields.token_id;
+		if(!RSMEIsMissing(fields.status)) base.status = fields.status;
+		if(!RSMEIsMissing(fields.code)) base.code = fields.code;
+		if(!RSMEIsMissing(fields.detail)) base.detail = fields.detail;
+		if(!RSMEIsMissing(fields.source_ref)) base.source_ref = fields.source_ref;
+	}
+	for(var i = 0; i < state.callbacks.count; i++)
+	{
+		var cb = state.callbacks[i];
+		if(cb.active != 1) continue;
+		var cr = RSMECallbackResult(base, cb);
+		var target = state;
+		if(!RSMEIsMissing(cb.owner_obj)) target = cb.owner_obj;
+		try
+		{
+			var call = cb.fn incontextof target;
+			call(cr);
+		}
+		catch(e)
+		{
+			state.stats.callback_errors = state.stats.callback_errors + 1;
+			state.last_callback_error = '' + e;
+		}
+	}
+	return base;
+}
+
+function RSMECallbackResult(base, cb)
+{
+	return %[
+		'type' => base.type, 'owner' => cb.owner, 'callback_id' => cb.callback_id,
+		'generation' => base.generation, 'logical_time' => base.logical_time,
+		'event_id' => base.event_id, 'channel' => base.channel, 'token_id' => base.token_id,
+		'status' => base.status, 'code' => base.code, 'detail' => base.detail, 'source_ref' => base.source_ref
+	];
+}
+
+function RSMEFadeStopChannel(state, event, ch, duration, reason)
+{
+	var res = RSMEBaseResult(event, state);
+	res.channel = ch.id;
+	if(duration <= 0) return RSMEBlockedResult(state, res, 'FADE_DURATION_INVALID', 'duration_ms');
+	if(!RSMECap(state, ch.kind, 'volume')) return RSMEUnsupportedResult(state, res, ch.kind + '.volume');
+	if(!RSMECap(state, ch.kind, 'fade')) return RSMEUnsupportedResult(state, res, ch.kind + '.fade');
+	if(ch.volume < 0) return RSMEBlockedResult(state, res, 'VOLUME_UNKNOWN', 'channel has no known volume');
+	RSMEClearChannelFades(state, ch.id, 'superseded');
+	var fr = RSMEFadeAlloc(state, event, ch, ch.volume, 0, duration, 'stop');
+	if(fr.ok != 1) return RSMEBlockedResult(state, res, fr.code, fr.detail);
+	res.ok = 1;
+	res.status = 'fading_stop';
+	res.code = '';
+	res.fade = RSMEFadeView(fr.fade);
+	RSMEEmit(state, 'media_fading_stop', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => 'fading_stop', 'source_ref' => event.source_ref, 'detail' => reason]);
+	return res;
+}
+
+function RSMEStopOneChannel(state, ch, event, reason)
+{
+	if(!RSMECap(state, ch.kind, 'stop')) return %['ok' => 0, 'status' => 'unsupported', 'code' => 'UNSUPPORTED_CAPABILITY', 'capability' => ch.kind + '.stop'];
+	var tok = ch.token_id;
+	var sr = RSMEDeviceStop(state, ch.kind, ch.id, ch.handle);
+	if(sr.ok != 1)
+	{
+		state.stats.device_errors = state.stats.device_errors + 1;
+		return %['ok' => 0, 'status' => 'failed', 'code' => sr.code, 'detail' => sr.detail];
+	}
+	var tv = void;
+	if(tok != '')
+	{
+		var cr = RSceneMediaEventsCancelToken(state, tok, reason);
+		if(cr.ok == 1) tv = cr.token;
+	}
+	var oldSource = ch.source_ref;
+	RSMEClearChannelFades(state, ch.id, 'stopped');
+	RSMEDeactivateChannel(state, ch, 'stopped', reason, 0);
+	RSMEEmit(state, 'media_stopped', %['event_id' => event.event_id, 'channel' => ch.id, 'token_id' => tok, 'status' => 'stopped', 'source_ref' => oldSource, 'detail' => reason]);
+	return %['ok' => 1, 'status' => 'stopped', 'token' => tv, 'channel' => ch.id];
+}
+
+function RSMEActionVoice(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	if(oc.kind != 'voice') return RSMEBlockedResult(state, res, 'ACTION_CHANNEL_MISMATCH', 'voice requires kind=voice');
+	if(oc.channel != 'voice') return RSMEBlockedResult(state, res, 'VOICE_CHANNEL_INVALID', 'voice channel must be voice');
+	var args = event.typed_args;
+	var vol = RSMEArgVolume(args);
+	if(vol.ok != 1) return RSMEBlockedResult(state, res, vol.code, 'volume');
+	var loop = RSMEArgFlag(args, 'loop');
+	if(loop.ok != 1) return RSMEBlockedResult(state, res, loop.code, loop.detail);
+	var seek = RSMEArgIntValue(args, 'seek_ms');
+	if(seek.ok != 1) return RSMEBlockedResult(state, res, seek.code, seek.detail);
+	var fade = RSMEArgIntValue(args, 'fade_ms');
+	if(fade.ok != 1) return RSMEBlockedResult(state, res, fade.code, fade.detail);
+	if(fade.present == 1 && fade.value > 0) return RSMEUnsupportedResult(state, res, 'voice.fade');
+	var scope = RSMEArgText(args, 'scope');
+	if(scope.ok != 1) return RSMEBlockedResult(state, res, 'SCOPE_INVALID', 'scope');
+	if(scope.present == 1 && scope.value != 'scene') return RSMEBlockedResult(state, res, 'SCOPE_NOT_ALLOWED', 'voice is scene scoped');
+	var ts = RSMEValidateTokenSpec(state, args, event);
+	if(ts.ok != 1) return RSMEBlockedResult(state, res, ts.code, ts.detail);
+	if(!RSMECap(state, 'voice', 'play')) return RSMEUnsupportedResult(state, res, 'voice.play');
+	if(vol.present == 1 && !RSMECap(state, 'voice', 'volume')) return RSMEUnsupportedResult(state, res, 'voice.volume');
+	if(loop.present == 1 && loop.value == 1 && !RSMECap(state, 'voice', 'loop')) return RSMEUnsupportedResult(state, res, 'voice.loop');
+	if(seek.present == 1 && !RSMECap(state, 'voice', 'seek')) return RSMEUnsupportedResult(state, res, 'voice.seek');
+	if(ts.present == 1 && !RSMECap(state, 'voice', 'end')) return RSMEUnsupportedResult(state, res, 'voice.end');
+	var resource = RSMECallResolver(state, event, 'voice', 'voice');
+	if(resource.ok != 1) return RSMEBlockedResult(state, res, resource.code, resource.detail);
+	var existing = RSMEGetChannel(state, 'voice');
+	if(!RSMEIsMissing(existing) && existing.active == 1 && !RSMECap(state, 'voice', 'stop')) return RSMEUnsupportedResult(state, res, 'voice.stop');
+	var token = void;
+	var tr = RSMECreateValidatedToken(state, ts, event);
+	if(tr.ok != 1) return RSMEBlockedResult(state, res, tr.code, tr.detail);
+	token = tr.token;
+	var prep = RSMEPrepareChannel(state, event, 'voice', 'voice', 'scene');
+	if(prep.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'prepare_failed');
+		if(prep.status == 'unsupported') return RSMEUnsupportedResult(state, res, prep.capability);
+		return RSMEFailedResult(state, res, prep.code, prep.detail);
+	}
+	var ch = prep.channel;
+	var opts = %['volume' => (vol.present == 1 ? vol.value : -1), 'loop' => (loop.present == 1 ? loop.value : -1), 'seek_ms' => (seek.present == 1 ? seek.value : 0), 'generation' => state.generation, 'status' => 'playing'];
+	var dr = RSMEDevicePlay(state, 'voice', 'voice', resource, opts);
+	if(dr.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'start_failed');
+		ch.status = 'start_failed';
+		state.stats.start_failed = state.stats.start_failed + 1;
+		return RSMEFailedResult(state, res, dr.code, dr.detail);
+	}
+	var ar = RSMEActivateChannel(state, ch, event, resource, dr, opts, token);
+	if(ar.ok != 1) return RSMEFailedResult(state, res, ar.code, ar.detail);
+	res.ok = 1;
+	res.status = 'started';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.resource = RSMEResourceView(resource);
+	res.device_time = ch.device_time;
+	res.token = RSMETokenView(token);
+	res.completed = 0;
+	RSMEEmit(state, 'media_started', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => 'started', 'source_ref' => event.source_ref, 'detail' => resource.path]);
+	return res;
+}
+
+function RSMEActionSe(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	if(oc.kind != 'se') return RSMEBlockedResult(state, res, 'ACTION_CHANNEL_MISMATCH', 'se requires kind=se');
+	if(!RSMESEChannelId(oc.channel)) return RSMEBlockedResult(state, res, 'SE_CHANNEL_INVALID', oc.channel);
+	var args = event.typed_args;
+	var vol = RSMEArgVolume(args);
+	if(vol.ok != 1) return RSMEBlockedResult(state, res, vol.code, 'volume');
+	var loop = RSMEArgFlag(args, 'loop');
+	if(loop.ok != 1) return RSMEBlockedResult(state, res, loop.code, loop.detail);
+	var seek = RSMEArgIntValue(args, 'seek_ms');
+	if(seek.ok != 1) return RSMEBlockedResult(state, res, seek.code, seek.detail);
+	var overlap = RSMEArgFlag(args, 'overlap');
+	if(overlap.ok != 1) return RSMEBlockedResult(state, res, overlap.code, overlap.detail);
+	var fade = RSMEArgIntValue(args, 'fade_ms');
+	if(fade.ok != 1) return RSMEBlockedResult(state, res, fade.code, fade.detail);
+	if(fade.present == 1 && fade.value > 0) return RSMEUnsupportedResult(state, res, 'se.fade');
+	var scope = RSMEArgText(args, 'scope');
+	if(scope.ok != 1) return RSMEBlockedResult(state, res, 'SCOPE_INVALID', 'scope');
+	if(scope.present == 1 && scope.value != 'scene') return RSMEBlockedResult(state, res, 'SCOPE_NOT_ALLOWED', 'se is scene scoped');
+	var ts = RSMEValidateTokenSpec(state, args, event);
+	if(ts.ok != 1) return RSMEBlockedResult(state, res, ts.code, ts.detail);
+	if(!RSMECap(state, 'se', 'play')) return RSMEUnsupportedResult(state, res, 'se.play');
+	if(vol.present == 1 && !RSMECap(state, 'se', 'volume')) return RSMEUnsupportedResult(state, res, 'se.volume');
+	if(loop.present == 1 && loop.value == 1 && !RSMECap(state, 'se', 'loop')) return RSMEUnsupportedResult(state, res, 'se.loop');
+	if(seek.present == 1 && !RSMECap(state, 'se', 'seek')) return RSMEUnsupportedResult(state, res, 'se.seek');
+	if(ts.present == 1 && !RSMECap(state, 'se', 'end')) return RSMEUnsupportedResult(state, res, 'se.end');
+	var active = RSMEKindActiveIds(state, 'se');
+	var target = RSMEGetChannel(state, oc.channel);
+	if(active.count > 0)
+	{
+		if(!RSMEIsMissing(target) && target.active == 1)
+		{
+			if(overlap.present == 1 && overlap.value == 1) return RSMEBlockedResult(state, res, 'SE_CHANNEL_BUSY', oc.channel);
+			if(!RSMECap(state, 'se', 'stop')) return RSMEUnsupportedResult(state, res, 'se.stop');
+		}
+		else
+		{
+			if(!RSMECap(state, 'se', 'overlap')) return RSMEUnsupportedResult(state, res, 'se.overlap');
+		}
+	}
+	var resource = RSMECallResolver(state, event, 'se', oc.channel);
+	if(resource.ok != 1) return RSMEBlockedResult(state, res, resource.code, resource.detail);
+	var tr = RSMECreateValidatedToken(state, ts, event);
+	if(tr.ok != 1) return RSMEBlockedResult(state, res, tr.code, tr.detail);
+	var token = tr.token;
+	var prep = RSMEPrepareChannel(state, event, 'se', oc.channel, 'scene');
+	if(prep.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'prepare_failed');
+		if(prep.status == 'unsupported') return RSMEUnsupportedResult(state, res, prep.capability);
+		return RSMEFailedResult(state, res, prep.code, prep.detail);
+	}
+	var ch = prep.channel;
+	var opts = %['volume' => (vol.present == 1 ? vol.value : -1), 'loop' => (loop.present == 1 ? loop.value : -1), 'seek_ms' => (seek.present == 1 ? seek.value : 0), 'generation' => state.generation, 'status' => 'playing'];
+	var dr = RSMEDevicePlay(state, 'se', ch.id, resource, opts);
+	if(dr.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'start_failed');
+		ch.status = 'start_failed';
+		state.stats.start_failed = state.stats.start_failed + 1;
+		return RSMEFailedResult(state, res, dr.code, dr.detail);
+	}
+	var ar = RSMEActivateChannel(state, ch, event, resource, dr, opts, token);
+	if(ar.ok != 1) return RSMEFailedResult(state, res, ar.code, ar.detail);
+	res.ok = 1;
+	res.status = 'started';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.resource = RSMEResourceView(resource);
+	res.device_time = ch.device_time;
+	res.token = RSMETokenView(token);
+	res.completed = 0;
+	RSMEEmit(state, 'media_started', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => 'started', 'source_ref' => event.source_ref, 'detail' => resource.path]);
+	return res;
+}
+
+function RSMEBgmCrossfade(state, event, res, resource, active, vol, loop, seek, duration)
+{
+	var oldId = active[0];
+	var oldCh = state.channels[oldId];
+	if(RSMEIsMissing(oldCh)) return RSMEBlockedResult(state, res, 'BGM_OLD_CHANNEL_MISSING', oldId);
+	if(oldCh.volume < 0) return RSMEBlockedResult(state, res, 'VOLUME_UNKNOWN', 'old bgm volume');
+	if(oldCh.token_id != '') RSceneMediaEventsCancelToken(state, oldCh.token_id, 'crossfaded');
+	var newId = 'bgm';
+	if(oldId == 'bgm') newId = 'bgm_b';
+	var newExisting = RSMEGetChannel(state, newId);
+	if(!RSMEIsMissing(newExisting) && newExisting.active == 1) return RSMEBlockedResult(state, res, 'BGM_SLOTS_BUSY', newId);
+	var prep = RSMEPrepareChannel(state, event, 'bgm', newId, oldCh.scope);
+	if(prep.ok != 1)
+	{
+		if(prep.status == 'unsupported') return RSMEUnsupportedResult(state, res, prep.capability);
+		return RSMEFailedResult(state, res, prep.code, prep.detail);
+	}
+	var newCh = prep.channel;
+	var opts = %['volume' => 0, 'loop' => (loop.present == 1 ? loop.value : -1), 'seek_ms' => (seek.present == 1 ? seek.value : 0), 'generation' => state.generation, 'status' => 'crossfading'];
+	var dr = RSMEDevicePlay(state, 'bgm', newId, resource, opts);
+	if(dr.ok != 1)
+	{
+		newCh.status = 'start_failed';
+		state.stats.start_failed = state.stats.start_failed + 1;
+		return RSMEFailedResult(state, res, dr.code, dr.detail);
+	}
+	var ar = RSMEActivateChannel(state, newCh, event, resource, dr, opts, void);
+	if(ar.ok != 1) return RSMEFailedResult(state, res, ar.code, ar.detail);
+	var f1 = RSMEFadeAlloc(state, event, oldCh, oldCh.volume, 0, duration, 'stop');
+	if(f1.ok != 1)
+	{
+		RSMEDeviceStop(state, 'bgm', newCh.id, newCh.handle);
+		RSMEDeactivateChannel(state, newCh, 'start_failed', 'fade_alloc_failed', 0);
+		return RSMEBlockedResult(state, res, f1.code, f1.detail);
+	}
+	var f2 = RSMEFadeAlloc(state, event, newCh, 0, vol.value, duration, 'none');
+	if(f2.ok != 1)
+	{
+		f1.fade.active = 0;
+		f1.fade.status = 'rollback';
+		RSMEDeviceStop(state, 'bgm', newCh.id, newCh.handle);
+		RSMEDeactivateChannel(state, newCh, 'start_failed', 'fade_alloc_failed', 0);
+		return RSMEBlockedResult(state, res, f2.code, f2.detail);
+	}
+	res.ok = 1;
+	res.status = 'crossfading';
+	res.code = '';
+	res.detail = '';
+	res.channel = newCh.id;
+	res.handle = newCh.handle;
+	res.resource = RSMEResourceView(resource);
+	res.device_time = newCh.device_time;
+	res.slots = [oldId, newId];
+	res.fades = [RSMEFadeView(f1.fade), RSMEFadeView(f2.fade)];
+	RSMEEmit(state, 'bgm_crossfade_started', %['event_id' => event.event_id, 'channel' => newCh.id, 'status' => 'crossfading', 'source_ref' => event.source_ref, 'detail' => oldId + '->' + newId]);
+	return res;
+}
+
+function RSMEActionBgm(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	if(oc.kind != 'bgm') return RSMEBlockedResult(state, res, 'ACTION_CHANNEL_MISMATCH', 'bgm requires kind=bgm');
+	if(oc.channel != 'bgm') return RSMEBlockedResult(state, res, 'BGM_CHANNEL_INVALID', 'bgm channel must be bgm');
+	var args = event.typed_args;
+	var vol = RSMEArgVolume(args);
+	if(vol.ok != 1) return RSMEBlockedResult(state, res, vol.code, 'volume');
+	var loop = RSMEArgFlag(args, 'loop');
+	if(loop.ok != 1) return RSMEBlockedResult(state, res, loop.code, loop.detail);
+	var seek = RSMEArgIntValue(args, 'seek_ms');
+	if(seek.ok != 1) return RSMEBlockedResult(state, res, seek.code, seek.detail);
+	var fade = RSMEArgIntValue(args, 'fade_ms');
+	if(fade.ok != 1) return RSMEBlockedResult(state, res, fade.code, fade.detail);
+	var cross = RSMEArgIntValue(args, 'crossfade_ms');
+	if(cross.ok != 1) return RSMEBlockedResult(state, res, cross.code, cross.detail);
+	var mode = RSMEArgText(args, 'mode');
+	if(mode.ok != 1) return RSMEBlockedResult(state, res, 'BGM_MODE_INVALID', 'mode');
+	var scope = RSMEArgText(args, 'scope');
+	if(scope.ok != 1) return RSMEBlockedResult(state, res, 'BGM_SCOPE_INVALID', 'scope');
+	if(scope.present == 0) scope.value = 'global';
+	if(scope.value != 'global' && scope.value != 'scene') return RSMEBlockedResult(state, res, 'BGM_SCOPE_INVALID', scope.value);
+	var crossMode = 0;
+	if(mode.present == 1)
+	{
+		if(mode.value == 'crossfade') crossMode = 1;
+		else if(mode.value != 'normal') return RSMEBlockedResult(state, res, 'BGM_MODE_INVALID', mode.value);
+	}
+	if(cross.present == 1 && cross.value > 0) crossMode = 1;
+	var fadeMs = 0;
+	if(fade.present == 1) fadeMs = fade.value;
+	var crossMs = 0;
+	if(cross.present == 1) crossMs = cross.value;
+	if(crossMode == 1 && crossMs <= 0) return RSMEBlockedResult(state, res, 'BGM_CROSSFADE_DURATION_INVALID', 'crossfade_ms');
+	var ts = RSMEValidateTokenSpec(state, args, event);
+	if(ts.ok != 1) return RSMEBlockedResult(state, res, ts.code, ts.detail);
+	if(!RSMECap(state, 'bgm', 'play')) return RSMEUnsupportedResult(state, res, 'bgm.play');
+	if(vol.present == 1 && !RSMECap(state, 'bgm', 'volume')) return RSMEUnsupportedResult(state, res, 'bgm.volume');
+	if(loop.present == 1 && loop.value == 1 && !RSMECap(state, 'bgm', 'loop')) return RSMEUnsupportedResult(state, res, 'bgm.loop');
+	if(seek.present == 1 && !RSMECap(state, 'bgm', 'seek')) return RSMEUnsupportedResult(state, res, 'bgm.seek');
+	if(fadeMs > 0 && !RSMECap(state, 'bgm', 'fade')) return RSMEUnsupportedResult(state, res, 'bgm.fade');
+	if((fadeMs > 0 || crossMode == 1) && !RSMECap(state, 'bgm', 'volume')) return RSMEUnsupportedResult(state, res, 'bgm.volume');
+	if((fadeMs > 0 || crossMode == 1) && vol.present != 1) return RSMEBlockedResult(state, res, 'BGM_TARGET_VOLUME_REQUIRED', 'volume');
+	var resource = RSMECallResolver(state, event, 'bgm', 'bgm');
+	if(resource.ok != 1) return RSMEBlockedResult(state, res, resource.code, resource.detail);
+	var active = RSMEBgmActiveIds(state);
+	if(crossMode == 0 && seek.present == 0 && fadeMs == 0)
+	{
+		var same = RSMEBgmFindSame(state, active, resource);
+		if(!RSMEIsMissing(same))
+		{
+			if(ts.present == 1) return RSMEBlockedResult(state, res, 'TOKEN_ON_DEDUP_UNSUPPORTED', same.id);
+			res.ok = 1;
+			res.status = 'unchanged';
+			res.code = '';
+			res.detail = '';
+			res.channel = same.id;
+			res.handle = same.handle;
+			res.resource = RSMEResourceView(resource);
+			res.device_time = same.device_time;
+			return res;
+		}
+	}
+	if(active.count > 0)
+	{
+		if(crossMode == 1)
+		{
+			if(!RSMECap(state, 'bgm', 'multi')) return RSMEUnsupportedResult(state, res, 'bgm.multi');
+			if(!RSMECap(state, 'bgm', 'crossfade')) return RSMEUnsupportedResult(state, res, 'bgm.crossfade');
+			if(!RSMECap(state, 'bgm', 'fade')) return RSMEUnsupportedResult(state, res, 'bgm.fade');
+			if(!RSMECap(state, 'bgm', 'stop')) return RSMEUnsupportedResult(state, res, 'bgm.stop');
+			if(active.count >= 2) return RSMEBlockedResult(state, res, 'BGM_SLOTS_BUSY', 'two bgm slots active');
+			if(!RSMEFadeCanAlloc(state, 2)) return RSMEBlockedResult(state, res, 'FADE_LIMIT', 'crossfade needs two fades');
+		}
+		else
+		{
+			for(var ai = 0; ai < active.count; ai++)
+			{
+				if(!RSMECap(state, 'bgm', 'stop')) return RSMEUnsupportedResult(state, res, 'bgm.stop');
+			}
+		}
+	}
+	if(crossMode == 0 && fadeMs > 0 && !RSMEFadeCanAlloc(state, 1)) return RSMEBlockedResult(state, res, 'FADE_LIMIT', 'fade-in');
+	var tr = RSMECreateValidatedToken(state, ts, event);
+	if(tr.ok != 1) return RSMEBlockedResult(state, res, tr.code, tr.detail);
+	var token = tr.token;
+	if(crossMode == 1 && active.count > 0)
+	{
+		if(!RSMEIsMissing(token)) return RSMEBlockedResult(state, res, 'BGM_CROSSFADE_WAIT_UNSUPPORTED', token.token_id);
+		return RSMEBgmCrossfade(state, event, res, resource, active, vol, loop, seek, crossMs);
+	}
+	for(var si = 0; si < active.count; si++)
+	{
+		var oldCh = state.channels[active[si]];
+		if(RSMEIsMissing(oldCh)) continue;
+		var sr = RSMEDeviceStop(state, 'bgm', oldCh.id, oldCh.handle);
+		if(sr.ok != 1)
+		{
+			if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'start_failed');
+			return RSMEFailedResult(state, res, sr.code, sr.detail);
+		}
+		if(oldCh.token_id != '') RSceneMediaEventsCancelToken(state, oldCh.token_id, 'overwritten');
+		RSMEDeactivateChannel(state, oldCh, 'overwritten', 'overwritten', 0);
+		RSMEClearChannelFades(state, oldCh.id, 'overwritten');
+	}
+	var prep = RSMEPrepareChannel(state, event, 'bgm', 'bgm', scope.value);
+	if(prep.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'prepare_failed');
+		if(prep.status == 'unsupported') return RSMEUnsupportedResult(state, res, prep.capability);
+		return RSMEFailedResult(state, res, prep.code, prep.detail);
+	}
+	var ch = prep.channel;
+	var startVol = -1;
+	if(vol.present == 1) startVol = vol.value;
+	if(fadeMs > 0) startVol = 0;
+	var opts = %['volume' => startVol, 'loop' => (loop.present == 1 ? loop.value : -1), 'seek_ms' => (seek.present == 1 ? seek.value : 0), 'generation' => state.generation, 'status' => (fadeMs > 0 ? 'fading_in' : 'playing')];
+	var dr = RSMEDevicePlay(state, 'bgm', 'bgm', resource, opts);
+	if(dr.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'start_failed');
+		ch.status = 'start_failed';
+		state.stats.start_failed = state.stats.start_failed + 1;
+		return RSMEFailedResult(state, res, dr.code, dr.detail);
+	}
+	var ar = RSMEActivateChannel(state, ch, event, resource, dr, opts, token);
+	if(ar.ok != 1) return RSMEFailedResult(state, res, ar.code, ar.detail);
+	var fv = void;
+	if(fadeMs > 0)
+	{
+		RSMEClearChannelFades(state, ch.id, 'superseded');
+		var fr = RSMEFadeAlloc(state, event, ch, 0, vol.value, fadeMs, 'none');
+		if(fr.ok != 1)
+		{
+			RSMEDeviceStop(state, 'bgm', ch.id, ch.handle);
+			RSMEDeactivateChannel(state, ch, 'start_failed', 'fade_alloc_failed', 1);
+			return RSMEBlockedResult(state, res, fr.code, fr.detail);
+		}
+		fv = RSMEFadeView(fr.fade);
+	}
+	res.ok = 1;
+	res.status = (fadeMs > 0 ? 'fading_in' : 'started');
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.resource = RSMEResourceView(resource);
+	res.device_time = ch.device_time;
+	res.token = RSMETokenView(token);
+	res.completed = 0;
+	if(!RSMEIsMissing(fv)) res.fade = fv;
+	RSMEEmit(state, 'media_started', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => res.status, 'source_ref' => event.source_ref, 'detail' => resource.path]);
+	return res;
+}
+
+function RSMEActionMovie(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	if(oc.kind != 'movie') return RSMEBlockedResult(state, res, 'ACTION_CHANNEL_MISMATCH', 'movie requires kind=movie');
+	if(oc.channel != 'movie') return RSMEBlockedResult(state, res, 'MOVIE_CHANNEL_INVALID', 'movie channel must be movie');
+	var args = event.typed_args;
+	var vol = RSMEArgVolume(args);
+	if(vol.ok != 1) return RSMEBlockedResult(state, res, vol.code, 'volume');
+	if(vol.present == 1) return RSMEUnsupportedResult(state, res, 'movie.volume');
+	var seek = RSMEArgIntValue(args, 'seek_ms');
+	if(seek.ok != 1) return RSMEBlockedResult(state, res, seek.code, seek.detail);
+	if(seek.present == 1) return RSMEUnsupportedResult(state, res, 'movie.seek');
+	var loop = RSMEArgFlag(args, 'loop');
+	if(loop.ok != 1) return RSMEBlockedResult(state, res, loop.code, loop.detail);
+	if(loop.present == 1 && loop.value == 1) return RSMEUnsupportedResult(state, res, 'movie.loop');
+	var scope = RSMEArgText(args, 'scope');
+	if(scope.ok != 1) return RSMEBlockedResult(state, res, 'SCOPE_INVALID', 'scope');
+	if(scope.present == 1 && scope.value != 'scene') return RSMEBlockedResult(state, res, 'SCOPE_NOT_ALLOWED', 'movie is scene scoped');
+	var ts = RSMEValidateTokenSpec(state, args, event);
+	if(ts.ok != 1) return RSMEBlockedResult(state, res, ts.code, ts.detail);
+	if(!RSMECap(state, 'movie', 'play')) return RSMEUnsupportedResult(state, res, 'movie.play');
+	if(ts.present == 1 && !RSMECap(state, 'movie', 'end')) return RSMEUnsupportedResult(state, res, 'movie.end');
+	var resource = RSMECallResolver(state, event, 'movie', 'movie');
+	if(resource.ok != 1) return RSMEBlockedResult(state, res, resource.code, resource.detail);
+	var existing = RSMEGetChannel(state, 'movie');
+	if(!RSMEIsMissing(existing) && existing.active == 1 && !RSMECap(state, 'movie', 'stop')) return RSMEUnsupportedResult(state, res, 'movie.stop');
+	var tr = RSMECreateValidatedToken(state, ts, event);
+	if(tr.ok != 1) return RSMEBlockedResult(state, res, tr.code, tr.detail);
+	var token = tr.token;
+	var prep = RSMEPrepareChannel(state, event, 'movie', 'movie', 'scene');
+	if(prep.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'prepare_failed');
+		if(prep.status == 'unsupported') return RSMEUnsupportedResult(state, res, prep.capability);
+		return RSMEFailedResult(state, res, prep.code, prep.detail);
+	}
+	var ch = prep.channel;
+	var opts = %['volume' => -1, 'loop' => -1, 'seek_ms' => 0, 'generation' => state.generation, 'status' => 'playing'];
+	var dr = RSMEDevicePlay(state, 'movie', 'movie', resource, opts);
+	if(dr.ok != 1)
+	{
+		if(!RSMEIsMissing(token)) RSceneMediaEventsCancelToken(state, token.token_id, 'start_failed');
+		ch.status = 'start_failed';
+		state.stats.start_failed = state.stats.start_failed + 1;
+		return RSMEFailedResult(state, res, dr.code, dr.detail);
+	}
+	var ar = RSMEActivateChannel(state, ch, event, resource, dr, opts, token);
+	if(ar.ok != 1) return RSMEFailedResult(state, res, ar.code, ar.detail);
+	res.ok = 1;
+	res.status = 'started';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.resource = RSMEResourceView(resource);
+	res.device_time = ch.device_time;
+	res.token = RSMETokenView(token);
+	res.completed = 0;
+	RSMEEmit(state, 'media_started', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => 'started', 'source_ref' => event.source_ref, 'detail' => resource.path]);
+	if(!RSMEIsMissing(dr.sync_end) && dr.sync_end == 1)
+	{
+		var sreason = 'ended';
+		if(!RSMEIsMissing(dr.sync_reason)) sreason = RSMEString(dr.sync_reason);
+		var sev = %['kind' => 'movie', 'channel' => ch.id, 'handle' => ch.handle, 'generation' => state.generation, 'reason' => sreason, 'device_ms' => -1, 'source' => 'device_sync'];
+		var er = RSceneMediaEventsOnDeviceEvent(state, sev);
+		res.sync_result = er;
+		res.completed = er.completed;
+		if(!RSMEIsMissing(er.token)) res.token = er.token;
+	}
+	return res;
+}
+
+function RSMEActionMovieSkip(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	if(oc.kind != 'movie') return RSMEBlockedResult(state, res, 'ACTION_CHANNEL_MISMATCH', 'movie_skip requires kind=movie');
+	if(oc.channel != 'movie') return RSMEBlockedResult(state, res, 'MOVIE_CHANNEL_INVALID', 'movie channel must be movie');
+	var ch = RSMEGetChannel(state, 'movie');
+	if(RSMEIsMissing(ch) || ch.active != 1) return RSMEBlockedResult(state, res, 'MOVIE_NOT_PLAYING', 'movie_skip');
+	if(!RSMECap(state, 'movie', 'skip')) return RSMEUnsupportedResult(state, res, 'movie.skip');
+	var dr = RSMEDeviceSkip(state, 'movie', 'movie', ch.handle);
+	if(dr.ok != 1) return RSMEFailedResult(state, res, dr.code, dr.detail);
+	ch.skip_requested = 1;
+	res.ok = 1;
+	res.status = 'skip_requested';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.token = RSMETokenView(RSMEGetToken(state, ch.token_id));
+	RSMEEmit(state, 'movie_skip_requested', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => 'skip_requested', 'source_ref' => event.source_ref, 'detail' => ch.path]);
+	return res;
+}
+
+function RSMEGetToken(state, id)
+{
+	if(RSMEIsMissing(state) || RSMEString(id) == '') return void;
+	return state.tokens[id];
+}
+
+function RSMEActionStop(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	var kind = RSMEString(oc.kind);
+	var channel = RSMEString(oc.channel);
+	if(kind == 'all') return RSMEBlockedResult(state, res, 'STOP_KIND_INVALID', 'all');
+	var args = event.typed_args;
+	var fade = RSMEArgIntValue(args, 'fade_ms');
+	if(fade.ok != 1) return RSMEBlockedResult(state, res, fade.code, fade.detail);
+	var reason = RSMEArgText(args, 'reason');
+	if(reason.ok != 1) return RSMEBlockedResult(state, res, 'STOP_REASON_INVALID', 'reason');
+	if(reason.present == 0) reason.value = 'stop_event';
+	if(kind == 'bgm' && channel == 'bgm')
+	{
+		var ids = RSMEBgmActiveIds(state);
+		if(ids.count == 0)
+		{
+			res.ok = 1;
+			res.status = 'idle';
+			res.code = '';
+			res.detail = '';
+			return res;
+		}
+		if(fade.present == 1 && fade.value > 0)
+		{
+			if(ids.count > 1) return RSMEBlockedResult(state, res, 'BGM_STOP_FADE_MULTI', 'more than one bgm slot');
+			return RSMEFadeStopChannel(state, event, state.channels[ids[0]], fade.value, reason.value);
+		}
+		var stopped = 0;
+		var failures = 0;
+		var unsupported = 0;
+		var firstCode = '';
+		for(var i = 0; i < ids.count; i++)
+		{
+			var ch = state.channels[ids[i]];
+			if(RSMEIsMissing(ch)) continue;
+			var one = RSMEStopOneChannel(state, ch, event, reason.value);
+			if(one.ok == 1) stopped = stopped + 1;
+			else if(one.status == 'unsupported') { unsupported = unsupported + 1; firstCode = one.capability; }
+			else { failures = failures + 1; firstCode = one.code; }
+		}
+		res.stopped_count = stopped;
+		if(unsupported > 0)
+		{
+			res.ok = 0;
+			res.status = 'unsupported';
+			res.code = 'UNSUPPORTED_CAPABILITY';
+			res.capability = firstCode;
+			res.detail = 'stopped=' + stopped;
+			state.stats.unsupported = state.stats.unsupported + 1;
+			return res;
+		}
+		if(failures > 0) return RSMEFailedResult(state, res, firstCode, 'stopped=' + stopped);
+		res.ok = 1;
+		res.status = 'stopped';
+		res.code = '';
+		res.detail = '';
+		return res;
+	}
+	var ch = RSMEGetChannel(state, channel);
+	if(RSMEIsMissing(ch) || ch.active != 1)
+	{
+		res.ok = 1;
+		res.status = 'idle';
+		res.code = '';
+		res.detail = '';
+		return res;
+	}
+	if(ch.kind != kind) return RSMEBlockedResult(state, res, 'STOP_CHANNEL_KIND_MISMATCH', kind + ':' + channel);
+	if(fade.present == 1 && fade.value > 0) return RSMEFadeStopChannel(state, event, ch, fade.value, reason.value);
+	var one = RSMEStopOneChannel(state, ch, event, reason.value);
+	if(one.ok != 1)
+	{
+		if(one.status == 'unsupported') return RSMEUnsupportedResult(state, res, one.capability);
+		return RSMEFailedResult(state, res, one.code, one.detail);
+	}
+	res.ok = 1;
+	res.status = 'stopped';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.token = one.token;
+	return res;
+}
+
+function RSMEActionSeek(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	var kind = RSMEString(oc.kind);
+	var channel = RSMEString(oc.channel);
+	var ch = RSMEGetChannel(state, channel);
+	if(RSMEIsMissing(ch) || ch.active != 1) return RSMEBlockedResult(state, res, 'CHANNEL_NOT_ACTIVE', channel);
+	if(ch.kind != kind) return RSMEBlockedResult(state, res, 'SEEK_CHANNEL_KIND_MISMATCH', kind + ':' + channel);
+	if(!RSMECap(state, kind, 'seek')) return RSMEUnsupportedResult(state, res, kind + '.seek');
+	var args = event.typed_args;
+	var seek = RSMEArgIntValue(args, 'seek_ms');
+	if(seek.ok != 1) return RSMEBlockedResult(state, res, seek.code, seek.detail);
+	if(seek.present != 1 || seek.value < 0) return RSMEBlockedResult(state, res, 'SEEK_MS_REQUIRED', 'seek_ms');
+	var sr = RSMEDeviceSeek(state, kind, channel, ch.handle, seek.value);
+	if(sr.ok != 1) return RSMEFailedResult(state, res, sr.code, sr.detail);
+	ch.device_time.seek_base_ms = seek.value;
+	ch.device_time.logical_last = state.logical_time;
+	res.ok = 1;
+	res.status = 'sought';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.device_time = ch.device_time;
+	return res;
+}
+
+function RSMEActionFade(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	var kind = RSMEString(oc.kind);
+	var channel = RSMEString(oc.channel);
+	var ch = RSMEGetChannel(state, channel);
+	if(RSMEIsMissing(ch) || ch.active != 1) return RSMEBlockedResult(state, res, 'CHANNEL_NOT_ACTIVE', channel);
+	if(ch.kind != kind) return RSMEBlockedResult(state, res, 'FADE_CHANNEL_KIND_MISMATCH', kind + ':' + channel);
+	if(!RSMECap(state, kind, 'volume')) return RSMEUnsupportedResult(state, res, kind + '.volume');
+	if(!RSMECap(state, kind, 'fade')) return RSMEUnsupportedResult(state, res, kind + '.fade');
+	if(ch.volume < 0) return RSMEBlockedResult(state, res, 'VOLUME_UNKNOWN', 'channel has no known volume');
+	var args = event.typed_args;
+	var to = RSMEArgIntValue(args, 'to');
+	if(to.ok != 1) return RSMEBlockedResult(state, res, to.code, to.detail);
+	if(to.present != 1)
+	{
+		var tv = RSMEArgVolume(args);
+		if(tv.ok != 1) return RSMEBlockedResult(state, res, tv.code, 'volume');
+		if(tv.present != 1) return RSMEBlockedResult(state, res, 'FADE_TARGET_REQUIRED', 'to');
+		to.value = tv.value;
+		to.present = 1;
+	}
+	if(to.value < 0 || to.value > RSceneMediaEventsVolumeMax) return RSMEBlockedResult(state, res, 'FADE_TARGET_RANGE', 'to');
+	var dur = RSMEArgIntValue(args, 'duration_ms');
+	if(dur.ok != 1) return RSMEBlockedResult(state, res, dur.code, dur.detail);
+	if(dur.present != 1 || dur.value <= 0) return RSMEBlockedResult(state, res, 'FADE_DURATION_REQUIRED', 'duration_ms');
+	if(to.value == ch.volume)
+	{
+		res.ok = 1;
+		res.status = 'unchanged';
+		res.code = '';
+		res.detail = '';
+		res.channel = ch.id;
+		res.handle = ch.handle;
+		res.device_time = ch.device_time;
+		return res;
+	}
+	RSMEClearChannelFades(state, ch.id, 'superseded');
+	var fr = RSMEFadeAlloc(state, event, ch, ch.volume, to.value, dur.value, 'none');
+	if(fr.ok != 1) return RSMEBlockedResult(state, res, fr.code, fr.detail);
+	res.ok = 1;
+	res.status = 'fading';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.device_time = ch.device_time;
+	res.fade = RSMEFadeView(fr.fade);
+	RSMEEmit(state, 'media_fade_started', %['event_id' => event.event_id, 'channel' => ch.id, 'status' => 'fading', 'source_ref' => event.source_ref, 'detail' => ch.volume + '->' + to.value]);
+	return res;
+}
+
+function RSMEActionWait(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var oc = event.object_or_channel;
+	var kind = RSMEString(oc.kind);
+	var channel = RSMEString(oc.channel);
+	var ch = RSMEGetChannel(state, channel);
+	if(RSMEIsMissing(ch) || ch.active != 1) return RSMEBlockedResult(state, res, 'CHANNEL_NOT_ACTIVE', channel);
+	if(ch.kind != kind) return RSMEBlockedResult(state, res, 'WAIT_CHANNEL_KIND_MISMATCH', kind + ':' + channel);
+	if(ch.token_id != '') return RSMEBlockedResult(state, res, 'CHANNEL_ALREADY_WAITING', ch.token_id);
+	if(!RSMECap(state, kind, 'end')) return RSMEUnsupportedResult(state, res, kind + '.end');
+	var args = event.typed_args;
+	var ts = RSMEValidateTokenSpec(state, args, event);
+	if(ts.ok != 1) return RSMEBlockedResult(state, res, ts.code, ts.detail);
+	if(ts.present != 1) return RSMEBlockedResult(state, res, 'WAIT_TOKEN_REQUIRED', 'token');
+	var tr = RSMECreateValidatedToken(state, ts, event);
+	if(tr.ok != 1) return RSMEBlockedResult(state, res, tr.code, tr.detail);
+	var br = RSMETokenBind(state, tr.token, ch, event);
+	if(br.ok != 1)
+	{
+		if(tr.created == 1) RSceneMediaEventsCancelToken(state, tr.token.token_id, 'bind_failed');
+		return RSMEBlockedResult(state, res, br.code, br.detail);
+	}
+	res.ok = 1;
+	res.status = 'waiting';
+	res.code = '';
+	res.detail = '';
+	res.channel = ch.id;
+	res.handle = ch.handle;
+	res.token = RSMETokenView(tr.token);
+	return res;
+}
+
+function RSMEActionCancel(state, event)
+{
+	var res = RSMEBaseResult(event, state);
+	var args = event.typed_args;
+	var tid = '';
+	if(!RSMEIsMissing(args) && !RSMEIsMissing(args.token_id)) tid = RSMEString(args.token_id);
+	if(tid == '' && !RSMEIsMissing(args) && !RSMEIsMissing(args.bind_token_id)) tid = RSMEString(args.bind_token_id);
+	var ch = RSMEGetChannel(state, RSMEString(event.object_or_channel.channel));
+	if(tid == '' && !RSMEIsMissing(ch) && ch.token_id != '') tid = ch.token_id;
+	if(tid == '') return RSMEBlockedResult(state, res, 'TOKEN_ID_REQUIRED', 'cancel');
+	var reason = RSMEArgText(args, 'reason');
+	if(reason.ok != 1) return RSMEBlockedResult(state, res, 'CANCEL_REASON_INVALID', 'reason');
+	if(reason.present == 0) reason.value = 'cancel_event';
+	var cr = RSceneMediaEventsCancelToken(state, tid, reason.value);
+	if(cr.ok != 1) return RSMEBlockedResult(state, res, cr.code, cr.detail);
+	res.ok = 1;
+	res.status = cr.status;
+	res.code = '';
+	res.detail = '';
+	res.token = cr.token;
+	res.completed = 0;
+	if(!RSMEIsMissing(args) && !RSMEIsMissing(args.stop) && (0 + args.stop) == 1)
+	{
+		if(!RSMEIsMissing(ch) && ch.active == 1)
+		{
+			var one = RSMEStopOneChannel(state, ch, event, reason.value);
+			if(one.ok != 1)
+			{
+				if(one.status == 'unsupported') return RSMEUnsupportedResult(state, res, one.capability);
+				return RSMEFailedResult(state, res, one.code, one.detail);
+			}
+		}
+	}
+	return res;
+}
+
+function RSMEActionQuery(state, event)
+{
+	var snap = RSceneMediaEventsSnapshot(state);
+	if(snap.ok != 1) return snap;
+	snap.event_id = RSMEString(event.event_id);
+	snap.source_ref = event.source_ref;
+	snap.task_id = RSMEString(event.task_id);
+	snap.logical_time = state.logical_time;
+	snap.commit_group = event.commit_group;
+	snap.action = RSMEString(event.action);
+	snap.status = 'snapshot';
+	return snap;
+}
+
+function RSceneMediaEventsCreate(options)
+{
+	if(RSMEIsMissing(options)) return RSMEFail('OPTIONS_REQUIRED', 'RSceneMediaEventsCreate requires options');
+	var owner = RSMEString(options.owner);
+	if(!RSMEIsId(owner)) return RSMEFail('OWNER_REQUIRED', 'options.owner must be a non-empty id');
+	var profile = RSMEString(options.profile);
+	if(!RSMEIsId(profile)) return RSMEFail('PROFILE_REQUIRED', 'options.profile must be a non-empty id');
+	var device = options.device;
+	if(RSMEIsMissing(device)) return RSMEFail('DEVICE_REQUIRED', 'options.device');
+	if(RSMEIsMissing(device.play)) return RSMEFail('DEVICE_PLAY_REQUIRED', 'device.play');
+	if(RSMEIsMissing(device.caps)) return RSMEFail('DEVICE_CAPS_REQUIRED', 'device.caps');
+	var deviceOwner = RSMEString(options.device_owner);
+	var actualDeviceOwner = RSMEString(device.owner);
+	if(deviceOwner != '' && actualDeviceOwner != '' && deviceOwner != actualDeviceOwner) return RSMEFail('DEVICE_OWNER_MISMATCH', deviceOwner + '!=' + actualDeviceOwner);
+	if(deviceOwner == '') deviceOwner = actualDeviceOwner;
+	if(!RSMEIsId(deviceOwner)) return RSMEFail('DEVICE_OWNER_REQUIRED', 'options.device_owner or device.owner');
+	var resolver = options.resolver;
+	if(RSMEIsMissing(resolver)) return RSMEFail('RESOLVER_REQUIRED', 'options.resolver');
+	var resolverOwner = RSMEString(options.resolver_owner);
+	if(!RSMEIsId(resolverOwner)) return RSMEFail('RESOLVER_OWNER_REQUIRED', 'options.resolver_owner');
+	var state = %[
+		'ok' => 1, 'version' => RSceneMediaEventsVersion, 'owner' => owner, 'profile' => profile,
+		'device' => device, 'device_owner' => deviceOwner, 'resolver' => resolver, 'resolver_owner' => resolverOwner,
+		'resolver_data' => (RSMEIsMissing(options.resolver_data) ? %[] : options.resolver_data),
+		'generation' => 0, 'logical_time' => -1, 'last_update_time' => -1,
+		'channels' => %[], 'channel_order' => [], 'tokens' => %[], 'token_order' => [],
+		'callbacks' => [], 'callback_seq' => 0, 'fades' => [], 'fade_seq' => 0,
+		'stats' => %['events' => 0, 'started' => 0, 'stopped' => 0, 'ended' => 0, 'overwritten' => 0, 'unsupported' => 0, 'blocked' => 0, 'start_failed' => 0, 'scene_stopped' => 0, 'completed_tokens' => 0, 'canceled_tokens' => 0, 'late_ignored' => 0, 'callback_errors' => 0, 'device_errors' => 0],
+		'last_event_id' => '', 'last_callback_error' => ''
+	];
+	if(!RSMEIsMissing(device.state) && device.state !== state) return RSMEFail('DEVICE_ALREADY_BOUND', 'device.state is already set');
+	device.state = state;
+	return state;
+}
+
+function RSceneMediaEventsRegisterConsumer(state, owner, fn, ownerObj)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'register consumer');
+	if(!RSMEIsId(owner)) return RSMEFail('OWNER_REQUIRED', 'consumer owner');
+	if(RSMEIsMissing(fn)) return RSMEFail('CALLBACK_REQUIRED', 'consumer callback');
+	state.callback_seq = state.callback_seq + 1;
+	var cb = %['callback_id' => 'cb-' + state.callback_seq, 'owner' => owner, 'owner_obj' => ownerObj, 'fn' => fn, 'active' => 1, 'created_generation' => state.generation];
+	state.callbacks.push(cb);
+	return %['ok' => 1, 'callback_id' => cb.callback_id, 'owner' => owner];
+}
+
+function RSceneMediaEventsUnregisterConsumer(state, idOrOwner)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'unregister consumer');
+	var key = RSMEString(idOrOwner);
+	if(key == '') return RSMEFail('CALLBACK_ID_REQUIRED', 'callback id or owner');
+	var count = 0;
+	for(var i = 0; i < state.callbacks.count; i++)
+	{
+		var cb = state.callbacks[i];
+		if(cb.active != 1) continue;
+		if(cb.callback_id == key || cb.owner == key)
+		{
+			cb.active = 0;
+			count = count + 1;
+		}
+	}
+	return %['ok' => 1, 'unregistered' => count];
+}
+
+function RSceneMediaEventsCreateWaitToken(state, spec)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'create wait token');
+	if(RSMEIsMissing(spec)) return RSMEFail('WAIT_TOKEN_REQUIRED', 'spec');
+	if(RSMEIsMissing(spec.token_id)) return RSMEFail('WAIT_TOKEN_FIELD', 'token_id');
+	var tid = RSMEString(spec.token_id);
+	if(!RSMEIsId(tid)) return RSMEFail('WAIT_TOKEN_FIELD', 'token_id');
+	if(RSMEIsMissing(spec.task_id)) return RSMEFail('WAIT_TOKEN_FIELD', 'task_id');
+	var task = RSMEString(spec.task_id);
+	if(!RSMEIsId(task)) return RSMEFail('WAIT_TOKEN_FIELD', 'task_id');
+	if(RSMEIsMissing(spec.reason)) return RSMEFail('WAIT_TOKEN_FIELD', 'reason');
+	var reason = RSMEString(spec.reason);
+	if(!RSMEIsText(reason, 256)) return RSMEFail('WAIT_TOKEN_FIELD', 'reason');
+	if(RSMEIsMissing(spec.completion_or_cancel_condition)) return RSMEFail('WAIT_TOKEN_FIELD', 'completion_or_cancel_condition');
+	var cond = RSMEString(spec.completion_or_cancel_condition);
+	if(!RSMEIsText(cond, 512)) return RSMEFail('WAIT_TOKEN_FIELD', 'completion_or_cancel_condition');
+	if(RSMEIsMissing(spec.generation)) return RSMEFail('WAIT_TOKEN_FIELD', 'generation');
+	if(!RSMEIsInt(spec.generation)) return RSMEFail('WAIT_TOKEN_FIELD', 'generation');
+	var gen = 0 + spec.generation;
+	if(gen != state.generation) return RSMEFail('WAIT_TOKEN_GENERATION_MISMATCH', '' + gen);
+	if(!RSMEIsMissing(state.tokens[tid])) return RSMEFail('WAIT_TOKEN_DUPLICATE', tid);
+	var t = %[
+		'token_id' => tid, 'task_id' => task, 'reason' => reason, 'completion_or_cancel_condition' => cond,
+		'generation' => gen, 'state' => 'pending', 'completion' => '', 'cancel_reason' => '',
+		'channel' => '', 'handle' => '', 'commit_group' => '', 'source_ref' => void, 'event_id' => '',
+		'created_logical_time' => state.logical_time, 'completed_logical_time' => -1
+	];
+	state.tokens[tid] = t;
+	state.token_order.push(tid);
+	return %['ok' => 1, 'token' => t];
+}
+
+function RSceneMediaEventsTokenStatus(state, tokenId)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'token status');
+	var t = RSMEGetToken(state, tokenId);
+	if(RSMEIsMissing(t)) return RSMEFail('TOKEN_NOT_FOUND', tokenId);
+	return %['ok' => 1, 'token' => RSMETokenView(t), 'generation' => state.generation, 'logical_time' => state.logical_time];
+}
+
+function RSceneMediaEventsCancelToken(state, tokenId, reason)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'cancel token');
+	var t = RSMEGetToken(state, tokenId);
+	if(RSMEIsMissing(t)) return RSMEFail('TOKEN_NOT_FOUND', tokenId);
+	if(t.state != 'pending') return %['ok' => 1, 'status' => 'already_' + t.state, 'canceled' => 0, 'token' => RSMETokenView(t)];
+	t.state = 'canceled';
+	t.cancel_reason = RSMEString(reason);
+	t.completed_logical_time = state.logical_time;
+	if(t.channel != '')
+	{
+		var ch = RSMEGetChannel(state, t.channel);
+		if(!RSMEIsMissing(ch) && ch.token_id == t.token_id) ch.token_id = '';
+	}
+	state.stats.canceled_tokens = state.stats.canceled_tokens + 1;
+	RSMEEmit(state, 'token_canceled', %['token_id' => t.token_id, 'channel' => t.channel, 'status' => 'canceled', 'detail' => t.cancel_reason, 'source_ref' => t.source_ref]);
+	return %['ok' => 1, 'status' => 'canceled', 'canceled' => 1, 'token' => RSMETokenView(t)];
+}
+
+function RSceneMediaEventsHandleEvent(state, event)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'handle event');
+	if(RSMEIsMissing(event)) return RSMEFail('EVENT_REQUIRED', 'event');
+	state.stats.events = state.stats.events + 1;
+	var res = RSMEBaseResult(event, state);
+	if(!RSMEIsId(event.event_id)) return RSMEBlockedResult(state, res, 'CONTRACT_EVENT_ID', 'event_id');
+	var sr = event.source_ref;
+	if(RSMEIsMissing(sr)) return RSMEBlockedResult(state, res, 'SOURCE_REF_REQUIRED', 'source_ref');
+	if(RSMEIsMissing(sr.profile) || !RSMEIsId(sr.profile)) return RSMEBlockedResult(state, res, 'SOURCE_PROFILE_INVALID', 'source_ref.profile');
+	if(RSMEString(sr.profile) != state.profile) return RSMEBlockedResult(state, res, 'SOURCE_PROFILE_MISMATCH', RSMEString(sr.profile));
+	if(RSMEIsMissing(sr.source_sha) || !RSMEIsHex(sr.source_sha)) return RSMEBlockedResult(state, res, 'SOURCE_SHA_INVALID', 'source_ref.source_sha');
+	if(RSMEIsMissing(sr.source_offset) || !RSMEIsInt(sr.source_offset) || (0 + sr.source_offset) < 0) return RSMEBlockedResult(state, res, 'SOURCE_OFFSET_INVALID', 'source_ref.source_offset');
+	if(RSMEIsMissing(sr.length) || !RSMEIsInt(sr.length) || (0 + sr.length) < 0) return RSMEBlockedResult(state, res, 'SOURCE_LENGTH_INVALID', 'source_ref.length');
+	if(RSMEIsMissing(sr.kind) || !RSMEIsId(sr.kind)) return RSMEBlockedResult(state, res, 'SOURCE_KIND_INVALID', 'source_ref.kind');
+	if(!RSMEIsId(event.task_id)) return RSMEBlockedResult(state, res, 'CONTRACT_TASK_ID', 'task_id');
+	if(RSMEIsMissing(event.logical_time) || !RSMEIsInt(event.logical_time) || (0 + event.logical_time) < 0) return RSMEBlockedResult(state, res, 'CONTRACT_LOGICAL_TIME', 'logical_time');
+	var lt = 0 + event.logical_time;
+	if(state.logical_time >= 0 && lt < state.logical_time) return RSMEBlockedResult(state, res, 'LOGICAL_TIME_REGRESSION', lt + '<' + state.logical_time);
+	var oc = event.object_or_channel;
+	if(RSMEIsMissing(oc)) return RSMEBlockedResult(state, res, 'OBJECT_OR_CHANNEL_REQUIRED', 'object_or_channel');
+	if(RSMEIsMissing(oc.kind) || !RSMEKindAllowed(oc.kind)) return RSMEBlockedResult(state, res, 'OBJECT_KIND_INVALID', 'object_or_channel.kind');
+	if(RSMEIsMissing(oc.channel) || !RSMEIsId(oc.channel)) return RSMEBlockedResult(state, res, 'OBJECT_CHANNEL_INVALID', 'object_or_channel.channel');
+	if(RSMEIsMissing(event.typed_args)) return RSMEBlockedResult(state, res, 'TYPED_ARGS_REQUIRED', 'typed_args');
+	if(RSMEIsMissing(event.commit_group) || RSMEString(event.commit_group) == '') return RSMEBlockedResult(state, res, 'COMMIT_GROUP_REQUIRED', 'commit_group');
+	if(RSMEIsMissing(event.action) || RSMEString(event.action) == '') return RSMEBlockedResult(state, res, 'ACTION_REQUIRED', 'action');
+	var action = RSMENormalizeAction(event.action);
+	if(action == 'all') return RSMEBlockedResult(state, res, 'ACTION_INVALID', action);
+	if(action != 'query' && oc.kind == 'all') return RSMEBlockedResult(state, res, 'ACTION_KIND_INVALID', 'all');
+	state.logical_time = lt;
+	state.last_event_id = RSMEString(event.event_id);
+	var out = void;
+	if(action == 'voice') out = RSMEActionVoice(state, event);
+	else if(action == 'se') out = RSMEActionSe(state, event);
+	else if(action == 'bgm') out = RSMEActionBgm(state, event);
+	else if(action == 'movie') out = RSMEActionMovie(state, event);
+	else if(action == 'movie_skip') out = RSMEActionMovieSkip(state, event);
+	else if(action == 'stop') out = RSMEActionStop(state, event);
+	else if(action == 'seek') out = RSMEActionSeek(state, event);
+	else if(action == 'fade') out = RSMEActionFade(state, event);
+	else if(action == 'wait') out = RSMEActionWait(state, event);
+	else if(action == 'cancel') out = RSMEActionCancel(state, event);
+	else if(action == 'query') out = RSMEActionQuery(state, event);
+	if(!RSMEIsMissing(out))
+	{
+		out.normalized_action = action;
+		return out;
+	}
+	res.ok = 0;
+	res.status = 'blocked';
+	res.code = 'UNKNOWN_MEDIA_ACTION';
+	res.detail = action;
+	res.normalized_action = action;
+	state.stats.blocked = state.stats.blocked + 1;
+	return res;
+}
+
+function RSceneMediaEventsUpdate(state, logicalTime)
+{
+	var res = %['ok' => 0, 'status' => 'blocked', 'code' => '', 'detail' => '', 'generation' => 0, 'logical_time' => -1, 'steps' => 0, 'fade_errors' => 0];
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'update');
+	res.generation = state.generation;
+	if(RSMEIsMissing(logicalTime) || !RSMEIsInt(logicalTime)) return RSMEFail('LOGICAL_TIME_REQUIRED', 'update(logical_time)');
+	var lt = 0 + logicalTime;
+	if(lt < 0) return RSMEFail('LOGICAL_TIME_INVALID', 'logical_time<0');
+	if(state.logical_time >= 0 && lt < state.logical_time) return RSMEFail('LOGICAL_TIME_REGRESSION', '' + lt);
+	state.logical_time = lt;
+	state.last_update_time = lt;
+	res.logical_time = lt;
+	res.ok = 1;
+	res.status = 'updated';
+	var steps = 0;
+	var errors = 0;
+	for(var i = 0; i < state.fades.count; i++)
+	{
+		var f = state.fades[i];
+		if(f.active != 1) continue;
+		steps = steps + 1;
+		var ch = state.channels[f.channel];
+		if(RSMEIsMissing(ch) || ch.generation != f.generation)
+		{
+			f.active = 0;
+			f.status = 'stale';
+			continue;
+		}
+		if(ch.active != 1)
+		{
+			f.active = 0;
+			f.status = 'inactive_channel';
+			continue;
+		}
+		var elapsed = lt - f.start_logical;
+		if(elapsed < 0)
+		{
+			f.status = 'waiting';
+			continue;
+		}
+		var vol = 0;
+		if(f.duration_ms <= 0 || elapsed >= f.duration_ms) vol = f.to;
+		else vol = f.from + Math.floor(((f.to - f.from) * elapsed) / f.duration_ms);
+		vol = RSMEClampVolume(vol);
+		if(vol != f.last_volume)
+		{
+			var vr = RSMEDeviceVolume(state, ch.kind, ch.id, ch.handle, vol);
+			if(vr.ok != 1)
+			{
+				f.active = 0;
+				f.status = 'device_error';
+				f.last_error = vr.code;
+				state.stats.device_errors = state.stats.device_errors + 1;
+				errors = errors + 1;
+				res.ok = 0;
+				res.status = 'device_error';
+				res.code = 'FADE_VOLUME_FAILED';
+				res.detail = vr.code;
+				res.capability = ch.kind + '.volume';
+				continue;
+			}
+			f.last_volume = vol;
+			f.last_logical = lt;
+			ch.volume = vol;
+		}
+		if(elapsed >= f.duration_ms)
+		{
+			f.active = 0;
+			f.status = 'completed';
+			f.last_logical = lt;
+			if(f.on_complete == 'stop')
+			{
+				var sr = RSMEDeviceStop(state, ch.kind, ch.id, ch.handle);
+				if(sr.ok != 1)
+				{
+					f.status = 'stop_failed';
+					f.last_error = sr.code;
+					state.stats.device_errors = state.stats.device_errors + 1;
+					errors = errors + 1;
+					res.ok = 0;
+					res.status = 'device_error';
+					res.code = 'FADE_STOP_FAILED';
+					res.detail = sr.code;
+					res.capability = ch.kind + '.stop';
+				}
+				else
+				{
+					if(ch.token_id != '') RSceneMediaEventsCancelToken(state, ch.token_id, 'fade_stopped');
+					RSMEDeactivateChannel(state, ch, 'stopped', 'fade_stopped', 0);
+				}
+			}
+			else if(f.on_complete == 'deactivate') RSMEDeactivateChannel(state, ch, 'stopped', 'fade_deactivate', 1);
+			RSMEEmit(state, 'fade_completed', %['event_id' => f.event_id, 'channel' => ch.id, 'status' => f.status, 'code' => f.last_error, 'source_ref' => f.source_ref, 'detail' => f.fade_id]);
+		}
+	}
+	res.steps = steps;
+	res.fade_errors = errors;
+	return res;
+}
+
+function RSceneMediaEventsOnDeviceEvent(state, ev)
+{
+	var res = %['ok' => 0, 'status' => 'blocked', 'code' => '', 'detail' => '', 'kind' => '', 'channel' => '', 'handle' => '', 'generation' => -1, 'reason' => '', 'completed' => 0, 'token' => void, 'device_time' => void];
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'device event');
+	if(RSMEIsMissing(ev)) return RSMEFail('DEVICE_EVENT_REQUIRED', 'event');
+	if(RSMEIsMissing(ev.kind) || !RSMEKindAllowed(ev.kind) || RSMEString(ev.kind) == 'all') return RSMEFail('DEVICE_EVENT_KIND_INVALID', 'kind');
+	if(RSMEIsMissing(ev.channel) || !RSMEIsId(ev.channel)) return RSMEFail('DEVICE_EVENT_CHANNEL_INVALID', 'channel');
+	if(RSMEIsMissing(ev.handle) || RSMEString(ev.handle) == '') return RSMEFail('DEVICE_EVENT_HANDLE_REQUIRED', 'handle');
+	if(RSMEIsMissing(ev.generation) || !RSMEIsInt(ev.generation)) return RSMEFail('DEVICE_EVENT_GENERATION_REQUIRED', 'generation');
+	if(RSMEIsMissing(ev.reason) || RSMEString(ev.reason) == '') return RSMEFail('DEVICE_EVENT_REASON_REQUIRED', 'reason');
+	res.kind = RSMEString(ev.kind);
+	res.channel = RSMEString(ev.channel);
+	res.handle = RSMEString(ev.handle);
+	res.generation = 0 + ev.generation;
+	res.reason = RSMEString(ev.reason);
+	var ch = RSMEGetChannel(state, res.channel);
+	if(RSMEIsMissing(ch)) return RSMEFail('DEVICE_EVENT_CHANNEL_UNKNOWN', res.channel);
+	res.device_time = ch.device_time;
+	if(ch.kind != res.kind) return RSMEFail('DEVICE_EVENT_KIND_MISMATCH', res.kind);
+	if(RSMEString(ch.handle) != res.handle)
+	{
+		state.stats.late_ignored = state.stats.late_ignored + 1;
+		res.ok = 1;
+		res.status = 'ignored';
+		res.code = 'STALE_HANDLE';
+		res.detail = 'handle mismatch';
+		RSMEEmit(state, 'device_event_ignored', %['channel' => ch.id, 'status' => 'ignored', 'code' => 'STALE_HANDLE', 'source_ref' => ch.source_ref, 'detail' => res.handle]);
+		return res;
+	}
+	if(RSMEInt(ch.started_generation, -1) != res.generation)
+	{
+		state.stats.late_ignored = state.stats.late_ignored + 1;
+		res.ok = 1;
+		res.status = 'ignored';
+		res.code = 'LATE_GENERATION';
+		res.detail = '' + res.generation;
+		RSMEEmit(state, 'device_event_ignored', %['channel' => ch.id, 'status' => 'ignored', 'code' => 'LATE_GENERATION', 'source_ref' => ch.source_ref, 'detail' => res.detail]);
+		return res;
+	}
+	if(!RSMEIsMissing(ev.device_ms) && RSMEIsNumberValue(ev.device_ms))
+	{
+		var dms = RSMEInt(ev.device_ms, -1);
+		ch.device_time.device_last_ms = dms;
+		ch.device_time.logical_last = state.logical_time;
+		if(dms >= 0 && ch.device_time.device_start_ms >= 0 && ch.device_time.logical_start >= 0)
+		{
+			var el = state.logical_time - ch.device_time.logical_start;
+			var ed = dms - ch.device_time.device_start_ms;
+			var drift = el - ed;
+			if(drift < 0) drift = -drift;
+			if(drift > ch.device_time.max_abs_drift_ms) ch.device_time.max_abs_drift_ms = drift;
+		}
+		res.device_time = ch.device_time;
+	}
+	if(ch.active != 1)
+	{
+		res.ok = 1;
+		res.status = 'ignored';
+		res.code = 'CHANNEL_INACTIVE';
+		res.detail = ch.status;
+		return res;
+	}
+	if(ch.generation != res.generation)
+	{
+		state.stats.late_ignored = state.stats.late_ignored + 1;
+		res.ok = 1;
+		res.status = 'ignored';
+		res.code = 'LATE_GENERATION';
+		res.detail = 'carried channel old end';
+		RSMEEmit(state, 'device_event_ignored', %['channel' => ch.id, 'status' => 'ignored', 'code' => 'LATE_GENERATION', 'source_ref' => ch.source_ref, 'detail' => res.detail]);
+		return res;
+	}
+	var reason = res.reason;
+	if(reason == 'ended' || reason == 'skipped')
+	{
+		var completed = 0;
+		var tokenView = void;
+		if(ch.token_id != '')
+		{
+			var t = state.tokens[ch.token_id];
+			if(!RSMEIsMissing(t) && t.state == 'pending' && t.generation == res.generation && t.handle == res.handle && t.channel == ch.id)
+			{
+				var cr = RSMETokenComplete(state, t, reason, ev);
+				completed = cr.completed;
+				tokenView = cr.token;
+			}
+		}
+		var endedSource = ch.source_ref;
+		RSMEDeactivateChannel(state, ch, reason, reason, 0);
+		res.ok = 1;
+		res.status = reason;
+		res.code = '';
+		res.detail = '';
+		res.completed = completed;
+		res.token = tokenView;
+		res.device_time = ch.device_time;
+		RSMEEmit(state, 'media_ended', %['channel' => ch.id, 'status' => reason, 'token_id' => (RSMEIsMissing(tokenView) ? '' : tokenView.token_id), 'source_ref' => endedSource, 'detail' => reason]);
+		return res;
+	}
+	if(reason == 'stopped' || reason == 'error' || reason == 'device_error')
+	{
+		var tok = ch.token_id;
+		var tv = void;
+		if(tok != '')
+		{
+			var cr2 = RSceneMediaEventsCancelToken(state, tok, (reason == 'error' || reason == 'device_error') ? 'device_error' : 'device_stopped');
+			if(cr2.ok == 1) tv = cr2.token;
+		}
+		var stoppedSource = ch.source_ref;
+		RSMEDeactivateChannel(state, ch, 'stopped', reason, 0);
+		res.ok = 1;
+		res.status = 'stopped';
+		res.code = (reason == 'error' || reason == 'device_error') ? 'DEVICE_ERROR' : '';
+		res.detail = reason;
+		res.token = tv;
+		res.device_time = ch.device_time;
+		RSMEEmit(state, 'media_canceled', %['channel' => ch.id, 'status' => 'stopped', 'token_id' => tok, 'source_ref' => stoppedSource, 'detail' => reason]);
+		return res;
+	}
+	return RSMEFail('DEVICE_EVENT_REASON_UNKNOWN', reason);
+}
+
+function RSceneMediaEventsBeginScene(state, generation, logicalTime)
+{
+	var res = %['ok' => 0, 'status' => 'blocked', 'code' => '', 'detail' => '', 'from' => 0, 'to' => 0, 'stopped' => 0, 'stop_unsupported' => 0, 'carried' => 0, 'canceled_tokens' => 0, 'failures' => 0];
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'begin scene');
+	if(RSMEIsMissing(generation) || !RSMEIsInt(generation) || (0 + generation) <= state.generation) return RSMEFail('GENERATION_NOT_ADVANCING', '' + generation);
+	if(RSMEIsMissing(logicalTime) || !RSMEIsInt(logicalTime) || (0 + logicalTime) < 0) return RSMEFail('LOGICAL_TIME_REQUIRED', 'begin scene');
+	var lt = 0 + logicalTime;
+	if(state.logical_time >= 0 && lt < state.logical_time) return RSMEFail('LOGICAL_TIME_REGRESSION', '' + lt);
+	var old = state.generation;
+	var newGen = 0 + generation;
+	res.from = old;
+	res.to = newGen;
+	for(var i = 0; i < state.channel_order.count; i++)
+	{
+		var ch = state.channels[state.channel_order[i]];
+		if(RSMEIsMissing(ch) || ch.active != 1) continue;
+		if(ch.scope == 'global' && ch.kind == 'bgm')
+		{
+			if(ch.token_id != '') RSceneMediaEventsCancelToken(state, ch.token_id, 'scene_changed');
+			ch.generation = newGen;
+			ch.bindable_generation = -1;
+			res.carried = res.carried + 1;
+			RSMEEmit(state, 'media_carried', %['channel' => ch.id, 'status' => 'carried', 'source_ref' => ch.source_ref, 'detail' => '' + old + '->' + newGen]);
+			continue;
+		}
+		if(RSMECap(state, ch.kind, 'stop'))
+		{
+			var sr = RSMEDeviceStop(state, ch.kind, ch.id, ch.handle);
+			if(sr.ok == 1) res.stopped = res.stopped + 1;
+			else
+			{
+				res.failures = res.failures + 1;
+				state.stats.device_errors = state.stats.device_errors + 1;
+			}
+		}
+		else res.stop_unsupported = res.stop_unsupported + 1;
+		if(ch.token_id != '') RSceneMediaEventsCancelToken(state, ch.token_id, 'scene_changed');
+		RSMEDeactivateChannel(state, ch, 'scene_changed', 'scene_changed', 0);
+		RSMEClearChannelFades(state, ch.id, 'scene_changed');
+	}
+	for(var ti = 0; ti < state.token_order.count; ti++)
+	{
+		var t = state.tokens[state.token_order[ti]];
+		if(RSMEIsMissing(t) || t.state != 'pending') continue;
+		if(t.generation <= old)
+		{
+			var cr = RSceneMediaEventsCancelToken(state, t.token_id, 'scene_changed');
+			if(cr.canceled == 1) res.canceled_tokens = res.canceled_tokens + 1;
+		}
+	}
+	for(var fi = 0; fi < state.fades.count; fi++)
+	{
+		var f = state.fades[fi];
+		if(f.active == 1 && f.generation <= old)
+		{
+			f.active = 0;
+			f.status = 'scene_changed';
+		}
+	}
+	state.generation = newGen;
+	state.logical_time = lt;
+	state.last_update_time = lt;
+	res.ok = 1;
+	res.status = 'generation_changed';
+	res.code = '';
+	res.generation = newGen;
+	res.logical_time = lt;
+	RSMEEmit(state, 'generation_changed', %['status' => 'generation_changed', 'detail' => '' + old + '->' + newGen]);
+	return res;
+}
+
+function RSceneMediaEventsSetGeneration(state, generation, logicalTime)
+{
+	return RSceneMediaEventsBeginScene(state, generation, logicalTime);
+}
+
+function RSceneMediaEventsSnapshot(state)
+{
+	if(!RSMEStateValid(state)) return RSMEFail('STATE_REQUIRED', 'snapshot');
+	var chans = [];
+	for(var i = 0; i < state.channel_order.count; i++)
+	{
+		var ch = state.channels[state.channel_order[i]];
+		if(RSMEIsMissing(ch)) continue;
+		var pos = -1;
+		var posSource = 'none';
+		if(ch.device_time.device_last_ms >= 0 && ch.device_time.device_start_ms >= 0)
+		{
+			pos = ch.device_time.device_last_ms - ch.device_time.device_start_ms + ch.device_time.seek_base_ms;
+			if(pos < 0) pos = 0;
+			posSource = 'device';
+		}
+		else if(ch.active == 1 && state.logical_time >= 0 && ch.start_logical_time >= 0)
+		{
+			pos = state.logical_time - ch.start_logical_time + ch.device_time.seek_base_ms;
+			if(pos < 0) pos = 0;
+			posSource = 'logical_estimate';
+		}
+		var replay = %[
+			'kind' => ch.kind, 'channel' => ch.id, 'path' => ch.path, 'archive' => ch.archive,
+			'entry' => ch.entry, 'hash' => ch.hash, 'volume' => ch.volume, 'loop' => ch.loop,
+			'position_ms' => pos, 'position_source' => posSource
+		];
+		chans.push(%[
+			'id' => ch.id, 'kind' => ch.kind, 'active' => ch.active, 'status' => ch.status,
+			'scope' => ch.scope, 'generation' => ch.generation, 'started_generation' => ch.started_generation,
+			'path' => ch.path, 'archive' => ch.archive, 'entry' => ch.entry, 'hash' => ch.hash,
+			'volume' => ch.volume, 'loop' => ch.loop, 'source_ref' => ch.source_ref,
+			'event_id' => ch.event_id, 'task_id' => ch.task_id, 'commit_group' => ch.commit_group,
+			'token_id' => ch.token_id, 'device_time' => ch.device_time, 'replay' => replay
+		]);
+	}
+	var tokens = [];
+	for(var ti = 0; ti < state.token_order.count; ti++)
+	{
+		var t = state.tokens[state.token_order[ti]];
+		if(RSMEIsMissing(t)) continue;
+		tokens.push(RSMETokenView(t));
+	}
+	var fades = [];
+	for(var fi = 0; fi < state.fades.count; fi++)
+	{
+		if(state.fades[fi].active == 1) fades.push(RSMEFadeView(state.fades[fi]));
+	}
+	var owners = [];
+	for(var ci = 0; ci < state.callbacks.count; ci++)
+	{
+		if(state.callbacks[ci].active == 1) owners.push(state.callbacks[ci].owner);
+	}
+	return %[
+		'ok' => 1, 'version' => RSceneMediaEventsVersion, 'profile' => state.profile, 'owner' => state.owner,
+		'generation' => state.generation, 'logical_time' => state.logical_time,
+		'channels' => chans, 'tokens' => tokens, 'fades' => fades, 'callback_owners' => owners,
+		'stats' => %[
+			'events' => state.stats.events, 'started' => state.stats.started, 'stopped' => state.stats.stopped,
+			'ended' => state.stats.ended, 'overwritten' => state.stats.overwritten, 'unsupported' => state.stats.unsupported,
+			'blocked' => state.stats.blocked, 'start_failed' => state.stats.start_failed, 'scene_stopped' => state.stats.scene_stopped,
+			'completed_tokens' => state.stats.completed_tokens, 'canceled_tokens' => state.stats.canceled_tokens,
+			'late_ignored' => state.stats.late_ignored, 'callback_errors' => state.stats.callback_errors, 'device_errors' => state.stats.device_errors
+		]
+	];
+}
+
+function RSceneMediaEventsDescribe(state)
+{
+	if(!RSMEStateValid(state)) return 'r_scene_media_events: invalid state';
+	return 'r_scene_media_events profile=' + state.profile + ' generation=' + state.generation + ' logical_time=' + state.logical_time + ' channels=' + state.channel_order.count;
+}
+
+function RSMEGlobal(name)
+{
+	try { return global[name]; } catch(e) { return void; }
+}
+
+function RSMEProbeExistingMediaBackend()
+{
+	var caps = RSMECapsEmpty();
+	var missing = [];
+	var voicePlay = RSMEGlobal('uiAudioPlayVoice');
+	var voiceStop = RSMEGlobal('uiAudioStopVoice');
+	if(RSMEIsMissing(voicePlay)) missing.push('uiAudioPlayVoice'); else caps.voice.play = 1;
+	if(RSMEIsMissing(voiceStop)) missing.push('uiAudioStopVoice'); else caps.voice.stop = 1;
+	var sePlay = RSMEGlobal('uiAudioPlaySe');
+	if(RSMEIsMissing(sePlay)) sePlay = RSMEGlobal('uiStagingPlaySe');
+	if(RSMEIsMissing(sePlay)) missing.push('uiAudioPlaySe|uiStagingPlaySe'); else caps.se.play = 1;
+	var seStop = RSMEGlobal('uiAudioStopSe');
+	if(RSMEIsMissing(seStop)) missing.push('uiAudioStopSe'); else caps.se.stop = 1;
+	var bgmPlay = RSMEGlobal('uiAudioPlayBgm');
+	var bgmStop = RSMEGlobal('uiAudioStopBgm');
+	if(RSMEIsMissing(bgmPlay)) missing.push('uiAudioPlayBgm'); else caps.bgm.play = 1;
+	if(RSMEIsMissing(bgmStop)) missing.push('uiAudioStopBgm'); else caps.bgm.stop = 1;
+	var moviePlay = RSMEGlobal('uiMoviePlay');
+	var movieStop = RSMEGlobal('uiMovieClose');
+	var movieSkip = RSMEGlobal('uiMovieRequestSkip');
+	if(RSMEIsMissing(moviePlay)) missing.push('uiMoviePlay'); else { caps.movie.play = 1; caps.movie.end = 1; }
+	if(RSMEIsMissing(movieStop)) missing.push('uiMovieClose'); else caps.movie.stop = 1;
+	if(RSMEIsMissing(movieSkip)) missing.push('uiMovieRequestSkip'); else caps.movie.skip = 1;
+	return %['ok' => 1, 'caps' => caps, 'missing' => missing, 'backend' => 'ui_audio.tjs + ui_movie.tjs'];
+}
+
+function RSMEMovieEntryFromPath(path)
+{
+	var s = RSMEString(path);
+	var slash = -1;
+	for(var i = 0; i < s.length; i++)
+	{
+		var c = s.charAt(i);
+		if(c == '/' || c == '\\') slash = i;
+	}
+	if(slash >= 0) s = s.substring(slash + 1, s.length);
+	var dot = -1;
+	for(var j = 0; j < s.length; j++)
+	{
+		if(s.charAt(j) == '.') dot = j;
+	}
+	if(dot > 0) s = s.substring(0, dot);
+	return s;
+}
+
+function RSMEDevUiMovieDone()
+{
+	var sink = this;
+	if(RSMEIsMissing(sink)) return;
+	if(RSMEIsMissing(sink.state)) return;
+	if(sink.done == 1) return;
+	var reason = 'ended';
+	if(sink.skip_requested == 1) reason = 'skipped';
+	var ev = %['kind' => 'movie', 'channel' => sink.channel, 'handle' => sink.handle, 'generation' => sink.generation, 'reason' => reason, 'device_ms' => -1, 'source' => 'ui_movie_callback'];
+	RSceneMediaEventsOnDeviceEvent(sink.state, ev);
+	sink.done = 1;
+}
+
+function RSMEDevUiAudioMoviePlay(kind, channel, path, opts)
+{
+	var k = RSMEString(kind);
+	var c = RSMEString(channel);
+	var p = RSMEString(path);
+	var nextSeq = this.seq + 1;
+	this.calls.push(%['method' => 'play', 'kind' => k, 'channel' => c, 'path' => p, 'seq' => nextSeq]);
+	this.call_count = this.calls.count;
+	if(k == 'voice')
+	{
+		var vf = RSMEGlobal('uiAudioPlayVoice');
+		if(RSMEIsMissing(vf)) return %['ok' => 0, 'code' => 'UI_AUDIO_VOICE_MISSING'];
+		var vok = 0;
+		var vcall = void;
+		try { vcall = vf incontextof global; vok = vcall(p); } catch(e) { return %['ok' => 0, 'code' => 'UI_AUDIO_VOICE_EXCEPTION', 'detail' => '' + e]; }
+		if(!(vok == 1 || vok == true)) return %['ok' => 0, 'code' => 'UI_AUDIO_VOICE_FAILED'];
+		this.seq = nextSeq;
+		return %['ok' => 1, 'handle' => 'ui-voice-' + nextSeq, 'start_ms' => -1, 'duration_ms' => -1, 'end_callback' => 0, 'backend' => 'uiAudioPlayVoice'];
+	}
+	if(k == 'se')
+	{
+		var sf = RSMEGlobal('uiAudioPlaySe');
+		if(RSMEIsMissing(sf)) sf = RSMEGlobal('uiStagingPlaySe');
+		if(RSMEIsMissing(sf)) return %['ok' => 0, 'code' => 'UI_AUDIO_SE_MISSING'];
+		var sok = 0;
+		var scall = void;
+		try { scall = sf incontextof global; sok = scall(p); } catch(e2) { return %['ok' => 0, 'code' => 'UI_AUDIO_SE_EXCEPTION', 'detail' => '' + e2]; }
+		if(!(sok == 1 || sok == true)) return %['ok' => 0, 'code' => 'UI_AUDIO_SE_FAILED'];
+		this.seq = nextSeq;
+		return %['ok' => 1, 'handle' => 'ui-se-' + nextSeq, 'start_ms' => -1, 'duration_ms' => -1, 'end_callback' => 0, 'backend' => 'uiAudioPlaySe/uiStagingPlaySe'];
+	}
+	if(k == 'bgm')
+	{
+		var bf = RSMEGlobal('uiAudioPlayBgm');
+		if(RSMEIsMissing(bf)) return %['ok' => 0, 'code' => 'UI_AUDIO_BGM_MISSING'];
+		var bok = 0;
+		var bcall = void;
+		try { bcall = bf incontextof global; bok = bcall(p); } catch(e3) { return %['ok' => 0, 'code' => 'UI_AUDIO_BGM_EXCEPTION', 'detail' => '' + e3]; }
+		if(!(bok == 1 || bok == true)) return %['ok' => 0, 'code' => 'UI_AUDIO_BGM_FAILED'];
+		this.seq = nextSeq;
+		return %['ok' => 1, 'handle' => 'ui-bgm-' + nextSeq, 'start_ms' => -1, 'duration_ms' => -1, 'end_callback' => 0, 'backend' => 'uiAudioPlayBgm'];
+	}
+	if(k == 'movie')
+	{
+		var mf = RSMEGlobal('uiMoviePlay');
+		if(RSMEIsMissing(mf)) return %['ok' => 0, 'code' => 'UI_MOVIE_MISSING'];
+		var gen = -1;
+		if(!RSMEIsMissing(opts) && !RSMEIsMissing(opts.generation)) gen = RSMEInt(opts.generation, -1);
+		var handle = 'ui-movie-' + nextSeq;
+		var sink = %['state' => this.state, 'channel' => c, 'handle' => handle, 'generation' => gen, 'skip_requested' => 0, 'done' => 0];
+		this.movie_sink = sink;
+		var entry = RSMEMovieEntryFromPath(p);
+		var mok = 0;
+		var mcall = void;
+		var doneFn = this.movie_done;
+		if(RSMEIsMissing(doneFn))
+		{
+			sink.done = 1;
+			if(this.movie_sink === sink) this.movie_sink = void;
+			return %['ok' => 0, 'code' => 'UI_MOVIE_CALLBACK_MISSING', 'detail' => 'device.movie_done'];
+		}
+		var doneCb = void;
+		try { doneCb = doneFn incontextof sink; } catch(eBind) { sink.done = 1; if(this.movie_sink === sink) this.movie_sink = void; return %['ok' => 0, 'code' => 'UI_MOVIE_CALLBACK_BIND_FAILED', 'detail' => '' + eBind]; }
+		if(RSMEIsMissing(doneCb))
+		{
+			sink.done = 1;
+			if(this.movie_sink === sink) this.movie_sink = void;
+			return %['ok' => 0, 'code' => 'UI_MOVIE_CALLBACK_MISSING', 'detail' => 'bound'];
+		}
+		try { mcall = mf incontextof global; mok = mcall(entry, doneCb); } catch(e4) { sink.done = 1; if(this.movie_sink === sink) this.movie_sink = void; return %['ok' => 0, 'code' => 'UI_MOVIE_EXCEPTION', 'detail' => '' + e4]; }
+		if(!(mok == 1 || mok == true))
+		{
+			sink.done = 1;
+			if(this.movie_sink === sink) this.movie_sink = void;
+			return %['ok' => 0, 'code' => 'UI_MOVIE_FAILED'];
+		}
+		this.seq = nextSeq;
+		if(sink.done == 1) return %['ok' => 1, 'handle' => handle, 'start_ms' => -1, 'duration_ms' => -1, 'end_callback' => 1, 'sync_end' => 1, 'sync_reason' => 'ended', 'backend' => 'uiMoviePlay'];
+		return %['ok' => 1, 'handle' => handle, 'start_ms' => -1, 'duration_ms' => -1, 'end_callback' => 1, 'backend' => 'uiMoviePlay'];
+	}
+	return %['ok' => 0, 'code' => 'DEVICE_KIND_UNSUPPORTED', 'detail' => k];
+}
+
+function RSMEDevUiAudioMovieStop(kind, channel, handle)
+{
+	var k = RSMEString(kind);
+	this.calls.push(%['method' => 'stop', 'kind' => k, 'channel' => RSMEString(channel), 'handle' => RSMEString(handle)]);
+	this.call_count = this.calls.count;
+	if(k == 'voice')
+	{
+		var vf = RSMEGlobal('uiAudioStopVoice');
+		if(RSMEIsMissing(vf)) return %['ok' => 0, 'code' => 'UI_AUDIO_STOP_VOICE_MISSING'];
+		var vcall = void;
+		try { vcall = vf incontextof global; vcall(); } catch(e) { return %['ok' => 0, 'code' => 'UI_AUDIO_STOP_VOICE_EXCEPTION', 'detail' => '' + e]; }
+		return %['ok' => 1];
+	}
+	if(k == 'bgm')
+	{
+		var bf = RSMEGlobal('uiAudioStopBgm');
+		if(RSMEIsMissing(bf)) return %['ok' => 0, 'code' => 'UI_AUDIO_STOP_BGM_MISSING'];
+		var bcall = void;
+		try { bcall = bf incontextof global; bcall(); } catch(e2) { return %['ok' => 0, 'code' => 'UI_AUDIO_STOP_BGM_EXCEPTION', 'detail' => '' + e2]; }
+		return %['ok' => 1];
+	}
+	if(k == 'se')
+	{
+		var sf = RSMEGlobal('uiAudioStopSe');
+		if(RSMEIsMissing(sf)) return %['ok' => 0, 'code' => 'UNSUPPORTED_CAPABILITY', 'capability' => 'se.stop'];
+		var scall = void;
+		try { scall = sf incontextof global; scall(); } catch(e3) { return %['ok' => 0, 'code' => 'UI_AUDIO_STOP_SE_EXCEPTION', 'detail' => '' + e3]; }
+		return %['ok' => 1];
+	}
+	if(k == 'movie')
+	{
+		var mf = RSMEGlobal('uiMovieClose');
+		if(RSMEIsMissing(mf)) return %['ok' => 0, 'code' => 'UI_MOVIE_CLOSE_MISSING'];
+		var sink = this.movie_sink;
+		if(!RSMEIsMissing(sink) && sink.handle == RSMEString(handle)) { sink.done = 1; this.movie_sink = void; }
+		var mcall = void;
+		try { mcall = mf incontextof global; mcall(); } catch(e4) { return %['ok' => 0, 'code' => 'UI_MOVIE_CLOSE_EXCEPTION', 'detail' => '' + e4]; }
+		return %['ok' => 1];
+	}
+	return %['ok' => 0, 'code' => 'DEVICE_KIND_UNSUPPORTED', 'detail' => k];
+}
+
+function RSMEDevUiAudioMovieSetVolume(kind, channel, handle, volume)
+{
+	return %['ok' => 0, 'code' => 'UNSUPPORTED_CAPABILITY', 'capability' => RSMEString(kind) + '.volume'];
+}
+
+function RSMEDevUiAudioMovieSeek(kind, channel, handle, ms)
+{
+	return %['ok' => 0, 'code' => 'UNSUPPORTED_CAPABILITY', 'capability' => RSMEString(kind) + '.seek'];
+}
+
+function RSMEDevUiAudioMovieSkip(kind, channel, handle)
+{
+	if(RSMEString(kind) != 'movie') return %['ok' => 0, 'code' => 'UNSUPPORTED_CAPABILITY', 'capability' => RSMEString(kind) + '.skip'];
+	var sink = this.movie_sink;
+	if(!RSMEIsMissing(sink) && sink.handle == RSMEString(handle)) sink.skip_requested = 1;
+	var fn = RSMEGlobal('uiMovieRequestSkip');
+	if(RSMEIsMissing(fn)) return %['ok' => 0, 'code' => 'UI_MOVIE_SKIP_MISSING'];
+	var r = 0;
+	var fcall = void;
+	try { fcall = fn incontextof global; r = fcall(); } catch(e) { return %['ok' => 0, 'code' => 'UI_MOVIE_SKIP_EXCEPTION', 'detail' => '' + e]; }
+	if(!(r == 1 || r == true)) return %['ok' => 0, 'code' => 'UI_MOVIE_SKIP_REJECTED'];
+	return %['ok' => 1, 'status' => 'requested'];
+}
+
+function RSMEDevUiAudioMovieSummary()
+{
+	return 'ui_audio+ui_movie calls=' + this.call_count;
+}
+
+function RSMEMakeUiAudioMovieDevice(options)
+{
+	var o = RSMEIsMissing(options) ? %[] : options;
+	var owner = RSMEString(o.owner);
+	if(owner == '') owner = 'K07.ui-audio-movie';
+	var probe = RSMEProbeExistingMediaBackend();
+	var d = %['owner' => owner, 'caps' => probe.caps, 'calls' => [], 'call_count' => 0, 'seq' => 0, 'state' => void, 'movie_sink' => void, 'backend' => 'ui_audio.tjs + ui_movie.tjs'];
+	d.movie_done = RSMEDevUiMovieDone;
+	d.play = RSMEDevUiAudioMoviePlay;
+	d.stop = RSMEDevUiAudioMovieStop;
+	d.setVolume = RSMEDevUiAudioMovieSetVolume;
+	d.seek = RSMEDevUiAudioMovieSeek;
+	d.skip = RSMEDevUiAudioMovieSkip;
+	d.summary = RSMEDevUiAudioMovieSummary;
+	return d;
+}

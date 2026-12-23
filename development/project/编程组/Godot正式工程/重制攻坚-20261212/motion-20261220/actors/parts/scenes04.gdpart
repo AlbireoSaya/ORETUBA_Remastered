@@ -1,0 +1,127 @@
+
+# Direct, post-route tests of real owners. These calls do not advance story.
+func execute(host: Node, player: Variant) -> Dictionary:
+	if not is_instance_valid(host) or not is_instance_valid(player) or player._playing:
+		return {"ok":false,"errors":["story-not-retired"]}
+	var first := Time.get_ticks_msec()
+	var result := {"lifecycle":[],"adoption":[],"np":[],"mix05":_mix05()}
+	var old := str(Art.stats().mode)
+	if old=="static":
+		Art.configure("standard")
+	var a := _ten("5400")
+	var b := _ten("5744")
+	if Art.available() and not a.is_empty() and not b.is_empty() and player._presentation and player._presentation._catalog:
+		var board := SubViewport.new()
+		board.size=Vector2i(1280,720)
+		board.disable_3d=true
+		board.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+		host.add_child(board)
+		var gate := Clock.new()
+		board.add_child(gate)
+		gate.set_process(false)
+		gate.set_meta(&"_wingless_motion_owner",gate)
+		gate.actors=People.new()
+		gate.add_child(gate.actors)
+		gate.actors.setup(gate)
+		gate.actors.configure({"actors":true,"mode":"standard"})
+		for front: int in 2:
+			for condition: int in 3:
+				result.lifecycle.append(await _lifecycle(host,gate,a,b,front,condition>0,condition==2))
+		var catalog: Variant=player._presentation._catalog
+		for sequence: Array in [
+				["M06_02",["8718"],"10325","211",133,true,false],
+				["M06_02",["10325"],"11962","211",133,false,true],
+				["M08_01",["43402"],"45069","1",250,false,false],
+				["M08_01",["47325","48005"],"49281","1",250,true,true]]:
+			result.adoption.append(_repeat_vita(gate,catalog,sequence))
+		for setting: String in ["static","missing","dynamic"]:
+			result.np.append(await _np_cross(host,board,gate,catalog,setting))
+		gate.remove_meta(&"_wingless_motion_owner")
+		board.free()
+		await host.get_tree().process_frame
+	else:
+		_errors.append("media-unavailable")
+	if old=="static":
+		Art.configure(old)
+	return {"ok":_errors.is_empty(),"errors":_errors,"elapsed_ms":Time.get_ticks_msec()-first,"turns":result}
+
+
+func _mount_vita(people: Variant, scene: String, slots: Array, parent: Node2D, staged: bool) -> bool:
+	for id: String in slots:
+		var row: Dictionary = VITA_SCENES[id]
+		people._pins[row.id]={"scene":scene,"row":row}
+		for child: Dictionary in row.children:
+			var tex: Texture2D=people._texture(child.pose_binding,row,scene)
+			var table: Dictionary=people._staged if staged else people._actors
+			if tex==null or not people._open(table,parent,child,tex,staged,row.source_fields):
+				return false
+			var actor: Dictionary=table[str(int(child.actor_instance))]
+			actor.saved_origin={"scene":scene,"id":row.id,"use_id":child.pose_binding.use_id,
+				"fingerprint":people.saved_texture_fingerprint}
+			if not staged:
+				people._bind_story(actor,row,scene)
+	return true
+
+
+func _match_owner(real: CanvasItem, passive: CanvasItem, dynamic: bool) -> bool:
+	var echo: Variant=passive.get_node_or_null(Pages.ECHO)
+	var live: Variant=real.get_node_or_null(Hooks.CHILD)
+	if not echo or echo.donor!=real or passive.has_node(Hooks.CHILD) or passive.has_meta(Hooks.META) \
+			or real.has_node(Pages.HOLD) or passive.has_node(Pages.HOLD) or passive.self_modulate.a!=0.0:
+		return false
+	echo.refresh()
+	if dynamic:
+		return live!=null and live.snapshot().ready and not live.pending() and echo.base==live._shown.base \
+			and echo.rig==live._rig and real.self_modulate.a==0.0 and echo.material==live.material \
+			and (passive.get_transform()*echo.transform).is_equal_approx(real.get_transform()*live.transform)
+	return live==null and echo.base==real.get("texture") and echo.rig==null \
+		and (passive.get_transform()*echo.transform).is_equal_approx(real.get_transform())
+
+
+func _repeat_vita(gate: Clock,catalog: Variant, seq: Array) -> Dictionary:
+	var scenario: String=seq[0]
+	var key: String=seq[3]
+	var delayed: int=seq[4]
+	var active: bool=seq[5]
+	var cancelled: bool=seq[6]
+	var label: String="vita/"+seq[2]
+	gate.active=active
+	gate._row={"source":"OTV","scene":scenario,"step":seq[2],"epoch":"otv-test","visit_id":"after-home"}
+	var people := VitaActors.new()
+	var front := Node2D.new()
+	var spare := Node2D.new()
+	for part: Node in [people,front,spare]:
+		gate.add_child(part)
+	people.set_process(false)
+	people._catalog=catalog
+	var opened := _mount_vita(people,scenario,seq[1],front,false) and _mount_vita(people,scenario,[seq[2]],spare,true)
+	var report := {"pc":seq[2],"scene":scenario,"dynamic":active,"cancelled":cancelled,"handoff":delayed}
+	_check(opened,label+"/open")
+	if opened and people._actors.has(key) and people._staged.has(key):
+		people._process(0.6)
+		var first: Sprite2D=people._actors[key].node
+		var last: Sprite2D=people._staged[key].node
+		var original := [first.get_transform(),last.get_transform(),first.material,last.material]
+		gate.actors.set_process(false)
+		people.begin_pose_pages()
+		people.set_pose_elapsed(float(delayed-1)/1000.0)
+		report["initial"]=_match_owner(first,last,active)
+		_check(report.initial,label+"/before-handoff")
+		people.set_pose_elapsed(8.0/60.0 if delayed==133 else 0.25)
+		var previous := people.adopt_staged_logical()
+		gate.actors.set_process(false)
+		report["adopted"]=_match_owner(last,first,active)
+		_check(report.adopted and not people._native_handoff and people._pose_elapsed_ms==0,label+"/instant")
+		_check(original==[first.get_transform(),last.get_transform(),first.material,last.material],label+"/transforms")
+		if not cancelled:
+			people.finish_adoption(previous,spare,front)
+			_check(front.get_child_count()==0 and spare.get_child_count()>0 and people._outgoing_actors.is_empty(),label+"/accepted")
+	else:
+		_errors.append(label+"/missing-slot")
+	people.retire_display()
+	_check(spare.get_child_count()+front.get_child_count()==0 and gate._stock_nodes.is_empty(),label+"/clear")
+	gate.actors.reset(label)
+	for part: Node in [people,front,spare]:
+		part.free()
+	gate.active=false
+	return report

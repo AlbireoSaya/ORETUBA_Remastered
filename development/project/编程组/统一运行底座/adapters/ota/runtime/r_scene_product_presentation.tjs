@@ -1,0 +1,899 @@
+// r_scene_product_presentation.tjs
+// K09 V2 real-frontend presentation provider for the 99 business module.
+//
+// Scope
+//   This file is the missing adapter between RScenePresentationBusinessInstall
+//   (99/out6) and the existing product KiriKiri frontend (ui_story.tjs,
+//   ui_staging.tjs, ui_audio.tjs and the real backend from 56).
+//   It creates one provider instance through RSceneProductPresentationCreate
+//   and the product composition passes it as options.presentation before it
+//   calls RScenePresentationBusinessInstall.
+//
+// B117 tail change
+//   zeroActiveObject no longer owns a private stopBgmTarget-then-tick path.
+//   The 99 business now owns the target BGM/audio active object bound at
+//   ctx+0x470.  This provider only attaches to that binding and delegates the
+//   actual stop to business.stopActiveBgmObject, which cancels dispatcher
+//   event IDs 10000/10001/10002 through the existing dispatchClear/destroy/
+//   freeNode interface, calls the existing real media/device stop callback,
+//   and clears the real target player paths and +D8/+DC/+E4 state.  An idle
+//   object is reported as the known empty state; no asynchronous completion
+//   is fabricated.  The native helper43E0A0 message-pump/byte+0x20D/skip-input
+//   return semantics are still pending and the provider records that boundary.
+//
+// Context rules
+//   * No session.presentation lookup.
+//   * No owner.kind / global-this probing.
+//   * Frontend functions are plain module globals; they are called directly,
+//     never rebound to a small dictionary.
+//   * The provider is a class instance; 99 calls its methods with
+//     incontextof, so this is the provider instance, not global.
+//
+// Callback map (99 name -> real frontend work)
+//   cancelEffect        clears the active K06 native-dispatch request; no
+//                       pixels are drawn for the verified static factory miss.
+//   resetBank           helper439070 metadata bank.  No physical bank exists;
+//                       provider state records the reset; 99 updates
+//                       metadata_banks.
+//   cleanupAsync        uiStorySkipStop + uiStageFadeReset + uiStagingStopSe
+//                       + UIStoryWin.redraw.
+//   commitPresentation  real UIStoryWin.redraw of the dialog screen.
+//   resetBanks          uiStagingReset + hide/clear dlg.content + clear
+//                       UIStoryLastBg* + stop skip/SE + redraw.
+//   durationStart       uiStageFadeStart('out', duration).  The existing
+//                       frame-counted reversible fade is reused; no new
+//                       scheduler or Timer is added.
+//   durationComplete    when the last provider duration ends,
+//                       uiStageFadeReset forces alpha back to 0 and redraws.
+//   zeroActiveObject    delegates to the business target-owned active-object
+//                       stop: dispatchClear 10000/10001/10002, real device
+//                       stop, player paths/buffers clear, known empty state.
+//
+// Unknown boundaries kept explicit
+//   * The matching ORETUBAR static op60 table has no bg_haze/bg_rast creator.
+//     The backend reports that profile's immediate miss; external runtime
+//     registration remains a separate, explicitly unverified profile.
+//   * helper439070 bank types are metadata-only here.
+//   * duration b0/b2 are recorded but not interpreted.
+//   * helper43E0A0 native input/natural-play branches are not claimed.
+//   * commitPresentation is a real repaint, not a native commit record.
+
+var RSceneProductPresentationVersion = 'r-scene-product-presentation/3';
+var RSceneProductPresentationCurrent = void;
+var RSceneProductPresentationSeq = 0;
+
+function RPPPGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RPPPMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RPPPObject(v)
+{
+    if (RPPPMissing(v)) return 0;
+    var t = typeof v;
+    return (t == 'Object' || t == 'Class' || t == 'Instance' || t == 'Dictionary');
+}
+
+function RPPPInt(v, d)
+{
+    if (typeof v == 'Integer') return 0 + v;
+    return d;
+}
+
+function RPPPText(v, d)
+{
+    if (typeof v == 'String') return v;
+    return d;
+}
+
+function RPPPExceptionText(e)
+{
+    if (RPPPMissing(e)) return 'void';
+    try { if (!RPPPMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function RPPPLog(code, message)
+{
+    try { Debug.message('[K09][PRESENT][' + ('' + code) + '] ' + ('' + message)); } catch(e) { }
+}
+
+function RPPPCall0(name)
+{
+    var fn = RPPPGlobal(name);
+    if (RPPPMissing(fn)) return %[ok:0, code:'RPPP_UI_FUNCTION_MISSING', name:'' + name];
+    try { fn(); return %[ok:1]; }
+    catch(e) { return %[ok:0, code:'RPPP_UI_EXCEPTION', name:'' + name, message:RPPPExceptionText(e)]; }
+}
+
+function RPPPCall2(name, a, b)
+{
+    var fn = RPPPGlobal(name);
+    if (RPPPMissing(fn)) return %[ok:0, code:'RPPP_UI_FUNCTION_MISSING', name:'' + name];
+    try { fn(a, b); return %[ok:1]; }
+    catch(e) { return %[ok:0, code:'RPPP_UI_EXCEPTION', name:'' + name, message:RPPPExceptionText(e)]; }
+}
+
+function RPPPRedraw()
+{
+    var win = RPPPGlobal('UIStoryWin');
+    if (RPPPMissing(win)) return %[ok:0, code:'RPPP_UI_WINDOW_MISSING'];
+    if (RPPPMissing(win.redraw)) return %[ok:0, code:'RPPP_UI_REDRAW_MISSING'];
+    try { win.redraw(); return %[ok:1]; }
+    catch(e) { return %[ok:0, code:'RPPP_UI_REDRAW_EXCEPTION', message:RPPPExceptionText(e)]; }
+}
+
+class RSceneProductPresentationProvider
+{
+    var options;
+    var session;
+    var world;
+    var backend;
+    var profile;
+    var source_sha;
+    var label;
+    var state;
+    var durations;
+    var effect_backend;
+
+    function RSceneProductPresentationProvider(options)
+    {
+        this.options = options;
+        this.session = options.session;
+        this.world = options.world;
+        this.backend = options.backend;
+        this.profile = RPPPText(options.profile, 'r-k09-real-first-scene-observed-partial');
+        this.source_sha = RPPPText(options.source_sha, '');
+        this.label = RPPPText(options.label, '');
+        this.durations = [];
+        var effects = RSceneProductEffectsCreate(%[
+            factory_profile:RSceneProductEffectsStaticFactoryProfile
+        ]);
+        if (RPPPMissing(effects) || RPPPInt(effects.ok, 0) != 1
+            || RPPPMissing(effects.effect_backend))
+            throw new Exception('RPPP_EFFECT_BACKEND_CREATE_FAILED');
+        this.effect_backend = effects.effect_backend;
+        this.state = %[
+            kind:'r-scene-product-presentation-provider',
+            version:RSceneProductPresentationVersion,
+            ordinal:RSceneProductPresentationSeq,
+            profile:this.profile,
+            source_sha:this.source_sha,
+            label:this.label,
+            session_id:RPPPText(this.session.id, ''),
+            world_id:RPPPText(this.world.id, ''),
+            initialized:0,
+            missing:[],
+            commit_count:0,
+            cleanup_count:0,
+            reset_bank_count:0,
+            reset_banks_count:0,
+            cancel_effect_count:0,
+            duration_start_count:0,
+            duration_complete_count:0,
+            zero_active_count:0,
+            duration_active_count:0,
+            active_object:0,
+            bgm_active_object_handle:0,
+            bgm_active_object_slot:0,
+            bgm_active_object_bound:0,
+            bgm_active_object_attach_count:0,
+            bgm_active_object_stop_count:0,
+            bgm_active_object_empty_count:0,
+            bgm_active_object_cancel_count:0,
+            last_commit:void,
+            last_cleanup:void,
+            last_reset_bank:void,
+            last_reset_banks:void,
+            last_cancel_effect:void,
+            last_duration_start:void,
+            last_duration_complete:void,
+            last_zero_active:void,
+            last_error:''
+        ];
+    }
+
+    function recordError(code, message)
+    {
+        this.state.last_error = ('' + code) + ':' + ('' + message);
+        RPPPLog('ERROR', this.state.last_error);
+    }
+
+    function initialize()
+    {
+        var required = ['uiStagingReset','uiStagingStopSe','uiStageFadeReset','uiStageFadeStart',
+            'RSceneProductEffectsCreate'];
+        var missing = [];
+        var i = 0;
+        while (i < required.count)
+        {
+            if (RPPPMissing(RPPPGlobal(required[i]))) missing.push('' + required[i]);
+            i = i + 1;
+        }
+        var win = RPPPGlobal('UIStoryWin');
+        if (RPPPMissing(win)) missing.push('UIStoryWin');
+        else if (RPPPMissing(win.redraw)) missing.push('UIStoryWin.redraw');
+        if (missing.count > 0)
+        {
+            this.state.missing = missing;
+            this.state.initialized = 0;
+            this.recordError('RPPP_FRONTEND_COMPONENT_MISSING', '' + missing.count + ' component(s) missing');
+            return %[ok:0, code:'RPPP_FRONTEND_COMPONENT_MISSING', missing:missing];
+        }
+        this.state.initialized = 1;
+        RSceneProductPresentationCurrent = this;
+        RPPPLog('INIT', 'profile=' + this.profile + ' world=' + this.state.world_id + ' session=' + this.state.session_id);
+        return %[ok:1];
+    }
+
+    function attachBgmActiveObject(business, handle, slot)
+    {
+        if (RPPPMissing(business) || !RPPPObject(business))
+            return %[ok:0, code:'RPPP_BGM_ACTIVE_BUSINESS_MISSING'];
+        var h = RPPPInt(handle, -1);
+        if (h <= 0)
+            return %[ok:0, code:'RPPP_BGM_ACTIVE_HANDLE_INVALID'];
+        var s = RPPPInt(slot, -1);
+        if (s <= 0)
+            return %[ok:0, code:'RPPP_BGM_ACTIVE_SLOT_INVALID'];
+        this.state.bgm_active_object_handle = h;
+        this.state.bgm_active_object_slot = s;
+        this.state.bgm_active_object_bound = 1;
+        this.state.bgm_active_object_attach_count =
+            RPPPInt(this.state.bgm_active_object_attach_count, 0) + 1;
+        RPPPLog('BGM_ACTIVE_ATTACH', 'handle=' + h + ' slot=' + s);
+        return %[ok:1, handle:h, slot:s, bound:1];
+    }
+
+    function bgmTargetVolume100()
+    {
+        var v = 100;
+        try { v = 0 + uiAudioVol('vol_bgm'); } catch(e) { v = 100; }
+        var mute = false;
+        try { mute = (("" + UISettingGet("mute_vol_bgm")) == "on"); } catch(e2) { mute = false; }
+        if (mute) v = 0;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        return Math.floor(v);
+    }
+
+    function bgmTargetVolume()
+    {
+        var cross = RPPPGlobal('RBgmCrossfadeProductCurrent');
+        if (!RPPPMissing(cross) && RPPPObject(cross)
+            && !RPPPMissing(cross.activeBufferVolume))
+        {
+            try
+            {
+                var af = cross.activeBufferVolume;
+                if (af instanceof 'Function')
+                {
+                    var ac = af incontextof cross;
+                    return RPPPInt(ac(), 0) & 0xffffffff;
+                }
+            }
+            catch(e0) { }
+        }
+        var buffer = RPPPGlobal('UIAudioBgm');
+        if (RPPPMissing(buffer)) throw new Exception('RPPP_BGM_AUDIO_BUFFER_MISSING');
+        var volume = 0;
+        try { volume = Math.floor(0 + buffer.volume); }
+        catch(e) { throw new Exception('RPPP_BGM_VOLUME_READ_FAILED'); }
+        return volume & 0xffffffff;
+    }
+
+    function setBgmTargetVolume(value)
+    {
+        var cross = RPPPGlobal('RBgmCrossfadeProductCurrent');
+        if (!RPPPMissing(cross) && RPPPObject(cross)
+            && !RPPPMissing(cross.setActiveVolumePhysical))
+        {
+            try
+            {
+                var sf = cross.setActiveVolumePhysical;
+                if (sf instanceof 'Function')
+                {
+                    var sc = sf incontextof cross;
+                    sc(value & 0xffffffff);
+                    return 0;
+                }
+            }
+            catch(e0) { }
+        }
+        var buffer = RPPPGlobal('UIAudioBgm');
+        if (RPPPMissing(buffer)) throw new Exception('RPPP_BGM_AUDIO_BUFFER_MISSING');
+        buffer.volume = value & 0xffffffff;
+        return 0;
+    }
+
+    function bgmIsPlaying()
+    {
+        var cross = RPPPGlobal('RBgmCrossfadeProductCurrent');
+        if (!RPPPMissing(cross) && RPPPObject(cross)
+            && !RPPPMissing(cross.isPlaying))
+        {
+            try
+            {
+                var pf = cross.isPlaying;
+                if (pf instanceof 'Function')
+                {
+                    var pc = pf incontextof cross;
+                    return (RPPPInt(pc(), 0) != 0) ? 1 : 0;
+                }
+            }
+            catch(e0) { }
+        }
+        var buffer = RPPPGlobal('UIAudioBgm');
+        if (RPPPMissing(buffer)) return 0;
+        var status = '';
+        try { status = '' + buffer.status; } catch(e) { return 0; }
+        return (status == 'play') ? 1 : 0;
+    }
+
+    function status()
+    {
+        return %[
+            ok:1,
+            kind:'r-scene-product-presentation-provider',
+            version:RSceneProductPresentationVersion,
+            ordinal:this.state.ordinal,
+            initialized:this.state.initialized,
+            profile:this.profile,
+            source_sha:this.source_sha,
+            session_id:this.state.session_id,
+            world_id:this.state.world_id,
+            missing:this.state.missing,
+            commit_count:this.state.commit_count,
+            cleanup_count:this.state.cleanup_count,
+            reset_bank_count:this.state.reset_bank_count,
+            reset_banks_count:this.state.reset_banks_count,
+            cancel_effect_count:this.state.cancel_effect_count,
+            duration_start_count:this.state.duration_start_count,
+            duration_complete_count:this.state.duration_complete_count,
+            duration_active_count:this.state.duration_active_count,
+            zero_active_count:this.state.zero_active_count,
+            active_object:this.state.active_object,
+            bgm_active_object_handle:this.state.bgm_active_object_handle,
+            bgm_active_object_slot:this.state.bgm_active_object_slot,
+            bgm_active_object_bound:this.state.bgm_active_object_bound,
+            bgm_active_object_attach_count:this.state.bgm_active_object_attach_count,
+            bgm_active_object_stop_count:this.state.bgm_active_object_stop_count,
+            bgm_active_object_empty_count:this.state.bgm_active_object_empty_count,
+            bgm_active_object_cancel_count:this.state.bgm_active_object_cancel_count,
+            effect_backend:this.effect_backend.status(),
+            last_error:this.state.last_error
+        ];
+    }
+
+    function summary()
+    {
+        return 'k09 presentation ' + RSceneProductPresentationVersion
+            + ' init=' + this.state.initialized
+            + ' commit=' + this.state.commit_count
+            + ' cleanup=' + this.state.cleanup_count
+            + ' resetBank=' + this.state.reset_bank_count
+            + ' resetBanks=' + this.state.reset_banks_count
+            + ' cancelEffect=' + this.state.cancel_effect_count
+            + ' duration=' + this.state.duration_start_count + '/' + this.state.duration_complete_count
+            + ' activeDuration=' + this.state.duration_active_count
+            + ' zeroActive=' + this.state.zero_active_count
+            + ' bgmActive=' + this.state.bgm_active_object_handle + '/' + this.state.bgm_active_object_bound
+            + ' bgmActiveStop=' + this.state.bgm_active_object_stop_count + '/' + this.state.bgm_active_object_empty_count
+            + ' last_error=' + this.state.last_error;
+    }
+
+    function clearBackground()
+    {
+        var layout = RPPPGlobal('UILayoutData');
+        if (RPPPMissing(layout) || RPPPMissing(layout.screens))
+            return %[ok:0, code:'RPPP_LAYOUT_MISSING'];
+        var screen = layout.screens['dialog'];
+        if (RPPPMissing(screen) || RPPPMissing(screen.elements))
+            return %[ok:0, code:'RPPP_DIALOG_SCREEN_MISSING'];
+        var el = void;
+        var find = RPPPGlobal('uiStoryFindEl');
+        if (!RPPPMissing(find))
+        {
+            try { el = find(screen, 'dlg.content'); } catch(e0) { el = void; }
+        }
+        if (RPPPMissing(el))
+        {
+            var i = 0;
+            while (i < screen.elements.count)
+            {
+                var e = screen.elements[i];
+                if (!RPPPMissing(e) && !RPPPMissing(e.id) && ('' + e.id) == 'dlg.content')
+                {
+                    el = e;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        if (RPPPMissing(el)) return %[ok:0, code:'RPPP_BACKGROUND_ELEMENT_MISSING'];
+        try { el.asset = void; el.visible_default = false; }
+        catch(e1) { return %[ok:0, code:'RPPP_BACKGROUND_RESET_EXCEPTION', message:RPPPExceptionText(e1)]; }
+        var memory = 0;
+        try
+        {
+            global.UIStoryLastBgAsset = '';
+            global.UIStoryLastBgW = 0;
+            global.UIStoryLastBgH = 0;
+            memory = 1;
+        }
+        catch(e2) { memory = 0; }
+        return %[ok:1, reset:1, memory_reset:memory];
+    }
+
+    function cancelEffect(bank, reason, ctx, business)
+    {
+        var b = RPPPInt(bank, -1);
+        if (b < 0 || b > 1)
+        {
+            this.recordError('RPPP_CANCEL_EFFECT_BANK_INVALID', '' + bank);
+            return %[ok:0, code:'RPPP_CANCEL_EFFECT_BANK_INVALID'];
+        }
+        var cancel = this.effect_backend.cancelEffect;
+        var cancelCall = cancel incontextof this.effect_backend;
+        var effectState = cancelCall(b, reason, ctx, business);
+        if (RPPPMissing(effectState) || RPPPInt(effectState.ok, 0) != 1)
+        {
+            var errorCode = 'RPPP_EFFECT_BACKEND_CANCEL_FAILED';
+            if (!RPPPMissing(effectState) && !RPPPMissing(effectState.code))
+                errorCode = '' + effectState.code;
+            this.recordError(errorCode, 'bank=' + b);
+            return %[ok:0, code:errorCode, detail:effectState];
+        }
+        var wasActive = RPPPInt(effectState.was_active, 0);
+        this.state.cancel_effect_count = (0 + this.state.cancel_effect_count) + 1;
+        this.state.last_cancel_effect = %[
+            bank:b,
+            reason:RPPPText(reason, ''),
+            physical:wasActive,
+            status:((wasActive == 1) ? 'cancelled' : 'no_active_effect')
+        ];
+        RPPPLog('CANCEL_EFFECT', 'bank=' + b + ' reason=' + RPPPText(reason, '') + ' physical=' + wasActive);
+        return %[
+            ok:1,
+            status:((wasActive == 1) ? 'cancelled' : 'no_active_effect'),
+            bank:b,
+            canceled:wasActive,
+            physical:wasActive,
+            physical_note:((wasActive == 1) ? 'K06 effect bookkeeping cleared' : 'no active K06 effect'),
+            cancel_effect_count:this.state.cancel_effect_count
+        ];
+    }
+
+    function resetBank(type, value, ctx, business)
+    {
+        var t = RPPPInt(type, -1);
+        if (t < 0)
+        {
+            this.recordError('RPPP_RESET_BANK_TYPE_INVALID', '' + type);
+            return %[ok:0, code:'RPPP_RESET_BANK_TYPE_INVALID'];
+        }
+        var v = RPPPInt(value, 0);
+        this.state.reset_bank_count = (0 + this.state.reset_bank_count) + 1;
+        this.state.last_reset_bank = %[type:t, value:v, physical:0, status:'metadata_only'];
+        RPPPLog('RESET_BANK', 'type=' + t + ' value=' + v + ' physical=0');
+        return %[
+            ok:1,
+            status:'metadata_only',
+            type:t,
+            value:v,
+            physical:0,
+            physical_note:'helper439070 bank has no physical frontend mapping; 99 metadata_banks update is the owned state change',
+            reset_bank_count:this.state.reset_bank_count
+        ];
+    }
+
+    function cleanupAsync(ctx, business)
+    {
+        var skip = RPPPCall0('uiStorySkipStop');
+        var fade = RPPPCall0('uiStageFadeReset');
+        if (fade.ok != 1)
+        {
+            this.recordError(fade.code, RPPPText(fade.message, ''));
+            return %[ok:0, code:'RPPP_CLEANUP_FADE_RESET_FAILED', detail:fade];
+        }
+        var se = RPPPCall0('uiStagingStopSe');
+        if (se.ok != 1)
+        {
+            this.recordError(se.code, RPPPText(se.message, ''));
+            return %[ok:0, code:'RPPP_CLEANUP_SE_STOP_FAILED', detail:se];
+        }
+        var redraw = RPPPRedraw();
+        if (redraw.ok != 1)
+        {
+            this.recordError(redraw.code, RPPPText(redraw.message, ''));
+            return %[ok:0, code:'RPPP_CLEANUP_REDRAW_FAILED', detail:redraw];
+        }
+        this.state.cleanup_count = (0 + this.state.cleanup_count) + 1;
+        this.state.last_cleanup = %[
+            skip_stopped:((skip.ok == 1) ? 1 : 0),
+            fade_reset:1,
+            se_stopped:1,
+            redraw:1
+        ];
+        RPPPLog('CLEANUP', 'fade=0 se=0 redraw=1 skip=' + ((skip.ok == 1) ? 1 : 0));
+        return %[
+            ok:1,
+            status:'applied',
+            skip_stopped:((skip.ok == 1) ? 1 : 0),
+            fade_reset:1,
+            se_stopped:1,
+            redraw:1,
+            physical:'uiStorySkipStop/uiStageFadeReset/uiStagingStopSe/UIStoryWin.redraw',
+            cleanup_count:this.state.cleanup_count
+        ];
+    }
+
+    function commitPresentation(value, ctx, business)
+    {
+        var v = RPPPInt(value, -1);
+        var redraw = RPPPRedraw();
+        if (redraw.ok != 1)
+        {
+            this.recordError(redraw.code, RPPPText(redraw.message, ''));
+            return %[ok:0, code:'RPPP_COMMIT_REDRAW_FAILED', detail:redraw];
+        }
+        this.state.commit_count = (0 + this.state.commit_count) + 1;
+        this.state.last_commit = %[value:v, redraw:1, physical:'UIStoryWin.redraw'];
+        RPPPLog('COMMIT', 'value=' + v + ' redraw=1');
+        return %[
+            ok:1,
+            status:'committed',
+            committed:1,
+            redraw:1,
+            value:v,
+            physical:'UIStoryWin.redraw',
+            commit_count:this.state.commit_count
+        ];
+    }
+
+    function resetBanks(scope, value, ctx, business)
+    {
+        var stage = RPPPCall0('uiStagingReset');
+        if (stage.ok != 1)
+        {
+            this.recordError(stage.code, RPPPText(stage.message, ''));
+            return %[ok:0, code:'RPPP_RESET_STAGING_FAILED', detail:stage];
+        }
+        var skip = RPPPCall0('uiStorySkipStop');
+        var se = RPPPCall0('uiStagingStopSe');
+        if (se.ok != 1)
+        {
+            this.recordError(se.code, RPPPText(se.message, ''));
+            return %[ok:0, code:'RPPP_RESET_SE_STOP_FAILED', detail:se];
+        }
+        var bg = this.clearBackground();
+        if (bg.ok != 1)
+        {
+            this.recordError(bg.code, RPPPText(bg.message, ''));
+            return %[ok:0, code:'RPPP_RESET_BACKGROUND_FAILED', detail:bg];
+        }
+        var redraw = RPPPRedraw();
+        if (redraw.ok != 1)
+        {
+            this.recordError(redraw.code, RPPPText(redraw.message, ''));
+            return %[ok:0, code:'RPPP_RESET_REDRAW_FAILED', detail:redraw];
+        }
+        var sc = RPPPInt(scope, 0);
+        var v = RPPPInt(value, 0);
+        this.state.reset_banks_count = (0 + this.state.reset_banks_count) + 1;
+        this.state.last_reset_banks = %[
+            scope:sc,
+            value:v,
+            background_reset:bg.reset,
+            background_memory_reset:bg.memory_reset,
+            skip_stopped:((skip.ok == 1) ? 1 : 0),
+            se_stopped:1,
+            redraw:1
+        ];
+        RPPPLog('RESET_BANKS', 'bg=' + bg.reset + ' memory=' + bg.memory_reset + ' redraw=1');
+        return %[
+            ok:1,
+            status:'applied',
+            background_reset:bg.reset,
+            background_memory_reset:bg.memory_reset,
+            skip_stopped:((skip.ok == 1) ? 1 : 0),
+            se_stopped:1,
+            redraw:1,
+            physical:'uiStagingReset/dlg.content reset/uiStagingStopSe/UIStoryWin.redraw',
+            reset_banks_count:this.state.reset_banks_count
+        ];
+    }
+
+    function durationStart(duration, b0, b2, ctx, business)
+    {
+        var ms = RPPPInt(duration, -1);
+        if (ms < 0)
+        {
+            this.recordError('RPPP_DURATION_INVALID', '' + duration);
+            return %[ok:0, code:'RPPP_DURATION_INVALID'];
+        }
+        var x = RPPPInt(b0, -1);
+        var y = RPPPInt(b2, -1);
+        this.state.duration_start_count = (0 + this.state.duration_start_count) + 1;
+        this.state.duration_active_count = (0 + this.state.duration_active_count) + 1;
+        var rec = %[duration:ms, b0:x, b2:y, active:1, ordinal:this.state.duration_start_count];
+        this.durations.push(rec);
+        var fade = 0;
+        var physical = 'none';
+        if (ms > 0)
+        {
+            var fr = RPPPCall2('uiStageFadeStart', 'out', ms);
+            if (fr.ok != 1)
+            {
+                rec.active = 0;
+                if (this.state.duration_active_count > 0)
+                    this.state.duration_active_count = (0 + this.state.duration_active_count) - 1;
+                this.recordError(fr.code, RPPPText(fr.message, ''));
+                return %[ok:0, code:'RPPP_DURATION_FADE_START_FAILED', detail:fr];
+            }
+            fade = 1;
+            physical = 'uiStageFadeStart';
+        }
+        else
+        {
+            var rz = RPPPCall0('uiStageFadeReset');
+            if (rz.ok != 1)
+            {
+                rec.active = 0;
+                if (this.state.duration_active_count > 0)
+                    this.state.duration_active_count = (0 + this.state.duration_active_count) - 1;
+                this.recordError(rz.code, RPPPText(rz.message, ''));
+                return %[ok:0, code:'RPPP_DURATION_ZERO_FADE_RESET_FAILED', detail:rz];
+            }
+            physical = 'uiStageFadeReset';
+        }
+        this.state.last_duration_start = %[duration:ms, b0:x, b2:y, fade_started:fade, physical:physical];
+        RPPPLog('DURATION_START', 'ms=' + ms + ' b0=' + x + ' b2=' + y + ' fade=' + fade);
+        return %[
+            ok:1,
+            status:((ms > 0) ? 'started' : 'completed_zero'),
+            duration:ms,
+            b0:x,
+            b2:y,
+            fade_started:fade,
+            physical:physical,
+            note:'b0/b2 recorded, not interpreted; existing reversible fade is used'
+        ];
+    }
+
+    function durationComplete(duration, b0, b2, ctx, business)
+    {
+        var ms = RPPPInt(duration, -1);
+        var x = RPPPInt(b0, -1);
+        var y = RPPPInt(b2, -1);
+        var matched = 0;
+        var i = 0;
+        while (i < this.durations.count)
+        {
+            var rec = this.durations[i];
+            if (!RPPPMissing(rec) && rec.active == 1
+                && (0 + rec.duration) == ms && (0 + rec.b0) == x && (0 + rec.b2) == y)
+            {
+                rec.active = 0;
+                matched = 1;
+                break;
+            }
+            i = i + 1;
+        }
+        if (matched != 1)
+        {
+            i = 0;
+            while (i < this.durations.count)
+            {
+                var rec2 = this.durations[i];
+                if (!RPPPMissing(rec2) && rec2.active == 1)
+                {
+                    rec2.active = 0;
+                    matched = 1;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        if (matched == 1 && this.state.duration_active_count > 0)
+            this.state.duration_active_count = (0 + this.state.duration_active_count) - 1;
+        var reset = 0;
+        var physical = 'none';
+        if (this.state.duration_active_count <= 0)
+        {
+            var rz = RPPPCall0('uiStageFadeReset');
+            if (rz.ok != 1)
+            {
+                this.recordError(rz.code, RPPPText(rz.message, ''));
+                return %[ok:0, code:'RPPP_DURATION_COMPLETE_FADE_RESET_FAILED', detail:rz];
+            }
+            reset = 1;
+            physical = 'uiStageFadeReset';
+        }
+        var redraw = RPPPRedraw();
+        if (redraw.ok != 1)
+        {
+            this.recordError(redraw.code, RPPPText(redraw.message, ''));
+            return %[ok:0, code:'RPPP_DURATION_COMPLETE_REDRAW_FAILED', detail:redraw];
+        }
+        this.state.duration_complete_count = (0 + this.state.duration_complete_count) + 1;
+        this.state.last_duration_complete = %[
+            duration:ms,
+            b0:x,
+            b2:y,
+            matched:matched,
+            fade_reset:reset,
+            redraw:1
+        ];
+        RPPPLog('DURATION_COMPLETE', 'ms=' + ms + ' matched=' + matched + ' reset=' + reset + ' redraw=1');
+        return %[
+            ok:1,
+            status:((matched == 1) ? 'completed' : 'completed_unmatched'),
+            duration:ms,
+            b0:x,
+            b2:y,
+            matched:matched,
+            fade_reset:reset,
+            redraw:1,
+            physical:physical
+        ];
+    }
+
+    function zeroActiveObject(activeObject, business)
+    {
+        if (RPPPMissing(activeObject))
+        {
+            this.recordError('RPPP_ZERO_ACTIVE_OBJECT_MISSING', 'active object is required');
+            return %[ok:0, code:'RPPP_ZERO_ACTIVE_OBJECT_MISSING'];
+        }
+        var v = RPPPInt(activeObject, -1);
+        if (v < 0)
+        {
+            this.recordError('RPPP_ZERO_ACTIVE_OBJECT_INVALID', '' + activeObject);
+            return %[ok:0, code:'RPPP_ZERO_ACTIVE_OBJECT_INVALID'];
+        }
+        if (RPPPMissing(business) || !RPPPObject(business))
+        {
+            this.recordError('RPPP_ZERO_ACTIVE_BUSINESS_MISSING', 'business object is required');
+            return %[ok:0, code:'RPPP_ZERO_ACTIVE_BUSINESS_MISSING', active_object:v];
+        }
+        var b = business;
+        var fn = b.stopActiveBgmObject;
+        if (RPPPMissing(fn))
+        {
+            this.recordError('RPPP_ZERO_ACTIVE_STOP_CALLBACK_MISSING', 'business.stopActiveBgmObject');
+            return %[ok:0, code:'RPPP_ZERO_ACTIVE_STOP_CALLBACK_MISSING', active_object:v];
+        }
+        var call = fn incontextof b;
+        var r = void;
+        try { r = call(activeObject); }
+        catch(e)
+        {
+            this.recordError('RPPP_ZERO_ACTIVE_STOP_EXCEPTION', RPPPExceptionText(e));
+            return %[ok:0, code:'RPPP_ZERO_ACTIVE_STOP_EXCEPTION',
+                active_object:v, message:RPPPExceptionText(e)];
+        }
+        if (RPPPMissing(r) || RPPPInt(r.ok, 0) != 1)
+        {
+            var code = 'RPPP_ZERO_ACTIVE_STOP_FAILED';
+            if (!RPPPMissing(r) && !RPPPMissing(r.code)) code = '' + r.code;
+            this.recordError('RPPP_ZERO_ACTIVE_STOP_FAILED', code);
+            return %[ok:0, code:'RPPP_ZERO_ACTIVE_STOP_FAILED',
+                active_object:v, detail:r];
+        }
+        var status = RPPPText(r.status, 'stopped');
+        var state = RPPPText(r.state, 'known_empty');
+        var cancelled = RPPPInt(r.cancelled_jobs, 0);
+        var clearCalls = RPPPInt(r.dispatch_clear_calls, 0);
+        var stopCalls = (status == 'known_empty') ? 0 : 1;
+        this.state.zero_active_count = (0 + this.state.zero_active_count) + 1;
+        this.state.active_object = v;
+        this.state.bgm_active_object_cancel_count =
+            RPPPInt(this.state.bgm_active_object_cancel_count, 0) + cancelled;
+        if (status == 'known_empty')
+            this.state.bgm_active_object_empty_count =
+                RPPPInt(this.state.bgm_active_object_empty_count, 0) + 1;
+        else
+            this.state.bgm_active_object_stop_count =
+                RPPPInt(this.state.bgm_active_object_stop_count, 0) + 1;
+        this.state.last_zero_active = %[
+            active_object:v,
+            handle:RPPPInt(r.handle, v),
+            status:status,
+            state:state,
+            physical:RPPPText(r.physical, 'none'),
+            jobs_before:RPPPInt(r.jobs_before, 0),
+            jobs_after:RPPPInt(r.jobs_after, 0),
+            stop_calls:stopCalls,
+            dispatch_clear_calls:clearCalls,
+            cancelled_jobs:cancelled,
+            clear_last:RPPPInt(r.clear_last, -1),
+            player_cleared:RPPPInt(r.player_cleared, 0),
+            known_empty:RPPPInt(r.known_empty, 0),
+            stop_status:status,
+            scheduler:'not_run_native_43e0a0_pending'
+        ];
+        RPPPLog('ZERO_ACTIVE', 'object=' + v + ' status=' + status
+            + ' clear=' + clearCalls + ' cancelled=' + cancelled
+            + ' physical=' + RPPPText(r.physical, 'none'));
+        return %[
+            ok:1,
+            status:status,
+            state:state,
+            active_object:v,
+            handle:RPPPInt(r.handle, v),
+            physical:RPPPText(r.physical, 'none'),
+            jobs_before:RPPPInt(r.jobs_before, 0),
+            jobs_after:RPPPInt(r.jobs_after, 0),
+            stop_calls:stopCalls,
+            dispatch_clear_calls:clearCalls,
+            cancelled_jobs:cancelled,
+            clear_last:RPPPInt(r.clear_last, -1),
+            player_cleared:RPPPInt(r.player_cleared, 0),
+            known_empty:RPPPInt(r.known_empty, 0),
+            stop_result:r.stop_result,
+            business_result:r,
+            zero_active_count:this.state.zero_active_count
+        ];
+    }
+}
+
+function RSceneProductPresentationCreate(options)
+{
+    if (RPPPMissing(options) || !RPPPObject(options))
+        return %[ok:0, code:'RPPP_OPTIONS_REQUIRED', message:'options dictionary is required'];
+    if (RPPPMissing(options.session) || !RPPPObject(options.session))
+        return %[ok:0, code:'RPPP_SESSION_REQUIRED', message:'options.session is required'];
+    if (RPPPMissing(options.world) || !RPPPObject(options.world))
+        return %[ok:0, code:'RPPP_WORLD_REQUIRED', message:'options.world is required'];
+    if (RPPPMissing(options.backend) || !RPPPObject(options.backend))
+        return %[ok:0, code:'RPPP_BACKEND_REQUIRED', message:'options.backend is required'];
+    var provider = void;
+    try
+    {
+        RSceneProductPresentationSeq = RSceneProductPresentationSeq + 1;
+        provider = new RSceneProductPresentationProvider(options);
+        var init = provider.initialize();
+        if (RPPPMissing(init) || RPPPInt(init.ok, 0) != 1)
+        {
+            var code = 'RPPP_INIT_FAILED';
+            if (!RPPPMissing(init) && !RPPPMissing(init.code)) code = '' + init.code;
+            var missing = [];
+            if (!RPPPMissing(init) && !RPPPMissing(init.missing)) missing = init.missing;
+            return %[
+                ok:0,
+                code:code,
+                message:'presentation provider initialization failed',
+                missing:missing,
+                status:provider.status()
+            ];
+        }
+    }
+    catch(e)
+    {
+        return %[ok:0, code:'RPPP_CREATE_EXCEPTION', message:RPPPExceptionText(e)];
+    }
+    return %[
+        ok:1,
+        kind:'r-scene-product-presentation-provider',
+        version:RSceneProductPresentationVersion,
+        presentation:provider,
+        effect_backend:provider.effect_backend,
+        summary:provider.summary(),
+        status:provider.status()
+    ];
+}
+
+function RSceneProductPresentationStatus()
+{
+    var p = RSceneProductPresentationCurrent;
+    if (RPPPMissing(p)) return %[ok:0, code:'RPPP_PROVIDER_NOT_INSTALLED'];
+    try { return p.status(); }
+    catch(e) { return %[ok:0, code:'RPPP_PROVIDER_STATUS_EXCEPTION', message:RPPPExceptionText(e)]; }
+}
