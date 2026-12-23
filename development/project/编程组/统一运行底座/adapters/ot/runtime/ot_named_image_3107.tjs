@@ -1,0 +1,135 @@
+// OT's decoded bitmap cache is separate from the list of writable H228/H229 surfaces.
+// Read mapped source cache state when available. A newly opened OT adapter has no resident entries.
+var OTNamedASCII=" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+function OTNamedString(addr)
+{
+    var s="";
+    for(var i=0;i<260;i++) {
+        var b=OTK10Read8(addr+i);
+        if(b==0)return s;
+        if(b<32 || b>126)OTSourceImageGap("named_non_ascii");
+        s+=OTNamedASCII.charAt(b-32);
+    }
+    OTSourceImageGap("named_unterminated");
+}
+function OTNamedHash(s)
+{
+    var v=0;
+    for(var i=0;i<s.length;i++) {
+        v=(v+OTNamedASCII.indexOf(s.charAt(i))+32)&0xffffffff;
+        v=(v+(v<<10))&0xffffffff;v=(v^(v>>>6))&0xffffffff;
+    }
+    v=(v*9)&0xffffffff;v=(v^(v>>>11))&0xffffffff;v=(v+(v<<15))&0xffffffff;
+    return v==0?0xffffffff:v;
+}
+function OTNamedResident(name)
+{
+    if(OTK10SegmentAt(0x503878,4)===void)return 0;
+    var cache=OTK10Read32(0x503878);
+    if(cache==0)OTSourceImageGap("source_cache_manager_null");
+    if(OTK10Read32(cache+0x824)==0)return 0;
+    var key=name.toLowerCase(),hash=OTNamedHash(key),table=cache+0x14;
+    var head=table+4+((hash&63)<<5),node=head,seen=%[];
+    while(node!=0) {
+        if(seen[""+node])OTSourceImageGap("source_cache_chain_cycle");
+        seen[""+node]=1;
+        if((node!=head || (OTK10Read8(node+4)&1)) && OTK10Read32(node)==hash) {
+            var p=OTK10Read32(node+8);
+            if(p!=0 && OTNamedString(p)==key) {
+                var current=OTK10Read32(table+0x804);
+                if(node!=current) {
+                    var older=OTK10Read32(node+0x1c),newer=OTK10Read32(node+0x18);
+                    if(current==0 || newer==0)OTSourceImageGap("source_cache_lru_links");
+                    if(node==OTK10Read32(table+0x808))OTK10Write32(table+0x808,newer);
+                    OTK10Write32(newer+0x1c,older);if(older!=0)OTK10Write32(older+0x18,newer);
+                    OTK10Write32(node+0x18,0);OTK10Write32(node+0x1c,current);
+                    OTK10Write32(current+0x18,node);OTK10Write32(table+0x804,node);
+                }
+                return OTK10Read32(node+0xc);
+            }
+        }
+        node=OTK10Read32(node+0x14);
+    }
+    return 0;
+}
+function OTNamedWarm(entry,name,variant)
+{
+    if(OTK10Read32(entry)!=0x4efa70 || OTK10Read32(entry+4)==0)OTSourceImageGap("source_cache_bitmap_owner");
+    var info=OTK10Read32(entry+8),base=OTK10Read32(entry+0xc),stride=OTK10Read32(entry+0x14);
+    var w=OTK10Read32(info+4),h=OTK10Read32(info+8),bits=OTK10Read8(info+14),bpp=variant==228?32:8;
+    if(OTK10Read32(info)!=40 || OTK10Read32(info+16)!=0 || OTK10Read8(info+12)!=1 ||
+       (bits!=8 && bits!=24 && bits!=32) || w<1 || h<1 || w>65536 || h>65536 || stride!=((w*(bits>>3)+3)&~3) ||
+       stride*h>0x4000000 || ((w*(bpp>>3)+3)&~3)*h>0x4000000)OTSourceImageGap("source_cache_bitmap_shape");
+    var pitch=(w*(bpp>>3)+3)&~3,pal=[],bytes=[];
+    if(bits==8 && bpp==8)for(var i=0;i<1024;i++)pal[i]=OTK10Read8(info+40+i);
+    for(var y=0;y<h;y++) {
+        var src=base+(h-1-y)*stride,dst=y*pitch;
+        for(var x=0;x<w;x++) {
+            if(bits==8 && bpp==8)bytes[dst++]=OTK10Read8(src++);
+            else {
+                var color;
+                if(bits==8)color=OTK10Read32(info+40+4*OTK10Read8(src++));
+                else if(bits==24) {color=OTK10Read8(src)|(OTK10Read8(src+1)<<8)|(OTK10Read8(src+2)<<16);src+=3;}
+                else {color=OTK10Read32(src);src+=4;}
+                if(bpp==8)bytes[dst++]=(29*(color&255)+150*((color>>>8)&255)+77*((color>>>16)&255))>>8;
+                else for(var j=0;j<4;j++)bytes[dst++]=(color>>>(j*8))&255;
+            }
+        }
+        while(dst<(y+1)*pitch)bytes[dst++]=0;
+    }
+    return %[source_name:name,width:w,height:h,bpp:bpp,source_bpp:bits,pitch:pitch,has_alpha:(bits==32 && bpp==32),
+        offset_x:OTK10Read32(entry+0x18),offset_y:OTK10Read32(entry+0x1c),data_bytes:pitch*h,palette_bytes:pal.count,
+        bytes:bytes,palette:pal,load_path:"resident_bitmap",texture_disabled:1];
+}
+function OTNamedAcquire(frame,variant)
+{
+    var name=OTNamedString(OTK10Read32(frame)),flags=OTK10Read8(frame+4);
+    var blob,meta;
+    if(flags&2)OTSourceImageGap("region_flag2_semantics_not_installed");
+    var entry=OTNamedResident(name);
+    if(entry!=0) {
+        var refs=OTK10Read32(entry+4),result=0;
+        if(refs==0 || refs==0xffffffff)OTSourceImageGap("source_cache_reference");
+        OTK10Write32(entry+4,refs+1);
+        try {
+            blob=OTNamedWarm(entry,name,variant);
+            var size=OTK10CopyCString(OTK10ScratchBase,OTK10Read32(frame),OTK10ScratchSize);
+            result=OTSourceImageSurface(frame,variant,blob,blob,OTK10NameHash(OTK10ScratchBase,size));
+        } catch(e) {OTK10Write32(entry+4,refs);throw e;}
+        OTK10Write32(entry+4,refs);
+        OTSourceImageHost.services.log("OT_IMAGE_NAMED_SOURCE","resident_bitmap name="+name+" variant="+variant);
+        return result;
+    } else {
+        if(flags!=0)OTSourceImageGap("named_cold_flags:"+flags);
+        var parts=[];parts.split("/",name.toUpperCase());var key=parts.join("\\");parts.split("\\",key);
+        if(parts.count!=2 || OTNamedFiles[parts[0]]===void)OTSourceImageGap("named_source_root:"+name);
+        var row=OTNamedRows[key+"#"+variant];
+        if(row===void) {
+            if(OTNamedFiles[parts[0]][parts[1]]===void && parts[1].length>4 && parts[1].indexOf("..")<0 && parts[1].indexOf(":")<0 && parts[1].substring(parts[1].length-4)==".ELG")return 0;
+            OTSourceImageGap("named_asset_unprepared:"+name+"#"+variant);
+        }
+        var payloadNamespace=row.payload_namespace;
+        if(payloadNamespace===void)payloadNamespace=row.shared?"ot.named-reviewed":"ot.named-data";
+        var input=[];input.loadStruct(OTSourceImageHost.services.resolve(payloadNamespace,row.payload));
+        blob=%[bytes:input[0],data_bytes:row.data_bytes,palette:row.palette,palette_bytes:row.palette_bytes,
+            width:row.width,height:row.height,pitch:row.pitch,bpp:row.bpp,source_bpp:row.source_bpp,
+            offset_x:row.offset_x,offset_y:row.offset_y,has_alpha:row.has_alpha,load_path:row.load_path];
+        if(blob.bytes.length!=row.data_bytes || row.variant!=variant || row.source_name!=key || row.palette.count!=row.palette_bytes)
+            OTSourceImageGap("named_payload_identity");
+        meta=row;
+        OTSourceImageHost.services.log("OT_IMAGE_NAMED_SOURCE","named_cold_direct_elg name="+name+" variant="+variant);
+    }
+    var size=OTK10CopyCString(OTK10ScratchBase,OTK10Read32(frame),OTK10ScratchSize);
+    return OTSourceImageSurface(frame,variant,meta,blob,OTK10NameHash(OTK10ScratchBase,size));
+}
+function OTNamed228(frame){return OTNamedAcquire(frame,228);}
+function OTNamed229(frame){return OTNamedAcquire(frame,229);}
+function OTNamedInstall(host,request)
+{
+    OTUExec("ot_source_image_2803.tjs");
+    OTUExec("ot_source_image_registry_2803_r06.tjs");
+    OTSourceImageInstall(host,%[imageSemantics:%[enabled:true]]);
+    OTSourceImageRegistryInstall2803(host);
+    Scripts.execStorage(host.services.resolve("ot.named-data","catalog.tjs"));
+    OTK10NativeHandlers["4352288"]=OTNamed228;OTK10NativeHandlers["4352336"]=OTNamed229;
+}

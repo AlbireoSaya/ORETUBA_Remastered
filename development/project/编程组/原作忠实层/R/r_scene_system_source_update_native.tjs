@@ -1,0 +1,396 @@
+// r_scene_system_source_update_native.tjs
+// -----------------------------------------------------------------------------
+// Source / draw-owner update producer and natural completion consumer.
+//
+// Original facts used:
+//   * 0x424B80/BA0/BC0/AD0 dispatch to source vt+0x30/0x34/0x38/0x08:
+//       ModeSet (byte +0x14), EnabledSet (byte +0x15),
+//       PositionSet (x/y +0x0C/+0x10), VisibleSet (byte +0x08).
+//     Each changed setter calls vt+0x10(1), i.e. child update byte +0x09 = 1.
+//   * 0x458210 / 0x458220 are the child update getter/setter.
+//   * 0x41ECE0 resolves the draw-owner top (type 7..10 -> p+0x30, type8 ->
+//     p+0x54), obtains a draw/update record from the original global list,
+//     copies the source rect through source vt+0x58 (0x458290), and returns it.
+//   * 0x431ED0, the embedded draw-owner +0x4C method, returns
+//     ([ecx+0xA0] != 0); 0x41EDB0 returns that byte.
+//
+// The target keeps a real pending record in this module, writes the real
+// source handle into the proven owner+0xA0 pending field, and drains it only
+// after a real owner Draw() produced a Layer.  It never uses a fixed timer or
+// an arbitrary completion bit.  The 1000/500 frame words are preserved as
+// record parameters but are not used to force completion.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemSourceUpdateVersion = 'r-scene-system-source-update-native/1';
+var RSceneSystemSourceUpdateSchema = 'r-scene-system-source-update-native/1';
+var RSUOwnerPendingOffset = 0xA0;
+var RSUChildUpdateGet = 0x458210;
+var RSUChildUpdateSet = 0x458220;
+var RSUChildRectPtr = 0x4582b0;
+var RSUChildRectCopy = 0x458290;
+
+function RSUMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RSUFunction(v)
+{
+    if (RSUMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RSUU32(v) { return (0 + v) & 0xffffffff; }
+function RSUText(e)
+{
+    if (RSUMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RSULog(code, detail)
+{
+    try { Debug.message('[R][SYSTEM-SOURCE-UPDATE] ' + ('' + code) + ' ' + ('' + detail)); }
+    catch (e) { }
+}
+function RSUGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+function RSURead32(world, addr)
+{
+    var fn = RSUGlobal('RMemoryRead32');
+    if (RSUFunction(fn) != 1) throw new global.Exception('SOURCE_UPDATE_READ_MISSING');
+    return RSUU32(fn(world.memory, RSUU32(addr)));
+}
+function RSURead8(world, addr)
+{
+    var fn = RSUGlobal('RMemoryRead8');
+    if (RSUFunction(fn) != 1) throw new global.Exception('SOURCE_UPDATE_READ8_MISSING');
+    return fn(world.memory, RSUU32(addr)) & 0xff;
+}
+function RSUWrite32(world, addr, value)
+{
+    var fn = RSUGlobal('RMemoryWrite32');
+    if (RSUFunction(fn) != 1) throw new global.Exception('SOURCE_UPDATE_WRITE_MISSING');
+    fn(world.memory, RSUU32(addr), RSUU32(value));
+}
+function RSUState(world, create)
+{
+    if (RSUMissing(world) || typeof world != 'Object') return void;
+    var s = void;
+    try { s = world.source_update_state; } catch (e0) { s = void; }
+    if (RSUMissing(s))
+    {
+        if (create != 1) return void;
+        s = %[
+            schema:RSceneSystemSourceUpdateSchema,
+            version:RSceneSystemSourceUpdateVersion,
+            world:world,
+            records:[],
+            next_id:1,
+            enqueued:0,
+            queried:0,
+            ticks:0,
+            consumed:0,
+            draw_ok:0,
+            draw_fail:0,
+            child_clear_ok:0,
+            child_clear_fail:0,
+            last_id:0,
+            last_owner:0,
+            last_source:0,
+            last_frame:0,
+            last_rect:[],
+            last_pending:0,
+            last_error:''
+        ];
+        world.source_update_state = s;
+    }
+    if (typeof s != 'Object' || s.schema != RSceneSystemSourceUpdateSchema)
+        throw new global.Exception('SOURCE_UPDATE_STATE_INVALID');
+    return s;
+}
+function RSUOwnerQ(world, top)
+{
+    if (RSUU32(top) == 0) return %[ok:0, code:'SOURCE_UPDATE_OWNER_MISSING'];
+    var typeFn = RSUGlobal('RSceneSystemEyecatchDrawOwnerType');
+    if (RSUFunction(typeFn) != 1)
+        return %[ok:0, code:'SOURCE_UPDATE_OWNER_BACKEND_MISSING'];
+    var t = 0;
+    try { t = typeFn(world, RSUU32(top)); } catch (eType) { t = 0; }
+    if (t != 9 && t != 10)
+        return %[ok:0, code:'SOURCE_UPDATE_OWNER_TYPE', type:t, top:RSUU32(top)];
+    return %[ok:1, top:RSUU32(top), type:t, q:RSUU32(RSUU32(top) + 0x30)];
+}
+function RSUObjectInvoke(world, address, child, args)
+{
+    var fn = RSUGlobal('RSceneSystemEyecatchObjectVirtualInvoke');
+    if (RSUFunction(fn) != 1)
+        return %[ok:0, code:'SOURCE_UPDATE_OBJECT_BACKEND_MISSING'];
+    try
+    {
+        var v = fn(world, RSUU32(address), RSUU32(child), args);
+        return %[ok:1, value:RSUU32(v)];
+    }
+    catch (eInvoke)
+    {
+        return %[ok:0, code:'SOURCE_UPDATE_OBJECT_INVOKE_FAILED',
+            detail:RSUText(eInvoke), address:RSUU32(address)];
+    }
+}
+function RSURect(world, source)
+{
+    var ptr = RSUObjectInvoke(world, RSUChildRectPtr, source, []);
+    if (ptr.ok == 1 && ptr.value != 0)
+    {
+        try
+        {
+            return %[ok:1, ptr:ptr.value,
+                left:RSURead32(world, ptr.value + 0x00),
+                top:RSURead32(world, ptr.value + 0x04),
+                right:RSURead32(world, ptr.value + 0x08),
+                bottom:RSURead32(world, ptr.value + 0x0c)];
+        }
+        catch (eRect) { }
+    }
+    // The real +0x58 copy is the original route; keep both backed by object
+    // fields, but never fabricate geometry.
+    var copy = RSUObjectInvoke(world, RSUChildRectCopy, source, []);
+    if (copy.ok != 1)
+        return %[ok:0, code:'SOURCE_UPDATE_RECT_UNAVAILABLE',
+            detail:copy.code];
+    return %[ok:0, code:'SOURCE_UPDATE_RECT_COPY_WITHOUT_DEST'];
+}
+function RSUFindRecord(state, source)
+{
+    var i = 0;
+    while (i < state.records.count)
+    {
+        var r = state.records[i];
+        if (!RSUMissing(r) && RSUU32(r.source) == RSUU32(source))
+            return %[ok:1, index:i, record:r];
+        i = i + 1;
+    }
+    return %[ok:0];
+}
+function RSceneSystemSourceUpdateInvoke(world, address, frame)
+{
+    var s = RSUState(world, 1);
+    var a = RSUU32(address);
+    var f = RSUU32(frame);
+    if (a == 0x41edb0)
+    {
+        s.queried = s.queried + 1;
+        var top = RSURead32(world, f);
+        var oq = RSUOwnerQ(world, top);
+        if (oq.ok != 1)
+        {
+            s.last_error = oq.code;
+            return 0;
+        }
+        var pending = RSURead32(world, oq.q + RSUOwnerPendingOffset);
+        s.last_owner = top;
+        s.last_pending = (pending != 0) ? 1 : 0;
+        return (pending != 0) ? 1 : 0;
+    }
+    if (a == 0x41ece0)
+    {
+        var top2 = RSURead32(world, f);
+        var source = RSURead32(world, f + 4);
+        var oq2 = RSUOwnerQ(world, top2);
+        if (oq2.ok != 1 || source == 0)
+        {
+            s.last_error = (oq2.ok == 1) ? 'SOURCE_UPDATE_SOURCE_MISSING' : oq2.code;
+            return 0xffffffff;
+        }
+        var existing = RSURead32(world, oq2.q + RSUOwnerPendingOffset);
+        if (existing != 0)
+        {
+            s.last_error = 'SOURCE_UPDATE_ALREADY_PENDING';
+            s.last_owner = top2;
+            s.last_source = source;
+            return 0;
+        }
+        var rect = RSURect(world, source);
+        if (rect.ok != 1)
+        {
+            s.last_error = rect.code;
+            return 0xfffffffe;
+        }
+        var rec = %[
+            id:s.next_id, owner:top2, q:oq2.q, source:source,
+            frame:f,
+            f0:top2, f1:source,
+            f2:RSURead32(world, f + 0x08),
+            f3:RSURead32(world, f + 0x0c),
+            f4:RSURead32(world, f + 0x10),
+            f5:RSURead32(world, f + 0x14),
+            f6:RSURead32(world, f + 0x18),
+            f7:RSURead32(world, f + 0x1c),
+            byte8:RSURead8(world, f + 0x08),
+            flagc:(RSURead32(world, f + 0x0c) != 0) ? 1 : 0,
+            rect:rect,
+            enqueued_at:s.enqueued
+        ];
+        s.next_id = s.next_id + 1;
+        s.enqueued = s.enqueued + 1;
+        s.records.push(rec);
+        // The proven original +0xA0 field is non-zero while the owner update is
+        // pending.  Use the real source handle as the target record token.
+        RSUWrite32(world, oq2.q + RSUOwnerPendingOffset, source);
+        s.last_id = rec.id;
+        s.last_owner = top2;
+        s.last_source = source;
+        s.last_frame = f;
+        s.last_rect = [rect.left, rect.top, rect.right, rect.bottom];
+        s.last_pending = 1;
+        RSULog('ENQUEUE', 'id=' + rec.id + ' owner=' + top2 + ' source=' + source
+            + ' q=' + oq2.q + ' frame=' + f
+            + ' rect=' + rect.left + ',' + rect.top + ',' + rect.right + ',' + rect.bottom
+            + ' f4=' + rec.f4 + ' f6=' + rec.f6);
+        return 0;
+    }
+    s.last_error = 'SOURCE_UPDATE_UNHANDLED';
+    return 0;
+}
+function RSceneSystemSourceUpdatePending(world, source)
+{
+    var s = RSUState(world, 0);
+    if (RSUMissing(s)) return %[ok:0, pending:0, code:'SOURCE_UPDATE_STATE_MISSING'];
+    var i = 0;
+    while (i < s.records.count)
+    {
+        var r = s.records[i];
+        if (!RSUMissing(r) && RSUU32(r.source) == RSUU32(source))
+        {
+            var cur = RSURead32(world, r.q + RSUOwnerPendingOffset);
+            if (cur == 0)
+            {
+                var last = s.records[s.records.count - 1];
+                s.records[i] = last;
+                s.records.pop();
+                continue;
+            }
+            return %[ok:1, pending:1, record:r, index:i,
+                owner:r.owner, source:r.source, q:r.q];
+        }
+        i = i + 1;
+    }
+    return %[ok:1, pending:0, source:RSUU32(source)];
+}
+function RSceneSystemSourceUpdateTick(world, options)
+{
+    var s = RSUState(world, 1);
+    var drawFn = RSUGlobal('RSceneSystemEyecatchDrawOwnerDraw');
+    if (RSUFunction(drawFn) != 1)
+        return %[ok:0, code:'SOURCE_UPDATE_OWNER_DRAW_MISSING'];
+    var snapshot = [];
+    var i = 0;
+    while (i < s.records.count) { snapshot.push(s.records[i]); i = i + 1; }
+    var consumed = 0;
+    var pending = 0;
+    i = 0;
+    while (i < snapshot.count)
+    {
+        var r = snapshot[i];
+        i = i + 1;
+        var cur = RSURead32(world, r.q + RSUOwnerPendingOffset);
+        if (cur == 0)
+        {
+            // Owner already consumed/destroyed; drop the stale record.
+            var st = RSUFindRecord(s, r.source);
+            if (st.ok == 1 && st.record.id == r.id)
+            {
+                var last0 = s.records[s.records.count - 1];
+                s.records[st.index] = last0;
+                s.records.pop();
+            }
+            continue;
+        }
+        var dr = 0;
+        var drawError = '';
+        try { dr = drawFn(world, r.owner, r.owner, 0, r.source, 0); }
+        catch (eDraw) { drawError = RSUText(eDraw); dr = -1; }
+        var ds = void;
+        try { ds = RSUGlobal('RSceneSystemEyecatchDrawOwnerStatus')(world); } catch (eDs) { ds = void; }
+        var drawCount = RSUMissing(ds) ? 0 : RSUU32(ds.last_draw_count);
+        if (dr != 0 || drawCount == 0)
+        {
+            s.draw_fail = s.draw_fail + 1;
+            s.last_error = 'SOURCE_UPDATE_OWNER_DRAW_FAILED:' + dr + ':' + drawError;
+            pending = pending + 1;
+            continue;
+        }
+        s.draw_ok = s.draw_ok + 1;
+        RSUWrite32(world, r.q + RSUOwnerPendingOffset, 0);
+        var cr = RSUObjectInvoke(world, RSUChildUpdateSet, r.source, [0]);
+        if (cr.ok == 1) s.child_clear_ok = s.child_clear_ok + 1;
+        else s.child_clear_fail = s.child_clear_fail + 1;
+        var st2 = RSUFindRecord(s, r.source);
+        if (st2.ok == 1 && st2.record.id == r.id)
+        {
+            var last1 = s.records[s.records.count - 1];
+            s.records[st2.index] = last1;
+            s.records.pop();
+        }
+        consumed = consumed + 1;
+        s.consumed = s.consumed + 1;
+        s.last_pending = 0;
+        RSULog('CONSUME', 'id=' + r.id + ' owner=' + r.owner + ' source=' + r.source
+            + ' draw=' + dr + ' count=' + drawCount
+            + ' child_clear=' + ((cr.ok == 1) ? cr.value : cr.code));
+    }
+    s.ticks = s.ticks + 1;
+    return %[ok:1, consumed:consumed, pending:pending, records:s.records.count,
+        draw_ok:s.draw_ok, child_clear_ok:s.child_clear_ok,
+        last_error:s.last_error];
+}
+function RSceneSystemSourceUpdateStatus(world)
+{
+    var s = RSUState(world, 0);
+    if (RSUMissing(s)) return %[ok:0, code:'SOURCE_UPDATE_STATE_MISSING'];
+    return %[ok:1, version:RSceneSystemSourceUpdateVersion,
+        records:s.records.count, enqueued:s.enqueued, queried:s.queried,
+        ticks:s.ticks, consumed:s.consumed, draw_ok:s.draw_ok,
+        draw_fail:s.draw_fail, child_clear_ok:s.child_clear_ok,
+        child_clear_fail:s.child_clear_fail,
+        last_id:s.last_id, last_owner:s.last_owner, last_source:s.last_source,
+        last_frame:s.last_frame, last_rect:s.last_rect,
+        last_pending:s.last_pending, last_error:s.last_error,
+        claims:%[arbitrary_completion:0, fixed_timer:0, owner_pending_offset:1] ];
+}
+function RSceneSystemSourceUpdateHandles(address)
+{
+    var a = RSUU32(address);
+    if (a == 0x41ece0 || a == 0x41edb0) return 1;
+    return 0;
+}
+function RSceneSystemSourceUpdateEnqueue(world, owner, source, f4, f6)
+{
+    var s = RSUState(world, 1);
+    var oq = RSUOwnerQ(world, owner);
+    if (oq.ok != 1 || RSUU32(source) == 0)
+        return %[ok:0, code:'SOURCE_UPDATE_ENQUEUE_INPUT', owner:owner, source:source];
+    var existing = RSURead32(world, oq.q + RSUOwnerPendingOffset);
+    if (existing != 0)
+        return %[ok:1, existing:1, owner:owner, source:source, q:oq.q];
+    var rect = RSURect(world, source);
+    if (rect.ok != 1) return %[ok:0, code:rect.code, owner:owner, source:source];
+    var rec = %[
+        id:s.next_id, owner:owner, q:oq.q, source:source, frame:0,
+        f0:owner, f1:source, f2:0, f3:1,
+        f4:RSUU32(f4), f5:0, f6:RSUU32(f6), f7:0,
+        byte8:0, flagc:1, rect:rect, enqueued_at:s.enqueued
+    ];
+    s.next_id = s.next_id + 1;
+    s.enqueued = s.enqueued + 1;
+    s.records.push(rec);
+    RSUWrite32(world, oq.q + RSUOwnerPendingOffset, source);
+    s.last_id = rec.id;
+    s.last_owner = owner;
+    s.last_source = source;
+    s.last_rect = [rect.left, rect.top, rect.right, rect.bottom];
+    s.last_pending = 1;
+    RSULog('ENQUEUE-TASK', 'id=' + rec.id + ' owner=' + owner + ' source=' + source
+        + ' q=' + oq.q + ' f4=' + f4 + ' f6=' + f6);
+    return %[ok:1, existing:0, id:rec.id, owner:owner, source:source, q:oq.q, record:rec];
+}

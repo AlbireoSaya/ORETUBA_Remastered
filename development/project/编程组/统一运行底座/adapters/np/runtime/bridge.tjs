@@ -1,0 +1,302 @@
+// Session-scoped TJS client for the retained NP backend. The source event is
+// submitted once; only the backend's response binding can complete the slot.
+function NPRetainedBackendConfigR01()
+{
+	if(typeof global.NPRetainedBackendConfig == 'void') throw new Exception('NP_RETAINED_CONFIG_MISSING');
+	return global.NPRetainedBackendConfig;
+}
+
+function NPRetainedBackendArgR01(value)
+{
+	var text = '' + value;
+	if(text.indexOf('"') >= 0 || text.indexOf('\r') >= 0 || text.indexOf('\n') >= 0)
+		throw new Exception('NP_RETAINED_ARGUMENT_UNSAFE');
+	return '"' + text + '"';
+}
+
+function NPRetainedBackendCommandArgR01(name, value)
+{
+	return ' --' + name + ' ' + NPRetainedBackendArgR01(value);
+}
+
+function NPRetainedBackendStorageExistsR01(path)
+{
+	try { return Storages.isExistentStorage(path) ? 1 : 0; }
+	catch(e) { return 0; }
+}
+
+// `TVPGetPlacedPath` caches misses by the raw storage name before normalizing
+// it. Use a distinct case spelling for each probe; file-media paths normalize
+// to lowercase, so every spelling still names the same host-created file.
+function NPRetainedBackendVariantStorageNameR07(path, variantIndex)
+{
+	var output = '';
+	var bits = 0 + variantIndex;
+	for(var i = 0; i < path.length; i = i + 1)
+	{
+		var ch = path.charAt(i);
+		var lower = ch.toLowerCase();
+		var upper = ch.toUpperCase();
+		if(lower != upper)
+		{
+			output += (bits % 2 == 1) ? upper : lower;
+			bits = Math.floor(bits / 2);
+		}
+		else output += ch;
+	}
+	if(bits != 0) throw new Exception('NP_RETAINED_POLL_VARIANTS_EXHAUSTED');
+	return output;
+}
+
+function NPRetainedBackendWaitStorageR07(path, timeoutMs, pollIntervalMs)
+{
+	var cadence=NPBgiSAIsMissing(pollIntervalMs)?500:0+pollIntervalMs;
+	if(cadence<10 || cadence>500) throw new Exception('NP_RETAINED_POLL_CADENCE_INVALID');
+	var started = 0 + System.getTickCount();
+	var nextProbe = 0;
+	var variantIndex = 0;
+	while(1)
+	{
+		var now = 0 + System.getTickCount();
+		var elapsed = now - started;
+		if(elapsed >= nextProbe)
+		{
+			var probePath = NPRetainedBackendVariantStorageNameR07(path, variantIndex);
+			var exists = NPRetainedBackendStorageExistsR01(probePath);
+			if(path.indexOf('/responses/') >= 0 && (variantIndex < 3 || variantIndex % 10 == 0 || exists == 1))
+				Debug.message('NP_R06_STORAGE_POLL index=' + variantIndex + ' elapsed_ms=' + elapsed + ' exists=' + exists
+					+ ' probe_path=' + probePath);
+			if(exists == 1) return probePath;
+			variantIndex = variantIndex + 1;
+			nextProbe = elapsed + cadence;
+		}
+		if(elapsed >= timeoutMs)
+		{
+			if(path.indexOf('/responses/') >= 0)
+				Debug.message('NP_R06_STORAGE_POLL_TIMEOUT elapsed_ms=' + elapsed + ' probes=' + variantIndex + ' path=' + path);
+			return '';
+		}
+	}
+}
+
+function NPRetainedBackendLaunchR01(exePath, command)
+{
+	try
+	{
+		// The source-owned VM persists in serve; return from the shell call before waiting on its ready receipt.
+		var detachedCommand = '/c start "" /b ' + NPRetainedBackendArgR01(exePath) + ' ' + command;
+		Debug.message('NP_R07_CLIENT_SHELL_BEGIN launcher=cmd.exe');
+		var launched = System.shellExecute('cmd.exe', detachedCommand);
+		Debug.message('NP_R07_CLIENT_SHELL_END launched=' + (launched ? 1 : 0));
+		return launched ? 1 : 0;
+	}
+	catch(e)
+	{
+		Debug.message('NP_R07_CLIENT_SHELL_EXCEPTION');
+		return 0;
+	}
+}
+
+function NPRetainedBackendSessionStart(nonce, pendingCall, sourceId)
+{
+	try
+	{
+		var cfg = NPRetainedBackendConfigR01();
+		if(NPBgiSAIsMissing(pendingCall) || pendingCall.event_id != 'np-bgi-1539-asuka-source-v1_np_fadess_00007c'
+			|| NPBgiSAIsMissing(sourceId) || ('' + sourceId) != 'np_fadess'
+			|| pendingCall.source_sha != cfg.source_sha256)
+			return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_SOURCE_EVENT_PIN_MISMATCH'];
+		var token = '' + nonce;
+		if(token.length < 1 || token.length > 64) return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_SESSION_NONCE_INVALID'];
+		for(var i = 0; i < token.length; i = i + 1)
+		{
+			var ch = token.charAt(i);
+			if('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-'.indexOf(ch) < 0)
+				return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_SESSION_NONCE_INVALID'];
+		}
+		var sessionId = token + '_fade_r07';
+		var sessionDir = cfg.session_parent + '/' + sessionId;
+		var readyPath = sessionDir + '/session.ready.tjs';
+		if(NPRetainedBackendStorageExistsR01(sessionDir) == 1
+			|| NPRetainedBackendStorageExistsR01(sessionDir + '/session.ready.json') == 1
+			|| NPRetainedBackendStorageExistsR01(readyPath) == 1
+			|| NPRetainedBackendStorageExistsR01(sessionDir + '/session.failed.json') == 1)
+			return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_SESSION_DIR_ALREADY_USED'];
+		var command = NPRetainedBackendArgR01(cfg.client_script) + ' start'
+			+ NPRetainedBackendCommandArgR01('inbox-dir', cfg.inbox_dir)
+			+ NPRetainedBackendCommandArgR01('session-dir', sessionDir)
+			+ NPRetainedBackendCommandArgR01('session-id', sessionId)
+			+ NPRetainedBackendCommandArgR01('timeout-ms', cfg.startup_timeout_ms);
+		Debug.message('NP_R07_CLIENT_START_BEGIN session_id=' + sessionId + ' session_dir=' + sessionDir);
+		var startLaunched = NPRetainedBackendLaunchR01(cfg.python_exe, command);
+		Debug.message('NP_R07_CLIENT_START_END session_id=' + sessionId + ' launched=' + startLaunched);
+		if(startLaunched != 1)
+			return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_START_CLIENT_LAUNCH_FAILED'];
+		var failedPath = sessionDir + '/session.failed.tjs';
+		var readyStarted = 0 + System.getTickCount();
+		var readyWaitMarker = 0;
+		var nextReadyProbe = 0;
+		var readyProbeIndex = 0;
+		var readyExecPath = '';
+		while(1)
+		{
+			var readyNow = 0 + System.getTickCount();
+			var readyElapsed = readyNow - readyStarted;
+			if(readyElapsed >= nextReadyProbe)
+			{
+				var failedProbePath = NPRetainedBackendVariantStorageNameR07(failedPath, readyProbeIndex);
+				if(NPRetainedBackendStorageExistsR01(failedProbePath) == 1)
+				{
+					global.NP_RetainedBackendFailure = void;
+					Scripts.execStorage(failedProbePath);
+					var failure = global.NP_RetainedBackendFailure;
+					return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_BOOTSTRAP_FAILED', 'session_id' => sessionId, 'backend_failure' => failure];
+				}
+				var readyProbePath = NPRetainedBackendVariantStorageNameR07(readyPath, readyProbeIndex);
+				if(NPRetainedBackendStorageExistsR01(readyProbePath) == 1)
+				{
+					readyExecPath = readyProbePath;
+					break;
+				}
+				readyProbeIndex = readyProbeIndex + 1;
+				nextReadyProbe = readyElapsed + 500;
+			}
+			if(readyWaitMarker == 0 && readyElapsed >= 5000)
+			{
+				Debug.message('NP_R07_SERVE_READY_WAIT session_id=' + sessionId + ' elapsed_ms=' + readyElapsed + ' ready_seen=0 failed_seen=0');
+				readyWaitMarker = 1;
+			}
+			if(readyElapsed >= cfg.startup_timeout_ms)
+				return %['ok' => 0, 'status' => 'pending', 'code' => 'NP_RETAINED_READY_TIMEOUT', 'session_id' => sessionId, 'session_dir' => sessionDir];
+		}
+		Debug.message('NP_R07_SERVE_READY_FOUND session_id=' + sessionId + ' ready_path=' + readyExecPath);
+		global.NP_RetainedBackendReady = void;
+		Scripts.execStorage(readyExecPath);
+		var ready = global.NP_RetainedBackendReady;
+		if(NPBgiSAIsMissing(ready) || ready.ready != 1 || ready.status != 'bootstrapped'
+			|| ready.session_id != sessionId || ready.initialized_once != true || ready.event_payloads_seeded != false
+			|| NPBgiSAIsMissing(ready.backend_session_id) || NPBgiSAIsMissing(ready.vm_instance_id)
+			|| NPBgiSAIsMissing(ready.bootstrap_receipt_ref) || NPBgiSAIsMissing(ready.bootstrap_receipt_sha256))
+			return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_READY_BINDING_INVALID', 'session_id' => sessionId];
+		var session = %[
+			'session_id' => sessionId,
+			'backend_session_id' => '' + ready.backend_session_id,
+			'backend_vm_id' => '' + ready.vm_instance_id,
+			'session_dir' => sessionDir,
+			'server_pid' => 0 + ready.process_id,
+			'session_bootstrap_receipt_ref' => '' + ready.bootstrap_receipt_ref,
+			'session_bootstrap_receipt_sha256' => '' + ready.bootstrap_receipt_sha256,
+			'call_sequence' => 0,
+			'nonce' => token
+		];
+		return %['ok' => 1, 'status' => 'ready', 'session' => session];
+	}
+	catch(e)
+	{
+		return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_START_EXCEPTION', 'detail' => (typeof e == 'Object' && e.message != void) ? e.message : ('' + e)];
+	}
+}
+
+function NPRetainedBackendSlotExecutor(session, slotRequest)
+{
+	var cfg = NPRetainedBackendConfigR01();
+	if(NPBgiSAIsMissing(session) || NPBgiSAIsMissing(slotRequest)
+		|| ('' + slotRequest.backend_session_id) != ('' + session.backend_session_id)
+		|| slotRequest.event_id != 'np-bgi-1539-asuka-source-v1_np_fadess_00007c'
+		|| slotRequest.source_id != 'np_fadess' || slotRequest.source_sha256 != cfg.source_sha256
+		|| (0 + slotRequest.source_offset) != 0x6C || (0 + slotRequest.dispatch_offset) != 0x7C
+		|| (0 + slotRequest.caller_next_offset) != 0x80
+		|| slotRequest.wrapper_member_sha256 != cfg.framework_sha256
+		|| slotRequest.wrapper_export != '_FadeSceneSkipping'
+		|| (0 + slotRequest.wrapper_entry_offset) != 0x72D0
+		|| (0 + slotRequest.slot_or_selector) != 0x16E
+		|| NPBgiSAIsMissing(slotRequest.ring_cells_bottom_to_top)
+		|| slotRequest.ring_cells_bottom_to_top.count != 1
+		|| (0 + slotRequest.ring_cells_bottom_to_top[0]) != 300)
+		return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_SLOT_REQUEST_PIN_MISMATCH'];
+
+	var callIndex = 0 + session.call_sequence;
+	if(callIndex != 0) return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_DUPLICATE_SLOT_REQUEST_BLOCKED'];
+	session.call_sequence = callIndex + 1;
+	var callId = session.nonce + '_fade_call_' + callIndex;
+	var responsePath = session.session_dir + '/responses/' + callId + '.tjs';
+	if(NPRetainedBackendStorageExistsR01(responsePath) == 1)
+		return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_RESPONSE_PATH_ALREADY_EXISTS'];
+	var cells = '';
+	for(var ci = 0; ci < slotRequest.ring_cells_bottom_to_top.count; ci = ci + 1)
+	{
+		if(ci > 0) cells += ',';
+		cells += '' + (0 + slotRequest.ring_cells_bottom_to_top[ci]);
+	}
+	var command = NPRetainedBackendArgR01(cfg.client_script) + ' call'
+		+ NPRetainedBackendCommandArgR01('inbox-dir', cfg.inbox_dir)
+		+ NPRetainedBackendCommandArgR01('session-dir', session.session_dir)
+		+ NPRetainedBackendCommandArgR01('session-id', session.session_id)
+		+ NPRetainedBackendCommandArgR01('timeout-ms', cfg.call_timeout_ms)
+		+ NPRetainedBackendCommandArgR01('call-id', callId)
+		+ NPRetainedBackendCommandArgR01('event-id', slotRequest.event_id)
+		+ NPRetainedBackendCommandArgR01('source-id', slotRequest.source_id)
+		+ NPRetainedBackendCommandArgR01('source-sha', slotRequest.source_sha256)
+		+ NPRetainedBackendCommandArgR01('source-offset', '0x' + NPBgiSAHex(slotRequest.source_offset, 4))
+		+ NPRetainedBackendCommandArgR01('dispatch-offset', '0x' + NPBgiSAHex(slotRequest.dispatch_offset, 4))
+		+ NPRetainedBackendCommandArgR01('caller-next-offset', '0x' + NPBgiSAHex(slotRequest.caller_next_offset, 4))
+		+ NPRetainedBackendCommandArgR01('framework-sha', slotRequest.wrapper_member_sha256)
+		+ NPRetainedBackendCommandArgR01('framework-export', slotRequest.wrapper_export)
+		+ NPRetainedBackendCommandArgR01('framework-entry-offset', '0x' + NPBgiSAHex(slotRequest.wrapper_entry_offset, 4))
+		+ NPRetainedBackendCommandArgR01('slot-or-selector', '0x' + NPBgiSAHex(slotRequest.slot_or_selector, 4))
+		+ NPRetainedBackendCommandArgR01('ring-cells-bottom-to-top', cells);
+	if(NPRetainedBackendLaunchR01(cfg.python_exe, command) != 1)
+		return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_CALL_CLIENT_LAUNCH_FAILED', 'vm_call_id' => callId];
+	var responseExecPath = NPRetainedBackendWaitStorageR07(responsePath, cfg.call_timeout_ms);
+	if(responseExecPath == '')
+		return %['ok' => 0, 'status' => 'pending', 'code' => 'NP_RETAINED_RESPONSE_TIMEOUT', 'vm_call_id' => callId];
+	global.NP_RetainedBackendLastResponse = void;
+	try { Scripts.execStorage(responseExecPath); }
+	catch(eLoad) { return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_RESPONSE_BINDING_LOAD_FAILED', 'detail' => ('' + eLoad), 'vm_call_id' => callId]; }
+	var response = global.NP_RetainedBackendLastResponse;
+	if(NPBgiSAIsMissing(response)) return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_RESPONSE_BINDING_MISSING', 'vm_call_id' => callId];
+	return response;
+}
+
+function NPRetainedBackendSessionClose(session)
+{
+	try
+	{
+		if(NPBgiSAIsMissing(session)) return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_CLOSE_SESSION_MISSING'];
+		var cfg = NPRetainedBackendConfigR01();
+		var closeId = session.nonce + '_fade_close_r07';
+		var command = NPRetainedBackendArgR01(cfg.client_script) + ' close'
+			+ NPRetainedBackendCommandArgR01('inbox-dir', cfg.inbox_dir)
+			+ NPRetainedBackendCommandArgR01('session-dir', session.session_dir)
+			+ NPRetainedBackendCommandArgR01('session-id', session.session_id)
+			+ NPRetainedBackendCommandArgR01('timeout-ms', cfg.close_timeout_ms)
+			+ NPRetainedBackendCommandArgR01('close-id', closeId);
+		if(NPRetainedBackendLaunchR01(cfg.python_exe, command) != 1)
+			return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_CLOSE_CLIENT_LAUNCH_FAILED'];
+		var closedPath = session.session_dir + '/session.closed.tjs';
+		var closedExecPath = NPRetainedBackendWaitStorageR07(closedPath, cfg.close_timeout_ms);
+		if(closedExecPath == '')
+			return %['ok' => 0, 'status' => 'pending', 'code' => 'NP_RETAINED_CLOSE_TIMEOUT'];
+		global.NP_RetainedBackendCloseReceipt = void;
+		Scripts.execStorage(closedExecPath);
+		var finalReceipt = global.NP_RetainedBackendCloseReceipt;
+		if(NPBgiSAIsMissing(finalReceipt) || finalReceipt.status != 'closed'
+			|| finalReceipt.session_id != session.session_id || finalReceipt.calls_completed != session.call_sequence
+			|| finalReceipt.same_vm_preserved_across_calls != true || finalReceipt.normal_lifecycle_close != true)
+			return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_FINAL_RECEIPT_INVALID'];
+		return %[
+			'ok' => 1,
+			'status' => 'closed',
+			'session_id' => session.session_id,
+			'backend_session_id' => session.backend_session_id,
+			'server_pid' => 0 + finalReceipt.process_id,
+			'calls_completed' => 0 + finalReceipt.calls_completed,
+			'final_receipt_path' => session.session_dir + '/session.final.json',
+			'normal_lifecycle_close' => true
+		];
+	}
+	catch(e)
+	{
+		return %['ok' => 0, 'status' => 'typed_error', 'code' => 'NP_RETAINED_CLOSE_EXCEPTION', 'detail' => (typeof e == 'Object' && e.message != void) ? e.message : ('' + e)];
+	}
+}

@@ -1,0 +1,271 @@
+// ============================================================
+// otv_eyecatch_sync_adapter.tjs - OTV EyeCatch / SE / fade timeline
+//
+// Scope:
+//   * EyeCatch is a persistent overlay. The source has no EyeCatch wait
+//     field; its lifetime is bounded by the next EyeCatchEnd and by the
+//     intervening TimeWait/FadeOut tasks. The adapter therefore ends the
+//     EyeCatch task immediately and keeps the overlay until EyeCatchEnd.
+//   * The source order EyeCatch -> SePlay -> BgmStop -> FadeOut is executed
+//     by the normal task loop in the same tick. This makes the real SE and
+//     the bright-to-dark fade start at the EyeCatch tick.
+//   * EyeCatchEnd Fade>0 remains an overlay alpha fade; it is not converted
+//     into a global black fade. FadeOut remains the global black-fade path.
+//   * Evidence mode is opt-in by an empty otv_ec_evidence.txt file. It saves
+//     only local screenshots and numeric audio/fade state; it never prints
+//     source text or asset bytes.
+//
+// Integration contract:
+//   OtvEcSyncBoot()
+//   OtvEcSyncBegin(task, layer, w, h)
+//   OtvEcSyncNoteSe(task, ok)
+//   OtvEcSyncNoteFadeStart(task, frames)
+//   OtvEcSyncFadeTick(cur, active)
+//   OtvEcSyncTick()
+//   OtvEcSyncEndRequest(task, fadeFrames) -> bool (true means wait timer)
+//   OtvEcSyncFinish(reason)
+//   OtvEcSyncReset(reason)
+//   OtvEcSyncAfterRender()
+// ============================================================
+
+var OtvEcSync = null;
+var OtvEcEvidence = false;
+var OtvEcPending = [];
+var OtvEcShotSeq = 0;
+var OtvEcThresholds = [64, 128, 192, 255];
+var OtvEcNextThreshold = 0;
+
+function OtvEcSyncSafeInt(v, d)
+{
+	var n = d;
+	try { n = Math.floor(0 + v); } catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+
+function OtvEcSyncAudioProbe()
+{
+	var lane = 0;
+	if(OtvEcSync !== null && OtvEcSync !== void && OtvEcSync.se_lane >= 0)
+		lane = OtvEcSync.se_lane;
+	var b = null;
+	try { b = UIAudioSe[lane]; } catch(eL) { b = null; }
+	var st = "missing";
+	var pos = -1;
+	if(b !== null && b !== void)
+	{
+		try { st = "" + b.status; } catch(eS) { st = "unknown"; }
+		try { pos = Math.floor(0 + b.position); } catch(eP) { pos = -1; }
+	}
+	return %[ lane: lane, status: st, position: pos ];
+}
+
+function OtvEcSyncLogFrame(phase)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return;
+	var a = OtvEcSyncAudioProbe();
+	var fade = 0;
+	var fa = 0;
+	if(OTV_FADE !== null && OTV_FADE !== void)
+	{
+		fade = OtvEcSyncSafeInt(OTV_FADE.cur, 0);
+		fa = (OTV_FADE.active == true) ? 1 : 0;
+	}
+	var ec = 0;
+	if(OTV_EYE !== null && OTV_EYE !== void && OTV_EYE.active == true) ec = 1;
+	otvLog("EC_SYNC frame phase=" + phase
+		+ " scene=" + OtvEcSync.scene + " id=" + OtvEcSync.task
+		+ " tick=" + OTV_TICK + " age=" + (OTV_TICK - OtvEcSync.begin_tick)
+		+ " fade=" + fade + " fade_active=" + fa + " ec_active=" + ec
+		+ " se_id=" + OtvEcSync.se_id + " se_ok=" + OtvEcSync.se_ok
+		+ " se_status=" + a.status + " se_pos=" + a.position);
+}
+
+function OtvEcSyncQueueShot(name, phase)
+{
+	if(!OtvEcEvidence) return;
+	var n = name;
+	if(n == "")
+	{
+		n = "ec_sync_" + OtvEcShotSeq;
+		OtvEcShotSeq++;
+	}
+	OtvEcPending.push(%[ name: "ec_sync_" + n + ".png", phase: phase ]);
+}
+
+function OtvEcSyncBoot()
+{
+	OtvEcEvidence = false;
+	try { OtvEcEvidence = OtvUExists("otv_ec_evidence.txt"); } catch(e) { OtvEcEvidence = false; }
+	OtvEcSync = null;
+	OtvEcPending = [];
+	otvLog("EC_SYNC boot evidence=" + (OtvEcEvidence ? 1 : 0));
+}
+
+function OtvEcSyncReset(reason)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return;
+	otvLog("EC_SYNC reset reason=" + reason + " scene=" + OtvEcSync.scene
+		+ " id=" + OtvEcSync.task + " tick=" + OTV_TICK);
+	OtvEcSync = null;
+	OtvEcPending = [];
+	try { OTV_EYE = null; } catch(e) { }
+}
+
+function OtvEcSyncBegin(t, lay, w, h)
+{
+	if(OtvEcSync !== null && OtvEcSync !== void) OtvEcSyncReset("replaced");
+	OtvEcSync = %[
+		active: true,
+		scene: OTV_SCENE.id,
+		task: t.id,
+		line: t.line,
+		begin_tick: OTV_TICK,
+		layer: lay,
+		w: w,
+		h: h,
+		image: t.eyecatch_res,
+		mode: t.eyecatch_mode,
+		index: t.eyecatch_index,
+		se_id: -1,
+		se_res: "",
+		se_ok: 0,
+		se_lane: 0,
+		se_start_tick: -1,
+		fade_start_tick: -1,
+		fade_frames: 0,
+		fade_cur: 0,
+		end_request_tick: -1,
+		end_fade_frames: 0,
+		end_tick: -1
+	];
+	OTV_EYE = %[ active: true, layer: lay, w: w, h: h,
+		opacity: 255, fadeFrames: 0, fadeLeft: 0 ];
+	OtvEcNextThreshold = 0;
+	OtvEcShotSeq = 0;
+	OtvEcPending = [];
+	otvLog("EC_SYNC begin scene=" + OtvEcSync.scene + " id=" + t.id
+		+ " line=" + t.line + " tick=" + OTV_TICK
+		+ " image=" + OtvEcSync.image + " mode=" + OtvEcSync.mode
+		+ " index=" + OtvEcSync.index + " fade_above_eye=1");
+	OtvEcSyncQueueShot("00_bright", "begin");
+}
+
+function OtvEcSyncNoteSe(t, ok, lane)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return;
+	OtvEcSync.se_id = t.se_id;
+	OtvEcSync.se_res = t.se_res;
+	OtvEcSync.se_ok = (ok == true) ? 1 : 0;
+	OtvEcSync.se_lane = (lane === 0 || lane === 1) ? lane : 0;
+	OtvEcSync.se_start_tick = OTV_TICK;
+	var a = OtvEcSyncAudioProbe();
+	otvLog("EC_SYNC se_start scene=" + OtvEcSync.scene + " id=" + t.id
+		+ " se_id=" + t.se_id + " res=" + t.se_res + " ok=" + OtvEcSync.se_ok
+		+ " tick=" + OTV_TICK + " delta=" + (OTV_TICK - OtvEcSync.begin_tick)
+		+ " status=" + a.status + " pos=" + a.position);
+}
+
+function OtvEcSyncNoteFadeStart(t, frames)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return;
+	OtvEcSync.fade_start_tick = OTV_TICK;
+	OtvEcSync.fade_frames = frames;
+	OtvEcSync.fade_cur = 0;
+	OtvEcNextThreshold = 0;
+	otvLog("EC_SYNC fade_start scene=" + OtvEcSync.scene + " id=" + t.id
+		+ " type=" + t.task_type + " frames=" + frames + " tick=" + OTV_TICK
+		+ " delta=" + (OTV_TICK - OtvEcSync.begin_tick)
+		+ " ec_active=" + ((OTV_EYE !== null && OTV_EYE !== void && OTV_EYE.active == true) ? 1 : 0));
+	OtvEcSyncQueueShot("10_fade_start", "fade_start");
+}
+
+function OtvEcSyncFadeTick(cur, active)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return;
+	if(OtvEcSync.fade_start_tick < 0) return;
+	OtvEcSync.fade_cur = cur;
+	if(OtvEcNextThreshold < OtvEcThresholds.count)
+	{
+		var target = OtvEcThresholds[OtvEcNextThreshold];
+		if(cur >= target)
+		{
+			var pct = 0;
+			if(target >= 255) pct = 100;
+			else if(target >= 192) pct = 75;
+			else if(target >= 128) pct = 50;
+			else if(target >= 64) pct = 25;
+			OtvEcSyncQueueShot("fade_" + pct, "fade_" + pct);
+			OtvEcNextThreshold++;
+			while(OtvEcNextThreshold < OtvEcThresholds.count
+				&& cur >= OtvEcThresholds[OtvEcNextThreshold])
+				OtvEcNextThreshold++;
+		}
+	}
+}
+
+function OtvEcSyncEndRequest(t, fadeFrames)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return false;
+	OtvEcSync.end_request_tick = OTV_TICK;
+	OtvEcSync.end_fade_frames = fadeFrames;
+	OtvEcSync.end_tick = OTV_TICK;
+	if(fadeFrames > 0 && OTV_EYE !== null && OTV_EYE !== void)
+	{
+		OTV_EYE.fadeFrames = fadeFrames;
+		OTV_EYE.fadeLeft = fadeFrames;
+		otvLog("EC_SYNC eye_end_request scene=" + OtvEcSync.scene + " id=" + t.id
+			+ " fade=" + fadeFrames + " tick=" + OTV_TICK
+			+ " delta=" + (OTV_TICK - OtvEcSync.begin_tick));
+		return true;
+	}
+	OtvEcSyncFinish("eye_end_fade0");
+	return false;
+}
+
+function OtvEcSyncFinish(reason)
+{
+	if(OtvEcSync === null || OtvEcSync === void) return;
+	var a = OtvEcSyncAudioProbe();
+	var end = OTV_TICK;
+	otvLog("EC_SYNC end reason=" + reason
+		+ " scene=" + OtvEcSync.scene + " id=" + OtvEcSync.task
+		+ " tick=" + end + " begin=" + OtvEcSync.begin_tick
+		+ " span=" + (end - OtvEcSync.begin_tick)
+		+ " se_id=" + OtvEcSync.se_id + " se_ok=" + OtvEcSync.se_ok
+		+ " se_start=" + OtvEcSync.se_start_tick
+		+ " fade_start=" + OtvEcSync.fade_start_tick
+		+ " fade_frames=" + OtvEcSync.fade_frames
+		+ " fade_cur=" + OtvEcSync.fade_cur
+		+ " se_status=" + a.status + " se_pos=" + a.position);
+	if(reason == "eye_end_fade0" || reason == "eye_end_fade_done")
+		OtvEcSyncQueueShot("99_after_end", "after_end");
+	OtvEcSync = null;
+	try { OTV_EYE = null; } catch(e) { }
+}
+
+// Called after otvFadeTick() in otvTick(). It records the actual rendered
+// fade values; it does not start, stop or replace the canonical fade/sound.
+function OtvEcSyncTick()
+{
+	if(OTV_EYE === null || OTV_EYE === void) return;
+	if(OTV_EYE.fadeLeft > 0 && OTV_EYE.fadeFrames > 0)
+	{
+		OTV_EYE.fadeLeft--;
+		OTV_EYE.opacity = Math.floor(255 * OTV_EYE.fadeLeft / OTV_EYE.fadeFrames);
+	}
+}
+
+// Queue-at-tick / export-after-render: screenshots and numeric state refer
+// to the same completed frame. Only local PNGs are written in evidence mode.
+function OtvEcSyncAfterRender()
+{
+	if(OtvEcPending.count <= 0) return;
+	for(var i = 0; i < OtvEcPending.count; i++)
+	{
+		var p = OtvEcPending[i];
+		var ok = otvExportShot(p.name);
+		OtvEcSyncLogFrame(p.phase + (ok ? "" : "_shot_fail"));
+	}
+	OtvEcPending = [];
+}

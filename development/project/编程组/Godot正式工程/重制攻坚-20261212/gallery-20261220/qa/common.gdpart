@@ -1,0 +1,127 @@
+var album
+var bridge
+func drive()->void:
+	var loaded:=await wait_until(func()->bool:return is_instance_valid(game) and game.is_node_ready() and game._title_data_initialized and game._available and not game._progress_modes.busy,45000)
+	if not check(loaded,"initialized"):
+		finish()
+		return
+	await wait_s(.65)
+	data.profile=game._navigation._history.progress_mode
+	data.all_ages=game.all_ages_enabled()
+	armed=true
+	album=game._ui.gallery
+	bridge=game.get_node("MotionBridge")
+	data.steps=[]
+	data.spans=[]
+	data.screens={}
+	if not check(data.all_ages and data.profile=="cleared" and not game._playing,"profile"):
+		finish()
+		return
+	if not check(await open_album(),"gallery-open"):
+		finish()
+		return
+	data.groups=album._items.size()
+	data.ages=album._rows.size()
+	if not check(data.groups==688 and data.ages==940 and album._all_ages and album._rating.ready and album._rows.all(func(row:Dictionary)->bool:return row.kind!="recall" and album._rating.allows_gallery_entry(row.id,"picture")),"rating-filter"):
+		finish()
+		return
+	await run_case()
+	if deadline:finish()
+
+func open_album()->bool:
+	await press(game._ui.artwork.get_node("Menu/Button5"))
+	if not await wait_until(func()->bool:return game._overlay==album and album.is_visible_in_tree() and album._viewer==null,8500):return false
+	await wait_s(.3)
+	return album._all_ages and not game._playing and game.all_ages_enabled()
+
+func node(path:String)->Control:
+	return album._content.get_node_or_null(NodePath(path)) as Control
+
+func tap(path:String)->bool:
+	var button:=node(path)
+	if not is_instance_valid(button) or not button.is_visible_in_tree() or button is Button and button.disabled:
+		data.errors.append("cannot-click-"+path)
+		report()
+		return false
+	await click(button.get_global_rect().get_center())
+	await settle()
+	return true
+
+func settle(frames:=3)->void:
+	for i in frames:await RenderingServer.frame_post_draw
+
+func key(code:Key,unicode:=0,ctrl:=false)->void:
+	for down:bool in [true,false]:
+		var e:=InputEventKey.new()
+		e.pressed=down
+		e.keycode=code
+		e.physical_keycode=code
+		e.unicode=unicode
+		e.ctrl_pressed=ctrl
+		get_window().push_input(e)
+		await get_tree().process_frame
+	await settle(2)
+
+func mark_ui(label:String)->void:
+	var focus:=get_viewport().gui_get_focus_owner()
+	var window:=get_window()
+	var transform:Transform2D=window.get_stretch_transform()*window.global_canvas_transform*album.get_global_transform_with_canvas()
+	data.steps.append({"label":label,"window":str(window.size),"frame":Engine.get_frames_drawn(),"mode":window.mode,"origin":str(transform*Vector2.ZERO),"canvas":str(transform.get_scale()*album.size),"filter":album._view().duplicate(),"tab":album._tab,"domain":album._domain,"groups":album._items.size(),"focus":str(focus.name) if is_instance_valid(focus) else "","policy":bridge.snapshot()})
+	report()
+
+func safe_frame()->bool:
+	if not armed or not game.all_ages_enabled() or game._playing or game._overlay!=album or not album.is_visible_in_tree() or not album._all_ages or not album._rating.ready:return false
+	if album._tab=="recall":return album._items.is_empty() and album._viewer==null
+	if album._tab in ["music","voice"]:return album._viewer==null
+	if album._tab!="cg":return false
+	if is_instance_valid(album._viewer):
+		var row:=selected()
+		return not row.is_empty() and album._allowed_card(row) and album._rating.allows_gallery_entry(row.id,"picture") and album._resource_present(row)
+	var first:int=album._view().page*9
+	for i in range(first,mini(first+9,album._items.size())):
+		for row:Dictionary in album._items[i].variants:
+			if not album._allowed_card(row) or not album._rating.allows_gallery_entry(row.id,"picture"):return false
+	return true
+
+func shot(tag:String)->bool:
+	await settle(2)
+	if not safe_frame():return false
+	# Persist UI only on the first background page, locked/empty pages,
+	# audio menus and owner-confirmed motion selections.
+	var permitted:=false
+	if album._tab in ["recall","music","voice"]:permitted=true
+	elif album._viewer==null:
+		permitted=album._view().filter=="background" and album._view().page==0 or album._items.is_empty() or album._domain=="personal" and album._cache.is_empty()
+		if album._view().filter=="dynamic" and album._view().page==0 and not album._view().only and album._domain=="cleared" and album._items.size()==138:
+			var labels:=["ORE06A","ORE09A","ORE10A","AI_01","AI_02","AI_05","AI_07","ARI01","ASU01A"]
+			permitted=true
+			for i in 9:
+				var item:Dictionary=album._items[i]
+				var cover:Dictionary=item.variants[album._highlight(item)]
+				if cover.label!=labels[i] or cover.id not in item.motion or not album._cache.has(cover.id):permitted=false
+	else:
+		var row:=selected()
+		permitted=row.label in ["BG39","BG41","ORE09A","ORE09B","MIS79","AI_38"]
+	if not permitted:return false
+	var image:=get_window().get_texture().get_image()
+	if image==null or image.is_empty() or image.save_png(folder.path_join(tag+".png"))!=OK:return false
+	data.screens[tag]={"size":str(image.get_size()),"tab":album._tab,"filter":album._view().filter,"domain":album._domain,"frame":Engine.get_frames_drawn(),"visible":selected().get("label",""),"sha256":FileAccess.get_sha256(folder.path_join(tag+".png"))}
+	mark_ui(tag)
+	return true
+
+func selected()->Dictionary:
+	var viewer=album._viewer
+	if not is_instance_valid(viewer) or not is_instance_valid(viewer._picture) or viewer._picture.texture==null:return {}
+	return viewer._items[viewer._group].variants[viewer._variant]
+
+func home()->bool:
+	await key(KEY_ESCAPE)
+	await wait_s(.35)
+	return await wait_until(func()->bool:return not game._playing and game._overlay==null and game._ui.artwork.is_visible_in_tree() and not game._progress_modes.busy and not album.is_visible_in_tree() and bridge.snapshot().active.events==0,6000)
+
+func quiet()->bool:
+	var service=bridge.get_node_or_null("events")
+	return bridge.snapshot().active.events==0 and (not is_instance_valid(service) or service._live.is_empty()) and get_tree().root.find_children("MotionEvent","",true,false).is_empty()
+
+func guarded_view()->bool:
+	return safe_frame() and is_instance_valid(album._viewer) and album._viewer.is_visible_in_tree() and not album._viewer._warning.visible

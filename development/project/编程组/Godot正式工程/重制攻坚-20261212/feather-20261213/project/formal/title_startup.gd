@@ -1,0 +1,332 @@
+extends Control
+
+const PLAYER_SCENE := "res://formal/player.tscn"
+const Domain := preload("res://formal/progress_domain.gd")
+const WindowSettings := preload("res://window_settings.gd")
+const DataPaths := preload("res://formal/data_paths.gd")
+const OpeningPlayer := preload("res://formal/main_opening_player.gd")
+const TitleProgress := preload("res://formal/title_opening_progress.gd")
+
+@onready var _title: Control = $Title
+@onready var _artwork: Control = $Title/Artwork
+var _selected := -1
+var _product := ""
+var _load_failed := false
+var _startup_windowed_size := Vector2i.ZERO
+var _opening := OpeningPlayer.new()
+var _opening_requested := false
+var _player_requested := false
+var _player_consumed := false
+var _hold_player_for_probe := false
+var _hold_player_for_bg01 := false
+var _bg01_draw_pending := false
+var _progress := TitleProgress.new()
+var _opening_mode: String
+var _opening_intent := 0
+var _opening_proof: Dictionary
+
+
+func _enter_tree() -> void:
+	_opening.request_resources()
+
+
+func _ready() -> void:
+	# The formal Player remains the current gameplay scene for existing consumers.
+	if get_tree().current_scene == self:
+		get_tree().current_scene = null
+	var settings := ConfigFile.new()
+	settings.load(Domain.settings_path())
+	_startup_windowed_size = WindowSettings.apply_startup_window(get_window(), settings)
+	WindowSettings.apply_master_volume(WindowSettings.read_master_volume(settings))
+	var brightness: Variant = settings.get_value("formal_ui", "brightness", 1.0)
+	if brightness is float or brightness is int:
+		var tint := clampf(brightness, 0.70, 1.20)
+		modulate = Color(tint, tint, tint)
+	_artwork.selected.connect(_select)
+	_title.product_selected.connect(_select_product)
+	$Title/Card/Actions/Back.pressed.connect(_show_menu)
+	$Title/Card.visibility_changed.connect(_card_changed)
+	$Title/Card/Actions/Load.hide()
+	$Title/Card/Actions/Settings.hide()
+	_artwork.get_node("Menu/Button1").grab_focus()
+	var status: Label = _artwork.get_node("Status")
+	status.text = "正在载入正式剧情……"
+	status.show()
+	$Title/Card/Status.text = status.text
+	_hold_player_for_probe = "--formal-opening-probe=hold-until-handoff" in OS.get_cmdline_user_args()
+	_hold_player_for_bg01 = "--formal-opening-probe=hold-until-bg01" in OS.get_cmdline_user_args()
+	if _title.has_method("startup_notice"):
+		var reduced: Variant = settings.get_value("formal_ui", "reduce_motion", false)
+		_title.startup_notice(reduced is bool and reduced)
+
+
+func _request_player() -> void:
+	if _player_requested:
+		return
+	_player_requested = true
+	if ResourceLoader.load_threaded_request(PLAYER_SCENE, "PackedScene", true) != OK:
+		_show_load_failure()
+
+
+func _notice() -> bool:
+	return _title.has_method("startup_notice_active") and _title.startup_notice_active()
+
+
+func _select(index: int) -> void:
+	if _notice() or _opening.active():
+		return
+	if _load_failed:
+		if index == (6 if _artwork.has_node("Quit") else 5):
+			get_tree().quit()
+		return
+	if index == 0:
+		_selected = -1
+		_select_product(_title.MAIN)
+		return
+	# A second title click replaces the pending selection. Only the last one runs.
+	_clear_pending_product()
+	_selected = index
+	_request_player()
+
+
+func _select_product(id: String) -> void:
+	if _notice() or _opening.active() or _load_failed or (id == _product and _opening_requested):
+		return
+	_selected = -1
+	_opening.cancel_early()
+	_opening_intent += 1
+	_progress.cancel()
+	_product = id
+	_opening_proof = {}
+	_opening_mode = Domain.active_mode()
+	_opening_requested = id == "main" and _opening_mode == Domain.PERSONAL
+	if _opening_requested:
+		_opening.prepare_early()
+		if OpeningPlayer.save_root_absent(Domain.save_root(_opening_mode)):
+			_opening_proof = {"status": "empty", "source": "absent_root"}
+		elif OpeningPlayer.blank_save_directory(Domain.save_root(_opening_mode)):
+			_opening_proof = {"status": "empty", "source": "blank_root"}
+		else:
+			_progress.request(_opening_intent, _flow_diagnostics())
+	else:
+		_request_player()
+
+
+func _clear_pending_product() -> void:
+	_opening.cancel_early()
+	_product = ""
+	_opening_requested = false
+	_opening_proof = {}
+	_progress.cancel()
+
+
+func _card_changed() -> void:
+	if $Title/Card.is_visible_in_tree() and not _opening.active():
+		_selected = -1
+		_clear_pending_product()
+
+
+func _show_menu() -> void:
+	_selected = -1
+	_clear_pending_product()
+	_title.show_menu()
+
+
+func _input(event: InputEvent) -> void:
+	if _notice():
+		return
+	if _opening.consume_input(event):
+		get_viewport().set_input_as_handled()
+		return
+	if event.is_action_pressed("ui_cancel") and not event.is_echo():
+		if $Title/Card.visible or not _product.is_empty():
+			_show_menu()
+		elif _selected >= 0:
+			_selected = -1
+		else:
+			return
+		get_viewport().set_input_as_handled()
+
+
+func _process(_delta: float) -> void:
+	if _opening_requested and _opening_mode != Domain.active_mode():
+		_opening.cancel_early()
+		_opening_requested = false
+		_opening_proof = {}
+		_progress.cancel()
+		_request_player()
+	var grant := _progress.poll()
+	if _opening_requested and not grant.is_empty():
+		_opening_proof = grant
+	var prepared := _opening.poll_resources()
+	if prepared:
+		if _opening_requested and not _opening_proof.is_empty():
+			_opening_requested = false
+			if not _try_opening():
+				_opening.cancel_early()
+				_progress.cancel()
+		if _hold_player_for_bg01 and not _player_requested and not _bg01_draw_pending and _opening.first_opening_media_ready():
+			_request_player_after_bg01()
+		var opening_probe := _hold_player_for_probe or _hold_player_for_bg01
+		if (not opening_probe and not _opening_requested) or _opening.ready_to_handoff() or (not _product.is_empty() and not _opening_requested):
+			_request_player()
+	if _notice() or not _player_requested or _opening_requested or (_opening.active() and not _opening.ready_to_handoff()):
+		return
+	match ResourceLoader.load_threaded_get_status(PLAYER_SCENE):
+		ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			return
+		ResourceLoader.THREAD_LOAD_LOADED:
+			set_process(false)
+			_install_after_title_frame()
+		_:
+			_show_load_failure()
+
+
+func _try_opening() -> bool:
+	if _opening_mode != Domain.active_mode():
+		return false
+	if _opening_proof.get("status") != "ready":
+		if _opening_proof.get("status") != "empty":
+			return false
+		var root := Domain.save_root(_opening_mode)
+		match _opening_proof.get("source"):
+			"absent_root":
+				if not OpeningPlayer.save_root_absent(root):
+					return false
+			"blank_root":
+				if not OpeningPlayer.blank_save_directory(root):
+					return false
+			_:
+				return false
+	var settings := ConfigFile.new()
+	var loaded := settings.load(Domain.settings_path()) == OK
+	if not _opening.begin(get_tree(), DataPaths.root(), _opening_proof, settings, loaded, modulate):
+		return false
+	_product = ""
+	_title.hide()
+	var focus := get_viewport().gui_get_focus_owner()
+	if focus != null:
+		focus.release_focus()
+	return true
+
+
+func _request_player_after_bg01() -> void:
+	_bg01_draw_pending = true
+	if RenderingServer.render_loop_enabled and DisplayServer.window_can_draw(get_window().get_window_id()):
+		await RenderingServer.frame_post_draw
+	_request_player()
+
+
+func _flow_diagnostics() -> bool:
+	var args := OS.get_cmdline_user_args()
+	return "--flow-product-diagnostics" in args or (args.size() == 1 and args[0] in [
+		"--check-trial=trial-ot-s01", "--check-trial=trial-ota-11"])
+
+
+func _stop_title_sound() -> void:
+	# A title already handed to Player retains ownership of its audio.
+	if not is_instance_valid(_title) or _title.get_parent() != self:
+		return
+	var click := _artwork.get_node_or_null("Click") as AudioStreamPlayer
+	if click != null:
+		click.stop()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_stop_title_sound()
+	if _opening != null:
+		if what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
+			_opening.focus_changed(true)
+		elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+			_opening.focus_changed(false)
+
+
+func _exit_tree() -> void:
+	_stop_title_sound()
+	_opening.cancel()
+	_progress.stop()
+	if _player_requested and not _player_consumed and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
+		ResourceLoader.load_threaded_get(PLAYER_SCENE)
+
+
+func _install_after_title_frame() -> void:
+	if DisplayServer.window_can_draw(get_window().get_window_id()):
+		await RenderingServer.frame_post_draw
+	# Keep an in-flight pointer or keyboard click on the same title button.
+	while _has_pressed_button():
+		await get_tree().process_frame
+	_install_player.call_deferred()
+
+
+func _install_player() -> void:
+	# Selection may change while the pointer is held across frame_post_draw.
+	if _opening_requested or _notice():
+		set_process(true)
+		return
+	if _has_pressed_button():
+		_install_after_title_frame()
+		return
+	_player_consumed = true
+	var scene := ResourceLoader.load_threaded_get(PLAYER_SCENE) as PackedScene
+	if scene == null:
+		_show_load_failure()
+		return
+	var player := scene.instantiate()
+	var history_work := _progress.take_history()
+	if not history_work.is_empty():
+		player.accept_early_history(history_work)
+	if _opening.ready_to_handoff():
+		player.accept_main_opening(_opening.take_handoff())
+	var placeholder := player.get_node("Title")
+	var title_index := placeholder.get_index()
+	var focused := get_viewport().gui_get_focus_owner()
+	var keep_focus := focused != null and _title.is_ancestor_of(focused)
+	_artwork.selected.disconnect(_select)
+	_title.product_selected.disconnect(_select_product)
+	$Title/Card/Actions/Back.pressed.disconnect(_show_menu)
+	$Title/Card.visibility_changed.disconnect(_card_changed)
+	placeholder.free()
+	_title.reparent(player, false)
+	player.move_child(_title, title_index)
+	player.get_node("Settings").adopt_startup_window(_startup_windowed_size)
+	var tree := get_tree()
+	tree.root.add_child(player)
+	tree.current_scene = player
+	if keep_focus:
+		focused.grab_focus()
+	if _selected >= 0:
+		_artwork.selected.emit(_selected)
+	if not _product.is_empty():
+		_title.product_selected.emit(_product)
+	queue_free()
+
+
+func _has_pressed_button() -> bool:
+	if _artwork.has_pressed_button() or $Title/Card/Actions/Back.button_pressed:
+		return true
+	for button: Button in $Title/Card/Products.get_children():
+		if button.button_pressed:
+			return true
+	return false
+
+
+func _show_load_failure() -> void:
+	_load_failed = true
+	set_process(false)
+	_opening.cancel()
+	_title.show()
+	var status: Label = _artwork.get_node("Status")
+	status.text = "正式界面无法载入。请检查游戏文件。"
+	_title.show_menu()
+	var exit_button := _artwork.get_node_or_null("Quit")
+	if exit_button == null:
+		exit_button = _artwork.get_node("Menu/Button6")
+	for child in _artwork.get_node("Menu").get_children():
+		if child is Button and child != exit_button:
+			child.disabled = true
+	for path in ["Help", "Products"]:
+		var child := _artwork.get_node_or_null(path)
+		if child is Button:
+			child.disabled = true
+	exit_button.grab_focus()

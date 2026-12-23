@@ -1,0 +1,99 @@
+# Own at most one pending reviewed scene, private to this Session.
+# Validation and the predecessor checks are read-only. The first actual
+# restore consumes the document and clears the slot before publishing it.
+# No epoch, profile, stack, menu outcome, bookmark or host state is cached.
+var _reviewed:={}
+var _review_hits:=0
+var _review_taken:=0
+
+
+func _same_view(ref:Dictionary,whole:Variant,take:bool)->Dictionary:
+	if _reviewed.is_empty():return {}
+	var pending:=_reviewed
+	if take:_reviewed={}
+	if ref.get("source")!=pending.source or ref.get("scene")!=pending.scene or typeof(whole)!=typeof(pending.kind) or whole!=pending.kind:
+		return {}
+	if _store.get_instance_id()!=pending.store or _cues.get_instance_id()!=pending.cues or Refusal.owns(ref) or not FastRoute.version(_cues):
+		return {}
+	var known:Dictionary=_store._scene_files.get(ref.source,{}).get(ref.scene,{})
+	if known.get("sha256")!=pending.pin or known.get("file")!=pending.file:return {}
+	if pending.has("side"):
+		if not _side_current(pending,known):return {}
+	elif not _projection_current(pending,known):return {}
+	_store.last_error=""
+	_cues.last_error=""
+	_review_hits+=1
+	if take:_review_taken+=1
+	return pending.doc
+
+
+func _projection_current(pending:Dictionary,known:Dictionary)->bool:
+	var path:String=_store._pack_root.path_join(known.file)
+	if FileAccess.file_exists(path) or FastRoute.Data.document_sha(path)!=pending.pin:return false
+	var row:Array=FastRoute._rows.get(pending.key,[])
+	if row.size()!=7 or row[0]!=pending.pin or row[6]!=pending.projection:return false
+	var addition:Dictionary=Manuscript.supplement(pending.scene,pending.pin) if pending.source=="OT" else {}
+	if (pending.source=="OT" and not Manuscript.last_error.is_empty()) or FastRoute.Data.sha(var_to_bytes(addition))!=row[1]:return false
+	return not FastRoute.Data._stream_path("res://fast/projection.dat",int(row[3]),int(row[4]),row[6]).is_empty()
+
+
+func _retain_view(ref:Dictionary,whole:Variant,doc:Dictionary)->void:
+	_reviewed={}
+	if ref.get("source") not in ["OT","OTR"] or Refusal.owns(ref) or doc.is_empty():return
+	if ref.source=="OTR" and ref.scene=="s03_24.tob":return
+	var key:String=ref.source+":"+ref.scene+":"+str(whole)
+	var row:Array=FastRoute._rows.get(key,[])
+	if row.size()!=7:return
+	var known:Dictionary=_store._scene_files[ref.source][ref.scene]
+	var path:String=_store._pack_root.path_join(known.file)
+	var split:=FastRoute.Data._location(path)
+	var source:Array=FastRoute.Data._documents.get(path.substr(split+1),[]) if split>0 else []
+	if source.is_empty() or source[6]!=1 or source[1]!=row[0] or source[4]+row[5]>4194304 or FileAccess.file_exists(path):return
+	_reviewed={"doc":doc,"key":key,"kind":whole,"source":ref.source,"scene":ref.scene,"file":known.file,"pin":row[0],"projection":row[6],
+			"store":_store.get_instance_id(),"cues":_cues.get_instance_id()}
+
+
+# A chapter restore asks for the same scene in bookmark validation, host
+# validation and final transfer. Preserve both OTA sources and the registration
+# that attach() installed. If any owner is replaced the usual attach runs again.
+func _review_record(path:String,pin:String)->bool:
+	var at:=FastRoute.Data._location(path)
+	var row:Array=FastRoute.Data._documents.get(path.substr(at+1),[]) if at>0 else []
+	return row.size()==7 and row[6]==1 and row[1]==pin and row[4]<=4194304 and not FileAccess.file_exists(path)
+
+
+func _retain_side(ref:Dictionary,whole:Variant,scene:Dictionary,doc:Dictionary)->void:
+	_reviewed={}
+	if doc.is_empty() or typeof(whole)!=TYPE_BOOL or whole or Refusal.owns(ref):return
+	if _store.get_script()!=ExecutionStore or not FastRoute.version(_cues):return
+	if ref.source=="OTR" and ref.scene=="s03_24.tob":return
+	var known:Dictionary=_store._scene_files[ref.source][ref.scene]
+	var data:={"doc":doc,"side":true,"kind":whole,"source":ref.source,"scene":ref.scene,
+		"file":known.file,"pin":known.sha256,"root":_store._pack_root,
+		"store":_store.get_instance_id(),"cues":_cues.get_instance_id()}
+	var path:String=_store._pack_root.path_join(known.file)
+	if ref.source=="OTA":
+		var prior:Dictionary=_store._legacy_entries.get(ref.scene,{})
+		if not known.has("pack_root") or prior.is_empty() or doc.get("ota_compiled_r01")!=known.sha256:return
+		if not is_same(ExecutionStore.Compiled._scenes.get(ref.scene),known) or not ExecutionStore.Compiled._identity.has(ref.scene):return
+		path=String(known.pack_root).path_join(known.file)
+		if not _review_record(_store._pack_root.path_join(prior.file),prior.sha256):return
+		data.prior=prior.duplicate()
+		data.identity=ExecutionStore.Compiled._identity[ref.scene]
+		data.compiled=known.pack_root
+	elif not is_same(scene,doc) or _cues.ota.owns(doc) or _cues._patches.has(_cues._scene_key(doc)):
+		return
+	if _review_record(path,known.sha256):_reviewed=data
+
+
+func _side_current(item:Dictionary,known:Dictionary)->bool:
+	if _store._pack_root!=item.root or _store.get_script()!=ExecutionStore:return false
+	var path:String=_store._pack_root.path_join(known.file)
+	if item.source=="OTA":
+		if known.get("pack_root")!=item.compiled or _store._legacy_entries.get(item.scene)!=item.prior:return false
+		if not is_same(ExecutionStore.Compiled._scenes.get(item.scene),known) or not is_same(ExecutionStore.Compiled._identity.get(item.scene),item.identity):return false
+		if FileAccess.file_exists(_store._pack_root.path_join(item.prior.file)) or FastRoute.Data.document_sha(_store._pack_root.path_join(item.prior.file))!=item.prior.sha256:return false
+		path=String(known.pack_root).path_join(known.file)
+	elif _cues.ota.owns(item.doc) or _cues._patches.has(_cues._scene_key(item.doc)):
+		return false
+	return not FileAccess.file_exists(path) and FastRoute.Data.document_sha(path)==item.pin

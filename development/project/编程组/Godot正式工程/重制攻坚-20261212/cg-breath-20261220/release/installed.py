@@ -1,0 +1,75 @@
+"""No-argument deployed smoke test. No launch without both the installed hashes and the seat ticket."""
+from pathlib import Path
+import sys, argparse, re, json, hashlib
+HERE=Path(__file__).resolve().parent
+if not (__debug__ and sys.dont_write_bytecode and sys.flags.isolated and HERE.drive.upper()=='X:'):
+    raise SystemExit('Use python -B -I -X utf8 on X')
+sys.path.insert(0,str(HERE))
+import breath_r02
+from breath_r02 import m as g
+from breath import h, require, plain, pinned, canonical, digest, sha, ROOT, GAME, OUT, PACK, BASELINE
+DOC=g.f.DOC
+code=h.R/'installed09.py'
+pinned(code,'8e50b1bdde8b99656d2cb1259af0819f180bce1cb089a70dfc129567f11634ca')
+import installed09 as old
+require(old.f is h.f and Path(old.__file__)==code and old.PCK==g.PRIOR['base'] and old.GAME==GAME,'unexpected runner')
+def bind(a):
+    require(re.fullmatch(r'breath[0-9]{2}',a.label) and all(re.fullmatch('[a-f0-9]{64}',x) for x in (a.plan,a.pck,a.delta)),'invalid release')
+    def case_dir(name):
+        require(re.fullmatch('installed-'+a.label+r'(?:-[0-9]{2})?',name),'invalid case')
+        return plain(OUT,directory=True)/name
+    pins=old.PINS|{code:digest(code),HERE/'breath_r02.py':g.BUILDER,HERE/'breath.py':'ab7779118989bbb7fcd4c22b7d1333dc14199392c62681322dbb88a97d3d9911',HERE/'installed.py':digest(HERE/'installed.py'),
+              h.HERE/'hotfix.py':h.BUILDER,g.BASE_PATH/'delta.json':g.BASE,h.HERE/'base.json':h.BASE,h.HERE/'fast.json':'97849429773ea6892199b0aeddedae285ec1cc2b42886c09312bd4e09115fc1d',
+              h.U/'pck40.py':'398bdb9f9579b18543d70cc0665560bf6f5d0fd3fbc840b9bbc58c3bb5ac74b7'}
+    def inspect(name,*,require_live=True):
+        case_dir(name)
+        for path,pin in pins.items():require(digest(path)==pin,'dependency drift '+path.name)
+        request,out=h.plan_file(a.label),OUT/a.label
+        delta=pinned(out/'delta.json',a.delta)
+        meta=json.loads(delta)
+        require(meta['label']==a.label and meta['pck']==a.pck and meta['plan_sha256']==a.plan and
+                meta['base']==h.PIN and meta['builder']==g.BUILDER and meta['format']=='wingless-cgbreath-delta/1' and meta['root']==g.BASE,'candidate identity')
+        pinned(request,a.plan)
+        control={'bytes':meta['bytes'],'sha256':a.pck}
+        require(g.facts(out/PACK)==control,'candidate changed')
+        current=g.pub.inventory(GAME)
+        h.inventory(current)
+        if not require_live and current==BASELINE:return None,'baseline-only'
+        target=BASELINE|{PACK:control}
+        g.pub.compare(target,current)
+        for k in (g.EXE,PACK,DOC,old.ASSET):plain(GAME/k,single=True)
+        require(g.archived(a)==meta and pinned(g.PRE/a.label/'delta.json',a.delta)==delta and
+                h.f.DATA==digest(h.f.BASE/'data.json') and old.baseline.original()['override.cfg']==BASELINE['override.cfg'],'archive/controls mismatch')
+        return {'format':'wingless-cgbreath-live-smoke/1','label':a.label,'case':name,'delta':a.delta,'plan':a.plan,
+                'pck':a.pck,'base':h.PIN,'root':g.BASE,'target':target,'data':h.f.DATA,'runner':pins[HERE/'installed.py'],
+                'dependencies':{p.relative_to(ROOT).as_posix():v for p,v in pins.items()},'actions':old.ACTIONS,'profile':old.PROFILE.as_posix(),
+                'args':[str(GAME/g.EXE)],'probe':None},'installed'
+    old.LABEL,old.PCK,old.DELTA,old.PLAN=a.label,a.pck,a.delta,a.plan
+    old.RUNS,old.CANDIDATE=OUT,OUT/a.label
+    old.case_dir,old.inspect=case_dir,inspect
+    return a.case or 'installed-'+a.label
+def main():
+    cli=argparse.ArgumentParser(allow_abbrev=False)
+    cli.add_argument('label')
+    for k in ('plan','delta','pck'):cli.add_argument('--'+k,required=True)
+    cli.add_argument('--case')
+    mode=cli.add_mutually_exclusive_group()
+    mode.add_argument('--seat')
+    mode.add_argument('--replay')
+    mode.add_argument('--require-installed',action='store_true')
+    a=cli.parse_args()
+    case=bind(a)
+    proof,view=old.inspect(case,require_live=a.require_installed or a.seat is not None or a.replay is not None)
+    if view!='installed':
+        print('baseline-only. NOT RUN. No ticket until installed.')
+        return
+    out=old.case_dir(case)
+    if a.replay is not None:
+        require(pinned(out/'verdict.json',a.replay)==old.receipt(out,proof),'verdict mismatch')
+        print('verified replay',a.replay)
+    elif a.seat is not None:old.execute(proof,a.seat)
+    else:
+        pin=sha(canonical(proof))
+        old.approved(proof,pin)
+        print('installed',case,'seat-ticket',pin)
+if __name__=='__main__':main()

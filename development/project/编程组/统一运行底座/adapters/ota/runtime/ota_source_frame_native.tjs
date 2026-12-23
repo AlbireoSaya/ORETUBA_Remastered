@@ -1,0 +1,159 @@
+// OTA original outer input-frame / VM wrapper batch owner.
+// Original 401941 input poll, then 4019FC/401A35 wrappers share one key phase.
+// The normal shared host may be slower than the original frame rate.
+var OTASourceFrameVersion='ota-source-frame/1';
+var OTASourceFrameEnabled=0,OTASourceFrameConfig=void;
+function OTAFrameU32(n) {return (0+n)&0xffffffff;}
+function OTAFrameS32(n) {var u=OTAFrameU32(n);return u>=0x80000000?u-0x100000000:u;}
+function OTAFrameClockCreate(now,fps=60,catchup=0,uncapped=0) {
+    if(typeof fps!='Integer' || typeof now!='Integer') throw new Exception('OTA_FRAME_CLOCK_INTEGER_REQUIRED');
+    if(typeof catchup!='Integer' || typeof uncapped!='Integer') throw new Exception('OTA_FRAME_FLAG_INTEGER_REQUIRED');
+    var rate=OTAFrameS32(fps),period=rate<=0?0:int(1000/rate),tick=OTAFrameU32(now);
+    return %[schema:'ota-original-ms-frame-clock/1',rate:rate,period:period,catchup:(catchup&0xff)!=0?1:0,
+        uncapped:(uncapped&0xff)!=0?1:0,last:tick,previous:0,stats_epoch:tick,accumulated:0,
+        count:0,fps_stat:0,extra:0,delay:0,high_resolution:0];
+}
+function OTAFrameClockPoll(clock,now) {
+    var tick=OTAFrameU32(now);clock.extra=0;
+    if(clock.uncapped==1) {
+        clock.count=OTAFrameU32(clock.count+1);
+        if(clock.catchup==1 && clock.period!=0) {
+            if(clock.previous!=0) {
+                var n=int(OTAFrameU32(tick-clock.previous)/clock.period)-1;
+                clock.extra=n<0?0:n;clock.delay=0;
+            }
+            clock.previous=tick;
+        }
+        if(OTAFrameU32(tick-clock.stats_epoch)>=1000) {
+            clock.fps_stat=clock.count;clock.count=0;clock.stats_epoch=tick;
+        }
+        return %[ready:1,extra:clock.extra,delay:clock.delay];
+    }
+    var elapsed=OTAFrameU32(tick-clock.last);
+    if(elapsed<clock.period) {clock.delay=clock.period-elapsed;return %[ready:0,extra:0,delay:clock.delay];}
+    if(clock.catchup==1 && clock.period!=0) {
+        clock.extra=int(elapsed/clock.period)-1;
+        if(clock.extra!=0) clock.delay=clock.period>>1;
+    }
+    clock.last=tick;clock.count=OTAFrameU32(clock.count+1);clock.accumulated=OTAFrameU32(clock.accumulated+elapsed);
+    if(clock.accumulated>=1000) {clock.fps_stat=clock.count;clock.count=0;clock.accumulated=0;}
+    return %[ready:1,extra:clock.extra,delay:clock.delay];
+}
+function OTASourceFrameInstall(world,now,config=void) {
+    if(OTAYieldMissing(world)) throw new Exception('OTA_FRAME_WORLD_REQUIRED');
+    if(!OTAYieldMissing(world.ota_source_frame)) throw new Exception('OTA_FRAME_ALREADY_INSTALLED');
+    var fps=60,catchup=0,uncapped=0;
+    if(!OTAYieldMissing(config)) {
+        if(!OTAYieldMissing(config.fps)) fps=config.fps;
+        if(!OTAYieldMissing(config.catchup)) catchup=config.catchup;
+        if(!OTAYieldMissing(config.uncapped)) uncapped=config.uncapped;
+        if(!OTAYieldMissing(config.high_resolution) && config.high_resolution!=0)
+            throw new Exception('OTA_FRAME_QPC_PROVIDER_UNBOUND');
+    }
+    OTASourceFrameMaterializeForegroundCtor(world);
+    var src=ECState(world,1).sources.keyboard;
+    src.ota_frame_mode=1;src.enter_pending_edge=src.enter_event_edge;
+    src.enter_event_edge=0;src.ota_frame_active=0;
+    world.ota_source_frame=%[schema:'ota-source-frame/1',world:world,clock:OTAFrameClockCreate(now,fps,catchup,uncapped),
+        active:0,cancelled:0,seq:0,budget:0,wrapper_runs:0,total_wrapper_runs:0,input_advances:0,last:void];
+    return world.ota_source_frame;
+}
+function OTASourceFrameBegin(world,now) {
+    var owner=world.ota_source_frame;
+    if(owner.cancelled==1) return %[ready:0,cancelled:1];
+    if(owner.active==1) throw new Exception('OTA_FRAME_REENTRANT');
+    var timing=OTAFrameClockPoll(owner.clock,now);
+    if(timing.ready!=1) return timing;
+    var extra=OTAFrameS32(timing.extra);
+    owner.budget=(extra>0 && extra<=4)?extra+1:1;
+    owner.active=1;owner.seq++;owner.wrapper_runs=0;owner.input_advances++;
+    var src=ECState(world,1).sources.keyboard;
+    src.enter_event_edge=src.enter_pending_edge;src.enter_pending_edge=0;
+    src.enter_sampled_down=src.enter_down;src.ota_frame_active=1;
+    owner.last=%[seq:owner.seq,extra:extra,budget:owner.budget,input_edge:src.enter_event_edge];
+    return %[ready:1,seq:owner.seq,extra:extra,budget:owner.budget];
+}
+function OTASourceFrameEnd(world) {
+    var owner=world.ota_source_frame;
+    if(owner.active!=1) return 0;
+    var src=ECState(world,1).sources.keyboard;
+    src.enter_event_edge=0;src.ota_frame_active=0;
+    owner.active=0;owner.last.wrapper_runs=owner.wrapper_runs;return 1;
+}
+function OTASourceFrameCancel(world,reason) {
+    if(OTAYieldMissing(world) || OTAYieldMissing(world.ota_source_frame)) return 0;
+    OTASourceFrameEnd(world);world.ota_source_frame.cancelled=1;
+    world.ota_source_frame.cancel_reason=reason;return 1;
+}
+function OTASourceFrameRunBatch(world,runOnce) {
+    var owner=world.ota_source_frame;
+    if(OTAYieldMissing(owner) || owner.active!=1 || owner.cancelled==1)
+        return %[handled:1,started:1,completed:0,pending:1,reason:'source_input_frame_pending',world_id:world.id];
+    if(owner.wrapper_runs>=owner.budget)
+        return %[handled:1,started:1,completed:0,pending:1,reason:'source_frame_budget',world_id:world.id];
+    var result=void;
+    while(owner.wrapper_runs<owner.budget) {
+        result=runOnce();owner.wrapper_runs++;owner.total_wrapper_runs++;
+        // Source mode0 wrapper returns1 at yield; native waits/blocked/RET
+        // cannot be turned into more ordinary yields by this batch owner.
+        if(OTAYieldMissing(result) || result.pending!=1 || result.reason!='vm_yield') return result;
+    }
+    return result;
+}
+
+function OTASourceFrameSobOnce() {return RSceneSystemSobRunOnce(this.state,this.world);}
+function OTASourceFrameRunSob(state,world) {
+    if(OTAYieldMissing(world.ota_source_frame))
+        OTASourceFrameInstall(world,System.getTickCount(),OTASourceFrameConfig);
+    var callback=OTASourceFrameSobOnce incontextof %[state:state,world:world];
+    return OTASourceFrameRunBatch(world,callback);
+}
+
+function OTASourceFrameInitializeClocks(world) {
+    // Exact original GAMEINIT+668 pushes4 then invokes41A210 at+670.
+    // Consume this known application initializer, not the rest of GAMEINIT.
+    var low=RSceneProductLowControlFindService(world);
+    if(OTAYieldMissing(low)) throw new Exception('OTA_FRAME_CLOCK_INIT_SERVICE_MISSING');
+    var args=RSceneProductLowControlScriptAlloc(low,4);
+    RSceneMemWrite32(world.memory,args,4);
+    var result=OTAUiStorySelectorInvoke(0x41a210,world,args,void);
+    if(result.handled!=1 || result.value!=0 || OTAUiStorySelectorCount!=4)
+        throw new Exception('OTA_FRAME_CLOCK_SOURCE_INIT_FAILED:'+result.value);
+    return result;
+}
+function OTASourceFrameNativeInvoke(address,world,args) {
+    if(OTAUiStorySelectorClaims(address)==1) return OTAUiStorySelectorInvoke(address,world,args,void);
+    if(address==0x41a5c0) return OTAInputSkipKeyInvoke(world,void);
+    if(address==0x41a3e0) return OTASystemBucket4Enter(world);
+    if(address==0x41a810) return OTASystemStoryFlagInvoke(world,0);
+    return %[handled:0];
+}
+function OTASourceFramePumpSystem(world) {
+    if(OTAYieldMissing(world.system_sob_frames) || world.system_sob_frames.count==0) return %[handled:0];
+    if(world.blocked==1) return %[handled:1,blocked:1,pending:0,completed:0];
+    if(!OTAYieldMissing(world.pending_wait)) return %[handled:1,pending:1,completed:0,reason:'native_wait'];
+    return RSceneSystemSobResumePending(world.owner,world.id);
+}
+
+function OTASourceFrameMaterializeForegroundCtor(world) {
+    // Original 433310 prefix: XOR EBX,EBX at433317; byte stores at433350/356.
+    // This source builder deliberately represents the cold ctx as unknown.
+    // Materialize only these proven ctor bytes, never a general zero fill.
+    var memory=world.memory;
+    if(world.init_origin!='declared_source_state' || memory!==global.OTA_SHARED_MEMORY
+        || world.ctx!=global.OTA_CONTEXT_BASE)
+        return %[applied:0,preserved:0,code:'NOT_DECLARED_OTA_COLD_CONTEXT'];
+    var offsets=[0x6724,0x6725],applied=0,preserved=0;
+    for(var i=0;i<offsets.count;i++) {
+        var address=world.ctx+offsets[i];
+        // Check the direct Dictionary expression before reading: missing and
+        // explicitly invalid void must not be conflated by a local temporary.
+        if(typeof memory.dirty[''+address]=='undefined') {
+            RSceneMemWrite8(memory,address,0);applied++;
+        } else {
+            RSceneMemRead8(memory,address);preserved++;
+        }
+    }
+    world.ota_foreground_ctor=%[source:'433310/433350/433356',offsets:offsets,applied:applied,preserved:preserved];
+    return world.ota_foreground_ctor;
+}

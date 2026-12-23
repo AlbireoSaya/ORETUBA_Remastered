@@ -1,0 +1,226 @@
+// Production OT source-SE resource provider.
+// h665/h666 replace a channel resource; h668's native method meaning is not
+// guessed here. The core consumer receives the exact slot selected by native.
+
+var OTK10SeSourceChannels = %[];
+var OTK10SeSourceChannelOrder = [];
+var OTK10SeSourcePluginLinked = 0;
+var OTK10SeSourceGeneration = 0;
+var OTK10SeSourceControlConsumer = void;
+
+function OTK10SeSourceSetControlConsumer(consumer)
+{
+    OTK10SeSourceControlConsumer = consumer;
+    OTK10Log("SE_SOURCE_CONTROL_CONSUMER", "installed=" +
+             (OTK10Missing(consumer) ? 0 : 1));
+    return OTK10Missing(consumer) ? 0 : 1;
+}
+
+function OTK10SeSourceTrackChannel(channelKey)
+{
+    for (var i = 0; i < OTK10SeSourceChannelOrder.count; i++)
+        if (OTK10SeSourceChannelOrder[i] == channelKey) return;
+    OTK10SeSourceChannelOrder.push(channelKey);
+}
+
+function OTK10SeSourceReadName(sourcePtr)
+{
+    var bytes = OTK10CopyCString(OTK10ScratchBase, sourcePtr,
+                                 OTK10ScratchSize);
+    return %[hash: OTK10NameHash(OTK10ScratchBase, bytes),
+             name_bytes: bytes - 1];
+}
+
+function OTK10SeSourceLookupPath(hash)
+{
+    var key = "" + hash;
+    var path = void;
+    try { path = OTK10SeCatalog[key]; } catch (eCatalog) { path = void; }
+    if (OTK10Missing(path))
+    {
+        try
+        {
+            var demand = OTK10DemandAssetLookup("se", key);
+            if (!OTK10Missing(demand) && demand.resolver_usable == 1)
+                path = demand.path;
+        }
+        catch (eDemand) { path = void; }
+    }
+    return path;
+}
+
+function OTK10SeSourceEnsurePlugin()
+{
+    if (OTK10SeSourcePluginLinked == 1) return;
+    try { Plugins.link("wuvorbis.dll"); } catch (eLink) { }
+    OTK10SeSourcePluginLinked = 1;
+}
+
+function OTK10SeSourceEnsureBuffer(buffer)
+{
+    OTK10EnsureWindow();
+    OTK10SeSourceEnsurePlugin();
+    if (!OTK10Missing(buffer)) return buffer;
+    if (typeof WaveSoundBuffer == "void")
+        throw new Exception("OTK10_SE_SOURCE_NO_WAVESOUNDBUFFER");
+    return new WaveSoundBuffer(OTK10Win);
+}
+
+function OTK10SeSourceStopState(state, status)
+{
+    if (OTK10Missing(state) || OTK10Missing(state.buffer)) return 0;
+    try { state.buffer.stop(); } catch (eStop) { }
+    state.resource_opened = 0;
+    state.status = status;
+    return 1;
+}
+
+function OTK10SeSourceOpen(channel, sourcePtr, nativeVariant)
+{
+    var name = OTK10SeSourceReadName(sourcePtr);
+    var key = "" + channel;
+    var previous = OTK10SeSourceChannels[key];
+    var buffer = void;
+
+    // Same-build source helper stops/clears this channel before resource lookup.
+    if (!OTK10Missing(previous))
+    {
+        OTK10SeSourceStopState(previous, "replacing");
+        buffer = previous.buffer;
+    }
+
+    var path = OTK10SeSourceLookupPath(name.hash);
+    if (OTK10Missing(path))
+    {
+        OTK10SeSourceChannels[key] = %[
+            channel: channel, buffer: buffer, path: "", hash: name.hash,
+            source_name_bytes: name.name_bytes, native_variant: nativeVariant,
+            generation: OTK10SeSourceGeneration, resource_opened: 0,
+            control_slot: 0, status: "unmapped"];
+        OTK10SeSourceTrackChannel(key);
+        OTK10Log("SE_SOURCE_UNMAPPED", "channel=" + channel +
+                 " hash=" + name.hash + " name_bytes=" + name.name_bytes +
+                 " variant=" + nativeVariant);
+        return 0;
+    }
+
+    try
+    {
+        buffer = OTK10SeSourceEnsureBuffer(buffer);
+        buffer.stop();
+        buffer.open(path);
+        buffer.volume = (OTK10AudioMuted == 1 || OTK10AutoMode == 1) ? 0 : 30000;
+    }
+    catch (eOpen)
+    {
+        OTK10SeSourceChannels[key] = %[
+            channel: channel, buffer: buffer, path: "", hash: name.hash,
+            source_name_bytes: name.name_bytes, native_variant: nativeVariant,
+            generation: OTK10SeSourceGeneration, resource_opened: 0,
+            control_slot: 0, status: "open-failed"];
+        OTK10SeSourceTrackChannel(key);
+        OTK10Log("SE_SOURCE_OPEN_FAILED", "channel=" + channel +
+                 " hash=" + name.hash + " name_bytes=" + name.name_bytes +
+                 " variant=" + nativeVariant);
+        return 0;
+    }
+
+    OTK10SeSourceGeneration = OTK10SeSourceGeneration + 1;
+    OTK10SeSourceChannels[key] = %[
+        channel: channel, buffer: buffer, path: path, hash: name.hash,
+        source_name_bytes: name.name_bytes, native_variant: nativeVariant,
+        generation: OTK10SeSourceGeneration, resource_opened: 1,
+        control_boolean: 0, control_slot: 0, status: "opened"];
+    OTK10SeSourceTrackChannel(key);
+    OTK10Log("SE_SOURCE_OPEN", "channel=" + channel + " hash=" + name.hash +
+             " name_bytes=" + name.name_bytes + " path_len=" + path.length +
+             " variant=" + nativeVariant + " generation=" +
+             OTK10SeSourceGeneration);
+    // Bind the real source-SE WaveSoundBuffer to the same original channel
+    // number in the 171 audio-manager provider.  H672 can then address the
+    // channel without a second manager or a synthetic primary object.
+    if (OTK10IsFunction(OTK10AudioChannelBindBuffer) == 1)
+    {
+        try
+        {
+            OTK10AudioChannelBindBuffer(channel, buffer, "ot-se-source");
+        }
+        catch (eBindSe)
+        {
+            OTK10Log("SE_SOURCE_CHANNEL_BIND_FAILED", "channel=" + channel +
+                     " error=" + eBindSe.message);
+        }
+    }
+    // The source helper returns 2 on its successful open path.
+    return 2;
+}
+
+function OTK10SeSourceControl(channel, enabled)
+{
+    var key = "" + channel;
+    var state = OTK10SeSourceChannels[key];
+    if (OTK10Missing(state) || state.resource_opened != 1 ||
+        OTK10Missing(state.buffer))
+    {
+        OTK10Log("SE_SOURCE_CONTROL_SKIP", "channel=" + channel +
+                 " enabled=" + enabled + " status=unavailable");
+        return 0;
+    }
+
+    // Native evidence proves slot selection only: nonzero -> +0x18; zero -> +0x14.
+    // The TJS operation at either slot stays with the owning core consumer.
+    var methodSlot = (enabled != 0) ? 0x18 : 0x14;
+    state.control_boolean = enabled;
+    state.control_slot = methodSlot;
+    state.status = "control-pending";
+    if (OTK10Missing(OTK10SeSourceControlConsumer))
+    {
+        OTK10Log("SE_SOURCE_CONTROL_UNBOUND", "channel=" + channel +
+                 " enabled=" + enabled + " method_slot=" + methodSlot);
+        return 0;
+    }
+    try
+    {
+        var handled = OTK10SeSourceControlConsumer(
+            channel, enabled, methodSlot, state.buffer, state);
+        state.status = "control-dispatched";
+        OTK10Log("SE_SOURCE_CONTROL_DISPATCH", "channel=" + channel +
+                 " enabled=" + enabled + " method_slot=" + methodSlot +
+                 " handled=" + handled);
+        return handled;
+    }
+    catch (eControl)
+    {
+        state.status = "control-dispatch-failed";
+        OTK10Log("SE_SOURCE_CONTROL_FAILED", "channel=" + channel +
+                 " enabled=" + enabled + " method_slot=" + methodSlot);
+        return 0;
+    }
+}
+
+function OTK10SeSourceStopChannel(channel)
+{
+    var key = "" + channel;
+    var state = OTK10SeSourceChannels[key];
+    if (OTK10SeSourceStopState(state, "stopped") == 0) return 0;
+    OTK10Log("SE_SOURCE_CHANNEL_STOP", "channel=" + channel +
+             " hash=" + state.hash + " generation=" + state.generation);
+    return 1;
+}
+
+function OTK10SeSourceStopAll(reason)
+{
+    var stopped = 0;
+    for (var i = 0; i < OTK10SeSourceChannelOrder.count; i++)
+    {
+        var key = OTK10SeSourceChannelOrder[i];
+        var state = OTK10SeSourceChannels[key];
+        if (OTK10Missing(state) || OTK10Missing(state.buffer)) continue;
+        try { state.buffer.stop(); } catch (eStop) { }
+        state.resource_opened = 0;
+        state.status = "scene-ended";
+        stopped = stopped + 1;
+    }
+    OTK10Log("SE_SOURCE_STOP_ALL", "reason=" + reason + " channels=" + stopped);
+    return stopped;
+}

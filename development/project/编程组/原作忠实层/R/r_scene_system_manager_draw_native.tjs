@@ -1,0 +1,498 @@
+// r_scene_system_manager_draw_native.tjs
+// -----------------------------------------------------------------------------
+// Manager wrapped-source -> target draw/composition bridge.
+//
+// Proven pieces reused (read-only):
+//   0x4249E0 -> owner draw traversal -> child vt+0x60 (0x457900) whole draw
+//   child vt+0x64 (0x457BD0) chunk entry
+//   target Layer owner backend in RR/r_scene_system_eyecatch_objects.tjs
+//
+// This module does NOT claim the unproven 0x530C9C manager-global draw entry,
+// original [0x535ad4] pixel blit, mode/color branches, or DIB/palette.  It
+// attaches the real manager source child to a target owner key (the manager
+// object address), calls the real 0x4249E0 native with the wrapped 0x88
+// bitmap, and records the actual target Layer produced by the frozen
+// object-family backend.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemManagerDrawVersion = 'r-scene-system-manager-draw-native/5';
+var RSceneSystemManagerDrawNativeDraw = 0x4249e0;
+var RSceneSystemManagerDrawVtDrawChunk = 0x457bd0;
+var RSceneSystemManagerDrawFrameSize = 0x14;
+var RSceneSystemManagerDrawClipSize = 0x10;
+
+function RSceneSystemManagerDrawU32(v) { return (0 + v) & 0xffffffff; }
+function RSceneSystemManagerDrawMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RSceneSystemManagerDrawIsFunction(v)
+{
+    if (RSceneSystemManagerDrawMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RSceneSystemManagerDrawText(e)
+{
+    if (RSceneSystemManagerDrawMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RSceneSystemManagerDrawLog(code, text)
+{
+    try { Debug.message('[R][MANAGER-DRAW][' + code + '] ' + text); } catch (e) { }
+}
+function RSceneSystemManagerDrawState(world, create)
+{
+    if (RSceneSystemManagerDrawMissing(world) || typeof world != 'Object') return void;
+    var state = world.system_manager_draw;
+    if (RSceneSystemManagerDrawMissing(state))
+    {
+        if (create != 1) return void;
+        state = %[
+            version:RSceneSystemManagerDrawVersion,
+            world:world,
+            installed:0,
+            draws:0,
+            chunks:0,
+            failures:0,
+            attaches:0,
+            last_id:0,
+            last_owner:0,
+            last_source:0,
+            last_bitmap:0,
+            last_ret:0,
+            last_frame:0,
+            last_clip:0,
+            last_layer_count:0,
+            last_visible_count:0,
+            last_layer_x:0,
+            last_layer_y:0,
+            last_layer_w:0,
+            last_layer_h:0,
+            last_layer_pixel:-1,
+            last_error:'',
+            manager_global_draw_claimed:0,
+            manager_global_draw_dependency:'0x530C9C vtable/draw entry not proven'
+        ];
+        world.system_manager_draw = state;
+        return state;
+    }
+    return state;
+}
+function RSceneSystemManagerDrawGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+function RSceneSystemManagerDrawAlloc(world, size)
+{
+    var service = world.low_control_service;
+    if (RSceneSystemManagerDrawMissing(service))
+        service = world.init.low_control_service;
+    var fn = RSceneSystemManagerDrawGlobal('RSceneProductLowControlScriptAlloc');
+    if (RSceneSystemManagerDrawMissing(service) || RSceneSystemManagerDrawIsFunction(fn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_ALLOCATOR_MISSING'];
+    try
+    {
+        var addr = fn(service, size);
+        if (RSceneSystemManagerDrawMissing(addr) || addr == 0)
+            return %[ok:0, code:'MANAGER_DRAW_ALLOC_EMPTY'];
+        return %[ok:1, addr:RSceneSystemManagerDrawU32(addr)];
+    }
+    catch (eAlloc)
+    {
+        return %[ok:0, code:'MANAGER_DRAW_ALLOC_FAILED', detail:RSceneSystemManagerDrawText(eAlloc)];
+    }
+}
+function RSceneSystemManagerDrawFrame(world, state)
+{
+    if (state.last_frame != 0) return state.last_frame;
+    var a = RSceneSystemManagerDrawAlloc(world, RSceneSystemManagerDrawFrameSize);
+    if (a.ok != 1) return 0;
+    state.last_frame = a.addr;
+    return a.addr;
+}
+function RSceneSystemManagerDrawClip(world, state, left, top, right, bottom)
+{
+    if (state.last_clip == 0)
+    {
+        var a = RSceneSystemManagerDrawAlloc(world, RSceneSystemManagerDrawClipSize);
+        if (a.ok != 1) return 0;
+        state.last_clip = a.addr;
+    }
+    var c = state.last_clip;
+    RSceneSystemManagerDrawWrite32(world, c, RSceneSystemManagerDrawU32(left));
+    RSceneSystemManagerDrawWrite32(world, c + 4, RSceneSystemManagerDrawU32(top));
+    RSceneSystemManagerDrawWrite32(world, c + 8, RSceneSystemManagerDrawU32(right));
+    RSceneSystemManagerDrawWrite32(world, c + 12, RSceneSystemManagerDrawU32(bottom));
+    return c;
+}
+function RSceneSystemManagerDrawWrite32(world, address, value)
+{
+    var fn = RSceneSystemManagerDrawGlobal('RMemoryWrite32');
+    if (RSceneSystemManagerDrawIsFunction(fn) != 1)
+        throw new global.Exception('MANAGER_DRAW_MEMORY_API_MISSING');
+    fn(world.memory, RSceneSystemManagerDrawU32(address), RSceneSystemManagerDrawU32(value));
+}
+function RSceneSystemManagerDrawRead32(world, address)
+{
+    var fn = RSceneSystemManagerDrawGlobal('RMemoryRead32');
+    if (RSceneSystemManagerDrawIsFunction(fn) != 1)
+        throw new global.Exception('MANAGER_DRAW_MEMORY_API_MISSING');
+    return RSceneSystemManagerDrawU32(fn(world.memory, RSceneSystemManagerDrawU32(address)));
+}
+function RSceneSystemManagerDrawLayerFacts(world)
+{
+    var out = %[count:0, visible:0, x:0, y:0, w:0, h:0, opacity:0, pixel:-1];
+    var win = void;
+    try { win = global.UIStoryWin; } catch (eWin) { win = void; }
+    if (RSceneSystemManagerDrawMissing(win) || RSceneSystemManagerDrawMissing(win.primaryLayer))
+        return out;
+    var parent = win.primaryLayer;
+    if (RSceneSystemManagerDrawMissing(parent.children)) return out;
+    var i = 0;
+    while (i < parent.children.count)
+    {
+        var ch = parent.children[i];
+        if (!RSceneSystemManagerDrawMissing(ch))
+        {
+            out.count = out.count + 1;
+            var vis = 0;
+            try { vis = (ch.visible == 1) ? 1 : 0; } catch (eVis) { vis = 0; }
+            if (vis == 1)
+            {
+                out.visible = out.visible + 1;
+                if (out.visible == 1)
+                {
+                    try
+                    {
+                        out.x = 0 + ch.left; out.y = 0 + ch.top;
+                        out.w = 0 + ch.imageWidth; out.h = 0 + ch.imageHeight;
+                        out.opacity = 0 + ch.opacity;
+                    }
+                    catch (ePos) { }
+                    try
+                    {
+                        // Cropped child layers can be smaller than 10x10.  The
+                        // 20 frozen whole-image sampling point is retained when
+                        // it fits; otherwise use an in-bounds center sample so a
+                        // real cropped layer is not reported as an exception.
+                        var sx = 10; var sy = 10;
+                        if (out.w > 0 && sx >= out.w) sx = out.w / 2;
+                        if (out.h > 0 && sy >= out.h) sy = out.h / 2;
+                        var p = ch.getMainPixel(sx, sy);
+                        if (!RSceneSystemManagerDrawMissing(p)) out.pixel = 0 + p;
+                    }
+                    catch (ePix) { out.pixel = -1; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+function RSceneSystemManagerDrawInstall(world, options)
+{
+    var state = RSceneSystemManagerDrawState(world, 1);
+    if (RSceneSystemManagerDrawMissing(state))
+        return %[ok:0, code:'MANAGER_DRAW_WORLD_MISSING'];
+    var win = void;
+    try { win = global.UIStoryWin; } catch (eWin) { win = void; }
+    if (RSceneSystemManagerDrawMissing(win) || RSceneSystemManagerDrawMissing(win.primaryLayer))
+        return %[ok:0, code:'MANAGER_DRAW_WINDOW_MISSING'];
+    var managerFn = RSceneSystemManagerDrawGlobal('RSceneSystemManagerStatus');
+    if (RSceneSystemManagerDrawIsFunction(managerFn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_MANAGER_MISSING'];
+    var managerStatus = managerFn(world);
+    if (RSceneSystemManagerDrawMissing(managerStatus) || managerStatus.ok != 1)
+        return %[ok:0, code:'MANAGER_DRAW_MANAGER_NOT_INSTALLED'];
+    var installFn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectInstall');
+    if (RSceneSystemManagerDrawIsFunction(installFn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_OBJECT_BACKEND_MISSING'];
+    var install = void;
+    try { install = installFn(world, %[]); }
+    catch (eInstall)
+    {
+        return %[ok:0, code:'MANAGER_DRAW_OBJECT_INSTALL_FAILED',
+            detail:RSceneSystemManagerDrawText(eInstall)];
+    }
+    if (RSceneSystemManagerDrawMissing(install) || install.ok != 1)
+        return %[ok:0, code:'MANAGER_DRAW_OBJECT_INSTALL_FAILED', install:install];
+    var objStatusFn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectStatus');
+    var objStatus = void;
+    if (RSceneSystemManagerDrawIsFunction(objStatusFn) == 1)
+        objStatus = objStatusFn(world);
+    state.installed = 1;
+    RSceneSystemManagerDrawLog('INSTALL', 'manager=' + managerStatus.manager
+        + ' vtable_installed=' + ((RSceneSystemManagerDrawMissing(objStatus)) ? -1 : objStatus.vtable_installed));
+    return %[ok:1, installed:1, manager:managerStatus, object:objStatus,
+        frame:0, status:state];
+}
+function RSceneSystemManagerDrawPrepare(world, id)
+{
+    var state = RSceneSystemManagerDrawState(world, 1);
+    if (RSceneSystemManagerDrawMissing(state) || state.installed != 1)
+        return %[ok:0, code:'MANAGER_DRAW_NOT_INSTALLED'];
+    var findFn = RSceneSystemManagerDrawGlobal('RSceneSystemManagerFindDescriptor');
+    if (RSceneSystemManagerDrawIsFunction(findFn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_FIND_MISSING'];
+    var desc = findFn(world, id);
+    if (RSceneSystemManagerDrawMissing(desc) || desc.removed == 1)
+        return %[ok:0, code:'MANAGER_DRAW_DESCRIPTOR_MISSING', id:id];
+    var source = desc.source & 0xffffffff;
+    if (source == 0)
+        return %[ok:0, code:'MANAGER_DRAW_SOURCE_NULL', id:id];
+    var bitmap = desc.source_bitmap & 0xffffffff;
+    if (bitmap == 0)
+    {
+        var factsFn = RSceneSystemManagerDrawGlobal('RSceneSystemManagerSourceAdapterFacts');
+        if (RSceneSystemManagerDrawIsFunction(factsFn) == 1)
+        {
+            var af = factsFn(world, source);
+            if (!RSceneSystemManagerDrawMissing(af) && af.ok == 1)
+                bitmap = af.bitmap & 0xffffffff;
+        }
+    }
+    if (bitmap == 0)
+        return %[ok:0, code:'MANAGER_DRAW_SOURCE_BITMAP_MISSING', id:id, source:source];
+    var owner = desc.object & 0xffffffff;
+    if (owner == 0) owner = desc.id & 0xffffffff;
+    var attachFn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectAttach');
+    if (RSceneSystemManagerDrawIsFunction(attachFn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_OBJECT_BACKEND_MISSING'];
+    var attachRc = attachFn(world, owner, source, 0, 0);
+    if (attachRc == 2)
+    {
+        var ownerNow = 0;
+        try { ownerNow = RSceneSystemManagerDrawRead32(world, source + 0x18); }
+        catch (eOwner) { ownerNow = 0; }
+        if (ownerNow != owner)
+            return %[ok:0, code:'MANAGER_DRAW_OWNER_CONFLICT', source:source, owner:owner, actual:ownerNow];
+    }
+    else if (attachRc != 0)
+    {
+        return %[ok:0, code:'MANAGER_DRAW_ATTACH_FAILED', source:source, owner:owner, rc:attachRc];
+    }
+    state.attaches = state.attaches + 1;
+    return %[ok:1, desc:desc, source:source, bitmap:bitmap, owner:owner, state:state];
+}
+function RSceneSystemManagerDrawReport(world, state, ret, prepared)
+{
+    var layers = RSceneSystemManagerDrawLayerFacts(world);
+    state.last_ret = ret;
+    state.last_id = prepared.desc.id;
+    state.last_owner = prepared.owner;
+    state.last_source = prepared.source;
+    state.last_bitmap = prepared.bitmap;
+    state.last_layer_count = layers.count;
+    state.last_visible_count = layers.visible;
+    state.last_layer_x = layers.x;
+    state.last_layer_y = layers.y;
+    state.last_layer_w = layers.w;
+    state.last_layer_h = layers.h;
+    state.last_layer_pixel = layers.pixel;
+    if (ret == 0) { state.last_error = ''; state.draws = state.draws + 1; }
+    else { state.failures = state.failures + 1; state.last_error = 'MANAGER_DRAW_RET:' + ret; }
+    RSceneSystemManagerDrawLog('DRAW', 'id=' + prepared.desc.id + ' owner=' + prepared.owner
+        + ' source=' + prepared.source + ' bitmap=' + prepared.bitmap + ' ret=' + ret
+        + ' layers=' + layers.count + ' visible=' + layers.visible
+        + ' xy=' + layers.x + ',' + layers.y + ' wh=' + layers.w + 'x' + layers.h
+        + ' pixel=' + layers.pixel);
+    return %[ok:(ret == 0) ? 1 : 0, ret:ret, id:prepared.desc.id,
+        owner:prepared.owner, source:prepared.source, bitmap:prepared.bitmap,
+        layers:layers, status:state];
+}
+function RSceneSystemManagerDrawById(world, id, bitmapArg, modeWord, drawId, truth, dstBitmap, alphaSource)
+{
+    var state = RSceneSystemManagerDrawState(world, 1);
+    if (RSceneSystemManagerDrawMissing(state))
+        return %[ok:0, code:'MANAGER_DRAW_WORLD_MISSING'];
+    var p = RSceneSystemManagerDrawPrepare(world, id);
+    if (p.ok != 1) return p;
+    if (!RSceneSystemManagerDrawMissing(dstBitmap) && dstBitmap != 0)
+    {
+        var bf = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectDrawChildBitmap');
+        if (RSceneSystemManagerDrawIsFunction(bf) != 1)
+            return %[ok:0, code:'MANAGER_DRAW_BITMAP_BACKEND_MISSING'];
+        var br = bf(world, p.source, dstBitmap, void, alphaSource);
+        if (!RSceneSystemManagerDrawMissing(br) && br.ok == 1
+            && !RSceneSystemManagerDrawMissing(br.written))
+        {
+            state.draws = state.draws + 1;
+            state.last_id = p.desc.id;
+            state.last_owner = p.owner;
+            state.last_source = p.source;
+            state.last_bitmap = p.bitmap;
+            state.last_ret = 0;
+            state.last_error = '';
+            return %[ok:1, ret:0, bitmap_draw:1, written:br.written,
+                mode:br.mode, opacity:br.opacity, alpha_source:br.alpha_source, generation:br.generation,
+                id:p.desc.id, owner:p.owner, source:p.source, bitmap:p.bitmap,
+                status:state];
+        }
+        return %[ok:0, code:'MANAGER_DRAW_BITMAP_FAILED', result:br, status:state];
+    }
+    var frame = RSceneSystemManagerDrawFrame(world, state);
+    if (frame == 0) return %[ok:0, code:'MANAGER_DRAW_FRAME_ALLOC_FAILED'];
+    var bitmap = (RSceneSystemManagerDrawMissing(bitmapArg) || bitmapArg == 0)
+        ? p.bitmap : RSceneSystemManagerDrawU32(bitmapArg);
+    RSceneSystemManagerDrawWrite32(world, frame, p.owner);
+    RSceneSystemManagerDrawWrite32(world, frame + 4, bitmap);
+    RSceneSystemManagerDrawWrite32(world, frame + 8, RSceneSystemManagerDrawU32(modeWord));
+    RSceneSystemManagerDrawWrite32(world, frame + 12, RSceneSystemManagerDrawU32(drawId));
+    RSceneSystemManagerDrawWrite32(world, frame + 16, RSceneSystemManagerDrawU32(truth));
+    var nativeFn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectNativeInvoke');
+    if (RSceneSystemManagerDrawIsFunction(nativeFn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_OBJECT_NATIVE_MISSING'];
+    var ret = -99;
+    try { ret = nativeFn(world, RSceneSystemManagerDrawNativeDraw, frame); }
+    catch (eDraw)
+    {
+        state.failures = state.failures + 1;
+        state.last_error = 'MANAGER_DRAW_NATIVE_EXCEPTION:' + RSceneSystemManagerDrawText(eDraw);
+        RSceneSystemManagerDrawLog('ERROR', state.last_error);
+        return %[ok:0, code:'MANAGER_DRAW_NATIVE_EXCEPTION',
+            detail:RSceneSystemManagerDrawText(eDraw), status:state];
+    }
+    return RSceneSystemManagerDrawReport(world, state, ret, p);
+}
+function RSceneSystemManagerDrawObjectDraws(world)
+{
+    var fn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectStatus');
+    if (RSceneSystemManagerDrawIsFunction(fn) != 1) return -1;
+    var st = fn(world);
+    if (RSceneSystemManagerDrawMissing(st) || st.ok != 1) return -1;
+    return 0 + st.draws;
+}
+function RSceneSystemManagerDrawChunkById(world, id, left, top, right, bottom, dstBitmap, alphaSource)
+{
+    var state = RSceneSystemManagerDrawState(world, 1);
+    if (RSceneSystemManagerDrawMissing(state))
+        return %[ok:0, code:'MANAGER_DRAW_WORLD_MISSING'];
+    var p = RSceneSystemManagerDrawPrepare(world, id);
+    if (p.ok != 1) return p;
+    if (!RSceneSystemManagerDrawMissing(dstBitmap) && dstBitmap != 0)
+    {
+        var bf = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectDrawChildBitmap');
+        if (RSceneSystemManagerDrawIsFunction(bf) != 1)
+            return %[ok:0, code:'MANAGER_DRAW_BITMAP_BACKEND_MISSING'];
+        var br = bf(world, p.source, dstBitmap,
+            (left < right && top < bottom) ? %[left:left, top:top, right:right, bottom:bottom] : void, alphaSource);
+        return %[ok:(!RSceneSystemManagerDrawMissing(br) && br.ok == 1) ? 1 : 0,
+            ret:(!RSceneSystemManagerDrawMissing(br) && br.ok == 1) ? 0 : 3,
+            backend_ret:(!RSceneSystemManagerDrawMissing(br) && br.ok == 1) ? 0 : 3,
+            bitmap_draw:1, alpha_source:alphaSource, effect:(!RSceneSystemManagerDrawMissing(br) && br.written > 0) ? 1 : 0,
+            chunk:1, result:br, id:p.desc.id, owner:p.owner, source:p.source,
+            bitmap:p.bitmap, clip:%[left:left, top:top, right:right, bottom:bottom],
+            status:state];
+    }
+    var clip = 0;
+    if (left < right && top < bottom)
+    {
+        clip = RSceneSystemManagerDrawClip(world, state, left, top, right, bottom);
+        if (clip == 0) return %[ok:0, code:'MANAGER_DRAW_CLIP_ALLOC_FAILED'];
+    }
+    var virtualFn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectVirtualInvoke');
+    if (RSceneSystemManagerDrawIsFunction(virtualFn) != 1)
+        return %[ok:0, code:'MANAGER_DRAW_OBJECT_VIRTUAL_MISSING'];
+    var before = RSceneSystemManagerDrawObjectDraws(world);
+    var ret = -99;
+    try { ret = virtualFn(world, RSceneSystemManagerDrawVtDrawChunk, p.source, [clip, 0]); }
+    catch (eChunk)
+    {
+        state.failures = state.failures + 1;
+        state.last_error = 'MANAGER_DRAW_CHUNK_EXCEPTION:' + RSceneSystemManagerDrawText(eChunk);
+        return %[ok:0, code:'MANAGER_DRAW_CHUNK_EXCEPTION',
+            detail:RSceneSystemManagerDrawText(eChunk), status:state];
+    }
+    var after = RSceneSystemManagerDrawObjectDraws(world);
+    var effect = (before >= 0 && after > before) ? 1 : 0;
+    state.chunks = state.chunks + 1;
+    if (ret == 0)
+    {
+        var report = RSceneSystemManagerDrawReport(world, state, ret, p);
+        report.chunk = 1;
+        report.effect = effect;
+        report.backend_ret = ret;
+        report.clip = %[left:left, top:top, right:right, bottom:bottom];
+        return report;
+    }
+    var layers = RSceneSystemManagerDrawLayerFacts(world);
+    if (effect == 1 && layers.visible > 0)
+    {
+        // The frozen object-family backend performs the real child draw but
+        // returns 3 because its DrawChild result object does not expose `ok`
+        // through this call path.  Report the observed effect and the backend
+        // return separately; do not claim a clean return.
+        state.draws = state.draws + 1;
+        state.last_ret = ret;
+        state.last_id = p.desc.id;
+        state.last_owner = p.owner;
+        state.last_source = p.source;
+        state.last_bitmap = p.bitmap;
+        state.last_layer_count = layers.count;
+        state.last_visible_count = layers.visible;
+        state.last_layer_x = layers.x;
+        state.last_layer_y = layers.y;
+        state.last_layer_w = layers.w;
+        state.last_layer_h = layers.h;
+        state.last_layer_pixel = layers.pixel;
+        state.last_error = 'MANAGER_DRAW_CHUNK_BACKEND_RET:' + ret;
+        RSceneSystemManagerDrawLog('CHUNK', 'id=' + p.desc.id + ' backend_ret=' + ret
+            + ' effect=1 layers=' + layers.count + ' visible=' + layers.visible
+            + ' pixel=' + layers.pixel);
+        return %[ok:1, ret:ret, backend_ret:ret, effect:1, chunk:1,
+            id:p.desc.id, owner:p.owner, source:p.source, bitmap:p.bitmap,
+            layers:layers, clip:%[left:left, top:top, right:right, bottom:bottom],
+            code:'MANAGER_DRAW_CHUNK_BACKEND_RET', status:state];
+    }
+    // 32/object-family returns 3 and no draw increment for the clip path in
+    // this target.  Fall back to the proven 0x4249E0 whole draw (the same
+    // documented "full image + recorded clip" fallback), and report that the
+    // chunk clip was approximated, not that 0x457BD0 clipped correctly.
+    var fallback = RSceneSystemManagerDrawById(world, id, 0, 0, id, 0);
+    if (!RSceneSystemManagerDrawMissing(fallback) && fallback.ok == 1)
+    {
+        fallback.chunk = 1;
+        fallback.backend_ret = ret;
+        fallback.effect = 1;
+        fallback.clip_approximated = 1;
+        fallback.clip = %[left:left, top:top, right:right, bottom:bottom];
+        fallback.code = 'MANAGER_DRAW_CHUNK_WHOLE_FALLBACK';
+        state.last_error = 'MANAGER_DRAW_CHUNK_WHOLE_FALLBACK:' + ret;
+        RSceneSystemManagerDrawLog('CHUNK', 'id=' + id + ' backend_ret=' + ret
+            + ' fallback=whole layers=' + fallback.layers.count
+            + ' visible=' + fallback.layers.visible);
+        return fallback;
+    }
+    state.failures = state.failures + 1;
+    state.last_error = 'MANAGER_DRAW_CHUNK_NO_EFFECT:' + ret;
+    return %[ok:0, code:'MANAGER_DRAW_CHUNK_NO_EFFECT', ret:ret,
+        backend_ret:ret, effect:effect, layers:layers, status:state];
+}
+function RSceneSystemManagerDrawStatus(world)
+{
+    var state = RSceneSystemManagerDrawState(world, 0);
+    if (RSceneSystemManagerDrawMissing(state))
+        return %[ok:0, code:'MANAGER_DRAW_NOT_INSTALLED'];
+    var layers = RSceneSystemManagerDrawLayerFacts(world);
+    var objStatusFn = RSceneSystemManagerDrawGlobal('RSceneSystemEyecatchObjectStatus');
+    var objStatus = void;
+    if (RSceneSystemManagerDrawIsFunction(objStatusFn) == 1)
+        objStatus = objStatusFn(world);
+    return %[ok:1, version:state.version, installed:state.installed,
+        draws:state.draws, chunks:state.chunks, failures:state.failures,
+        attaches:state.attaches, last_id:state.last_id, last_owner:state.last_owner,
+        last_source:state.last_source, last_bitmap:state.last_bitmap,
+        last_ret:state.last_ret, last_layer_count:state.last_layer_count,
+        last_visible_count:state.last_visible_count,
+        last_layer_x:state.last_layer_x, last_layer_y:state.last_layer_y,
+        last_layer_w:state.last_layer_w, last_layer_h:state.last_layer_h,
+        last_layer_pixel:state.last_layer_pixel, last_error:state.last_error,
+        layer_facts:layers, object_status:objStatus,
+        native_draw:RSceneSystemManagerDrawNativeDraw,
+        virtual_chunk:RSceneSystemManagerDrawVtDrawChunk,
+        manager_global_draw_claimed:state.manager_global_draw_claimed,
+        manager_global_draw_dependency:state.manager_global_draw_dependency,
+        draw_backend:'0x4249E0 -> owner child vt+0x60 -> real Layer; 0x457BD0 -> chunk entry'];
+}

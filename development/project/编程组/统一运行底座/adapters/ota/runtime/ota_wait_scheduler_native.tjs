@@ -1,0 +1,63 @@
+// OTA cooperative VM slice: the production SOB stack and bounded source
+// consumers share this exact run-until-yield/RET loop. No PC/SP synthesis.
+var OTAWaitSchedulerVersion='ota-wait-scheduler/1';
+function OTAYieldMissing(v) { var t=typeof v;return v===null || t=='void' || t=='undefined' || t=='Undefined'; }
+function OTAWaitRunSlice(rd,wr,ctx,native,limit,beforeStep=void,afterStep=void) {
+    if(typeof limit!='Integer' || limit<=0) throw new Exception('OTA_WAIT_INVALID_STEP_LIMIT');
+    for(var i=0;i<limit;i++) {
+        if(!OTAYieldMissing(beforeStep)) beforeStep();
+        var row=RVMStep(rd,wr,ctx,native);
+        if(!OTAYieldMissing(afterStep)) {
+            var decision=afterStep(row);
+            if(!OTAYieldMissing(decision)) return %[kind:'owner',decision:decision,row:row,steps:i+1];
+        }
+        if(!OTAYieldMissing(row[2])) return %[kind:'control',control:row[2],row:row,steps:i+1];
+    }
+    return %[kind:'budget',steps:limit];
+}
+function OTAWaitSchedulerCreate(rd,wr,ctx,native,world,limit=200) {
+    return %[schema:'ota-wait-scheduler/1',rd:rd,wr:wr,ctx:ctx,native:native,world:world,
+        limit:limit,active:1,cancelled:0,state:'ready',last_tick:-1,interval_ms:50,
+        runs:0,steps:0,yields:0,last:void,cancel_reason:''];
+}
+function OTAWaitSchedulerPoll(pump,now) {
+    if(pump.cancelled==1) return %[state:'cancelled',steps:pump.steps,yields:pump.yields];
+    if(pump.active!=1) return %[state:pump.state,steps:pump.steps,yields:pump.yields];
+    if(pump.last_tick>=0 && now-pump.last_tick<pump.interval_ms)
+        return %[state:'waiting',steps:pump.steps,yields:pump.yields];
+    pump.last_tick=now;
+    var result=OTAWaitRunSlice(pump.rd,pump.wr,pump.ctx,pump.native,pump.limit);
+    pump.runs++;pump.steps+=result.steps;pump.last=result;
+    // This is the existing normalized source-frame edge boundary. Original
+    // mode2 captures messages in the other phase, selects that phase before
+    // Run, then selects/clears it next frame. This target keeps the equivalent
+    // next-Run edge visible through Run and clears it once Run has yielded.
+    if(!OTAYieldMissing(pump.world)) RSceneSystemEventControlAdvanceEnterSample(pump.world);
+    if(result.kind!='control') throw new Exception('OTA_WAIT_SOURCE_STEP_BUDGET');
+    if(result.control==1) {pump.yields++;pump.state='waiting';}
+    else if(result.control==0) {pump.active=0;pump.state='completed';}
+    else throw new Exception('OTA_WAIT_SOURCE_CONTROL_INVALID:'+result.control);
+    return %[state:pump.state,steps:pump.steps,yields:pump.yields,runs:pump.runs];
+}
+function OTAWaitSchedulerCancel(pump,reason) {
+    if(OTAYieldMissing(pump)) return void;
+    if(pump.cancelled==1) return pump.last_cancel;
+    pump.last_cancel=%[reason:reason,pc:pump.rd(pump.ctx+8),sp:pump.rd(pump.ctx+12),steps:pump.steps];
+    pump.active=0;pump.cancelled=1;pump.state='cancelled';pump.cancel_reason=reason;
+    return pump.last_cancel;
+}
+function OTAWaitRecordKeyboard(world,key,direction,repeat) {
+    if(OTAYieldMissing(world)) return 0;
+    ECKeyAction(world,key,direction);
+    RSceneSystemEventControlRecordKeyEvent(world,key,direction,repeat);
+    return 1;
+}
+function OTAWaitClearKeyboard(world) {
+    if(OTAYieldMissing(world)) return 0;
+    var source=ECState(world,1).sources.keyboard;
+    // Native mode2 0x4846C0 clears held and both event buffers; repeat policy
+    // and VK/DIK mapping survive. No synthetic key-up callbacks are generated.
+    source.keys=%[];source.down_count=0;source.state=0;
+    source.enter_down=0;source.enter_event_edge=0;source.enter_pending_edge=0;source.enter_sampled_down=0;
+    return 1;
+}

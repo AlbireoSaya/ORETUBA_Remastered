@@ -1,0 +1,138 @@
+// H24 real lane-volume consumer.
+// Maps the target manager-scaled scalar to the existing ui_audio SE
+// WaveSoundBuffer.  It does not create a player, channel table, or second
+// audio stack.  If the target manager state is absent, it derives a
+// target-equivalent manager from the existing vol_se setting; if the real
+// lane buffer is unavailable, it fails explicitly.
+var RSceneChannelVolumeAdapterVersion = 'r-scene-channel-volume-consumer/2';
+var RSceneChannelVolumeLast = void;
+
+function RSceneChannelVolumeMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneChannelVolumeIsFunction(v)
+{
+    return v instanceof 'Function';
+}
+
+function RSceneChannelVolumeFail(code, detail)
+{
+    throw new global.Exception('R_CHANNEL_VOLUME:' + code + ':' + ('' + detail));
+}
+
+function RSceneChannelVolumeClamp(v, lo, hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+function RSceneChannelVolumeResolveManager(service, lane)
+{
+    if (RSceneChannelVolumeMissing(service))
+        RSceneChannelVolumeFail('SERVICE_MISSING', 'native channel service');
+    var ensureState = global.RSceneAudioVolumeStateAdapterEnsureManager;
+    if (RSceneChannelVolumeIsFunction(ensureState))
+    {
+        var nativeState = ensureState(service, lane);
+        if (!RSceneChannelVolumeMissing(nativeState))
+            return nativeState;
+    }
+    if (!RSceneChannelVolumeMissing(service.volume_manager))
+        return service.volume_manager;
+
+    var vol = global.uiAudioVol;
+    if (!RSceneChannelVolumeIsFunction(vol))
+        RSceneChannelVolumeFail('UI_VOLUME_API_MISSING', 'uiAudioVol');
+    var raw = 0 + vol('vol_se');
+    if (raw < 0) raw = 0;
+    if (raw > 100) raw = 100;
+
+    // Existing UI volume is 0..100; native helper volume is 0..256.
+    // The conversion preserves the current UI SE level exactly after the
+    // consumer's 0..256 -> 0..100000 WaveSoundBuffer mapping.
+    var scaled = Math.floor((raw * 256 + 50) / 100);
+    scaled = scaled | 0;
+    var manager = %[
+        default_value:scaled,
+        over2:-1,
+        over4:-1,
+        factor4:256,
+        factor8:256,
+        source:'ui_se_equiv',
+        source_value:raw
+    ];
+    service.volume_manager = manager;
+    var channel = global.RSceneNativeChannelRequireChannel(service, lane);
+    if (RSceneChannelVolumeMissing(channel.volume_type))
+        channel.volume_type = 1;
+    return manager;
+}
+
+function RSceneChannelVolumeEnsureBuffer(lane)
+{
+    var bufs = global.UIAudioSe;
+    if (RSceneChannelVolumeMissing(bufs) || RSceneChannelVolumeMissing(bufs[lane]))
+    {
+        var ensure = global.uiAudioSeEnsure;
+        if (!RSceneChannelVolumeIsFunction(ensure))
+            RSceneChannelVolumeFail('WAVE_SE_BUFFER_UNAVAILABLE', '' + lane);
+        var created = ensure(lane);
+        if (!RSceneChannelVolumeMissing(created))
+            return created;
+        bufs = global.UIAudioSe;
+    }
+    if (RSceneChannelVolumeMissing(bufs) || RSceneChannelVolumeMissing(bufs[lane]))
+        RSceneChannelVolumeFail('WAVE_SE_BUFFER_UNAVAILABLE', '' + lane);
+    return bufs[lane];
+}
+
+function RSceneChannelVolumeConsume(service, lane, device, volume)
+{
+    if (RSceneChannelVolumeMissing(volume) ||
+        RSceneChannelVolumeMissing(volume.effective))
+        RSceneChannelVolumeFail('SCALAR_MISSING', 'effective');
+    var buffer = RSceneChannelVolumeEnsureBuffer(lane);
+    var waveVolume = (0 + volume.effective) * 100000;
+    waveVolume = Math.floor(waveVolume / 256);
+    waveVolume = waveVolume | 0;
+    waveVolume = RSceneChannelVolumeClamp(waveVolume, 0, 100000);
+    buffer.volume = waveVolume;
+
+    var channel = global.RSceneNativeChannelRequireChannel(service, lane);
+    if (!RSceneChannelVolumeMissing(device))
+    {
+        device.last_wave_volume = waveVolume;
+        device.wave_volume_calls = (RSceneChannelVolumeMissing(device.wave_volume_calls) ? 0 : (0 + device.wave_volume_calls)) + 1;
+    }
+    channel.volume_wave = waveVolume;
+    RSceneChannelVolumeLast = %[
+        lane:lane,
+        effective:volume.effective,
+        wave_volume:waveVolume,
+        buffer:buffer,
+        volume_source:(RSceneChannelVolumeMissing(service.volume_manager) ? 'unknown' :
+            (RSceneChannelVolumeMissing(service.volume_manager.source) ? 'service' : service.volume_manager.source)),
+        manager_source_value:(RSceneChannelVolumeMissing(service.volume_manager) ? void : service.volume_manager.source_value),
+        no_playback:1
+    ];
+    return %[ok:1, lane:lane, effective:volume.effective, wave_volume:waveVolume,
+        buffer:buffer, buffer_volume:buffer.volume, source:RSceneChannelVolumeLast.volume_source];
+}
+
+function RSceneChannelVolumeDescriptor()
+{
+    return %[
+        version:RSceneChannelVolumeAdapterVersion,
+        consumer:'existing global.UIAudioSe[lane] WaveSoundBuffer',
+        scalar_source:'native volume-state first; uiAudioVol(vol_se) target-equivalent fallback only',
+        mapping:'effective 0..256 -> WaveSoundBuffer.volume 0..100000: floor(effective*100000/256)',
+        no_playback:1,
+        no_new_player:1
+    ];
+}
+
+var RSceneChannelVolumeAdapterInstalled = 1;

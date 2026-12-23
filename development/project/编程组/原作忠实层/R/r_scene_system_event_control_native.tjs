@@ -1,0 +1,714 @@
+// r_scene_system_event_control_native.tjs
+// -----------------------------------------------------------------------------
+// System event/input-control family around 0x530C94+0x19F0.
+//
+// Original structure proven from ORETUBAR.EXE (SHA-256 b26795b1...):
+//   * 0x40C3C0 builds two source wrappers from the 0x530C94+0xc94 manager:
+//     0x530C7C (source A) and 0x530CA0 (source B); it registers source/tag
+//     entries into the 0x530C94+0x19F0 listener table via 0x46B190.
+//   * 0x4143B0 calls source B manager vtable+8(0); 0x4143D0/3F0 use 1/2;
+//     0x414410/430/450 call vtable+4(0/1/2).  No frame is read.
+//   * 0x414470/4A0 call vtable+0x18, optionally store its value to frame[0],
+//     then call vtable+4(3/4).
+//   * 0x4144F0/510 call source A vtable+8/+4 with a byte from frame[0].
+//   * 0x4142D0 attaches a cursor/source using 0x458760/0x4586B0.
+//   * 0x414330/350/380/3A0 manipulate main-system flag, size, mouse position,
+//     and a byte at +0x134; 0x4144D0 reads source A +0xBC; 0x414530/550
+//     call 0x452BD0 with mode 0/1.
+//   * 0x414580+ are file/path utilities, not this receiver family.
+//
+// The original source instances are not available.  This candidate owns a
+// target source/manager state and dispatch callbacks; it never invents a
+// source handle or claims pixel/media rendering.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemEventControlVersion = 'r-scene-system-event-control/1';
+
+var ECMouseDown0 = 0x4143b0;
+var ECMouseDown1 = 0x4143d0;
+var ECMouseDown2 = 0x4143f0;
+var ECMouseUp0 = 0x414410;
+var ECMouseUp1 = 0x414430;
+var ECMouseUp2 = 0x414450;
+var ECWheel3 = 0x414470;
+var ECWheel4 = 0x4144a0;
+var ECKeyDown = 0x4144f0;
+var ECKeyUp = 0x414510;
+var ECCursorAttach = 0x4142d0;
+var ECSetFlag = 0x414330;
+var ECGetSize = 0x414350;
+var ECSetMousePos = 0x414380;
+var ECGetStateByte = 0x4143a0;
+var ECGetKeyField = 0x4144d0;
+var ECOverlay0 = 0x414530;
+var ECOverlay1 = 0x414550;
+
+var ECFamilyExcluded = [0x414580, 0x4145b0, 0x4145e0, 0x414600, 0x414690, 0x4146a0];
+
+function ECU32(v) { return (0 + v) & 0xffffffff; }
+function ECMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function ECIsFunction(v)
+{
+    if (ECMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function ECText(e)
+{
+    if (ECMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function ECLog(text)
+{
+    try { Debug.message('[R][SYSTEM-SOB][EVENT-CONTROL] ' + text); } catch (e) { }
+}
+function ECRead32(world, addr, code)
+{
+    var fn = global.RMemoryRead32;
+    if (ECIsFunction(fn) != 1) throw new global.Exception('EVENT_CONTROL_MEMORY_MISSING');
+    try { return ECU32(fn(world.memory, ECU32(addr))); }
+    catch (e) { throw new global.Exception(code + ':' + ECU32(addr) + ':' + ECText(e)); }
+}
+function ECRead8(world, addr, code)
+{
+    var fn = global.RMemoryRead8;
+    if (ECIsFunction(fn) != 1) throw new global.Exception('EVENT_CONTROL_MEMORY_MISSING');
+    try { return (0 + fn(world.memory, ECU32(addr))) & 0xff; }
+    catch (e) { throw new global.Exception(code + ':' + ECU32(addr) + ':' + ECText(e)); }
+}
+function ECWrite32(world, addr, value, code)
+{
+    var fn = global.RMemoryWrite32;
+    if (ECIsFunction(fn) != 1) throw new global.Exception('EVENT_CONTROL_MEMORY_MISSING');
+    try { fn(world.memory, ECU32(addr), ECU32(value)); }
+    catch (e) { throw new global.Exception(code + ':' + ECU32(addr) + ':' + ECText(e)); }
+}
+
+function ECState(world, create)
+{
+    if (ECMissing(world) || typeof world != 'Object') return void;
+    var s = world.system_event_control;
+    if (ECMissing(s))
+    {
+        if (create != 1) return void;
+        s = %[
+            version:RSceneSystemEventControlVersion,
+            world:world,
+            sources:%[
+                mouse:%[kind:'source-b', buttons:[0,0,0,0,0], wheel:0,
+                    cursor:%[attached:0, source:0, x:0, y:0, w:0, h:0, flags:0],
+                    listeners:[], accepted:0, actions:0],
+                keyboard:%[kind:'source-a', keys:%[], down_count:0, state:0,
+                    last_key:0, listeners:[], accepted:0, actions:0,
+                    enter_down:0, enter_event_edge:0, enter_sampled_down:0]
+            ],
+            system:%[flag:0, state_byte:0, width:0, height:0, mouse_x:0, mouse_y:0,
+                overlay_mode:-1, overlay_count:0, overlay_callback:void],
+            registrations:[],
+            listeners_added:0,
+            listeners_removed:0,
+            tags_added:0,
+            tags_removed:0,
+            cursor_attaches:0,
+            overlay_calls:0,
+            native_calls:0,
+            last_addr:0,
+            last_result:0,
+            last_error:'',
+            last_source:'',
+            last_action:'',
+            last_index:0,
+            last_direction:0,
+            last_tag:0
+        ];
+        world.system_event_control = s;
+        return s;
+    }
+    if (typeof s != 'Object') throw new global.Exception('EVENT_CONTROL_STATE_INVALID');
+    return s;
+}
+
+function ECSource(s, which)
+{
+    if (which == 'keyboard') return s.sources.keyboard;
+    return s.sources.mouse;
+}
+
+function ECCallListeners(s, source)
+{
+    var accepted = 0;
+    var i = 0;
+    while (i < source.listeners.count)
+    {
+        var cb = source.listeners[i];
+        if (ECIsFunction(cb) == 1)
+        {
+            try
+            {
+                if (ECU32(cb(source.kind, s.last_action, s.last_index,
+                    s.last_direction, s.last_tag, source)) != 0)
+                    accepted = 1;
+            }
+            catch (e)
+            {
+                s.last_error = 'EVENT_CONTROL_LISTENER_FAILED:' + ECText(e);
+            }
+        }
+        i = i + 1;
+    }
+    source.accepted = source.accepted + accepted;
+    return accepted;
+}
+
+function ECMouseAction(world, index, direction, oldOut)
+{
+    var s = ECState(world, 1);
+    var src = ECSource(s, 'mouse');
+    var idx = ECU32(index);
+    s.last_source = src.kind;
+    s.last_index = idx;
+    s.last_direction = direction;
+    s.last_tag = 0;
+    if (idx > 4)
+    {
+        s.last_result = 0;
+        s.last_error = 'EVENT_CONTROL_MOUSE_INDEX_RANGE';
+        return 0;
+    }
+    var old = src.buttons[idx];
+    if (direction == 8)
+    {
+        src.buttons[idx] = 1;
+        s.last_action = 'button-down';
+    }
+    else if (direction == 4)
+    {
+        src.buttons[idx] = 0;
+        if (idx >= 3) { src.wheel = idx; s.last_action = 'wheel'; }
+        else s.last_action = 'button-up';
+    }
+    else
+    {
+        s.last_result = 0;
+        s.last_error = 'EVENT_CONTROL_MOUSE_DIRECTION';
+        return 0;
+    }
+    if (!ECMissing(oldOut) && oldOut != 0)
+        ECWrite32(world, oldOut, old, 'EVENT_CONTROL_OUT_UNREADABLE');
+    src.actions = src.actions + 1;
+    s.last_result = ECCallListeners(s, src);
+    return s.last_result;
+}
+
+function ECKeyAction(world, code, direction)
+{
+    var s = ECState(world, 1);
+    var src = ECSource(s, 'keyboard');
+    var key = ECU32(code) & 0xff;
+    s.last_source = src.kind;
+    s.last_index = key;
+    s.last_direction = direction;
+    s.last_tag = key;
+    s.last_action = (direction == 8) ? 'key-down' : 'key-up';
+    if (direction != 8 && direction != 4)
+    {
+        s.last_result = 0;
+        s.last_error = 'EVENT_CONTROL_KEY_DIRECTION';
+        return 0;
+    }
+    var old = src.keys['' + key];
+    if (ECMissing(old)) old = 0;
+    src.keys['' + key] = (direction == 8) ? 1 : 0;
+    if (direction == 8 && old == 0) src.down_count = src.down_count + 1;
+    if (direction == 4 && old == 1 && src.down_count > 0) src.down_count = src.down_count - 1;
+    src.last_key = key;
+    src.state = (src.down_count > 0) ? 1 : 0;
+    src.actions = src.actions + 1;
+    s.last_result = ECCallListeners(s, src);
+    return s.last_result;
+}
+
+function RSceneSystemEventControlRecordKeyEvent(world, code, direction)
+{
+    var key = ECU32(code) & 0xff;
+    if (key != 0x0d) return 0;
+    var s = ECState(world, 1);
+    if (ECMissing(s)) throw new global.Exception('EVENT_CONTROL_WORLD_MISSING');
+    var src = ECSource(s, 'keyboard');
+    if (direction == 8)
+    {
+        if (src.enter_down != 1) src.enter_event_edge = 1;
+        src.enter_down = 1;
+    }
+    else if (direction == 4)
+        src.enter_down = 0;
+    else
+        throw new global.Exception('EVENT_CONTROL_KEY_DIRECTION');
+    return 1;
+}
+
+function RSceneSystemEventControlGetEnterDownEdge(world)
+{
+    var s = ECState(world, 1);
+    if (ECMissing(s)) throw new global.Exception('EVENT_CONTROL_WORLD_MISSING');
+    var src = ECSource(s, 'keyboard');
+    // Original default installation is the mode-2 object (0x513374):
+    // 0x484610 reads the phase-latched event bit, while 0x4847C0 clears only
+    // the held marker.  A down/up between two runs therefore remains a true
+    // edge even though enter_down is already 0.  Return the latched event
+    // edge; the sampled held state is diagnostic only.
+    return (src.enter_event_edge == 1) ? 1 : 0;
+}
+
+function RSceneSystemEventControlAdvanceEnterSample(world)
+{
+    var s = ECState(world, 1);
+    if (ECMissing(s)) throw new global.Exception('EVENT_CONTROL_WORLD_MISSING');
+    var src = ECSource(s, 'keyboard');
+    src.enter_sampled_down = src.enter_down;
+    src.enter_event_edge = 0;
+    return 0;
+}
+
+function ECCursorAttachFn(world, frame)
+{
+    var s = ECState(world, 1);
+    var src = ECSource(s, 'mouse');
+    var a0 = ECRead32(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE');
+    var a1 = ECRead32(world, frame + 4, 'EVENT_CONTROL_FRAME_UNREADABLE');
+    var a2 = ECRead8(world, frame + 8, 'EVENT_CONTROL_FRAME_UNREADABLE');
+    var a3 = ECRead32(world, frame + 12, 'EVENT_CONTROL_FRAME_UNREADABLE');
+    var a4 = ECRead32(world, frame + 16, 'EVENT_CONTROL_FRAME_UNREADABLE');
+    var a5 = ECRead32(world, frame + 20, 'EVENT_CONTROL_FRAME_UNREADABLE');
+    s.last_source = src.kind;
+    s.last_action = 'cursor-attach';
+    s.last_index = 0;
+    s.last_direction = 0;
+    s.last_tag = a2;
+    if (a0 == 0)
+    {
+        s.last_result = 1;
+        s.last_error = 'EVENT_CONTROL_CURSOR_SOURCE_NULL';
+        return 1;
+    }
+    src.cursor.attached = 1;
+    src.cursor.source = a0;
+    src.cursor.x = a1;
+    src.cursor.y = a3;
+    src.cursor.w = a4;
+    src.cursor.h = a5;
+    src.cursor.flags = a2;
+    s.cursor_attaches = s.cursor_attaches + 1;
+    s.last_result = ECCallListeners(s, src);
+    return s.last_result;
+}
+
+function ECSetFlagFn(world, value)
+{
+    var s = ECState(world, 1);
+    s.system.flag = (ECU32(value) != 0) ? 1 : 0;
+    s.last_source = 'system';
+    s.last_action = 'set-flag';
+    s.last_result = 0;
+    return 0;
+}
+
+function ECGetSizeFn(world, outW, outH)
+{
+    var s = ECState(world, 1);
+    var w = s.system.width;
+    var h = s.system.height;
+    if (w == 0 || h == 0)
+    {
+        try
+        {
+            var win = global.UIStoryWin;
+            if (!ECMissing(win) && !ECMissing(win.primaryLayer))
+            {
+                if (w == 0) w = ECU32(win.primaryLayer.width);
+                if (h == 0) h = ECU32(win.primaryLayer.height);
+            }
+        }
+        catch (eSize) { }
+    }
+    if (outW != 0) ECWrite32(world, outW, w, 'EVENT_CONTROL_OUT_UNREADABLE');
+    if (outH != 0) ECWrite32(world, outH, h, 'EVENT_CONTROL_OUT_UNREADABLE');
+    s.last_source = 'system';
+    s.last_action = 'get-size';
+    s.last_result = 0;
+    return 0;
+}
+
+function ECSetMousePosFn(world, x, y)
+{
+    var s = ECState(world, 1);
+    s.system.mouse_x = ECU32(x);
+    s.system.mouse_y = ECU32(y);
+    s.last_source = 'system';
+    s.last_action = 'set-mouse-pos';
+    s.last_result = 0;
+    return 0;
+}
+
+function ECGetStateByteFn(world)
+{
+    var s = ECState(world, 1);
+    s.last_source = 'system';
+    s.last_action = 'get-state-byte';
+    s.last_result = s.system.state_byte & 0xff;
+    return s.last_result;
+}
+
+function ECGetKeyFieldFn(world)
+{
+    var s = ECState(world, 1);
+    s.last_source = 'keyboard';
+    s.last_action = 'get-key-field';
+    s.last_result = s.sources.keyboard.state & 0xff;
+    return s.last_result;
+}
+
+function ECOverlayAction(world, mode, a0, a1, tag)
+{
+    var s = ECState(world, 1);
+    s.system.overlay_mode = ECU32(mode);
+    s.system.overlay_count = s.system.overlay_count + 1;
+    s.last_source = 'system';
+    s.last_action = 'overlay-' + ECU32(mode);
+    s.last_index = ECU32(a0);
+    s.last_direction = ECU32(a1);
+    s.last_tag = tag & 0xff;
+    var cb = s.system.overlay_callback;
+    if (ECIsFunction(cb) == 1)
+    {
+        try { s.last_result = (ECU32(cb(ECU32(mode), a0, a1, tag & 0xff)) != 0) ? 1 : 0; }
+        catch (e) { s.last_error = 'EVENT_CONTROL_OVERLAY_FAILED:' + ECText(e); s.last_result = 0; }
+    }
+    else s.last_result = 0;
+    s.overlay_calls = s.overlay_calls + 1;
+    return s.last_result;
+}
+
+function ECRegisterListener(world, which, callback)
+{
+    var s = ECState(world, 1);
+    if (ECIsFunction(callback) != 1) return 1;
+    if (which != 'mouse' && which != 'keyboard') return 2;
+    ECSource(s, which).listeners.push(callback);
+    s.listeners_added = s.listeners_added + 1;
+    return 0;
+}
+
+function ECRemoveListener(world, which, callback)
+{
+    var s = ECState(world, 1);
+    var src = ECSource(s, which);
+    var out = [];
+    var removed = 0;
+    var i = 0;
+    while (i < src.listeners.count)
+    {
+        if (src.listeners[i] === callback && removed == 0) removed = 1;
+        else out.push(src.listeners[i]);
+        i = i + 1;
+    }
+    if (removed == 0) return 1;
+    src.listeners = out;
+    s.listeners_removed = s.listeners_removed + 1;
+    return 0;
+}
+
+function ECRegisterTag(world, which, tag, action, callback)
+{
+    var s = ECState(world, 1);
+    if (ECIsFunction(callback) != 1) return 1;
+    s.registrations.push(%[source:which, tag:(0 + tag) & 0xff,
+        action:'' + action, callback:callback]);
+    s.tags_added = s.tags_added + 1;
+    return 0;
+}
+
+function ECRemoveTag(world, which, tag, action)
+{
+    var s = ECState(world, 1);
+    var out = [];
+    var removed = 0;
+    var i = 0;
+    while (i < s.registrations.count)
+    {
+        var r = s.registrations[i];
+        if (r.source == which && r.tag == ((0 + tag) & 0xff) && r.action == ('' + action) && removed == 0)
+            removed = 1;
+        else out.push(r);
+        i = i + 1;
+    }
+    if (removed == 0) return 3;
+    s.registrations = out;
+    s.tags_removed = s.tags_removed + 1;
+    return 0;
+}
+
+function ECDispatchTag(world, which, tag, action)
+{
+    var s = ECState(world, 1);
+    var accepted = 0;
+    var i = 0;
+    while (i < s.registrations.count)
+    {
+        var r = s.registrations[i];
+        if (r.source == which && r.tag == ((0 + tag) & 0xff) && r.action == ('' + action))
+        {
+            try { if (ECU32(r.callback(which, tag & 0xff, action)) != 0) accepted = 1; }
+            catch (e) { s.last_error = 'EVENT_CONTROL_TAG_FAILED:' + ECText(e); }
+        }
+        i = i + 1;
+    }
+    return accepted;
+}
+
+function ECReset(world)
+{
+    var s = ECState(world, 1);
+    s.sources.mouse.buttons = [0,0,0,0,0];
+    s.sources.mouse.wheel = 0;
+    s.sources.mouse.cursor = %[attached:0, source:0, x:0, y:0, w:0, h:0, flags:0];
+    s.sources.mouse.listeners = [];
+    s.sources.keyboard.keys = %[];
+    s.sources.keyboard.enter_down = 0;
+    s.sources.keyboard.enter_event_edge = 0;
+    s.sources.keyboard.enter_sampled_down = 0;
+    s.sources.keyboard.down_count = 0;
+    s.sources.keyboard.state = 0;
+    s.sources.keyboard.last_key = 0;
+    s.sources.keyboard.listeners = [];
+    s.system = %[flag:0, state_byte:0, width:0, height:0, mouse_x:0, mouse_y:0,
+        overlay_mode:-1, overlay_count:0, overlay_callback:s.system.overlay_callback];
+    s.registrations = [];
+    s.last_action = 'reset';
+    s.last_error = '';
+    return 0;
+}
+
+function ECFamilyEntry(address)
+{
+    var a = ECU32(address);
+    var fixed = [
+        %[addr:ECMouseDown0, kind:'mouse', action:'down', index:0, direction:8],
+        %[addr:ECMouseDown1, kind:'mouse', action:'down', index:1, direction:8],
+        %[addr:ECMouseDown2, kind:'mouse', action:'down', index:2, direction:8],
+        %[addr:ECMouseUp0, kind:'mouse', action:'up', index:0, direction:4],
+        %[addr:ECMouseUp1, kind:'mouse', action:'up', index:1, direction:4],
+        %[addr:ECMouseUp2, kind:'mouse', action:'up', index:2, direction:4],
+        %[addr:ECWheel3, kind:'mouse', action:'wheel', index:3, direction:4],
+        %[addr:ECWheel4, kind:'mouse', action:'wheel', index:4, direction:4]
+    ];
+    var i = 0;
+    while (i < fixed.count)
+    {
+        if (fixed[i].addr == a)
+        {
+            var r = fixed[i];
+            r.ok = 1;
+            r.frame_ignored = (r.action == 'wheel') ? 0 : 1;
+            r.frame_args = (r.action == 'wheel') ? 'frame[0]=optional old-state out' : 'none';
+            return r;
+        }
+        i = i + 1;
+    }
+    if (a == ECKeyDown) return %[ok:1, addr:a, kind:'keyboard', action:'key-down', index:-1,
+        direction:8, frame_args:'frame[0]=keycode byte', frame_ignored:0];
+    if (a == ECKeyUp) return %[ok:1, addr:a, kind:'keyboard', action:'key-up', index:-1,
+        direction:4, frame_args:'frame[0]=keycode byte', frame_ignored:0];
+    if (a == ECCursorAttach) return %[ok:1, addr:a, kind:'mouse', action:'cursor-attach',
+        index:-1, direction:0, frame_args:'frame[0]=source,frame[4]=x,frame[8]=byte,frame[12]=y,frame[16]=w,frame[20]=h',
+        frame_ignored:0];
+    if (a == ECSetFlag) return %[ok:1, addr:a, kind:'system', action:'set-flag',
+        index:-1, direction:0, frame_args:'frame[0]=bool', frame_ignored:0];
+    if (a == ECGetSize) return %[ok:1, addr:a, kind:'system', action:'get-size',
+        index:-1, direction:0, frame_args:'frame[0]=outW,frame[4]=outH', frame_ignored:0];
+    if (a == ECSetMousePos) return %[ok:1, addr:a, kind:'system', action:'set-mouse-pos',
+        index:-1, direction:0, frame_args:'frame[0]=x,frame[4]=y', frame_ignored:0];
+    if (a == ECGetStateByte) return %[ok:1, addr:a, kind:'system', action:'get-state-byte',
+        index:-1, direction:0, frame_args:'none', frame_ignored:1];
+    if (a == ECGetKeyField) return %[ok:1, addr:a, kind:'keyboard', action:'get-key-field',
+        index:-1, direction:0, frame_args:'none', frame_ignored:1];
+    if (a == ECOverlay0 || a == ECOverlay1) return %[ok:1, addr:a, kind:'system',
+        action:'overlay', index:(a == ECOverlay0) ? 0 : 1, direction:0,
+        frame_args:'frame[0],frame[4],frame[8]=byte', frame_ignored:0];
+    i = 0;
+    while (i < ECFamilyExcluded.count)
+    {
+        if (ECFamilyExcluded[i] == a)
+            return %[ok:1, addr:a, kind:'excluded-path-utility', routable:0,
+                reason:'0x414580+ file/path helpers; not this receiver family'];
+        i = i + 1;
+    }
+    return %[ok:0, addr:a, code:'EVENT_CONTROL_FAMILY_UNKNOWN'];
+}
+
+function ECNativeHandles(address)
+{
+    var f = ECFamilyEntry(address);
+    if (f.ok != 1) return 0;
+    if (!ECMissing(f.routable) && f.routable == 0) return 0;
+    if (f.kind == 'excluded-path-utility') return 0;
+    if (f.kind == 'system' || f.kind == 'mouse' || f.kind == 'keyboard') return 1;
+    return 0;
+}
+
+function ECNativeInvoke(world, address, frame)
+{
+    var s = ECState(world, 1);
+    var a = ECU32(address);
+    var f = ECFamilyEntry(a);
+    if (f.ok != 1)
+        throw new global.Exception('EVENT_CONTROL_NATIVE_UNSUPPORTED:' + a);
+    if (!ECMissing(f.routable) && f.routable == 0)
+        throw new global.Exception('EVENT_CONTROL_NATIVE_EXCLUDED:' + a);
+    s.native_calls = s.native_calls + 1;
+    s.last_addr = a;
+    if (f.kind == 'mouse' && f.action == 'wheel')
+    {
+        var wheelOut = void;
+        if (!ECMissing(frame) && frame != 0)
+            wheelOut = ECRead32(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE');
+        return ECMouseAction(world, f.index, f.direction, wheelOut);
+    }
+    if (f.kind == 'mouse' && f.action != 'cursor-attach')
+        return ECMouseAction(world, f.index, f.direction, void);
+    if (f.kind == 'keyboard' && f.action == 'key-down')
+        return ECKeyAction(world, ECRead8(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE'), 8);
+    if (f.kind == 'keyboard' && f.action == 'key-up')
+        return ECKeyAction(world, ECRead8(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE'), 4);
+    if (f.action == 'cursor-attach') return ECCursorAttachFn(world, frame);
+    if (f.action == 'set-flag') return ECSetFlagFn(world, ECRead32(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE'));
+    if (f.action == 'get-size')
+        return ECGetSizeFn(world, ECRead32(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE'),
+            ECRead32(world, frame + 4, 'EVENT_CONTROL_FRAME_UNREADABLE'));
+    if (f.action == 'set-mouse-pos')
+        return ECSetMousePosFn(world, ECRead32(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE'),
+            ECRead32(world, frame + 4, 'EVENT_CONTROL_FRAME_UNREADABLE'));
+    if (f.action == 'get-state-byte') return ECGetStateByteFn(world);
+    if (f.action == 'get-key-field') return ECGetKeyFieldFn(world);
+    if (f.action == 'overlay')
+        return ECOverlayAction(world, f.index,
+            ECRead32(world, frame, 'EVENT_CONTROL_FRAME_UNREADABLE'),
+            ECRead32(world, frame + 4, 'EVENT_CONTROL_FRAME_UNREADABLE'),
+            ECRead8(world, frame + 8, 'EVENT_CONTROL_FRAME_UNREADABLE'));
+    throw new global.Exception('EVENT_CONTROL_NATIVE_UNSUPPORTED:' + a);
+}
+
+function ECFacts(world)
+{
+    var s = ECState(world, 0);
+    if (ECMissing(s)) return %[ok:0, code:'EVENT_CONTROL_STATE_MISSING'];
+    return %[ok:1, version:s.version,
+        mouse:%[buttons:s.sources.mouse.buttons, wheel:s.sources.mouse.wheel,
+            cursor:s.sources.mouse.cursor, listeners:s.sources.mouse.listeners.count,
+            accepted:s.sources.mouse.accepted, actions:s.sources.mouse.actions],
+        keyboard:%[state:s.sources.keyboard.state, last_key:s.sources.keyboard.last_key,
+            listeners:s.sources.keyboard.listeners.count, accepted:s.sources.keyboard.accepted,
+            actions:s.sources.keyboard.actions],
+        system:s.system, registrations:s.registrations.count,
+        listeners_added:s.listeners_added, listeners_removed:s.listeners_removed,
+        tags_added:s.tags_added, tags_removed:s.tags_removed,
+        cursor_attaches:s.cursor_attaches, overlay_calls:s.overlay_calls,
+        native_calls:s.native_calls, last_addr:s.last_addr, last_result:s.last_result,
+        last_error:s.last_error, last_source:s.last_source, last_action:s.last_action,
+        last_index:s.last_index, last_direction:s.last_direction, last_tag:s.last_tag,
+        family:ECFamilyEntry(ECMouseDown0)];
+}
+
+function ECStatus(world)
+{
+    var s = ECState(world, 0);
+    if (ECMissing(s)) return %[ok:0, code:'EVENT_CONTROL_STATE_MISSING'];
+    var fixed = 0;
+    var i = 0;
+    var list = [ECMouseDown0,ECMouseDown1,ECMouseDown2,ECMouseUp0,ECMouseUp1,ECMouseUp2,
+        ECWheel3,ECWheel4,ECKeyDown,ECKeyUp,ECCursorAttach,ECSetFlag,ECGetSize,
+        ECSetMousePos,ECGetStateByte,ECGetKeyField,ECOverlay0,ECOverlay1];
+    while (i < list.count)
+    {
+        fixed = fixed + ECNativeHandles(list[i]);
+        i = i + 1;
+    }
+    return %[ok:1, version:s.version, handler_count:fixed,
+        mouse_buttons:s.sources.mouse.buttons, mouse_wheel:s.sources.mouse.wheel,
+        mouse_cursor_attached:s.sources.mouse.cursor.attached,
+        mouse_listeners:s.sources.mouse.listeners.count, mouse_accepted:s.sources.mouse.accepted,
+        keyboard_state:s.sources.keyboard.state, keyboard_last_key:s.sources.keyboard.last_key,
+        keyboard_listeners:s.sources.keyboard.listeners.count,
+        keyboard_accepted:s.sources.keyboard.accepted,
+        system:s.system, registrations:s.registrations.count,
+        listeners_added:s.listeners_added, listeners_removed:s.listeners_removed,
+        tags_added:s.tags_added, tags_removed:s.tags_removed,
+        cursor_attaches:s.cursor_attaches, overlay_calls:s.overlay_calls,
+        native_calls:s.native_calls, last_addr:s.last_addr, last_result:s.last_result,
+        last_error:s.last_error, last_source:s.last_source, last_action:s.last_action,
+        last_index:s.last_index, last_direction:s.last_direction, last_tag:s.last_tag,
+        claims:%[original_source_instance:0, pixel_media:0, fresh21_unblocked:0,
+            scene_complete:0, av_human:0]];
+}
+
+function ECInstall(world, options)
+{
+    if (ECMissing(world) || typeof world != 'Object')
+        return %[ok:0, code:'EVENT_CONTROL_WORLD_MISSING'];
+    var s = ECState(world, 1);
+    if (!ECMissing(options) && typeof options == 'Object')
+    {
+        if (!ECMissing(options.width)) s.system.width = ECU32(options.width);
+        if (!ECMissing(options.height)) s.system.height = ECU32(options.height);
+        if (!ECMissing(options.state_byte)) s.system.state_byte = ECU32(options.state_byte);
+        if (!ECMissing(options.overlay_callback)) s.system.overlay_callback = options.overlay_callback;
+    }
+    return %[ok:1, already:(s.native_calls + s.listeners_added + s.tags_added > 0) ? 1 : 0,
+        status:ECStatus(world)];
+}
+
+function ECDestroy(world)
+{
+    var s = ECState(world, 0);
+    if (ECMissing(s)) return 0;
+    ECReset(world);
+    s.sources.mouse.listeners = [];
+    s.sources.keyboard.listeners = [];
+    s.registrations = [];
+    s.system.overlay_callback = void;
+    return 0;
+}
+
+// Public aliases.
+function RSceneSystemEventControlInstall(world, options) { return ECInstall(world, options); }
+function RSceneSystemEventControlStatus(world) { return ECStatus(world); }
+function RSceneSystemEventControlFacts(world) { return ECFacts(world); }
+function RSceneSystemEventControlDestroy(world) { return ECDestroy(world); }
+function RSceneSystemEventControlReset(world) { return ECReset(world); }
+function RSceneSystemEventControlNativeHandles(addr) { return ECNativeHandles(addr); }
+function RSceneSystemEventControlNativeInvoke(world, addr, frame) { return ECNativeInvoke(world, addr, frame); }
+function RSceneSystemEventControlFamilyEntry(addr) { return ECFamilyEntry(addr); }
+function RSceneSystemEventControlRegisterListener(world, which, callback)
+{
+    return ECRegisterListener(world, which, callback);
+}
+function RSceneSystemEventControlRemoveListener(world, which, callback)
+{
+    return ECRemoveListener(world, which, callback);
+}
+function RSceneSystemEventControlRegisterTag(world, which, tag, action, callback)
+{
+    return ECRegisterTag(world, which, tag, action, callback);
+}
+function RSceneSystemEventControlRemoveTag(world, which, tag, action)
+{
+    return ECRemoveTag(world, which, tag, action);
+}
+function RSceneSystemEventControlDispatchTag(world, which, tag, action)
+{
+    return ECDispatchTag(world, which, tag, action);
+}

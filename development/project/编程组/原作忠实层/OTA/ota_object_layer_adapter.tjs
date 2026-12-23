@@ -1,0 +1,251 @@
+// ota_object_layer_native.tjs
+// OTA object Layer v3 source bridge (Apeiria 47th thread).
+//
+// This file is NOT a second Layer renderer and NOT a replacement for the
+// frozen A v1 / B v2 ota_object_layer_native.tjs.  It is the compatibility
+// layer that lets the op38/op43 source-filter consumer address the object's
+// real source Layer and refresh an already-present op42 patch after the source
+// pixels change.
+//
+// It is loaded after the base layer module and:
+//   * requires the frozen public base API
+//       OTAObjectLayerSetSourceRect, OTAObjectLayerBindSourceRect,
+//       OTAObjectLayerSync, OTAObjectLayerRelease, OTAObjectLayerDescribe,
+//       OTAObjectLayerHost, OTAObjectAcquire
+//     (A v1 or the B v2 superset; both provide these names);
+//   * wraps global.OTAObjectLayerSync / OTAObjectLayerRelease so the source
+//     consumer receives the owner's existing lifecycle notifications.  The
+//     manager already calls these two names (A 9-hunk owner patch, current G
+//     SHA e8d5f014...), so no additional owner hunk is required for release.
+//   * exposes the source-side accessors:
+//       OTAObjectLayerSourceLayer(manager,index)   -> obj.layer (real source)
+//       OTAObjectLayerSourceHost(manager,index)    -> %[win,host]
+//       OTAObjectLayerSourceRefreshPatch(...)      -> 1/0
+//       OTAObjectLayerSourceDescribe()             -> dictionary
+//
+// The source consumer must never read obj.layer_patch for op38/op43: the
+// patch is a snapshot of the source rectangle, while the native opcodes modify
+// the object's own bitmap.  After such a modification the patch is redrawn
+// from the same source rectangle so the visible presentation still consumes
+// the filtered source.
+//
+// Boundary: no manager/resource/VM/IR/renderer/audio object is created; no
+// game, runtime or asset file is copied; no window/GUI is started.
+
+var OTAObjectLayerSourceVersion = 'ota-object-layer-native/3-source-bridge';
+var OTAObjectLayerSourceInstalled = 0;
+var OTAObjectLayerSourceError = '';
+var OTAObjectLayerSourceOriginalSync = void;
+var OTAObjectLayerSourceOriginalRelease = void;
+var OTAObjectLayerSourceSyncCount = 0;
+var OTAObjectLayerSourceReleaseCount = 0;
+var OTAObjectLayerSourceRefreshCount = 0;
+var OTAObjectLayerSourceRefreshFail = 0;
+var OTAObjectLayerSourceLastError = '';
+
+function OTAObjectLayerSourceMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAObjectLayerSourceText(v) {
+    if (OTAObjectLayerSourceMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAObjectLayerSourceErrorText(e) {
+    if (OTAObjectLayerSourceMissing(e)) return 'void';
+    try { if (!OTAObjectLayerSourceMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAObjectLayerSourceLog(line) {
+    try { Debug.message('[OTA][LAYER_SOURCE] ' + line); } catch (eLog) {}
+}
+
+function OTAObjectLayerSourceObject(manager, index) {
+    var obj = void;
+    if (OTAObjectLayerSourceMissing(manager)) return void;
+    try { obj = OTAObjectAcquire(manager, index); } catch (e0) { obj = void; }
+    return obj;
+}
+
+// The real source Layer created by OTAResourceLoad; never the op42 patch.
+function OTAObjectLayerSourceLayer(manager, index) {
+    var obj = OTAObjectLayerSourceObject(manager, index);
+    if (OTAObjectLayerSourceMissing(obj)) return void;
+    return obj.layer;
+}
+
+function OTAObjectLayerSourceHost(manager, index) {
+    var obj = OTAObjectLayerSourceObject(manager, index);
+    if (OTAObjectLayerSourceMissing(obj)) return %[win: void, host: void];
+    if (global.OTAObjectLayerHost instanceof 'Function') {
+        try { return global.OTAObjectLayerHost(obj); }
+        catch (e0) { return %[win: void, host: void]; }
+    }
+    return %[win: void, host: void];
+}
+
+// Redraw a present op42 patch from the same source rectangle.  This mirrors
+// the native draw consumer re-reading the object bitmap every frame; it is a
+// no-op when no patch exists (plain object layer presentation).
+function OTAObjectLayerSourceRefreshPatch(manager, index) {
+    var obj = OTAObjectLayerSourceObject(manager, index);
+    if (OTAObjectLayerSourceMissing(obj)) return 0;
+    if (OTAObjectLayerSourceMissing(obj.layer_patch)) return 0;
+    var text = OTAObjectLayerSourceText(obj.layer_source_rect_text);
+    if (text == '') return 0;
+    var parts = text.split(',');
+    if (parts.count != 4) {
+        OTAObjectLayerSourceRefreshFail = OTAObjectLayerSourceRefreshFail + 1;
+        OTAObjectLayerSourceLastError = 'OTA_LAYER_SOURCE_RECT_INVALID:' + text;
+        OTAObjectLayerSourceLog('refresh_fail index=' + (0 + index) +
+            ' rect=' + text);
+        return 0;
+    }
+    var l = 0 + (1 * parts[0]);
+    var t = 0 + (1 * parts[1]);
+    var r = 0 + (1 * parts[2]);
+    var b = 0 + (1 * parts[3]);
+    if (!(r > l) || !(b > t)) {
+        OTAObjectLayerSourceRefreshFail = OTAObjectLayerSourceRefreshFail + 1;
+        OTAObjectLayerSourceLastError = 'OTA_LAYER_SOURCE_RECT_EMPTY:' + text;
+        OTAObjectLayerSourceLog('refresh_fail index=' + (0 + index) +
+            ' rect=' + text);
+        return 0;
+    }
+    var res = void;
+    try { res = OTAObjectLayerBindSourceRect(manager, index, l, t, r, b); }
+    catch (e1) {
+        OTAObjectLayerSourceRefreshFail = OTAObjectLayerSourceRefreshFail + 1;
+        OTAObjectLayerSourceLastError = OTAObjectLayerSourceErrorText(e1);
+        OTAObjectLayerSourceLog('refresh_fail index=' + (0 + index) +
+            ' detail=' + OTAObjectLayerSourceLastError);
+        return 0;
+    }
+    if (OTAObjectLayerSourceMissing(res) || (0 + res.ok) != 1) {
+        OTAObjectLayerSourceRefreshFail = OTAObjectLayerSourceRefreshFail + 1;
+        OTAObjectLayerSourceLastError = 'OTA_LAYER_SOURCE_REFRESH_REJECTED';
+        OTAObjectLayerSourceLog('refresh_fail index=' + (0 + index) +
+            ' rect=' + text + ' code=' + OTAObjectLayerSourceText(res.code));
+        return 0;
+    }
+    OTAObjectLayerSourceRefreshCount = OTAObjectLayerSourceRefreshCount + 1;
+    OTAObjectLayerSourceLog('refresh index=' + (0 + index) +
+        ' rect=' + text + ' mode=' + OTAObjectLayerSourceText(res.mode) +
+        ' full=' + (0 + res.full_presentation));
+    return 1;
+}
+
+function OTAObjectLayerSyncV3(manager, obj) {
+    var r = 0;
+    if (!OTAObjectLayerSourceMissing(OTAObjectLayerSourceOriginalSync)) {
+        try { r = 0 + OTAObjectLayerSourceOriginalSync(manager, obj); }
+        catch (eBase) {
+            OTAObjectLayerSourceLastError =
+                OTAObjectLayerSourceErrorText(eBase);
+            throw eBase;
+        }
+    }
+    OTAObjectLayerSourceSyncCount = OTAObjectLayerSourceSyncCount + 1;
+    if (global.OTABitmapSourceSync instanceof 'Function') {
+        try { global.OTABitmapSourceSync(manager, obj); }
+        catch (eSrc) {
+            OTAObjectLayerSourceLastError =
+                OTAObjectLayerSourceErrorText(eSrc);
+            OTAObjectLayerSourceLog('source_sync_fail detail=' +
+                OTAObjectLayerSourceLastError);
+        }
+    }
+    return r;
+}
+
+function OTAObjectLayerReleaseV3(manager, index) {
+    var r = 0;
+    if (!OTAObjectLayerSourceMissing(OTAObjectLayerSourceOriginalRelease)) {
+        try { r = 0 + OTAObjectLayerSourceOriginalRelease(manager, index); }
+        catch (eBase) {
+            OTAObjectLayerSourceLastError =
+                OTAObjectLayerSourceErrorText(eBase);
+            throw eBase;
+        }
+    }
+    OTAObjectLayerSourceReleaseCount = OTAObjectLayerSourceReleaseCount + 1;
+    if (global.OTABitmapSourceRelease instanceof 'Function') {
+        try { global.OTABitmapSourceRelease(manager, index); }
+        catch (eSrc) {
+            OTAObjectLayerSourceLastError =
+                OTAObjectLayerSourceErrorText(eSrc);
+            OTAObjectLayerSourceLog('source_release_fail detail=' +
+                OTAObjectLayerSourceLastError);
+        }
+    }
+    return r;
+}
+
+function OTAObjectLayerSourceDescribe() {
+    var base = void;
+    if (global.OTAObjectLayerDescribe instanceof 'Function') {
+        try { base = global.OTAObjectLayerDescribe(); } catch (e0) { base = void; }
+    }
+    return %[
+        schema: 'ota-object-layer-source/1',
+        version: OTAObjectLayerSourceVersion,
+        installed: 0 + OTAObjectLayerSourceInstalled,
+        error: OTAObjectLayerSourceError,
+        base_present: OTAObjectLayerSourceMissing(base) ? 0 : 1,
+        base: base,
+        source_accessors: ['OTAObjectLayerSourceLayer',
+                           'OTAObjectLayerSourceHost',
+                           'OTAObjectLayerSourceRefreshPatch'],
+        lifecycle: %[
+            sync_wrapped: OTAObjectLayerSourceMissing(
+                OTAObjectLayerSourceOriginalSync) ? 0 : 1,
+            release_wrapped: OTAObjectLayerSourceMissing(
+                OTAObjectLayerSourceOriginalRelease) ? 0 : 1,
+            sync_calls: 0 + OTAObjectLayerSourceSyncCount,
+            release_calls: 0 + OTAObjectLayerSourceReleaseCount
+        ],
+        patch_refresh: %[
+            ok: 0 + OTAObjectLayerSourceRefreshCount,
+            failed: 0 + OTAObjectLayerSourceRefreshFail,
+            last_error: OTAObjectLayerSourceLastError
+        ],
+        owner_patch: 'none: the manager already calls OTAObjectLayerSync/Release; this bridge wraps them'
+    ];
+}
+
+// Install after the base layer module.  Missing base API is an explicit block,
+// never a silent replacement.
+function OTAObjectLayerSourceInstall() {
+    if (OTAObjectLayerSourceInstalled == 1) return 1;
+    var names = ['OTAObjectLayerSetSourceRect', 'OTAObjectLayerBindSourceRect',
+                 'OTAObjectLayerSync', 'OTAObjectLayerRelease',
+                 'OTAObjectLayerDescribe', 'OTAObjectLayerHost',
+                 'OTAObjectAcquire'];
+    for (var i = 0; i < names.count; i = i + 1) {
+        var v = void;
+        try { v = global[names[i]]; } catch (e0) { v = void; }
+        if (OTAObjectLayerSourceMissing(v)) {
+            OTAObjectLayerSourceError = 'MISSING:' + names[i];
+            throw new global.Exception('OTA_LAYER_SOURCE_BASE_MISSING:' +
+                names[i]);
+        }
+    }
+    if (OTAObjectLayerSourceMissing(OTAObjectLayerSourceOriginalSync)) {
+        OTAObjectLayerSourceOriginalSync = global.OTAObjectLayerSync;
+        global.OTAObjectLayerSync = OTAObjectLayerSyncV3;
+    }
+    if (OTAObjectLayerSourceMissing(OTAObjectLayerSourceOriginalRelease)) {
+        OTAObjectLayerSourceOriginalRelease = global.OTAObjectLayerRelease;
+        global.OTAObjectLayerRelease = OTAObjectLayerReleaseV3;
+    }
+    OTAObjectLayerSourceInstalled = 1;
+    OTAObjectLayerSourceLog('install=1 version=' +
+        OTAObjectLayerSourceVersion +
+        ' sync_wrap=1 release_wrap=1 consumer=real_obj_layer');
+    return 1;
+}
+
+OTAObjectLayerSourceInstall();

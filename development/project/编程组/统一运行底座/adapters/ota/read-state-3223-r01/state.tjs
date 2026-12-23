@@ -1,0 +1,101 @@
+// The original page runtime still owns the read query and the completing write.
+// This module attaches the missing story history and transports its bytes.
+var OTARead3223Signature = 'OTA3223-state/1';
+var OTARead3223Digits = '0123456789abcdef';
+
+function OTARead3223HexDigit(c) {
+    return OTARead3223Digits.indexOf(c);
+}
+function OTARead3223Checksum(payload) {
+    var result=0;
+    for(var i=0;i<payload.length;i++){
+        var digit=OTARead3223HexDigit(payload.charAt(i));
+        if(digit<0)return -1;
+        result=(result*257+digit+1)&0x7fffffff;
+    }
+    return result;
+}
+function OTARead3223LoadBank(store,bank) {
+    var path=store.path(bank);
+    if(!Storages.isExistentStorage(path))return %[state:'absent'];
+    var rows=[];
+    try{rows.load(path);}catch(problem){return %[state:'invalid'];}
+    if(rows.count!=8||rows[0]!=OTARead3223Signature||rows[1]!=store.identity||
+        rows[2]!=store.source_sha||rows[3]!=''+store.bit_count||rows[7]!='end')
+        return %[state:'invalid'];
+    var generation=int(rows[4]),payload=rows[5];
+    var check=OTARead3223Checksum(payload);
+    if(generation<=0||rows[4]!=''+generation||(generation&1)!=bank||
+        payload.length!=store.byte_count*2||check<0||rows[6]!=''+check)
+        return %[state:'invalid'];
+    if(store.bit_count%8!=0) {
+        var at=payload.length-2;
+        var last=OTARead3223HexDigit(payload.charAt(at))*16+OTARead3223HexDigit(payload.charAt(at+1));
+        if(last>=(1<<(store.bit_count%8)))return %[state:'invalid'];
+    }
+    return %[state:'valid',generation:generation,payload:payload];
+}
+
+class OTARead3223Store {
+    var host=void, identity='', source_sha='', bit_count=0, byte_count=0;
+    var generation=0, payload=void;
+
+    function OTARead3223Store(h,key,sha,count) {
+        host=h;identity=key;source_sha=sha;bit_count=count;byte_count=(count+7)>>3;
+        var first=OTARead3223LoadBank(this,0),other=OTARead3223LoadBank(this,1);
+        var candidate=first.state=='valid'?first:other;
+        if(other.state=='valid'&&(candidate.state!='valid'||other.generation>candidate.generation))
+            candidate=other;
+        if(candidate.state=='valid'){generation=candidate.generation;payload=candidate.payload;}
+        else if(first.state!='absent'||other.state!='absent')
+            throw new Exception('OTA3223_NO_VALID_STATE_BANK:'+identity);
+    }
+    function path(bank) { return host.services.resolve('read3223_store',identity+'-'+bank+'.txt'); }
+
+    function save(next) {
+        if(next===payload)return 1;
+        var id=generation+1,bank=id&1,checksum=OTARead3223Checksum(next);
+        if(next.length!=byte_count*2||checksum<0)throw new Exception('OTA3223_STATE_PAYLOAD:'+identity);
+        var rows=[OTARead3223Signature,identity,source_sha,''+bit_count,''+id,next,''+checksum,'end'];
+        try{rows.save(path(bank));}catch(e){return 0;}
+        var check=OTARead3223LoadBank(this,bank);
+        if(check.state!='valid'||id!=check.generation||next!=check.payload)return 0;
+        generation=id;payload=next;return 1;
+    }
+}
+
+function OTARead3223Zero(position) {return 0;}
+function OTARead3223Byte(payload,index) {
+    return OTARead3223HexDigit(payload.charAt(index*2))*16+OTARead3223HexDigit(payload.charAt(index*2+1));
+}
+function OTARead3223Payload(owner) {
+    var value='';
+    for(var i=0;i<owner.store.byte_count;i++){
+        var b=RSceneMemRead8(owner.world.memory,owner.bytes+i);
+        value+=OTARead3223Digits.charAt(b>>4)+OTARead3223Digits.charAt(b&15);
+    }
+    return value;
+}
+function OTARead3223Attach(world,store) {
+    var c=world.ctx,m=world.memory,count=store.byte_count;
+    if(world.steps!=0||RSceneMemRead32(m,c+0x444)!=0)
+        throw new Exception('OTA3223_STORY_HISTORY_PRECONDITION');
+    var base=RSceneProductLowControlFindScratchBase(m,24+count,0x7ea00000);
+    var region=RSceneProductLowControlAppendRegion(world,%[base:base,size:24+count,
+        writable:1,read_byte:OTARead3223Zero],'ota3223_history','ota3223_history');
+    var bytes=base+24;
+    RSceneMemWrite32(m,base+12,store.bit_count);
+    RSceneMemWrite32(m,base+16,count);
+    RSceneMemWrite32(m,base+20,bytes);
+    // Published bits come only from a validated snapshot of earlier page completes.
+    for(var i=0;i<count;i++)
+        RSceneMemWrite8(m,bytes+i,store.payload===void?0:OTARead3223Byte(store.payload,i));
+    RSceneMemWrite32(m,c+0x444,base);
+    return %[world:world,store:store,base:base,region:region,bytes:bytes,dirty:0];
+}
+function OTARead3223Detach(owner) {
+    var w=owner.world;
+    if(RSceneMemRead32(w.memory,w.ctx+0x444)==owner.base)RSceneMemWrite32(w.memory,w.ctx+0x444,0);
+    if(w.memory.regions.remove(owner.region)!=1)throw new Exception('OTA3223_HISTORY_RELEASE');
+    for(var i=0;i<24+owner.store.byte_count;i++)delete w.memory.dirty[''+(owner.base+i)];
+}

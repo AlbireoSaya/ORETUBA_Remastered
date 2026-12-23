@@ -1,0 +1,293 @@
+// r_scene_native121_family_native.tjs
+// -----------------------------------------------------------------------------
+// Native contract for original high-table opcode 121.
+//
+// Original evidence (read-only decode of the fixed R build
+// SHA-256 b26795b15a5b8a1f58102d30dcd60ae2b04cd19a6a936cd7024f55993a8ebf33):
+//   * registration group 0x4304C0 slot 121 pushes 0x4414C0
+//     (push VA 0x42EE54 / call VA 0x42EE5B in ORETUBAR.EXE);
+//   * 0x4414C0 reads param[0].value and param[1].value through the record
+//     param base (+4 / +0x0C, stride 8) and calls 0x43E4B0(duration, index);
+//   * 0x43E4B0 defaults a zero duration to 1000 ms, transforms the index as
+//     arg < 0 ? -arg : arg + 8, clears ctx+0x64F2+index when index < 12, and
+//     then allocates a 0x40-byte fade object (vtable 0x51B544, ctor 0x4B9B30
+//     stores the duration at +0x30) and registers it through 0x4B9BD0 with
+//     manager ctx+0x470 and the transformed index;
+//   * 0x4B9B50 (the fade update) evaluates
+//       level = start - (start * elapsed) / duration        (integer division)
+//     while the channel device reports playing, and otherwise finishes;
+//   * 0x4B9CC0 (finish) stops the channel through 0x464BD0, restores the
+//     original level through 0x464710(manager, index, start, -1), then writes
+//     byte +0x141 = 0 through 0x464C90;
+//   * 0x43E4B0 returns 1 when the fade was registered and 0 otherwise;
+//     0x4414C0 always returns 0 to the VM after the call.
+//
+// This module is the numeric/contract half only: parsing, index mapping,
+// duration fallback, effect state and the linear update.  It does not touch
+// world memory, audio buffers, channels or timers; those bindings live in
+// r_scene_native121_family_adapter.tjs.  The proven BGM fade kernel
+// RBgmFadeUpdate (r_bgm_fade_kernel.tjs) is reused for the exact integer
+// arithmetic instead of duplicating it.  The target host does not expose a
+// usable Math object during the first 16 ms tick, so the level projection uses
+// TJS2 integer division (`\`) on the integer start/elapsed/duration values; no
+// public Math shim is added.
+//
+// Unknown inputs raise.  No zero/one result is invented for a missing
+// parameter, a missing kernel or an invalid index.
+// -----------------------------------------------------------------------------
+
+var RSceneNative121FamilyVersion = 'r-scene-native121-family-native/1';
+var RSceneNative121FamilyKind = 'r-scene-native121-family-native';
+var RSceneNative121FamilyAddress = 0x4414c0;
+var RSceneNative121FamilyOpcode = 121;
+var RSceneNative121FamilyAction = 'native4414c0_lane_fadeout';
+var RSceneNative121FamilyDefaultDuration = 1000;
+var RSceneNative121FamilyChannelCount = 12;
+var RSceneNative121FamilyLaneFlagOffset = 0x64f2;
+var RSceneNative121FamilyStatusFlagOffset = 0x141;
+var RSceneNative121FamilyProbeOwner = %[kind:'r-scene-native121-family-function-probe'];
+var RSceneNative121FamilyCalls = 0;
+var RSceneNative121FamilyEffectsCreated = 0;
+var RSceneNative121FamilyLastPlan = void;
+var RSceneNative121FamilyLastEffect = void;
+var RSceneNative121FamilyNextEffectId = 1;
+
+function RSceneNative121FamilyMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneNative121FamilyIsFunction(v)
+{
+    if (RSceneNative121FamilyMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch(eProbe) { return 0; }
+}
+
+function RSceneNative121FamilyU32(v)
+{
+    return (0 + v) & 0xffffffff;
+}
+
+function RSceneNative121FamilyS32(v)
+{
+    var u = (0 + v) & 0xffffffff;
+    if (u >= 0x80000000) return u - 0x100000000;
+    return u;
+}
+
+function RSceneNative121FamilyClamp(v, lo, hi)
+{
+    var x = 0 + v;
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+function RSceneNative121FamilyFail(code, detail)
+{
+    throw new global.Exception('R_NATIVE121:' + ('' + code) + ':' + ('' + detail));
+}
+
+// Exact 0x43E4B0 / 0x43E1C0 index transform.
+function RSceneNative121FamilyLaneIndex(argument)
+{
+    var arg = RSceneNative121FamilyS32(argument);
+    var indexWord = (arg < 0)
+        ? RSceneNative121FamilyU32(0 - arg)
+        : RSceneNative121FamilyU32(arg + 8);
+    var index = RSceneNative121FamilyS32(indexWord);
+    return %[
+        argument: arg,
+        index: index,
+        index_word: indexWord,
+        flag_eligible: (index >= 0 && index < RSceneNative121FamilyChannelCount) ? 1 : 0
+    ];
+}
+
+function RSceneNative121FamilyPlan(payload)
+{
+    if (RSceneNative121FamilyMissing(payload))
+        RSceneNative121FamilyFail('PAYLOAD_MISSING', '');
+    var items = payload.items;
+    if (RSceneNative121FamilyMissing(items) || typeof items.count != 'Integer' || items.count < 2)
+        RSceneNative121FamilyFail('TWO_SLOT_RECORD_REQUIRED', 'opcode 121 payload');
+    var nums = payload.param_numbers;
+    if (RSceneNative121FamilyMissing(nums) || typeof nums.count != 'Integer' || nums.count < 2)
+        RSceneNative121FamilyFail('TWO_INTEGER_SLOTS_REQUIRED', 'param_numbers');
+    if (typeof nums[0] != 'Integer' || typeof nums[1] != 'Integer')
+        RSceneNative121FamilyFail('INTEGER_SLOTS_REQUIRED', 'slots 1-2');
+    if (RSceneNative121FamilyMissing(payload.ctx) || typeof payload.ctx != 'Integer')
+        RSceneNative121FamilyFail('CTX_REQUIRED', 'payload.ctx must be Integer');
+
+    var durationRaw = RSceneNative121FamilyU32(nums[0]);
+    var duration = (durationRaw == 0) ? RSceneNative121FamilyDefaultDuration : durationRaw;
+    var lane = RSceneNative121FamilyLaneIndex(nums[1]);
+    var ctx = RSceneNative121FamilyU32(payload.ctx);
+    var flagAddress = RSceneNative121FamilyU32(ctx + RSceneNative121FamilyLaneFlagOffset + lane.index_word);
+    var sourceOffset = -1;
+    if (!RSceneNative121FamilyMissing(payload.offset) && typeof payload.offset == 'Integer')
+        sourceOffset = 0 + payload.offset;
+
+    var plan = %[
+        ok: 1,
+        version: RSceneNative121FamilyVersion,
+        kind: RSceneNative121FamilyKind,
+        address: RSceneNative121FamilyAddress,
+        address_hex: '0x4414c0',
+        opcode: RSceneNative121FamilyOpcode,
+        action: RSceneNative121FamilyAction,
+        source_offset: sourceOffset,
+        item_count: 0 + items.count,
+        duration_raw: durationRaw,
+        duration: duration,
+        duration_defaulted: (durationRaw == 0) ? 1 : 0,
+        lane: lane,
+        ctx: ctx,
+        flag_address: flagAddress,
+        flag_eligible: lane.flag_eligible,
+        return_contract: 'outer handler returns 0; 0x43E4B0 queue result recorded separately'
+    ];
+    RSceneNative121FamilyCalls = RSceneNative121FamilyCalls + 1;
+    RSceneNative121FamilyLastPlan = plan;
+    return plan;
+}
+
+function RSceneNative121FamilyCreateEffect(plan, startLevel, now)
+{
+    if (RSceneNative121FamilyMissing(plan))
+        RSceneNative121FamilyFail('PLAN_MISSING', 'create effect');
+    var start = RSceneNative121FamilyClamp(startLevel, 0, 100000);
+    var tick = RSceneNative121FamilyU32(now);
+    var id = RSceneNative121FamilyNextEffectId;
+    RSceneNative121FamilyNextEffectId = id + 1;
+    var effect = %[
+        ok: 1,
+        kind: 'r-scene-native121-effect',
+        version: RSceneNative121FamilyVersion,
+        id: id,
+        opcode: RSceneNative121FamilyOpcode,
+        address: RSceneNative121FamilyAddress,
+        source_offset: plan.source_offset,
+        index: plan.lane.index,
+        argument: plan.lane.argument,
+        index_word: plan.lane.index_word,
+        duration: plan.duration,
+        start_tick: tick,
+        last_tick: tick,
+        start_level: start,
+        current_level: start,
+        tick_count: 0,
+        state_label: 'running',
+        fade_state: %[
+            state: 0,
+            startTick: tick,
+            duration: plan.duration,
+            targetVolume: start,
+            manager: %[stateFlag20D: 1]
+        ]
+    ];
+    RSceneNative121FamilyEffectsCreated = RSceneNative121FamilyEffectsCreated + 1;
+    RSceneNative121FamilyLastEffect = effect;
+    return effect;
+}
+
+// Reuses r_bgm_fade_kernel.tjs's proven integer update:
+//   q = target * elapsed / duration; mode out => setVolume(target - q)
+//   eligibility false or elapsed >= duration => cleanup: stop(), setVolume(target)
+function RSceneNative121FamilyUpdateEffect(effect, now, backend)
+{
+    if (RSceneNative121FamilyMissing(effect) || effect.kind != 'r-scene-native121-effect')
+        RSceneNative121FamilyFail('EFFECT_REQUIRED', '');
+    if (effect.state_label != 'running') return 1;
+    if (RSceneNative121FamilyMissing(backend))
+        RSceneNative121FamilyFail('BACKEND_REQUIRED', '');
+
+    var kernel = void;
+    try { kernel = global.RBgmFadeUpdate; } catch(eKernel) { kernel = void; }
+    if (RSceneNative121FamilyIsFunction(kernel) != 1)
+        RSceneNative121FamilyFail('FADE_KERNEL_MISSING', 'RBgmFadeUpdate');
+
+    var tick = RSceneNative121FamilyU32(now);
+    effect.last_tick = tick;
+    effect.tick_count = (0 + effect.tick_count) + 1;
+
+    var fade = effect.fade_state;
+    var startTick = RSceneNative121FamilyU32(fade.startTick);
+    var elapsed = RSceneNative121FamilyU32(tick - startTick);
+    var duration = 0 + effect.duration;
+    if (duration <= 0) duration = RSceneNative121FamilyDefaultDuration;
+    var projected = 0;
+    if (elapsed < duration)
+        projected = effect.start_level - ((effect.start_level * elapsed) \ duration);
+    effect.current_level = RSceneNative121FamilyClamp(projected, 0, 100000);
+
+    var result = kernel('out', fade, tick, backend);
+    if (result == 1)
+    {
+        effect.state_label = 'completed';
+        effect.current_level = 0;
+    }
+    return result;
+}
+
+function RSceneNative121FamilyMarkFailed(effect, code)
+{
+    if (RSceneNative121FamilyMissing(effect)) return;
+    effect.state_label = 'failed';
+    effect.last_error = '' + code;
+}
+
+function RSceneNative121FamilyDescriptor()
+{
+    return %[
+        address: RSceneNative121FamilyAddress,
+        address_hex: '0x4414c0',
+        opcode: RSceneNative121FamilyOpcode,
+        action: RSceneNative121FamilyAction,
+        callback_owner: 'RSceneNative121FamilyOwner',
+        callback_owner_fields: ['last_result', 'started', 'completed', 'immediate'],
+        owner_kind: 'native121-family-adapter',
+        descriptor_source: 'original-0x4304c0-slot121',
+        identity: %[
+            build_sha256: 'b26795b15a5b8a1f58102d30dcd60ae2b04cd19a6a936cd7024f55993a8ebf33',
+            address_exact: 1,
+            opcode_exact: 1,
+            version_scope: 'fixed R EXE build only',
+            registration_push_va: 0x42ee54,
+            registration_call_va: 0x42ee5b,
+            callee_address: 0x43e4b0,
+            fade_ctor: 0x4b9b30,
+            fade_update: 0x4b9b50,
+            fade_finish: 0x4b9cc0
+        ],
+        arguments: 'slot1 duration (0 defaults to 1000); slot2 lane (arg<0 ? -arg : arg+8)',
+        return_contract: 'u32 zero; 0x43E4B0 queue result recorded as queue_result',
+        helper_requirements: [
+            %[name:'lane_flag_clear', address:0x43e4b0, required:1,
+              contract:'index<12 writes ctx+0x64f2+index=0 before queueing'],
+            %[name:'channel_device_playing', address:0x4b9bd0, required:1,
+              contract:'channel of manager ctx+0x470 must exist with a playing device'],
+            %[name:'fade_update', address:0x4b9b50, required:1,
+              contract:'level = start - (start*elapsed)/duration while playing'],
+            %[name:'fade_finish', address:0x4b9cc0, required:1,
+              contract:'stop channel, restore start level, clear +0x141']
+        ],
+        fake_zero_prohibited: 1,
+        real_effect_claim: 1
+    ];
+}
+
+function RSceneNative121FamilySummary()
+{
+    return %[
+        ok: 1,
+        version: RSceneNative121FamilyVersion,
+        address: RSceneNative121FamilyAddress,
+        opcode: RSceneNative121FamilyOpcode,
+        calls: RSceneNative121FamilyCalls,
+        effects_created: RSceneNative121FamilyEffectsCreated,
+        last_plan: RSceneNative121FamilyLastPlan,
+        last_effect: RSceneNative121FamilyLastEffect
+    ];
+}

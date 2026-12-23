@@ -1,0 +1,107 @@
+# Authorized OT:s01_02a only. Native pixels are read after each draw.
+var pictures:=[]
+var elapsed_records:=[]
+var recording:=false
+var started_at:=-1
+var t_initial:=-1
+var watched_frames:=0
+var anchor_clock:=-1
+var stop_reason:=""
+
+func _native_sample()->void:
+	if not recording:return
+	var now:=Time.get_ticks_usec()
+	var where:=_location()
+	if where[0]!="OT" or where[1]!="s01_02a.sob" or where[2] not in ["line-938","ot-approx:s01_02a.sob:41348","line-942","g08:ot_s01_02a:stage[98]"]:
+		stop_reason="location "+str(where)
+		recording=false
+		return
+	var stage=game._presentation._stage
+	if not game.all_ages_enabled() or game.age_reference_locked(_ref()) or not _allowed({"background":stage._background_data,"layers":stage._sprite_data}):
+		stop_reason="permission"
+		recording=false
+		return
+	var host=stage._ot_approx_host
+	var native=host.transition
+	var clock:Dictionary=native.port.clock.active
+	var active:Dictionary=native.active
+	var old_page=native.overlay
+	var chapter=stage._chapter01
+	var former=chapter._former_group
+	var layers:={}
+	for key:String in stage._sprite_data:
+		var obj=stage._sprite_nodes.get(key)
+		layers[key]={"key":_asset(stage._sprite_data[key]),"alpha":obj.modulate.a,"own_alpha":obj.self_modulate.a,
+			"visible":obj.is_visible_in_tree(),"z":stage._sprite_data[key].z}
+	var actors:=_pose()
+	var phase:float=float(active.get("last_counts",{}).get("phase",-1.0))
+	var before:int=int(host.clock)
+	var first=clock.get("first_draw_ms")
+	if first!=null and anchor_clock<0:
+		anchor_clock=int(first)
+	var active_ms:=-1
+	if anchor_clock>=0:active_ms=before-anchor_clock
+	if where[2]=="line-942" and t_initial<0:t_initial=now
+	var sample:={"frame":Engine.get_frames_drawn(),"us":now,"place":where,"host_clock":before,"native_first":first,
+		"phase_ms":active_ms,"phase":phase,"displayed":native.material.get_shader_parameter("phase") if native.material!=null else null,"clock_owner":clock.get("owner"),"transition":not active.is_empty(),
+		"recipe":clock.get("recipe",{}).get("kind",""),"duration":clock.get("recipe",{}).get("duration_ms",-1),
+		"physical_swap":native.port.clock.physical_swaps,"overlay":old_page.is_visible_in_tree(),"overlay_alpha":old_page.modulate.a,
+		"former_visible":former.is_visible_in_tree(),"former_nodes":chapter._former_nodes.size(),"former_alpha":former.modulate.a,
+		"former_self_alpha":former.self_modulate.a,"tweens":stage._tweens.keys(),"layers":layers,"actors":actors.actors,
+		"bindings":actors.bindings,"voice":voice_state(),"voice_key":_audio().get("voice",""),
+		"driver":_module(game.get_node_or_null("MotionBridge/voice"))}
+	var stage_keys:=[layers.get("0",{}).get("key",""),layers.get("1",{}).get("key","")]
+	if stage_keys[0]!="OT:CHR.LPK/asu08d.elg" or stage_keys[1] not in ["OT:CHR.LPK/kaz01b.elg","OT:CHR.LPK/kaz01a.elg"]:
+		stop_reason="unexpected actors"
+		recording=false
+		return
+	# During the actual transition, capture each draw. Tail evidence includes the first two frames after release.
+	var after:=int(now-t_initial) if t_initial>=0 else -1
+	if after>0 and active.is_empty():watched_frames+=1
+	var save:=elapsed_records.is_empty() or not active.is_empty() or (after>=0 and (watched_frames<=3 or after<680000 or after>900000))
+	if save and pictures.size()<48:
+		var image:=get_window().get_texture().get_image()
+		var dims:=image.get_size()
+		var region:=Rect2i(0,0,roundi(dims.x*.55),roundi(dims.y*.8))
+		if elapsed_records.is_empty() or after>900000:region=Rect2i(Vector2i.ZERO,dims)
+		var cut:=image.get_region(region)
+		sample["file"]="native_%04d.png"%elapsed_records.size()
+		sample["size"]=[dims.x,dims.y]
+		sample["region"]=[region.position.x,region.position.y,region.size.x,region.size.y]
+		pictures.append([sample.file,cut])
+	elapsed_records.append(sample)
+	if after>900000 or (started_at>0 and now-started_at>4200000):recording=false
+
+func capture_cut()->void:
+	var target:="OT:s01_02a.sob"
+	var restored:bool=game._restore_slot("quick-02",game._read_slot("quick-02"))
+	await wait_s(.65)
+	if not check(restored and _scene()==target and _step()=="line-1181","legacy"):return
+	if not check(await _log_jump(target,"line-889"),"log889"):return
+	if not check(await _advance_to(target,"line-938",.78),"old938"):return
+	if not check(_allowed(game._presentation._stage.snapshot()) and not game._ui.reader.pages.more(),"stable-start"):return
+	if not await mark("before938"):return
+	if not check(game._presentation._stage._ot_approx_host!=null and game._presentation._stage._chapter01!=null,"native-owner"):return
+	recording=true
+	RenderingServer.frame_post_draw.connect(_native_sample)
+	await RenderingServer.frame_post_draw
+	started_at=Time.get_ticks_usec()
+	game._advance()
+	var complete:=await wait_until(func()->bool:return not recording,7200)
+	recording=false
+	RenderingServer.frame_post_draw.disconnect(_native_sample)
+	data.timeline=elapsed_records
+	data.anchor=anchor_clock
+	data.started_at=started_at
+	data.line_entered=t_initial
+	data.stop=stop_reason
+	if not check(complete and stop_reason.is_empty() and _location()==["OT","s01_02a.sob","line-942"],"reached942"):return
+	if not await mark("after942"):return
+	# All writes happen after the measured transition.
+	for pair:Array in pictures:
+		var destination:=folder.path_join(str(pair[0]))
+		if FileAccess.file_exists(destination) or pair[1].save_png(destination)!=OK:
+			check(false,"save-frame")
+			return
+	pictures.clear()
+	await home()

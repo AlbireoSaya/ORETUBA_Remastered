@@ -1,0 +1,212 @@
+// ---------------------------------------------------------------------------
+// r_lpk_codec.tjs  ·  R LPK 解码 / 恢复块（原作忠实层）
+// ---------------------------------------------------------------------------
+// 承载的原码：
+//   0x004b0c80                RLPKDecode   —— 位标志 LZSS 变体解码 + 0x1000 环窗
+//   0x0049159b..0x0049162f    RLPKRestore  —— 内容恢复块（nibble 变换 / 旋转密钥 XOR / 前缀恢复）
+//
+// 本文件只承载上述两段原码（A 模块）。491430 完整读取器、4912a0 记录寻址、
+// 4913f0 索引打开分别属读取器 / 记录层模块，不在本文件内。
+//
+// 语义与边界（逐条对应原指令，见 codec-contract-disasm.txt）：
+//   * 0x4b0c8b：outLen（原 eax = [esp+0x10]，即 arg3 槽）为 0 → 返回 1。
+//   * 0x4b0ca0：allocFlag 只取低 BYTE（原 `mov cl,byte [esp+0x24]`）；低 BYTE 非 0 时
+//     malloc 走 invoke(0x50577f, 0, [outLen])，结果写回 *outSlot。
+//   * 0x4b0cb7：dest = *outSlot（低 BYTE 分支之后同样重新读一次，不能合并）。
+//   * 0x4b0cbf：dest 为 0 → 返回 2（malloc 失败同样落到这里）。
+//   * 0x4b0cce：环窗清零 decoder+4 起 0x404 个 DWORD + 1 个 BYTE = 4113 字节。
+//   * 输出计数归零立即返回 0，最后那个输出 byte 之后不再写环窗（原码先 return）。
+//   * 0x4b0d5f 的 `js` 在原码中永不成立（eax = (b2&0xf)+2 恒为正），此处按不跳转实现。
+//
+// 局部变量：原码把参数槽复用为局部（bitbuf / remain / outPtr / matchLen 都住在调用者
+// 栈槽里）。目标 TJS 以函数局部变量承载这些槽；源读、输出写、环窗读写、outSlot DWORD
+// 全部经 rd/rb/wr/wb 回调，并保持原码的顺序与宽度（1 字节 / 4 字节）。
+//
+// 调用约定：本模块 invoke 仅调用 cdecl malloc，thisPtr=0 占位；不代表其它模块 thiscall 的 ABI。
+// ---------------------------------------------------------------------------
+
+// x86 rol / ror（count & 31；count 低位为 0 时不变）
+function RLPKRol32(value, count)
+{
+    var v = value & 0xffffffff;
+    var c = count & 31;
+    if (c == 0) return v;
+    return (((v << c) & 0xffffffff) | ((v >> (32 - c)) & 0xffffffff)) & 0xffffffff;
+}
+
+function RLPKRor32(value, count)
+{
+    var v = value & 0xffffffff;
+    var c = count & 31;
+    if (c == 0) return v;
+    return (((v >> c) & 0xffffffff) | ((v << (32 - c)) & 0xffffffff)) & 0xffffffff;
+}
+
+// ---------------------------------------------------------------------------
+// RLPKDecode —— 原 0x004b0c80（thiscall，4 个栈参，ret 0x10）
+//   decoder  : this 指针（0x1000 环窗位于 decoder+4）
+//   source   : 压缩流指针
+//   outSlot  : DWORD 槽；入=输出缓冲，出=malloc 结果（低 BYTE 分支写回）
+//   outLen   : 期望输出长度（0 → 返回 1）
+//   allocFlag: 只低 BYTE 有效
+//   返回值 0 成功 / 1 长度 0 / 2 输出指针空（含 malloc 失败）
+// ---------------------------------------------------------------------------
+function RLPKDecode(rd, rb, wr, wb, decoder, source, outSlot, outLen, allocFlag, invoke)
+{
+    var total = outLen & 0xffffffff;
+    if (total == 0) return 1;                                  // 0x4b0c8b / 0x4b0c96
+
+    var dec = decoder & 0xffffffff;
+    var slot = outSlot & 0xffffffff;
+
+    if ((allocFlag & 0xff) != 0) {                             // 0x4b0ca0 .. 0x4b0cb5
+        var memory = invoke(0x50577f, 0, [total]) & 0xffffffff;
+        wr(slot, memory);
+    }
+
+    var dest = rd(slot) & 0xffffffff;                          // 0x4b0cb7
+    if (dest == 0) return 2;                                   // 0x4b0cbf
+
+    var block = 0;                                             // 0x4b0cd1 rep stosd
+    while (block < 0x404) {
+        wr((dec + 4 + block * 4) & 0xffffffff, 0);
+        block = block + 1;
+    }
+    wb((dec + 4 + 0x1010) & 0xffffffff, 0);                    // 0x4b0ceb stosb
+
+    var bits = 0;                                              // 局部：原 [esp+0x24]
+    var ptr = source & 0xffffffff;
+    var outp = dest;
+    var remain = total;
+    var ring = 0xfee;                                          // 0x4b0cde
+    var span = 0;
+    var again = 1;
+
+    while (again != 0) {                                       // 0x4b0cec
+        bits = (bits >> 1) & 0x7fffffff;                       // 0x4b0cf0 shr eax,1
+        if (((bits >> 8) & 1) == 0) {                          // 0x4b0cf2 test ah,1
+            bits = 0xff00 | (rb(ptr) & 0xff);                  // 0x4b0cfb..0x4b0d03
+            ptr = (ptr + 1) & 0xffffffff;
+        }
+        if ((bits & 1) != 0) {                                 // 0x4b0d07 → 0x4b0d0e 字面
+            var lit = rb(ptr) & 0xff;                          // 0x4b0d14
+            ptr = (ptr + 1) & 0xffffffff;
+            wb(outp, lit);                                     // 0x4b0d17
+            outp = (outp + 1) & 0xffffffff;
+            remain = (remain - 1) & 0xffffffff;
+            if (remain == 0) return 0;                         // 0x4b0d24：最后 byte 不写环窗
+            wb((dec + 4 + ring) & 0xffffffff, lit);            // 0x4b0d2a
+            ring = (ring + 1) & 0xfff;
+        } else {                                               // 0x4b0d37 回引
+            var b1 = rb(ptr) & 0xff;
+            ptr = (ptr + 1) & 0xffffffff;
+            var b2 = rb(ptr) & 0xff;
+            ptr = (ptr + 1) & 0xffffffff;
+            var pos = (b1 | ((b2 & 0xf0) << 4)) & 0xfff;       // 0x4b0d51
+            span = ((b2 & 0x0f) + 2) & 0xffffffff;            // 0x4b0d53（原 js 不成立）
+            var i = 0;
+            var more = 1;
+            while (more != 0) {                                // 0x4b0d61 .. 0x4b0da4
+                var mv = rb((dec + 4 + ((i + pos) & 0xfff)) & 0xffffffff) & 0xff;
+                wb(outp, mv);
+                outp = (outp + 1) & 0xffffffff;
+                remain = (remain - 1) & 0xffffffff;
+                if (remain == 0) return 0;                     // 0x4b0d85
+                wb((dec + 4 + ring) & 0xffffffff, mv);         // 0x4b0d8f（先 inc esi，写 esi-1）
+                ring = (ring + 1) & 0xfff;
+                i = (i + 1) & 0xffffffff;
+                if (i > span) more = 0;                        // 0x4b0da2 cmp/jle
+            }
+        }
+    }
+    return 0;                                                  // 0x4b0dae xor eax,eax
+}
+
+// ---------------------------------------------------------------------------
+// RLPKRestore —— 原 0x0049159b .. 0x0049162f（不含 0x49162f 之后的 progress 回调）
+//   obj          : 原 edi（对象；+0xe 块2 使能、+0x14 旋转密钥、+0x25 prefixLen BYTE、+0x28 prefixSource）
+//   base         : 原 ebx（含前缀的输出缓冲起点；块3 的目标；仅 crypt 非空结束时 fresh 读 frame+0x10）
+//   payloadStart : 原 ecx（起点+prefix 的尾数据区；块1/块2 的目标指针；块2 会 fresh 读 frame-4）
+//   tailSize     : 原 esi（块1 计数；块2 计数 = esi>>2 并被 0x40 夹取）
+//   frame        : 显式 EBP；+0xf entryFlag、+8 循环计数、-0x10 旋转量、-0x14 密钥、-4 指针
+//   frame-0x10 / -0x14 / +8 的读写顺序保持原码显式顺序。
+// ---------------------------------------------------------------------------
+function RLPKRestore(rd, rb, wr, wb, obj, base, payloadStart, tailSize, frame)
+{
+    var o = obj & 0xffffffff;
+    var fp = frame & 0xffffffff;
+    var ptr = payloadStart & 0xffffffff;
+    var dest = base & 0xffffffff;
+    var count = tailSize & 0xffffffff;
+
+    if ((rb((fp + 0xf) & 0xffffffff) & 0xff) != 0) {           // 0x49159b
+        wr((fp + 8) & 0xffffffff, count);                      // 0x4915a4
+        if (count != 0) {
+            var left = count;
+            var p = ptr;
+            var loop1 = 1;
+            while (loop1 != 0) {                               // 0x4915a9 .. 0x4915c7
+                var v = rb(p) & 0xff;
+                var high = ((v ^ 0x50) & 0xff) >> 4;           // 原 shr al,4
+                var low = (v ^ 0xfd) & 0x0f;                   // 原 and dl,0xf（再 shl 4）
+                wb(p, (((low << 4) & 0xf0) | high) & 0xff);    // 0x4915bd
+                left = rd((fp + 8) & 0xffffffff) & 0xffffffff; // 0x4915bf
+                p = (p + 1) & 0xffffffff;
+                left = (left - 1) & 0xffffffff;
+                wr((fp + 8) & 0xffffffff, left);
+                if (left == 0) loop1 = 0;
+            }
+        }
+    }
+
+    var flag2 = rb((o + 0xe) & 0xffffffff) & 0xff;             // 0x4915c9
+    var words = (count >> 2) & 0x3fffffff;                     // 0x4915cc shr esi,2
+    wr((fp + 8) & 0xffffffff, words);                          // 0x4915d1（无条件写）
+    if (flag2 != 0 && words != 0) {                            // 0x4915cf / 0x4915d6
+        if (words > 0x40) {                                    // 0x4915da
+            wr((fp + 8) & 0xffffffff, 0x40);                   // 0x4915df（只夹写回值）
+        }
+        var key = rd((o + 0x14) & 0xffffffff) & 0xffffffff;    // 0x4915e6
+        wr((fp - 0x10) & 0xffffffff, 0x31746285);              // 0x4915e9
+        wr((fp - 0x14) & 0xffffffff, key);                     // 0x4915f0
+        var ea = rd((fp - 0x14) & 0xffffffff) & 0xffffffff;    // 0x4915f3
+        var ec = rd((fp - 0x10) & 0xffffffff) & 0xffffffff;    // 0x4915f6
+        var es = rd((fp - 4) & 0xffffffff) & 0xffffffff;       // 0x4915f9
+        var eb = rd((fp + 8) & 0xffffffff) & 0xffffffff;       // 0x4915fc
+        var loop2 = 1;
+        while (loop2 != 0) {                                   // 0x4915ff .. 0x49160a
+            ec = RLPKRor32(ec, 4);
+            wr(es, (rd(es) ^ ea) & 0xffffffff);
+            ea = RLPKRol32(ea, ec & 31);
+            es = (es + 4) & 0xffffffff;
+            eb = (eb - 1) & 0xffffffff;
+            if (eb == 0) loop2 = 0;
+        }
+        dest = rd((fp + 0x10) & 0xffffffff) & 0xffffffff;      // 0x49160c
+    }
+
+    var tail = rb((o + 0x25) & 0xffffffff) & 0xff;             // 0x49160f
+    if (tail != 0) {                                           // 0x491612
+        var sp = rd((o + 0x28) & 0xffffffff) & 0xffffffff;     // 0x491616
+        var dp = dest;                                         // 0x491621 mov edi,ebx
+        var wordCount = (tail >> 2) & 0x3f;                    // 0x491623 shr ecx,2
+        var w = 0;
+        while (w < wordCount) {                                // rep movsd
+            var dw = rd(sp) & 0xffffffff;
+            wr(dp, dw);
+            sp = (sp + 4) & 0xffffffff;
+            dp = (dp + 4) & 0xffffffff;
+            w = w + 1;
+        }
+        var byteCount = tail & 3;                              // 0x49162a and ecx,3
+        var b = 0;
+        while (b < byteCount) {                                // rep movsb
+            wb(dp, rb(sp) & 0xff);
+            sp = (sp + 1) & 0xffffffff;
+            dp = (dp + 1) & 0xffffffff;
+            b = b + 1;
+        }
+    }
+
+    return 0;                                                  // SDK 约定；非原 inline 有意义 EAX 返回
+}

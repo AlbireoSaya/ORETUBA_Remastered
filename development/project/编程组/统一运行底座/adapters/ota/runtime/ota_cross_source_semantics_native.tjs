@@ -1,0 +1,1298 @@
+// OTA cross-source op8/op9 semantic compatibility layer (thread 196).
+//
+// Scope: private consumer-side implementation for the AS (AfterStory) record
+// VM.  It reuses the existing R record dispatcher, script stack/list models,
+// low-control service, bundle registry and RSceneBundleTransition v3.  It does
+// not create a second VM, a second bundle registry or a new player.
+//
+// AS PE contract proven by this thread (OT_AFTER_CN.EXE
+// 92fce0231fcbceeb00d13544dcea6c7ac2a1d66c1819d7a6216edf3cfb3d25f5):
+//   record loop 0x4322d0 -> ' ' handler 0x4325a0 -> low table 0x432a8c
+//   op8 0x4328f8 invokes vtable 0x512100+0x18 = 0x4b3b60 (jump)
+//   op9 0x432963 invokes vtable 0x512100+0x1c = 0x4b3be0 (return)
+//   0x4b3b60: if name != 0 and ctx+0x24 == -1, ctx+0x20=0, cleanup 0x4b37e0,
+//             then select/load 0x4b3a40(name), resolve 0x4b2c50(label) and
+//             return rawbase+body+offset.
+//   0x4b3be0: pop 8-byte caller frame from ctx+0x428, restore caller object and
+//             cursor, optional select, resolve and return caller PC.
+//   cleanup 0x4b37e0 is empty-safe: ctx+8/ctx+12 empty => return 1; the caller
+//   contract treats 0 as success, so the low-control model maps empty to 0.
+//
+// This file is a private candidate.  It does not rewrite 155's public module.
+
+var OTACrossSourceVersion = 'ota-cross-source-semantics/4';
+var OTACrossSourceInstalled = 0;
+var OTACrossSourceAttached = 0;
+var OTACrossSourceService = void;
+var OTACrossSourceSession = void;
+var OTACrossSourceState = void;
+var OTACrossSourceWorld = void;
+var OTACrossSourceRows = [];
+var OTACrossSourceLastError = '';
+var OTACrossSourceLastAction = '';
+var OTACrossSourceCounts = %[
+    jump: 0, ret: 0, call: 0, cleanup: 0, select: 0, load: 0,
+    empty_cleanup: 0, target_resolved: 0, target_failed: 0, source_switch: 0,
+    runtime_ensured: 0, find_named: 0, release_object: 0
+];
+var OTACrossSourcePreviousDispatch = void;
+var OTACrossSourceLowControlDispatch = void;
+var OTACrossSourcePreviousPrepareWorld = void;
+var OTACrossSourcePreviousServicePrepareWorld = void;
+var OTACrossSourceOwner = void;
+var OTACrossSourceServiceOwner = void;
+var OTACrossSourceFindNamedInstalled = 0;
+var OTACrossSourceReleaseInstalled = 0;
+var OTACrossSourceCallJumpInstalled = 0;
+var OTACrossSourceOriginalCallJump = void;
+var OTACrossSourceAcceptTargetInstalled = 0;
+var OTACrossSourceOriginalAcceptTarget = void;
+var OTACrossSourceRouteBefore = void;
+var OTACrossSourceRouteSession = void;
+var OTACrossSourceRouteDepth = 0;
+
+function OTACSrcMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function OTACSrcInteger(v) { return (typeof v == 'Integer'); }
+function OTACSrcGlobal(name) { try { return global[name]; } catch (e) { return void; } }
+function OTACSrcIsFunction(v) {
+    if (OTACSrcMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function OTACSrcError(e) {
+    if (OTACSrcMissing(e)) return 'void';
+    try { if (!OTACSrcMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+function OTACSrcLog(s) {
+    try { OTASceneLog('[OTA][CROSS-SOURCE] ' + s); }
+    catch (e) {
+        try { Debug.message('[OTA][CROSS-SOURCE] ' + s); } catch (e2) {}
+    }
+}
+function OTACSrcRaise(code, detail) {
+    var msg = '' + code + (OTACSrcMissing(detail) ? '' : (':' + detail));
+    OTACrossSourceLastError = msg;
+    throw new global.Exception(msg);
+}
+function OTACSrcU32(v) { return (0 + v) & 0xffffffff; }
+
+var OTACSrcO = %[host: global];
+function OTACSrcRead32(addr) {
+    var fn = OTACSrcO.host.RMemoryRead32;
+    if (OTACSrcIsFunction(fn) != 1) OTACSrcRaise('CROSS_SOURCE_READER_MISSING');
+    return fn(this.memory, OTACSrcU32(addr));
+}
+function OTACSrcWrite32(addr, value) {
+    var fn = OTACSrcO.host.RMemoryWrite32;
+    if (OTACSrcIsFunction(fn) != 1) OTACSrcRaise('CROSS_SOURCE_WRITER_MISSING');
+    fn(this.memory, OTACSrcU32(addr), OTACSrcU32(value));
+}
+function OTACSrcRead8(addr) {
+    var fn = OTACSrcO.host.RMemoryRead8;
+    if (OTACSrcIsFunction(fn) != 1) OTACSrcRaise('CROSS_SOURCE_BYTE_READER_MISSING');
+    return fn(this.memory, OTACSrcU32(addr));
+}
+
+function OTACSrcMemRead32(memory, addr) {
+    var fn = OTACSrcGlobal('RMemoryRead32');
+    if (OTACSrcIsFunction(fn) != 1) return 0;
+    try { return fn(memory, OTACSrcU32(addr)) & 0xffffffff; } catch (e) { return 0; }
+}
+function OTACSrcMemWrite32(memory, addr, value) {
+    var fn = OTACSrcGlobal('RMemoryWrite32');
+    if (OTACSrcIsFunction(fn) != 1) return 0;
+    try { fn(memory, OTACSrcU32(addr), OTACSrcU32(value)); return 1; } catch (e) { return 0; }
+}
+function OTACSrcReadCString(memory, addr, maxBytes) {
+    var fn = OTACSrcGlobal('RMemoryRead8');
+    if (OTACSrcIsFunction(fn) != 1 || !OTACSrcInteger(addr) || (0 + addr) == 0) return '';
+    var out = '';
+    var i = 0;
+    while (i < maxBytes) {
+        var b = 0;
+        try { b = fn(memory, OTACSrcU32(addr + i)) & 255; } catch (e) { return ''; }
+        if (b == 0) break;
+        if (b < 32 || b > 126) return '';
+        try { out = out + ($b); } catch (e2) { return ''; }
+        i = i + 1;
+    }
+    return out;
+}
+function OTACSrcNormalizeName(text) {
+    var s = '' + text;
+    if (s == '') return '';
+    var slash = s.length - 1;
+    while (slash >= 0) {
+        var ch = s.substr(slash, 1);
+        if (ch == '/' || ch == '\\') break;
+        slash = slash - 1;
+    }
+    if (slash >= 0) s = s.substr(slash + 1);
+    if (s.length >= 4 && s.substr(s.length - 4, 4).toLowerCase() == '.tob')
+        s = s.substr(0, s.length - 4);
+    if (s.length >= 4 && s.substr(0, 4).toLowerCase() == 'ota_')
+        s = s.substr(4);
+    return s.toLowerCase();
+}
+
+// ---------------------------------------------------------------- catalog rows
+
+function OTACSrcSeedRows() {
+    var out = [];
+    var scenes = void;
+    try { scenes = global.OTAContScenes; } catch (e) { scenes = void; }
+    if (!OTACSrcMissing(scenes) && OTACSrcInteger(scenes.count)) {
+        var i = 0;
+        while (i < scenes.count) {
+            var sc = scenes[i];
+            if (!OTACSrcMissing(sc) && !OTACSrcMissing(sc.id)
+                && !OTACSrcMissing(sc.bundle) && !OTACSrcMissing(sc.sha)
+                && !OTACSrcMissing(sc.data)) {
+                var sid = '' + sc.id;
+                if (sid.length >= 4 && sid.substr(0, 4) == 'ota_') sid = sid.substr(4);
+                out.push(%[id: '' + sc.bundle, source_id: sid,
+                    source: sid + '.tob', storage: '' + sc.data,
+                    source_sha256: '' + sc.sha, status: 'exported',
+                    entry_offset: (OTACSrcMissing(sc.entry) ? 0 : (0 + sc.entry))]);
+            }
+            i = i + 1;
+        }
+    }
+    // Root row from the fixed 155 boot pin, if the continuation table did not
+    // carry it.
+    var rootId = '';
+    try { rootId = '' + global.K09BuildBundleId; } catch (e2) { rootId = ''; }
+    if (rootId != '') {
+        var stem = rootId;
+        var dash = stem.indexOf('-');
+        if (dash > 0) stem = stem.substr(0, dash);
+        var exists = 0;
+        var j = 0;
+        while (j < out.count) {
+            if (('' + out[j].source_id) == ('' + stem)) { exists = 1; break; }
+            j = j + 1;
+        }
+        if (exists == 0) {
+            var rootSha = '';
+            try { rootSha = '' + global.K09BuildExpectedSourceSha; } catch (e3) { rootSha = ''; }
+            var rootStorage = '';
+            try { rootStorage = '' + global.K09BuildBundleTarget; } catch (e4) { rootStorage = ''; }
+            var rootEntry = 0;
+            try { rootEntry = 0 + global.OTAExpectedEntryOffset; } catch (e5) { rootEntry = 0; }
+            out.push(%[id: rootId, source_id: stem, source: stem + '.tob',
+                storage: rootStorage, source_sha256: rootSha, status: 'exported',
+                entry_offset: rootEntry]);
+        }
+    }
+    return out;
+}
+
+function OTACSrcCatalog() {
+    var catalog = void;
+    try { catalog = global.RSceneBundleRegistryCatalog; } catch (e) { catalog = void; }
+    if (OTACSrcMissing(catalog) || !OTACSrcInteger(catalog.count)) {
+        catalog = [];
+        global.RSceneBundleRegistryCatalog = catalog;
+    }
+    return catalog;
+}
+
+function OTACSrcRegisterRow(row) {
+    if (OTACSrcMissing(row) || OTACSrcMissing(row.source_id) || OTACSrcMissing(row.id))
+        return 0;
+    var catalog = OTACSrcCatalog();
+    var i = 0;
+    while (i < catalog.count) {
+        var old = catalog[i];
+        if (!OTACSrcMissing(old) && !OTACSrcMissing(old.source_id)
+            && ('' + old.source_id).toLowerCase() == ('' + row.source_id).toLowerCase()) {
+            catalog[i] = row;
+            return 1;
+        }
+        i = i + 1;
+    }
+    catalog.push(row);
+    return 1;
+}
+
+function OTACSrcInstallCatalog(extraRows) {
+    var seeds = OTACSrcSeedRows();
+    if (!OTACSrcMissing(extraRows) && OTACSrcInteger(extraRows.count)) {
+        var e = 0;
+        while (e < extraRows.count) { seeds.push(extraRows[e]); e = e + 1; }
+    }
+    var i = 0;
+    while (i < seeds.count) { OTACSrcRegisterRow(seeds[i]); i = i + 1; }
+    OTACrossSourceRows = seeds;
+    try { global.RSceneBundleRegistryCatalogCount = OTACSrcCatalog().count; } catch (e2) {}
+    return seeds.count;
+}
+
+function OTACSrcFindRowByName(name) {
+    var key = OTACSrcNormalizeName(name);
+    if (key == '') return void;
+    var catalog = OTACSrcCatalog();
+    var i = 0;
+    while (i < catalog.count) {
+        var row = catalog[i];
+        if (!OTACSrcMissing(row)) {
+            if (!OTACSrcMissing(row.source_id)
+                && OTACSrcNormalizeName(row.source_id) == key) return row;
+            if (!OTACSrcMissing(row.source)
+                && OTACSrcNormalizeName(row.source) == key) return row;
+        }
+        i = i + 1;
+    }
+    return void;
+}
+
+function OTACSrcFindBundleInData(id) {
+    var data = void;
+    try { data = global.RSceneBundleData; } catch (e) { data = void; }
+    if (OTACSrcMissing(data) || !OTACSrcInteger(data.count)) return void;
+    var i = 0;
+    while (i < data.count) {
+        var b = data[i];
+        if (!OTACSrcMissing(b) && !OTACSrcMissing(b.id) && ('' + b.id) == ('' + id))
+            return b;
+        i = i + 1;
+    }
+    return void;
+}
+
+function OTACSrcBundleMatchesStem(bundle, stem) {
+    if (OTACSrcMissing(bundle)) return 0;
+    if (!OTACSrcMissing(bundle.id)) {
+        var id = ('' + bundle.id).toLowerCase();
+        if (id == ('' + stem).toLowerCase()) return 1;
+        if (id.indexOf(('' + stem).toLowerCase() + '-') == 0) return 1;
+    }
+    if (!OTACSrcMissing(bundle.source) && !OTACSrcMissing(bundle.source.name)) {
+        if (OTACSrcNormalizeName(bundle.source.name) == ('' + stem).toLowerCase()) return 1;
+    }
+    return 0;
+}
+
+function OTACSrcLoadBundle(id) {
+    var wanted = '' + id;
+    var cached = OTACSrcFindBundleInData(wanted);
+    if (!OTACSrcMissing(cached)) return cached;
+    var row = OTACSrcFindRowByName(wanted);
+    var stem = wanted;
+    var dash = stem.indexOf('-');
+    if (dash > 0) stem = stem.substr(0, dash);
+    if (!OTACSrcMissing(row) && !OTACSrcMissing(row.source_id))
+        stem = '' + row.source_id;
+    var storage = 'ota_scene_' + stem + '_bundle_data.tjs';
+    if (!OTACSrcMissing(row) && !OTACSrcMissing(row.storage) && ('' + row.storage) != '')
+        storage = '' + row.storage;
+    var previous = void;
+    try { previous = global.RSceneBundleData; } catch (e0) { previous = void; }
+    try {
+        UOTAExecStorage(storage);
+    } catch (eLoad) {
+        try { global.RSceneBundleData = previous; } catch (eRestore) {}
+        OTACSrcRaise('CROSS_SOURCE_BUNDLE_LOAD_FAILED', storage + ':' + OTACSrcError(eLoad));
+    }
+    var loadedData = void;
+    try { loadedData = global.RSceneBundleData; } catch (e1) { loadedData = void; }
+    var loaded = void;
+    if (!OTACSrcMissing(loadedData) && OTACSrcInteger(loadedData.count)) {
+        var i = 0;
+        while (i < loadedData.count) {
+            var b = loadedData[i];
+            if (!OTACSrcMissing(b) && OTACSrcBundleMatchesStem(b, stem)) { loaded = b; break; }
+            i = i + 1;
+        }
+    }
+    var cache = previous;
+    if (OTACSrcMissing(cache) || !OTACSrcInteger(cache.count)) cache = [];
+    if (!OTACSrcMissing(loaded)) {
+        var exists = 0;
+        var j = 0;
+        while (j < cache.count) {
+            if (!OTACSrcMissing(cache[j]) && !OTACSrcMissing(cache[j].id)
+                && ('' + cache[j].id) == ('' + loaded.id)) { exists = 1; break; }
+            j = j + 1;
+        }
+        if (exists == 0) cache.push(loaded);
+    }
+    global.RSceneBundleData = cache;
+    if (OTACSrcMissing(loaded))
+        OTACSrcRaise('CROSS_SOURCE_BUNDLE_NOT_FOUND', wanted + ':' + storage);
+    if (!OTACSrcMissing(row) && !OTACSrcMissing(row.source_sha256)
+        && ('' + row.source_sha256) != ''
+        && !OTACSrcMissing(loaded.source)
+        && ('' + loaded.source.sha256) != ('' + row.source_sha256))
+        OTACSrcRaise('CROSS_SOURCE_BUNDLE_SHA_MISMATCH', wanted);
+    OTACSrcLog('bundle loaded id=' + loaded.id + ' storage=' + storage);
+    return loaded;
+}
+
+// ------------------------------------------------------------------ resolver
+
+function OTACSrcResolve(sourceArg, payload, result, world, service) {
+    var text = '';
+    if (typeof sourceArg == 'String') text = '' + sourceArg;
+    else if (OTACSrcInteger(sourceArg) && (0 + sourceArg) != 0) {
+        var memory = void;
+        try { memory = service.memory; } catch (e0) { memory = void; }
+        if (!OTACSrcMissing(memory)) text = OTACSrcReadCString(memory, sourceArg, 128);
+    }
+    if (text == '' && !OTACSrcMissing(payload)) {
+        var texts = void;
+        try { texts = payload.param_texts; } catch (e1) { texts = void; }
+        if (!OTACSrcMissing(texts) && OTACSrcInteger(texts.count)) {
+            var i = 0;
+            while (i < texts.count && text == '') {
+                if (typeof texts[i] == 'String') text = '' + texts[i];
+                i = i + 1;
+            }
+        }
+        var items = void;
+        try { items = payload.evaluated_items; } catch (e2) { items = void; }
+        if (text == '' && !OTACSrcMissing(items) && OTACSrcInteger(items.count)) {
+            var j = 0;
+            while (j < items.count && text == '') {
+                var ev = items[j];
+                if (!OTACSrcMissing(ev) && ('' + ev.kind) == 'string'
+                    && typeof ev.text == 'String') text = '' + ev.text;
+                j = j + 1;
+            }
+        }
+    }
+    var key = OTACSrcNormalizeName(text);
+    if (key == '') return void;
+    var row = OTACSrcFindRowByName(key);
+    if (!OTACSrcMissing(row) && !OTACSrcMissing(row.source_id)) {
+        var spec = %[source_id: '' + row.source_id];
+        if (!OTACSrcMissing(row.entry_offset) && OTACSrcInteger(row.entry_offset))
+            spec.entry_offset = 0 + row.entry_offset;
+        return spec;
+    }
+    // Unknown names stay typed at the registry; do not invent a row or offset.
+    return %[source_id: key];
+}
+
+// ------------------------------------------------------------------- runtime
+
+function OTACSrcEnsureList(service, ctx) {
+    var rd = OTACSrcGlobal('RMemoryRead32');
+    var wr = OTACSrcGlobal('RMemoryWrite32');
+    if (OTACSrcIsFunction(rd) != 1 || OTACSrcIsFunction(wr) != 1)
+        OTACSrcRaise('CROSS_SOURCE_RUNTIME_IO_MISSING');
+    var head = 0;
+    try { head = rd(service.memory, OTACSrcU32(ctx + 0x18)) & 0xffffffff; } catch (e0) { head = 0; }
+    if (head != 0) {
+        try {
+            var next = rd(service.memory, head) & 0xffffffff;
+            var prev = rd(service.memory, OTACSrcU32(head + 4)) & 0xffffffff;
+            if (next != 0 && prev != 0) return head;
+        } catch (e1) {}
+    }
+    var alloc = OTACSrcGlobal('RSceneProductLowControlScriptAlloc');
+    if (OTACSrcIsFunction(alloc) != 1)
+        OTACSrcRaise('CROSS_SOURCE_LIST_ALLOCATOR_MISSING');
+    head = alloc(service, 8) & 0xffffffff;
+    if (head == 0) OTACSrcRaise('CROSS_SOURCE_LIST_ALLOC_FAILED');
+    wr(service.memory, head, head);
+    wr(service.memory, OTACSrcU32(head + 4), head);
+    wr(service.memory, OTACSrcU32(ctx + 0x18), head);
+    return head;
+}
+
+function OTACSrcEnsureRuntime(service, ctx) {
+    if (OTACSrcMissing(service) || OTACSrcMissing(service.memory)
+        || !OTACSrcInteger(ctx))
+        OTACSrcRaise('CROSS_SOURCE_RUNTIME_SERVICE_INVALID');
+    if (service.script_runtime == 1) {
+        if (OTACSrcInteger(service.script_ctx) && (0 + service.script_ctx) != (0 + ctx))
+            OTACSrcRaise('CROSS_SOURCE_RUNTIME_OTHER_CTX', '' + service.script_ctx);
+        return %[ok: 1, reused: 1, ctx: ctx,
+            stack_base: service.script_stack_base,
+            stack_size: service.script_stack_size,
+            head: service.script_head];
+    }
+    var rd = OTACSrcGlobal('RMemoryRead32');
+    var wr = OTACSrcGlobal('RMemoryWrite32');
+    if (OTACSrcIsFunction(rd) != 1 || OTACSrcIsFunction(wr) != 1)
+        OTACSrcRaise('CROSS_SOURCE_RUNTIME_IO_MISSING');
+    if (OTACSrcMissing(service.script_arena)) {
+        var arenaFn = OTACSrcGlobal('RSceneProductLowControlScriptEnsureArena');
+        if (OTACSrcIsFunction(arenaFn) != 1)
+            OTACSrcRaise('CROSS_SOURCE_ARENA_FN_MISSING');
+        arenaFn(service, 8);
+    }
+    var begin = 0;
+    var end = 0;
+    try { begin = rd(service.memory, OTACSrcU32(ctx + 8)) & 0xffffffff; } catch (e0) { begin = 0; }
+    try { end = rd(service.memory, OTACSrcU32(ctx + 12)) & 0xffffffff; } catch (e1) { end = 0; }
+    var haveStack = 0;
+    if (begin != 0 && end >= begin && (end - begin) <= 0x1000000) haveStack = 1;
+    if (haveStack == 0) {
+        var stackFn = OTACSrcGlobal('RSceneProductLowControlScriptEnsureStack');
+        if (OTACSrcIsFunction(stackFn) != 1)
+            OTACSrcRaise('CROSS_SOURCE_STACK_FN_MISSING');
+        var stack = stackFn(service);
+        begin = 0 + service.script_stack_base;
+        end = begin;
+        wr(service.memory, OTACSrcU32(ctx + 8), begin);
+        wr(service.memory, OTACSrcU32(ctx + 12), end);
+    }
+    var head = OTACSrcEnsureList(service, ctx);
+    var stackEnd = end;
+    if (end > begin) {
+        // Preserve the full containing region so a later push does not run
+        // past the real stack object.
+        try {
+            var regions = service.memory.regions;
+            var ri = 0;
+            while (ri < regions.count) {
+                var rr = regions[ri];
+                if (!OTACSrcMissing(rr) && OTACSrcInteger(rr.base)
+                    && OTACSrcInteger(rr.size)
+                    && begin >= (0 + rr.base)
+                    && begin < ((0 + rr.base) + (0 + rr.size))) {
+                    stackEnd = (0 + rr.base) + (0 + rr.size);
+                    break;
+                }
+                ri = ri + 1;
+            }
+        } catch (eRegions) { stackEnd = end; }
+    } else {
+        // The root bootstrap represents the current object as a one-cell
+        // vector with ctx+8 == ctx+12.  Cleanup is empty-safe; the next
+        // select publishes one metadata object into that cell.  Give the
+        // model exactly one 4-byte slot, not the whole source region.
+        stackEnd = begin + 4;
+    }
+    service.script_runtime = 1;
+    service.script_ctx = ctx;
+    service.script_stack_base = begin;
+    service.script_stack_next = end;
+    service.script_stack_size = (end >= begin) ? (end - begin) : 0;
+    service.script_stack_end = stackEnd;
+    service.script_depth = 0;
+    service.script_head = head;
+    if (OTACSrcMissing(service.script_named_count)) service.script_named_count = 0;
+    if (OTACSrcMissing(service.script_objects)) service.script_objects = 0;
+    if (OTACSrcMissing(service.script_frames)) service.script_frames = 0;
+    // The helper identities 0x518180/0x518194 are model addresses, not source
+    // constants.  The find/release wrappers below use them directly, so no
+    // script_constants region is allocated and the projection hole is not
+    // touched.
+    OTACrossSourceCounts.runtime_ensured = (0 + OTACrossSourceCounts.runtime_ensured) + 1;
+    OTACSrcLog('runtime ctx=' + ctx + ' stack=' + begin + '+' + (end - begin)
+        + ' head=' + head + ' constants=model_identity_no_region');
+    return %[ok: 1, reused: 0, ctx: ctx, stack_base: begin,
+        stack_size: (end - begin), head: head];
+}
+
+// ------------------------------------------------------- model identity fixups
+
+function OTACSrcFindNamed(rd, ctx, name, foreign) {
+    OTACrossSourceCounts.find_named = (0 + OTACrossSourceCounts.find_named) + 1;
+    var head = rd(OTACSrcU32(ctx + 0x18));
+    var node = rd(head);
+    var ix = 0;
+    if (node != head) {
+        // Direct helper identity.  The original R model reads the 4 bytes at
+        // 0x518180 only to pass this address to the compare callback; the AS
+        // record code uses the helper address itself.
+        var cmpTarget = 0x518180;
+        while (node != head) {
+            var obj = rd(OTACSrcU32(node + 8));
+            var text = rd(OTACSrcU32(obj + 4));
+            var r = foreign(cmpTarget, [text, name]);
+            if (r == 0) break;
+            node = rd(node);
+            head = rd(OTACSrcU32(ctx + 0x18));
+            ix = ix + 1;
+        }
+    }
+    return %[node: node, index: ix, found: (node != head)];
+}
+
+function OTACSrcReleaseObject(rd, wr, obj, foreign) {
+    OTACrossSourceCounts.release_object = (0 + OTACrossSourceCounts.release_object) + 1;
+    if (obj == 0) return;
+    var a = rd(OTACSrcU32(obj));
+    if (a != 0) {
+        // Direct helper identity; see OTACSrcFindNamed.
+        foreign(0x518194, [a]);
+        wr(OTACSrcU32(obj), 0);
+    }
+    var b = rd(OTACSrcU32(obj + 4));
+    if (b != 0) {
+        foreign(0x44b6b0, [b]);
+        wr(OTACSrcU32(obj + 4), 0);
+    }
+    foreign(0x44b6b0, [obj]);
+}
+
+function OTACSrcCallJump(rd, wr, ctx, args, invoke) {
+    var fn = OTACrossSourceOriginalCallJump;
+    if (OTACSrcIsFunction(fn) != 1) OTACSrcRaise('CROSS_SOURCE_CALL_JUMP_MISSING');
+    var ret = fn(rd, wr, ctx, args, invoke);
+    // The transition load hook does not know whether select came from a jump
+    // or a load; the record-level control already knows.  Keep the source route
+    // typed as jump so counters/route events are not mislabeled as load.  This
+    // does not write a PC or a scene flag.
+    try {
+        var svc = OTACrossSourceService;
+        if (!OTACSrcMissing(svc) && !OTACSrcMissing(svc.cross_source_session)) {
+            var s = svc.cross_source_session;
+            if (!OTACSrcMissing(s.pending_load)) s.pending_load.intent = 'jump';
+            s.last_control = 'jump';
+            s.intent_hint = 'jump';
+        }
+    } catch (e0) {}
+    return ret;
+}
+
+function OTACSrcAcceptTarget(state, w, target, rec) {
+    var fn = OTACrossSourceOriginalAcceptTarget;
+    if (OTACSrcIsFunction(fn) != 1) OTACSrcRaise('CROSS_SOURCE_ACCEPT_TARGET_MISSING');
+    var session = void;
+    var current = void;
+    try { if (!OTACSrcMissing(state)) session = state.cross_source; } catch (eS) { session = void; }
+    try { if (!OTACSrcMissing(state)) current = state.worlds[state.active_world]; } catch (eW) { current = void; }
+    var fromKey = '';
+    var fromOffset = 0;
+    try { if (!OTACSrcMissing(session)) fromKey = '' + session.active_view_key; } catch (eK) { fromKey = ''; }
+    try {
+        if (!OTACSrcMissing(current))
+            fromOffset = (0 + current.cursor) - (0 + current.source_base);
+    } catch (eO) { fromOffset = 0; }
+    var saved = OTACrossSourceRouteBefore;
+    var savedSession = OTACrossSourceRouteSession;
+    OTACrossSourceRouteBefore = %[from_key: fromKey, from_offset: fromOffset];
+    OTACrossSourceRouteSession = session;
+    OTACrossSourceRouteDepth = (0 + OTACrossSourceRouteDepth) + 1;
+    var out = void;
+    try { out = fn(state, w, target, rec); }
+    catch (eA) {
+        OTACrossSourceRouteDepth = (0 + OTACrossSourceRouteDepth) - 1;
+        OTACrossSourceRouteBefore = saved;
+        OTACrossSourceRouteSession = savedSession;
+        throw eA;
+    }
+    OTACrossSourceRouteDepth = (0 + OTACrossSourceRouteDepth) - 1;
+    OTACrossSourceRouteBefore = saved;
+    OTACrossSourceRouteSession = savedSession;
+    return out;
+}
+
+function OTACSrcInstallModelFixups() {
+    if (OTACrossSourceFindNamedInstalled == 0) {
+        var find = OTACSrcGlobal('RScriptFindNamed');
+        if (OTACSrcIsFunction(find) == 1) {
+            global.OTACrossSourceOriginalFindNamed = find;
+            global.RScriptFindNamed = OTACSrcFindNamed;
+            OTACrossSourceFindNamedInstalled = 1;
+        }
+    }
+    if (OTACrossSourceReleaseInstalled == 0) {
+        var release = OTACSrcGlobal('RScriptReleaseObject');
+        if (OTACSrcIsFunction(release) == 1) {
+            global.OTACrossSourceOriginalReleaseObject = release;
+            global.RScriptReleaseObject = OTACSrcReleaseObject;
+            OTACrossSourceReleaseInstalled = 1;
+        }
+    }
+    if (OTACrossSourceCallJumpInstalled == 0) {
+        var callJump = OTACSrcGlobal('RRecordCallJump');
+        if (OTACSrcIsFunction(callJump) == 1) {
+            OTACrossSourceOriginalCallJump = callJump;
+            global.RRecordCallJump = OTACSrcCallJump;
+            OTACrossSourceCallJumpInstalled = 1;
+        }
+    }
+    if (OTACrossSourceAcceptTargetInstalled == 0) {
+        var accept = OTACSrcGlobal('RSceneBundleTransitionAcceptTarget');
+        if (OTACSrcIsFunction(accept) == 1) {
+            OTACrossSourceOriginalAcceptTarget = accept;
+            global.RSceneBundleTransitionAcceptTarget = OTACSrcAcceptTarget;
+            OTACrossSourceAcceptTargetInstalled = 1;
+        }
+    }
+    return OTACrossSourceFindNamedInstalled + OTACrossSourceReleaseInstalled
+        + OTACrossSourceCallJumpInstalled + OTACrossSourceAcceptTargetInstalled;
+}
+
+// --------------------------------------------------------------- dispatch
+
+function OTACSrcIsScriptTarget(target) {
+    if (!OTACSrcInteger(target)) return 0;
+    var t = OTACSrcU32(target);
+    return (t == 0x4acd20 || t == 0x4acf80 || t == 0x4ac960) ? 1 : 0;
+}
+
+function OTACSrcClassifyTarget(target) {
+    if (!OTACSrcInteger(target)) return 'invalid';
+    var t = OTACSrcU32(target);
+    if (t == 0x4acd20) return 'cleanup';
+    if (t == 0x4acf80) return 'select';
+    if (t == 0x4ac960) return 'load';
+    if (t == 0x4ad0a0) return 'jump';
+    if (t == 0x4ad120) return 'return';
+    if (t == 0x4ad010) return 'call';
+    return 'native';
+}
+
+function OTACSrcDispatch(service, target, ctx, args, payload) {
+    var kind = OTACSrcClassifyTarget(target);
+    if (kind == 'jump') OTACrossSourceCounts.jump = (0 + OTACrossSourceCounts.jump) + 1;
+    else if (kind == 'return') OTACrossSourceCounts.ret = (0 + OTACrossSourceCounts.ret) + 1;
+    else if (kind == 'call') OTACrossSourceCounts.call = (0 + OTACrossSourceCounts.call) + 1;
+    else if (kind == 'cleanup') OTACrossSourceCounts.cleanup = (0 + OTACrossSourceCounts.cleanup) + 1;
+    else if (kind == 'select') OTACrossSourceCounts.select = (0 + OTACrossSourceCounts.select) + 1;
+    else if (kind == 'load') OTACrossSourceCounts.load = (0 + OTACrossSourceCounts.load) + 1;
+    if (OTACSrcIsScriptTarget(target) == 1) {
+        try {
+            var rt = OTACSrcEnsureRuntime(service, ctx);
+            OTACrossSourceLastAction = kind + ':runtime';
+        } catch (eRt) {
+            OTACSrcLog('runtime failed kind=' + kind + ' cause=' + OTACSrcError(eRt));
+            throw eRt;
+        }
+    }
+    var fn = OTACrossSourceLowControlDispatch;
+    if (OTACSrcIsFunction(fn) != 1)
+        OTACSrcRaise('CROSS_SOURCE_LOW_DISPATCH_MISSING');
+    // The canonical low-control dispatcher owns control_before/control_after,
+    // cleanup/select/load and the RRecordCallJump/Return resolution.  This
+    // wrapper only guarantees the runtime shape; it does not synthesize PCs.
+    return fn(service, target, ctx, args, payload);
+}
+
+function OTACSrcInstallDispatch() {
+    var current = OTACSrcGlobal('RSceneProductLowControlDispatchScript');
+    if (OTACSrcIsFunction(current) != 1) {
+        OTACSrcLog('dispatch install skipped reason=low_dispatch_missing');
+        return 0;
+    }
+    var canonical = OTACSrcGlobal('OTAStateOriginalLowRuntimeDispatchScript');
+    if (OTACSrcIsFunction(canonical) == 1) OTACrossSourceLowControlDispatch = canonical;
+    else OTACrossSourceLowControlDispatch = current;
+    if (OTACrossSourcePreviousDispatch === current) return 1;
+    OTACrossSourcePreviousDispatch = current;
+    global.RSceneProductLowControlDispatchScript = OTACSrcDispatch;
+    OTACSrcLog('dispatch wrapped canonical=' +
+        (OTACSrcIsFunction(canonical) == 1 ? 'OTAStateOriginalLowRuntimeDispatchScript' : 'current'));
+    return 1;
+}
+
+// --------------------------------------------------------------- transition
+
+var OTACSrcUiSnapshots = %[];
+var OTACrossSourceUiCurrentId = '';
+
+function OTACSrcUiInt(v) { return OTACSrcInteger(v) ? (0 + v) : 0; }
+
+function OTACSrcSaveUiSnapshot(id) {
+    if (OTACSrcMissing(id) || ('' + id) == '') return 0;
+    var table = OTACSrcGlobal('OTAContTable');
+    if (OTACSrcMissing(table)) return 0;
+    var snap = %[table: table,
+        line: OTACSrcGlobal('OTAContLineIndex'),
+        scene: OTACSrcGlobal('OTAContCurrentScene'),
+        demo_line_count: OTACSrcGlobal('UIDemoLineCount'),
+        demo_speaker: OTACSrcGlobal('UIDemoSpeaker'),
+        demo_text: OTACSrcGlobal('UIDemoText'),
+        demo_scene_id: OTACSrcGlobal('UIDemoSceneId'),
+        demo_lineno: OTACSrcGlobal('UIDemoLineno'),
+        story_cur: OTACSrcGlobal('UIStoryCur'),
+        dlg_line: OTACSrcGlobal('UIDlgLine'),
+        dlg_typed: OTACSrcGlobal('UIDlgTyped'),
+        dlg_typing: OTACSrcGlobal('UIDlgTyping'),
+        dlg_choices: OTACSrcGlobal('UIDlgChoicesOpen'),
+        story_played: OTACSrcGlobal('UIStoryPlayed'),
+        story_cue: OTACSrcGlobal('UIStoryCuePos')];
+    OTACSrcUiSnapshots['' + id] = snap;
+    return 1;
+}
+
+function OTACSrcUiCall(name) {
+    var fn = OTACSrcGlobal(name);
+    if (OTACSrcIsFunction(fn) != 1) return 0;
+    try { fn(); return 1; } catch (e) {
+        OTACrossSourceLastError = 'CROSS_SOURCE_SCENE_UI:' + name + ':' + OTACSrcError(e);
+        OTACSrcLog(OTACrossSourceLastError);
+        return 0;
+    }
+}
+
+function OTACSrcRestoreUiSnapshot(id) {
+    var snap = void;
+    try { snap = OTACSrcUiSnapshots['' + id]; } catch (e0) { snap = void; }
+    if (OTACSrcMissing(snap) || OTACSrcMissing(snap.table)) return 0;
+    try {
+        global.UIStoryScene = snap.table;
+        global.OTAContTable = snap.table;
+        global.OTAContLineIndex = snap.line;
+        global.OTAContCurrentScene = snap.scene;
+        global.OTASceneId = '' + snap.scene;
+        global.UIDemoLineCount = snap.demo_line_count;
+        global.UIDemoSpeaker = snap.demo_speaker;
+        global.UIDemoText = snap.demo_text;
+        global.UIDemoSceneId = snap.demo_scene_id;
+        global.UIDemoLineno = snap.demo_lineno;
+        global.UIStoryCur = snap.story_cur;
+        global.UIDlgLine = snap.dlg_line;
+        global.UIDlgTyped = snap.dlg_typed;
+        global.UIDlgTyping = snap.dlg_typing;
+        global.UIDlgChoicesOpen = snap.dlg_choices;
+        global.UIStoryPlayed = snap.story_played;
+        global.UIStoryCuePos = snap.story_cue;
+    } catch (e1) {
+        OTACrossSourceLastError = 'CROSS_SOURCE_SCENE_UI_RESTORE:' + OTACSrcError(e1);
+        return 0;
+    }
+    OTACSrcUiCall('uiStoryApplyScene');
+    OTACSrcUiCall('uiStoryApplyBgm');
+    OTACSrcUiCall('uiStagingSceneLoad');
+    // The apply calls may reset the dialog cursor; restore the saved text
+    // position after the visual/audio apply, then apply the saved stage line.
+    try {
+        global.OTAContTable = snap.table;
+        global.OTAContLineIndex = snap.line;
+        global.UIDlgLine = snap.dlg_line;
+        global.UIDlgTyped = snap.dlg_typed;
+        global.UIDlgTyping = snap.dlg_typing;
+        global.UIDlgChoicesOpen = snap.dlg_choices;
+        global.UIStoryCur = snap.story_cur;
+        global.UIStoryPlayed = snap.story_played;
+        global.UIStoryCuePos = snap.story_cue;
+    } catch (eRestore) {}
+    var idx = OTACSrcUiInt(snap.line) - 1;
+    var apply = OTACSrcGlobal('OTAContApplyAt');
+    if (OTACSrcIsFunction(apply) == 1 && idx >= 0) {
+        try { apply(idx); } catch (e2) {
+            OTACrossSourceLastError = 'CROSS_SOURCE_SCENE_UI_APPLY:' + OTACSrcError(e2);
+        }
+    }
+    OTACSrcLog('scene ui restored id=' + id + ' line=' + snap.line);
+    return 1;
+}
+
+function OTACSrcLoadSceneUi(def, sourceId) {
+    if (OTACSrcMissing(def)) return 0;
+    var table = '';
+    var rows = 0;
+    var id = 'ota_' + ('' + sourceId).toLowerCase();
+    try { table = '' + def.table; } catch (e0) { table = ''; }
+    try { rows = 0 + def.rows; } catch (e1) { rows = 0; }
+    try { if (!OTACSrcMissing(def.id)) id = '' + def.id; } catch (e2) {}
+    var load = OTACSrcGlobal('OTAContLoadTable');
+    if (OTACSrcIsFunction(load) != 1) return 0;
+    try {
+        load(table, id, rows);
+    } catch (e3) {
+        OTACrossSourceLastError = 'CROSS_SOURCE_SCENE_UI_LOAD:' + OTACSrcError(e3);
+        OTACSrcLog(OTACrossSourceLastError);
+        return 0;
+    }
+    try {
+        global.OTAContCurrentScene = id;
+        global.OTASceneId = id;
+        if (!OTACSrcMissing(def.entry)) global.OTAExpectedEntryOffset = 0 + def.entry;
+        if (!OTACSrcMissing(def.first))
+            global.OTAContextData.first_param_cursor = 0 + def.first;
+        global.OTANativeProjectTableAddr = 0;
+        global.OTANativeSourceBase = 0;
+        global.OTAContBoundaryDone = 0;
+    } catch (e4) {}
+    var audio = OTACSrcGlobal('OTAAudioOnScene');
+    if (OTACSrcIsFunction(audio) == 1) {
+        try { audio(id); } catch (e5) {
+            OTACrossSourceLastError = 'CROSS_SOURCE_SCENE_AUDIO:' + OTACSrcError(e5);
+            OTACSrcLog(OTACrossSourceLastError);
+        }
+    }
+    OTACSrcLog('scene ui loaded id=' + id + ' table=' + table + ' rows=' + rows);
+    return 1;
+}
+
+function OTACSrcApplySceneUi(payload) {
+    if (OTACSrcMissing(payload)) return 0;
+    var oldId = OTACrossSourceUiCurrentId;
+    if (oldId != '') OTACSrcSaveUiSnapshot(oldId);
+    var newId = 'ota_' + ('' + payload.source_id).toLowerCase();
+    var kind = (OTACSrcMissing(payload.kind) ? '' : ('' + payload.kind));
+    var switchingWas = 0;
+    try { switchingWas = 0 + global.OTAContSwitching; } catch (eSw0) { switchingWas = 0; }
+    try { global.OTAContSwitching = 1; } catch (eSw1) {}
+    var ok = 0;
+    if (kind == 'return') {
+        ok = OTACSrcRestoreUiSnapshot(newId);
+        if (ok != 1) OTACSrcLog('scene ui return snapshot missing id=' + newId);
+    } else {
+        var scenes = OTACSrcGlobal('OTAContScenes');
+        var def = void;
+        if (!OTACSrcMissing(scenes) && OTACSrcInteger(scenes.count)) {
+            var i = 0;
+            while (i < scenes.count) {
+                var sc = scenes[i];
+                if (!OTACSrcMissing(sc) && !OTACSrcMissing(sc.id)
+                    && ('' + sc.id).toLowerCase() == newId) { def = sc; break; }
+                i = i + 1;
+            }
+        }
+        if (!OTACSrcMissing(def)) ok = OTACSrcLoadSceneUi(def, payload.source_id);
+        else OTACSrcLog('scene ui def missing id=' + newId);
+    }
+    try { global.OTAContSwitching = switchingWas; } catch (eSw2) {}
+    OTACrossSourceUiCurrentId = newId;
+    return ok;
+}
+
+function OTACSrcAppendAutoRoute(payload) {
+    if ((0 + OTACrossSourceRouteDepth) <= 0) return 0;
+    if (OTACSrcMissing(OTACrossSourceRouteBefore)) return 0;
+    var s = void;
+    try { s = OTACrossSourceRouteSession; } catch (e0) { s = void; }
+    if (OTACSrcMissing(s)) {
+        try { s = OTACrossSourceSession; } catch (e0b) { s = void; }
+    }
+    if (OTACSrcMissing(s) || OTACSrcMissing(payload)) return 0;
+    var toKey = '';
+    try { toKey = '' + s.active_view_key; } catch (e1) { toKey = ''; }
+    var fromKey = '' + OTACrossSourceRouteBefore.from_key;
+    if (fromKey == '' || toKey == '') {
+        OTACSrcLog('auto route identity missing from=' + fromKey + ' to=' + toKey);
+        return 0;
+    }
+    var fromOffset = 0 + OTACrossSourceRouteBefore.from_offset;
+    var toOffset = (0 + payload.cursor) - (0 + payload.source_base);
+    var kind = (OTACSrcMissing(payload.kind) ? '' : ('' + payload.kind));
+    var record = OTACSrcGlobal('RSBTRecordRouteEvent');
+    if (OTACSrcIsFunction(record) == 1) {
+        try {
+            record(s, fromKey, fromOffset, toKey, toOffset, kind);
+            OTACSrcLog('auto route event ' + fromKey + '@' + fromOffset
+                + ' -> ' + toKey + '@' + toOffset + ' kind=' + kind);
+            return 1;
+        } catch (eR) {
+            OTACrossSourceLastError = 'CROSS_SOURCE_ROUTE_EVENT_CALL:' + OTACSrcError(eR);
+            OTACSrcLog(OTACrossSourceLastError);
+            return 0;
+        }
+    }
+    var events = s.route_events;
+    if (OTACSrcMissing(events)) { events = []; s.route_events = events; }
+    events.push(%[sequence: events.count + 1,
+        from_source_key: fromKey,
+        from_offset: fromOffset,
+        to_source_key: toKey,
+        to_offset: toOffset,
+        kind: kind]);
+    OTACSrcLog('auto route event ' + fromKey + '@' + fromOffset
+        + ' -> ' + toKey + '@' + toOffset + ' kind=' + kind);
+    return 1;
+}
+
+function OTACSrcOnSourceChange(payload) {
+    try {
+        if (!OTACSrcMissing(OTACrossSourceSession)
+            && !OTACSrcMissing(OTACrossSourceSession.services)
+            && !OTACSrcMissing(payload)) {
+            var s = OTACrossSourceSession;
+            s.bundle = payload.world.bundle;
+            s.bundle_id = payload.bundle_id;
+            s.bundle_sha256 = payload.source_sha256;
+            s.source_sha256 = payload.source_sha256;
+            s.source_id = payload.source_id;
+            s.world_id = payload.world_id;
+            s.source_base = payload.source_base;
+            s.source_end = payload.source_end;
+            s.cursor = payload.cursor;
+            if (!OTACSrcMissing(s.services.presentation))
+                s.services.presentation.source_sha = payload.source_sha256;
+        }
+    } catch (e0) {}
+    try { global.OTAContCurrentScene = 'ota_' + ('' + payload.source_id).toLowerCase(); } catch (e1) {}
+    try { global.OTASceneId = '' + global.OTAContCurrentScene; } catch (e2) {}
+    try { global.OTAExpectedSourceSha = payload.source_sha256; } catch (e3) {}
+    try { global.K09BuildExpectedSourceSha = payload.source_sha256; } catch (e4) {}
+    try { global.OTAExpectedBundleId = payload.bundle_id; } catch (e5) {}
+    try { global.K09BuildBundleId = payload.bundle_id; } catch (e6) {}
+    try { global.OTAContBoundaryDone = 0; } catch (e7) {}
+    try { OTACSrcAppendAutoRoute(payload); }
+    catch (eRoute) {
+        OTACrossSourceLastError = 'CROSS_SOURCE_ROUTE_EVENT:' + OTACSrcError(eRoute);
+        OTACSrcLog(OTACrossSourceLastError);
+    }
+    try { OTACSrcApplySceneUi(payload); }
+    catch (eUi) {
+        OTACrossSourceLastError = 'CROSS_SOURCE_SCENE_UI_APPLY_TOP:' + OTACSrcError(eUi);
+        OTACSrcLog(OTACrossSourceLastError);
+    }
+    OTACrossSourceCounts.source_switch = (0 + OTACrossSourceCounts.source_switch) + 1;
+    OTACSrcLog('source switch world=' + payload.world_id + ' bundle=' + payload.bundle_id
+        + ' source=' + payload.source_id + ' kind=' + payload.kind
+        + ' cursor=' + payload.cursor);
+    return 1;
+}
+
+function OTACSrcEnsurePassthrough(service, ctx) {
+    // The runtime is already built by OTACSrcEnsureRuntime (arena/list/stack,
+    // no constants region).  The transition attach only needs the status.
+    var head = -1;
+    try { head = service.script_head; } catch (e0) { head = -1; }
+    return %[ok: 1, installed: 1, reused: 1, ctx: ctx,
+        stack_base: service.script_stack_base,
+        stack_size: service.script_stack_size, head: head];
+}
+
+function OTACSrcReconcileLowControlProjection(world) {
+    if (OTACSrcMissing(world) || OTACSrcMissing(world.memory)
+        || OTACSrcMissing(world.memory.regions))
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_WORLD_MEMORY_MISSING'];
+    var reconcile = OTACSrcGlobal('OTASystemSobReconcileGlobalProjection');
+    if (OTACSrcIsFunction(reconcile) != 1)
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_PROJECTION_RECONCILER_MISSING'];
+    var result = void;
+    try { result = reconcile(world); }
+    catch (eReconcile) {
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_PROJECTION_RECONCILE_FAILED',
+            detail: OTACSrcError(eReconcile)];
+    }
+    if (!OTACSrcInteger(result))
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_PROJECTION_RECONCILE_RESULT_INVALID',
+            detail: result];
+    OTACSrcLog('low-control projection reconciled=' + result
+        + ' regions=' + world.memory.regions.count);
+    return %[ok: 1, reconciled: result, region_count: world.memory.regions.count];
+}
+
+function OTACSrcEnsureLowControlService(world) {
+    if (OTACSrcMissing(world) || OTACSrcMissing(world.init)
+        || OTACSrcMissing(world.memory) || OTACSrcMissing(world.memory.regions)
+        || !OTACSrcInteger(world.ctx))
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_WORLD_CONTRACT_INVALID'];
+    var service = void;
+    try { service = world.init.low_control_service; } catch (e0) { service = void; }
+    if (OTACSrcMissing(service)) {
+        try { service = world.low_control_service; } catch (e1) { service = void; }
+    }
+    if (OTACSrcMissing(service)) {
+        var findFn = OTACSrcGlobal('RSceneProductLowControlFindService');
+        if (OTACSrcIsFunction(findFn) == 1) {
+            try { service = findFn(world); } catch (eFind) { service = void; }
+        }
+    }
+    if (!OTACSrcMissing(service)) {
+        if (service.world !== world)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_SERVICE_WORLD_MISMATCH'];
+        if (service.memory !== world.memory)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_SERVICE_MEMORY_MISMATCH'];
+        if (!OTACSrcInteger(service.ctx) || service.ctx != world.ctx)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_SERVICE_CTX_MISMATCH'];
+    }
+    var installed = 0;
+    if (!OTACSrcMissing(service)) {
+        try { installed = 0 + service.installed; } catch (eInstalled) { installed = 0; }
+    }
+    if (installed != 1) {
+        var projection = OTACSrcReconcileLowControlProjection(world);
+        if (OTACSrcMissing(projection) || OTACSrcMissing(projection.ok)
+            || (0 + projection.ok) != 1)
+            return %[ok: 0,
+                code: (OTACSrcMissing(projection) ? 'CROSS_SOURCE_LOW_CONTROL_PROJECTION_RECONCILE_MISSING' : '' + projection.code),
+                detail: projection];
+    }
+    if (OTACSrcMissing(service)) {
+        var createFn = OTACSrcGlobal('RSceneProductLowControlCreate');
+        if (OTACSrcIsFunction(createFn) != 1)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_FACTORY_MISSING'];
+        try { service = createFn(world, %[label: 'ota-cross-source']); }
+        catch (eCreate) {
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_CREATE_FAILED',
+                detail: OTACSrcError(eCreate)];
+        }
+    }
+    if (OTACSrcMissing(service))
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_CREATE_RETURNED_MISSING'];
+    if (service.world !== world)
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_CREATED_WORLD_MISMATCH'];
+    if (service.memory !== world.memory)
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_CREATED_MEMORY_MISMATCH'];
+    if (!OTACSrcInteger(service.ctx) || service.ctx != world.ctx)
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_CREATED_CTX_MISMATCH'];
+    try { installed = 0 + service.installed; } catch (eInstalled) { installed = 0; }
+    if (installed != 1) {
+        var installFn = OTACSrcGlobal('RSceneProductLowControlInstall');
+        if (OTACSrcIsFunction(installFn) != 1)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_INSTALLER_MISSING'];
+        var status = void;
+        try { status = installFn(service); }
+        catch (eInstall) {
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_INSTALL_FAILED',
+                detail: OTACSrcError(eInstall)];
+        }
+        if (OTACSrcMissing(status) || OTACSrcMissing(status.ok)
+            || (0 + status.ok) != 1)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_INSTALL_STATUS_NOT_OK',
+                detail: status];
+        if (OTACSrcMissing(status.installed) || (0 + status.installed) != 1
+            || status.ctx != service.ctx
+            || OTACSrcMissing(status.table_installed) || (0 + status.table_installed) != 1
+            || OTACSrcMissing(status.import_installed) || (0 + status.import_installed) != 1)
+            return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_INSTALL_STATUS_INCOMPLETE',
+                detail: status];
+    }
+    try { installed = 0 + service.installed; } catch (eInstalled2) { installed = 0; }
+    if (installed != 1)
+        return %[ok: 0, code: 'CROSS_SOURCE_LOW_CONTROL_INSTALL_NOT_VISIBLE'];
+    return %[ok: 1, service: service];
+}
+
+function OTACrossSourceAttach(session, world, options) {
+    if (OTACrossSourceAttached == 1
+        && OTACrossSourceSession === session
+        && OTACrossSourceWorld === world) {
+        return %[ok: 1, attached: 1, reused: 1,
+            state: OTACrossSourceState, service: OTACrossSourceService];
+    }
+    OTACrossSourceAttached = 0;
+    var state = void;
+    if (!OTACSrcMissing(session)) {
+        try { state = session.player_state; } catch (e0) { state = void; }
+    }
+    if (OTACSrcMissing(state) || OTACSrcMissing(world)) {
+        return %[ok: 0, code: 'CROSS_SOURCE_ATTACH_INPUT_MISSING'];
+    }
+    var service = void;
+    try { service = world.init.low_control_service; } catch (e1) { service = void; }
+    if (OTACSrcMissing(service)) {
+        try { service = world.low_control_service; } catch (e2) { service = void; }
+    }
+    if (OTACSrcMissing(service)) {
+        var ensured = OTACSrcEnsureLowControlService(world);
+        if (OTACSrcMissing(ensured) || OTACSrcMissing(ensured.ok)
+            || (0 + ensured.ok) != 1) {
+            var serviceCode = 'CROSS_SOURCE_LOW_CONTROL_SERVICE_MISSING';
+            try { serviceCode = '' + ensured.code; } catch (e3) {}
+            return %[ok: 0, code: serviceCode, detail: ensured];
+        }
+        service = ensured.service;
+        OTACSrcLog('low-control service ready installed=' + service.installed
+            + ' ctx=' + service.ctx);
+    }
+    OTACrossSourceSession = session;
+    OTACrossSourceState = state;
+    OTACrossSourceWorld = world;
+    OTACrossSourceService = service;
+    try { OTACrossSourceUiCurrentId = '' + global.OTAContCurrentScene; }
+    catch (eUi) { OTACrossSourceUiCurrentId = ''; }
+    if (OTACrossSourceUiCurrentId == '') {
+        try { OTACrossSourceUiCurrentId = 'ota_' + ('' + world.transition_source_id).toLowerCase(); }
+        catch (eUi2) { OTACrossSourceUiCurrentId = ''; }
+    }
+    // Refresh rows from the live continuation table at attach time.  H155 sets
+    // OTAContScenes in ota_scene_continuation_native.tjs, which may load after
+    // this module; the load-time install cannot see those rows.
+    try { OTACSrcInstallCatalog(void); } catch (eRows) {
+        OTACSrcLog('catalog refresh skipped cause=' + OTACSrcError(eRows));
+    }
+    OTACSrcInstallModelFixups();
+    var rt = OTACSrcEnsureRuntime(service, world.ctx);
+    var attachFn = OTACSrcGlobal('RSceneBundleTransitionAttach');
+    if (OTACSrcIsFunction(attachFn) != 1)
+        return %[ok: 0, code: 'CROSS_SOURCE_TRANSITION_MISSING', runtime: rt];
+    var opt = %[
+        service: service,
+        origin: 'ota-cross-source-196',
+        default_intent: 'jump',
+        load_bundle: OTACSrcLoadBundle,
+        source_resolver: OTACSrcResolve,
+        on_source_change: OTACSrcOnSourceChange,
+        source_alloc_base: 0x60000000
+    ];
+    if (!OTACSrcMissing(options)) {
+        if (!OTACSrcMissing(options.source_alloc_base))
+            opt.source_alloc_base = 0 + options.source_alloc_base;
+        if (!OTACSrcMissing(options.default_intent))
+            opt.default_intent = '' + options.default_intent;
+        if (!OTACSrcMissing(options.sources) && OTACSrcInteger(options.sources.count)) {
+            var i = 0;
+            while (i < options.sources.count) {
+                var row = options.sources[i];
+                if (!OTACSrcMissing(row) && !OTACSrcMissing(row.source_id)
+                    && !OTACSrcMissing(row.id)) {
+                    var catalog = OTACSrcCatalog();
+                    var replaced = 0;
+                    var j = 0;
+                    while (j < catalog.count) {
+                        if (!OTACSrcMissing(catalog[j])
+                            && ('' + catalog[j].source_id).toLowerCase()
+                               == ('' + row.source_id).toLowerCase()) {
+                            catalog[j] = row; replaced = 1; break;
+                        }
+                        j = j + 1;
+                    }
+                    if (replaced == 0) catalog.push(row);
+                }
+                i = i + 1;
+            }
+            try { global.RSceneBundleRegistryCatalogCount = OTACSrcCatalog().count; } catch (e3) {}
+        }
+    }
+    var status = void;
+    // 155's state layer wraps EnsureScriptRuntime with a constants-hole
+    // normalizer.  This candidate already built the runtime without a
+    // constants region, so the attach call must not re-enter that wrapper.
+    // Swap only for the attach span and restore both success and failure.
+    var ensureSaved = OTACSrcGlobal('RSceneProductLowControlEnsureScriptRuntime');
+    var ensureSwapped = 0;
+    if (OTACSrcIsFunction(ensureSaved) == 1) {
+        global.RSceneProductLowControlEnsureScriptRuntime = OTACSrcEnsurePassthrough;
+        ensureSwapped = 1;
+    }
+    try { status = attachFn(state, opt); }
+    catch (eAttach) {
+        if (ensureSwapped == 1)
+            global.RSceneProductLowControlEnsureScriptRuntime = ensureSaved;
+        OTACrossSourceLastError = 'CROSS_SOURCE_ATTACH_FAILED:' + OTACSrcError(eAttach);
+        OTACSrcLog(OTACrossSourceLastError);
+        return %[ok: 0, code: 'CROSS_SOURCE_ATTACH_FAILED',
+                 error: OTACSrcError(eAttach), runtime: rt];
+    }
+    if (ensureSwapped == 1)
+        global.RSceneProductLowControlEnsureScriptRuntime = ensureSaved;
+    if (OTACSrcMissing(status) || OTACSrcMissing(status.ok) || (0 + status.ok) != 1) {
+        OTACrossSourceLastError = 'CROSS_SOURCE_ATTACH_STATUS_NOT_OK';
+        return %[ok: 0, code: OTACrossSourceLastError, status: status, runtime: rt];
+    }
+    OTACrossSourceAttached = 1;
+    OTACSrcLog('attached version=' + OTACrossSourceVersion + ' service_ctx=' + service.ctx
+        + ' runtime_head=' + rt.head + ' sources=' + OTACSrcCatalog().count);
+    return %[ok: 1, attached: 1, status: status, runtime: rt];
+}
+
+function OTACSrcPrepareResult(session, world, result) {
+    if (result === false) return result;
+    if (!OTACSrcMissing(result) && typeof result == 'Object'
+        && !OTACSrcMissing(result.ok) && (0 + result.ok) != 1) return result;
+    var attached = OTACrossSourceAttach(session, world, void);
+    if (OTACSrcMissing(attached) || OTACSrcMissing(attached.ok)
+        || (0 + attached.ok) != 1) {
+        var code = OTACSrcMissing(attached) ? 'CROSS_SOURCE_ATTACH_RESULT_MISSING'
+            : (OTACSrcMissing(attached.code) ? 'CROSS_SOURCE_ATTACH_FAILED'
+                : '' + attached.code);
+        OTACrossSourceLastError = code;
+        var detailText = '';
+        try {
+            if (!OTACSrcMissing(attached.detail) && !OTACSrcMissing(attached.detail.detail))
+                detailText = '' + attached.detail.detail;
+        } catch (eDetail) { detailText = ''; }
+        OTACSrcLog('prepare attach failed code=' + code
+            + (detailText == '' ? '' : ' detail=' + detailText));
+        // The source player must not start with an empty script stack and then
+        // pretend a failed cross-source load was a usable local transition.
+        return %[ok: 0, code: code, detail: attached];
+    }
+    return result;
+}
+
+function OTACSrcPrepareWorld(session, world) {
+    var previous = OTACrossSourcePreviousPrepareWorld;
+    if (OTACSrcIsFunction(previous) != 1)
+        OTACSrcRaise('CROSS_SOURCE_PREPARE_WORLD_MISSING');
+    var result = previous(session, world);
+    return OTACSrcPrepareResult(session, world, result);
+}
+
+function OTACSrcServicePrepareWorld(session, world) {
+    var previous = OTACrossSourcePreviousServicePrepareWorld;
+    if (OTACSrcIsFunction(previous) != 1)
+        OTACSrcRaise('CROSS_SOURCE_SERVICE_PREPARE_WORLD_MISSING');
+    var result = previous(session, world);
+    return OTACSrcPrepareResult(session, world, result);
+}
+
+function OTACrossSourceInstall(options) {
+    if (OTACrossSourceInstalled == 1) return OTACrossSourceStatus();
+    OTACSrcInstallCatalog(OTACSrcMissing(options) ? void : options.sources);
+    OTACSrcInstallModelFixups();
+    OTACSrcInstallDispatch();
+    var owner = void;
+    try { owner = global.K09CompositionOwner; } catch (e0) { owner = void; }
+    if (!OTACSrcMissing(owner) && OTACSrcIsFunction(owner.prepare_world) == 1) {
+        OTACrossSourceOwner = owner;
+        OTACrossSourcePreviousPrepareWorld = owner.prepare_world;
+        owner.prepare_world = OTACSrcPrepareWorld;
+        try {
+            var live = global.K09ProductSession;
+            if (!OTACSrcMissing(live) && !OTACSrcMissing(live.services)
+                && live.services.prepare_world === OTACrossSourcePreviousPrepareWorld)
+                live.services.prepare_world = OTACSrcPrepareWorld;
+        } catch (e1) {}
+        OTACSrcLog('prepare_world wrapped');
+    }
+    // RSceneProductSessionStart invokes session.services.prepare_world
+    // directly.  Hook that concrete lifecycle boundary as well as the
+    // composition owner: the latter can be replaced by downstream adapters,
+    // while K09Services is the service object captured by each new source
+    // session.  OTACrossSourceAttach is identity-idempotent for the case where
+    // both wrappers run in the same preparation chain.
+    var services = OTACSrcGlobal('K09Services');
+    if (!OTACSrcMissing(services) && OTACSrcIsFunction(services.prepare_world) == 1) {
+        OTACrossSourceServiceOwner = services;
+        OTACrossSourcePreviousServicePrepareWorld = services.prepare_world;
+        services.prepare_world = OTACSrcServicePrepareWorld;
+        OTACSrcLog('services.prepare_world wrapped');
+    }
+    OTACrossSourceInstalled = 1;
+    OTACSrcLog('install version=' + OTACrossSourceVersion
+        + ' model_fixups=' + (OTACrossSourceFindNamedInstalled + OTACrossSourceReleaseInstalled
+            + OTACrossSourceCallJumpInstalled + OTACrossSourceAcceptTargetInstalled)
+        + ' dispatch=' + (OTACSrcIsFunction(OTACrossSourceLowControlDispatch) ? 1 : 0)
+        + ' prepare_owner=' + (OTACSrcMissing(OTACrossSourceOwner) ? 0 : 1));
+    return OTACrossSourceStatus();
+}
+
+function OTACrossSourceStatus() {
+    var svc = OTACrossSourceService;
+    return %[
+        schema: 'ota-cross-source/1',
+        version: OTACrossSourceVersion,
+        installed: OTACrossSourceInstalled,
+        attached: OTACrossSourceAttached,
+        counts: OTACrossSourceCounts,
+        last_action: OTACrossSourceLastAction,
+        last_error: OTACrossSourceLastError,
+        source_rows: OTACrossSourceRows.count,
+        catalog_rows: (OTACSrcMissing(global.RSceneBundleRegistryCatalog)
+                       ? 0 : OTACSrcCatalog().count),
+        runtime: (OTACSrcMissing(svc) ? void : %[
+            script_runtime: svc.script_runtime,
+            script_ctx: svc.script_ctx,
+            stack_base: svc.script_stack_base,
+            stack_size: svc.script_stack_size,
+            head: svc.script_head,
+            constants_region: (OTACSrcMissing(svc.script_constants) ? 0 : 1)
+        ]),
+        model_fixups: %[
+            find_named: OTACrossSourceFindNamedInstalled,
+            release_object: OTACrossSourceReleaseInstalled,
+            call_jump: OTACrossSourceCallJumpInstalled,
+            accept_target: OTACrossSourceAcceptTargetInstalled
+        ],
+        scene_ui: %[
+            current: OTACrossSourceUiCurrentId,
+            snapshots: OTACSrcUiSnapshots.count
+        ],
+        policy: 'reuse RRecordCallJump/Return + low-control + transition; ' +
+                'no PC write, no zero target, no constants region, no second VM'
+    ];
+}
+
+// Install at load time when the 155 composition owner is already present.
+// H155 may also call OTACrossSourceInstall() explicitly after this module.
+try { OTACrossSourceInstall(void); }
+catch (eBoot) { OTACSrcLog('load install failed cause=' + OTACSrcError(eBoot)); }

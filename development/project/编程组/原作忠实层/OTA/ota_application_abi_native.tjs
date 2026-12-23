@@ -1,0 +1,1137 @@
+﻿// ota_application_abi_native.tjs
+// -----------------------------------------------------------------------------
+// OTA application/system native ABI family.
+//
+// PE evidence (OT_AFTER_CN.EXE sha256 92FCE0231FCBCEEB00D13544DCEA6C7A...):
+//
+//   0x418920  jmp 0x413230
+//   0x413230  app = [0x5299CC]; if (byte[app+0xE87] != 0) return -1;
+//             n = [0x5299C4]; if (n != 0) { [0x5299C4] = n + 1; return 1; }
+//             if (app+0x1C != 0) { provider slot+8 / slot+0x2C yields h; }
+//             else h = GetCurrentThread();
+//             if (h != 0) SetThreadPriority(h, -2); // BOOL ignored
+//             [0x5299C4] = n + 1; return (h != 0) ? 0 : 2;
+//
+//   0x418930  jmp 0x4132C0
+//   0x4132C0  app = [0x5299CC]; n = [0x5299C4];
+//             if (byte[app+0xE87] != 0) return n;
+//             if (n == 0) return 0;
+//             [0x5299C4] = n - 1;
+//             if (n - 1 == 0) resolve the same route and call
+//                 SetThreadPriority(h, 0) when h != 0; BOOL ignored.
+//             return n;
+//
+//   0x4247A0  frame = *(DWORD*)arg; obj = [0x5299D0];
+//             obj->vtable[+0x0C](frame[0]); return 0;
+//             The app singleton at 0x5299D0 is app+0x1A20.  Its vtable is
+//             0x511C84; slot +0x0C is 0x48DE50, the task-list cancel-by-type
+//             loop.  The existing R system manager exposes the same effect at
+//             handler 0x41E3E0 (cancelByType).  This module reuses that
+//             existing contract instead of reimplementing the task list.
+//
+// Host seam for the priority pair:
+//   * Each guest call reads the live app pointer, app+0xE87 blocked byte, and
+//     [0x5299C4] count through the supplied world's memory.  It never treats
+//     module-load state or an earlier probe as a legal initial state.
+//   * At count zero, the PE resolves either app+0xC44's thread-provider vtable
+//     or GetCurrentThread, then calls SetThreadPriority(handle, -2).  At the
+//     final leave it calls SetThreadPriority(handle, 0).  The SetThreadPriority
+//     BOOL is ignored by the PE.  A missing host bridge is a typed block; only
+//     a bridge result that explicitly reports no handle maps to PE return 2.
+//   * The host binds global OTAApplicationAbiPriorityHost(request).  Requests
+//     are described by OTAApplicationAbiPriorityHostContract() below.
+//
+// Input notify seam:
+//   * 0x413810 first checks IsWindow(app+0x150), then sends the value through
+//     app+0xC20.  If dispatcher+0x3C is set, 0x45CB70 stores the low byte at
+//     dispatcher+0x32 and calls provider vtable slot+8(value).  Otherwise
+//     0x45C970 calls SendMessageA(hwnd, 0x9000, value&0xFF, 0), then stores
+//     the low byte at dispatcher+0x31. Both paths return through 0x45CCA0,
+//     which stores the low byte at dispatcher+0x33. Message 0x9000 uses
+//     callback record vtable 0x5136F8, with owner at +4 and thunk 0x4928B0
+//     at +8; wrapper 0x492700 passes owner in ECX and the MSG record on stack,
+//     reaching owner vtable slot+0xC4. Separate message 0x9001 uses thunk
+//     0x4928E0 and owner vtable slot+0xC8.
+//     Prepare/dispatch exports preserve the case-8 latch-clear order.
+//   * 0x4247A0 reuses RSceneSystemManagerNativeInvoke(world, 0x41E3E0,
+//     frame).  A missing manager is an explicit throw, never a fabricated 0.
+//
+// Partial receiver integration, based on the read-only PE lifecycle proof:
+//   0x42A610 [0x5299D4]=app+0x9C0, list +0x200 removal.  The +0x200 list is
+//            built by 0x4BE510 (0xC0 child, ctor 0x458E10, vtable 0x512798);
+//            nodes are next/prev/object at +0/+4/+8 and count is +0x204.
+//   0x424CD0 same receiver, list +0x1D8 removal.  The +0x1D8 list is built by
+//            0x4BC220 (0x50 bitmap, ctor 0x4BEF80, vtable 0x51465C); count is
+//            +0x1DC.
+// Both wrappers read frame[0] as a pointer to an object handle.  The proven
+// null identity (1), exact-pointer absent (2), and exact-pointer found paths
+// are separated by walking the native sentinel list.  A found object is still
+// a typed gap: its native destructor is vtable slot 0 with argument 1, while
+// the existing host container backends operate on different 0x88/0xC0
+// registries; no host release is fabricated.
+//   0x42C840 [0x529DD0]=script-VM-subsystem+0x14C, 0x4660D0(frame[0], frame[1] != 0)
+//   0x42C860 same receiver, 0x466250(frame[0])
+// The receiver is the script-VM subsystem's 0x148-byte sound-slot vector
+// (subsystem allocated at app+0x1A30 by 0x413330/0x414C70; vector ctor
+// 0x464DC0, vtable 0x512AF0).  Each entry owns a 0x54 sound-buffer child at
+// entry+0xE0 (ctor 0x495080, vtable 0x5137F8) and a COM-style handle at
+// entry+0x144 released through [receiver+0x208] vtable+8 (vtable 0x5126A0).
+// Cleared entries
+// implement the exact native finish/dispose result; non-null child/handle
+// stays a typed gap.  0x42C820 is declared but unobserved in OTA 172/eyecatch,
+// so it is not claimed by dispatch.
+// -----------------------------------------------------------------------------
+
+var OTAApplicationAbiVersion = 'ota-application-abi-native/6-input-notify-priority-host-seam';
+var OTAApplicationAbiEnterHandler = 0x418920;
+var OTAApplicationAbiLeaveHandler = 0x418930;
+var OTAApplicationAbiCancelByTypeHandler = 0x4247a0;
+
+// PE app initializer 0x410799: byte[app+0xE87] = 0.
+var OTAApplicationAbiPriorityBlocked = -1;
+var OTAApplicationAbiPriorityDepth = -1;
+var OTAApplicationAbiPriorityMode = 'unknown';
+
+var OTAApplicationAbiCalls = 0;
+var OTAApplicationAbiHandled = 0;
+var OTAApplicationAbiBlocked = 0;
+var OTAApplicationAbiLast = void;
+var OTAApplicationAbiLastError = '';
+var OTAApplicationAbiLastInputNotify = void;
+var OTAApplicationAbiRows = [];
+
+var OTAApplicationAbiGapAddresses = [
+    0x42a610, 0x424cd0, 0x42c840, 0x42c860
+];
+
+function OTAAppAbiMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAAppAbiIsInteger(v) {
+    return (typeof v == 'Integer') || (typeof v == 'integer');
+}
+
+function OTAAppAbiIsFunction(v) {
+    if (OTAAppAbiMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e0) { }
+    try { if (typeof v == 'Function') return 1; } catch (e1) { }
+    return 0;
+}
+
+function OTAAppAbiGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTAAppAbiLog(line) {
+    try { Debug.message('[OTA][APP-ABI] ' + line); } catch (e0) { }
+}
+
+function OTAAppAbiErrorText(e) {
+    if (OTAAppAbiMissing(e)) return 'void';
+    try { if (!OTAAppAbiMissing(e.message)) return '' + e.message; } catch (e1) { }
+    return '' + e;
+}
+
+function OTAAppAbiFramePointer(paramBase) {
+    try {
+        if (paramBase instanceof 'Array' && paramBase.count > 0)
+            return 0 + paramBase[0];
+        if (OTAAppAbiIsInteger(paramBase))
+            return 0 + paramBase;
+    } catch (e) {
+        return -1;
+    }
+    return -1;
+}
+
+function OTAApplicationAbiHandles(address) {
+    if (!OTAAppAbiIsInteger(address)) return 0;
+    var a = 0 + address;
+    if (a == OTAApplicationAbiEnterHandler) return 1;
+    if (a == OTAApplicationAbiLeaveHandler) return 1;
+    if (a == OTAApplicationAbiCancelByTypeHandler) return 1;
+    return 0;
+}
+
+function OTAApplicationAbiClaims(address) {
+    if (OTAApplicationAbiHandles(address) == 1) return 1;
+    if (!OTAAppAbiIsInteger(address)) return 0;
+    var a = 0 + address;
+    var i = 0;
+    while (i < OTAApplicationAbiGapAddresses.count) {
+        if ((0 + OTAApplicationAbiGapAddresses[i]) == a) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function OTAApplicationAbiGapCode(address) {
+    if (!OTAAppAbiIsInteger(address)) return '';
+    var a = 0 + address;
+    if (a == 0x42a610) return 'OTA_APP_9C0_LIST200_REGISTRY_IDENTITY_UNPROVEN';
+    if (a == 0x424cd0) return 'OTA_APP_9C0_LIST1D8_REGISTRY_IDENTITY_UNPROVEN';
+    if (a == 0x42c820) return 'OTA_SYSTEM_14C_VECTOR_REMOVE_DECLARED_UNOBSERVED';
+    if (a == 0x42c840) return 'OTA_SYSTEM_14C_VECTOR_FINISH_ENTRY_CLASS_UNPROVEN';
+    if (a == 0x42c860) return 'OTA_SYSTEM_14C_VECTOR_DISPOSE_ENTRY_CLASS_UNPROVEN';
+    return '';
+}
+
+function OTAAppAbiRead8(world, address, code) {
+    var read8 = OTAAppAbiGlobal('RMemoryRead8');
+    if (address <= 0 || OTAAppAbiMissing(world)
+        || OTAAppAbiMissing(world.memory)
+        || OTAAppAbiIsFunction(read8) != 1)
+        throw new global.Exception('OTA_APPLICATION_ABI_READ8_API_MISSING:' + code);
+    try { return 0 + read8(world.memory, address & 0xffffffff); }
+    catch (eRead8) {
+        throw new global.Exception('OTA_APPLICATION_ABI_READ8_FAILED:' + code
+            + ':' + (0 + address));
+    }
+}
+
+function OTAAppAbiWrite32(world, address, value, code) {
+    var write32 = OTAAppAbiGlobal('RMemoryWrite32');
+    if (address <= 0 || OTAAppAbiMissing(world)
+        || OTAAppAbiMissing(world.memory)
+        || OTAAppAbiIsFunction(write32) != 1)
+        throw new global.Exception('OTA_APPLICATION_ABI_WRITE32_API_MISSING:' + code);
+    try { write32(world.memory, address & 0xffffffff, value & 0xffffffff); }
+    catch (eWrite32) {
+        throw new global.Exception('OTA_APPLICATION_ABI_WRITE32_FAILED:' + code
+            + ':' + (0 + address));
+    }
+}
+
+function OTAAppAbiPriorityState(world) {
+    var app = OTAAppAbiRead32(world, 0x5299cc, 'app-global');
+    if (app == 0)
+        throw new global.Exception('OTA_APP_THREAD_PRIORITY_APP_NULL:0x5299CC');
+    var blocked = OTAAppAbiRead8(world, app + 0xe87, 'blocked-byte') & 0xff;
+    var appThread = OTAAppAbiRead8(world, app + 0x1c, 'thread-route-byte') & 0xff;
+    var count = OTAAppAbiRead32(world, 0x5299c4, 'nesting-count');
+    return %[app:app, blocked:blocked, app_thread:appThread, count:count,
+        mode:(appThread != 0) ? 'application-thread-provider' : 'current-thread',
+        provider:(appThread != 0) ? (app + 0xc44) : 0];
+}
+
+function OTAAppAbiPriorityHostCall(request) {
+    var host = OTAAppAbiGlobal('OTAApplicationAbiPriorityHost');
+    if (OTAAppAbiIsFunction(host) != 1)
+        throw new global.Exception('OTA_APP_THREAD_PRIORITY_HOST_UNBOUND:'
+            + request.action);
+    try { return host(request); }
+    catch (eHost) {
+        throw new global.Exception('OTA_APP_THREAD_PRIORITY_HOST_FAILED:'
+            + request.action + ':' + OTAAppAbiErrorText(eHost));
+    }
+}
+
+function OTAAppAbiPriorityResolve(state) {
+    var result = OTAAppAbiPriorityHostCall(%[
+        schema:'ota-application-priority-host-request/1',
+        action:'resolve_thread', mode:state.mode,
+        app:state.app, provider:state.provider
+    ]);
+    if (OTAAppAbiMissing(result) || OTAAppAbiMissing(result.has_handle))
+        throw new global.Exception('OTA_APP_THREAD_PRIORITY_RESOLVE_RESULT_INVALID:'
+            + state.mode);
+    var hasHandle = 0 + result.has_handle;
+    if (hasHandle != 0 && hasHandle != 1)
+        throw new global.Exception('OTA_APP_THREAD_PRIORITY_RESOLVE_RESULT_INVALID:'
+            + state.mode);
+    if (hasHandle == 0)
+        return %[has_handle:0, handle:void];
+    if (OTAAppAbiMissing(result.handle)
+        || (OTAAppAbiIsInteger(result.handle) && (0 + result.handle) == 0))
+        throw new global.Exception('OTA_APP_THREAD_PRIORITY_HANDLE_INVALID:'
+            + state.mode);
+    return %[has_handle:1, handle:result.handle];
+}
+
+function OTAAppAbiPrioritySet(state, handle, priority) {
+    OTAAppAbiPriorityHostCall(%[
+        schema:'ota-application-priority-host-request/1',
+        action:'set_priority', mode:state.mode,
+        app:state.app, provider:state.provider,
+        handle:handle, priority:priority
+    ]);
+}
+
+function OTAAppAbiPriorityEnterPlan(state) {
+    var before = 0 + state.count;
+    if ((0 + state.blocked) != 0)
+        return %[value:-1, count:before, action:'blocked',
+            handle:void, handle_present:-1, mode:state.mode];
+    if (before != 0)
+        return %[value:1, count:(before + 1) & 0xffffffff,
+            action:'nested', handle:void, handle_present:-1, mode:state.mode];
+    var resolved = OTAAppAbiPriorityResolve(state);
+    if ((0 + resolved.has_handle) == 0)
+        return %[value:2, count:1, action:'no_thread_handle',
+            handle:void, handle_present:0, mode:state.mode];
+    return %[value:0, count:1, action:'set_priority',
+        handle:resolved.handle, handle_present:1, mode:state.mode];
+}
+
+function OTAAppAbiPriorityLeavePlan(state) {
+    var before = 0 + state.count;
+    if ((0 + state.blocked) != 0 || before == 0)
+        return %[value:before, count:before,
+            action:((0 + state.blocked) != 0) ? 'blocked' : 'zero',
+            handle:void, handle_present:-1, mode:state.mode];
+    var after = (before - 1) & 0xffffffff;
+    if (after != 0)
+        return %[value:before, count:after, action:'nested',
+            handle:void, handle_present:-1, mode:state.mode];
+    var resolved = OTAAppAbiPriorityResolve(state);
+    if ((0 + resolved.has_handle) == 0)
+        return %[value:before, count:0, action:'no_thread_handle',
+            handle:void, handle_present:0, mode:state.mode];
+    return %[value:before, count:0, action:'set_priority',
+        handle:resolved.handle, handle_present:1, mode:state.mode];
+}
+
+function OTAAppAbiPriorityApply(world, state, plan) {
+    var before = 0 + state.count;
+    if ((0 + plan.count) != before)
+        OTAAppAbiWrite32(world, 0x5299c4, plan.count, 'nesting-count');
+    OTAApplicationAbiPriorityDepth = 0 + plan.count;
+    OTAApplicationAbiPriorityBlocked = 0 + state.blocked;
+    OTAApplicationAbiPriorityMode = '' + state.mode;
+}
+
+function OTAAppAbiEnterCritical(world) {
+    var state = OTAAppAbiPriorityState(world);
+    var plan = OTAAppAbiPriorityEnterPlan(state);
+    if (plan.action == 'set_priority')
+        OTAAppAbiPrioritySet(state, plan.handle, -2);
+    OTAAppAbiPriorityApply(world, state, plan);
+    return %[value:plan.value, count_before:state.count, count_after:plan.count,
+        app:state.app, blocked:state.blocked, mode:state.mode,
+        action:plan.action, handle_present:plan.handle_present];
+}
+
+function OTAAppAbiLeaveCritical(world) {
+    var state = OTAAppAbiPriorityState(world);
+    var plan = OTAAppAbiPriorityLeavePlan(state);
+    OTAAppAbiPriorityApply(world, state, plan);
+    if (plan.action == 'set_priority')
+        OTAAppAbiPrioritySet(state, plan.handle, 0);
+    return %[value:plan.value, count_before:state.count, count_after:plan.count,
+        app:state.app, blocked:state.blocked, mode:state.mode,
+        action:plan.action, handle_present:plan.handle_present];
+}
+
+function OTAAppAbiNotifyHostCall(request) {
+    var host = OTAAppAbiGlobal('OTAApplicationAbiNotifyHost');
+    if (OTAAppAbiIsFunction(host) != 1)
+        throw new global.Exception('OTA_APP_NOTIFY_HOST_UNBOUND:' + request.action);
+    return OTAAppAbiNotifyHostCallWith(host, request);
+}
+
+function OTAAppAbiNotifyHostCallWith(host, request) {
+    if (OTAAppAbiIsFunction(host) != 1)
+        throw new global.Exception('OTA_APP_NOTIFY_HOST_UNBOUND:' + request.action);
+    try { return host(request); }
+    catch (eHost) {
+        throw new global.Exception('OTA_APP_NOTIFY_HOST_FAILED:'
+            + request.action + ':' + OTAAppAbiErrorText(eHost));
+    }
+}
+
+function OTAApplicationAbiNotifyHostContract() {
+    return %[
+        schema:'ota-application-notify-host-contract/1',
+        callback:'global.OTAApplicationAbiNotifyHost(request)',
+        request_schema:'ota-application-notify-host-request/1',
+        state_source:'world.memory: app=[0x5299CC], hwnd=app+0x150, dispatcher=app+0xC20, provider=dispatcher+0x3C; exact world object is carried as request.world for host session binding',
+        sequence:[
+            'preflight(value, hwnd, dispatcher, provider) -> %[ready:1] with is_window and the selected dispatch route bound; no guest mutation',
+            'after case8 clears the latch: is_window(hwnd) -> %[valid:0|1]; valid=0 returns without dispatch',
+            'provider!=0: write byte[dispatcher+0x32]=value&0xFF, call provider vtable slot+8(value), then outer wrapper writes byte[dispatcher+0x33]=value&0xFF',
+            'provider==0: SendMessageA(hwnd,0x9000,value&0xFF,0); C4 handler applies ShowCursor and writes dispatcher+0x34; after return caller writes +0x31 and outer wrapper writes +0x33',
+            'PE 0x9000 map: record vtable 0x5136F8 has owner +4 and thunk 0x4928B0 +8; wrapper 0x492700 passes owner ECX and MSG record; owner slot+C4. Separate 0x9001 maps 0x4928E0/owner slot+C8',
+            'C4 body 0x48EDA0 routes MSG.wParam to 0x45C9C0; ShowCursor(1) makes the cursor visible before dispatcher+0x34 is set'
+        ],
+        missing_callback:'typed block before case8 clears its latch; no notification is silently dropped'
+    ];
+}
+
+function OTAApplicationAbiPrepareNotifyInput(world, value) {
+    if (!OTAAppAbiIsInteger(value))
+        throw new global.Exception('OTA_APP_NOTIFY_VALUE_INVALID');
+    var v = (0 + value) & 0xffffffff;
+    var app = OTAAppAbiRead32(world, 0x5299cc, 'notify-app-global');
+    if (app == 0)
+        throw new global.Exception('OTA_APP_NOTIFY_APP_NULL:0x5299CC');
+    var hwnd = OTAAppAbiRead32(world, app + 0x150, 'notify-window');
+    var dispatcher = OTAAppAbiRead32(world, app + 0xc20, 'notify-dispatcher');
+    if (dispatcher == 0)
+        throw new global.Exception('OTA_APP_NOTIFY_DISPATCHER_NULL');
+    var provider = OTAAppAbiRead32(world, dispatcher + 0x3c, 'notify-provider');
+    var host = OTAAppAbiGlobal('OTAApplicationAbiNotifyHost');
+    if (OTAAppAbiIsFunction(host) != 1)
+        throw new global.Exception('OTA_APP_NOTIFY_HOST_UNBOUND:preflight');
+    var ready = OTAAppAbiNotifyHostCallWith(host, %[
+        schema:'ota-application-notify-host-request/1', world:world,
+        action:'preflight', app:app, hwnd:hwnd, dispatcher:dispatcher,
+        provider:provider, value:v,
+        required_actions:['is_window',
+            (provider != 0) ? 'dispatch_provider' : 'send_message']
+    ]);
+    if (OTAAppAbiMissing(ready) || OTAAppAbiMissing(ready.ready)
+        || (0 + ready.ready) != 1)
+        throw new global.Exception('OTA_APP_NOTIFY_HOST_PREFLIGHT_FAILED');
+    return %[
+        schema:'ota-application-input-notify-plan/1',
+        app:app, hwnd:hwnd, dispatcher:dispatcher, provider:provider,
+        value:v, host:host, world:world, preflight_ready:1
+    ];
+}
+
+function OTAApplicationAbiDispatchPreparedNotifyInput(world, plan) {
+    if (OTAAppAbiMissing(plan) || plan.schema != 'ota-application-input-notify-plan/1'
+        || (0 + plan.preflight_ready) != 1)
+        throw new global.Exception('OTA_APP_NOTIFY_PLAN_INVALID');
+    if (OTAAppAbiMissing(world) || plan.world !== world)
+        throw new global.Exception('OTA_APP_NOTIFY_PLAN_WORLD_MISMATCH');
+    var app = 0 + plan.app;
+    var hwnd = 0 + plan.hwnd;
+    var dispatcher = 0 + plan.dispatcher;
+    var provider = 0 + plan.provider;
+    var v = (0 + plan.value) & 0xffffffff;
+    var host = plan.host;
+    var window = OTAAppAbiNotifyHostCallWith(host, %[
+        schema:'ota-application-notify-host-request/1', world:world,
+        action:'is_window', app:app, hwnd:hwnd
+    ]);
+    if (OTAAppAbiMissing(window) || OTAAppAbiMissing(window.valid)
+        || ((0 + window.valid) != 0 && (0 + window.valid) != 1))
+        throw new global.Exception('OTA_APP_NOTIFY_WINDOW_RESULT_INVALID');
+    if ((0 + window.valid) == 0) {
+        OTAApplicationAbiLastInputNotify = %[
+            schema:'ota-application-input-notify/1', status:'window_invalid',
+            app:app, hwnd:hwnd, value:v, dispatched:0
+        ];
+        return OTAApplicationAbiLastInputNotify;
+    }
+    if (provider != 0) {
+        OTAAppAbiWrite8(world, dispatcher + 0x32, v, 'notify-value');
+        OTAAppAbiNotifyHostCallWith(host, %[
+            schema:'ota-application-notify-host-request/1', world:world,
+            action:'dispatch_provider', app:app, hwnd:hwnd,
+            dispatcher:dispatcher, provider:provider,
+            vtable_slot:8, value:v
+        ]);
+        OTAAppAbiWrite8(world, dispatcher + 0x33, v, 'notify-complete');
+        OTAApplicationAbiLastInputNotify = %[
+            schema:'ota-application-input-notify/1', status:'provider_dispatched',
+            app:app, hwnd:hwnd, dispatcher:dispatcher, provider:provider,
+            value:v, provider_byte:v & 0xff,
+            completion_byte:v & 0xff, dispatched:1
+        ];
+        return OTAApplicationAbiLastInputNotify;
+    }
+    var effect = OTAAppAbiNotifyHostCallWith(host, %[
+        schema:'ota-application-notify-host-request/1', world:world,
+        action:'send_message', app:app, hwnd:hwnd,
+        message:0x9000, wparam:v & 0xff, lparam:0
+    ]);
+    if (OTAAppAbiMissing(effect) || OTAAppAbiMissing(effect.ok)
+        || (0 + effect.ok) != 1 || OTAAppAbiMissing(effect.cursor_state)
+        || (0 + effect.cursor_state) != 0
+        || OTAAppAbiMissing(effect.guest_cursor_state)
+        || (0 + effect.guest_cursor_state) != (v & 0xff))
+        throw new global.Exception('OTA_APP_NOTIFY_CURSOR_EFFECT_RESULT_INVALID');
+    OTAAppAbiWrite8(world, dispatcher + 0x34, effect.guest_cursor_state,
+        'notify-cursor-state');
+    OTAAppAbiWrite8(world, dispatcher + 0x31, v, 'notify-message-complete');
+    OTAAppAbiWrite8(world, dispatcher + 0x33, v, 'notify-complete');
+    OTAApplicationAbiLastInputNotify = %[
+        schema:'ota-application-input-notify/1', status:'window_message_sent',
+        app:app, hwnd:hwnd, dispatcher:dispatcher, provider:0,
+        value:v, message:0x9000, wparam:v & 0xff, lparam:0,
+        host_effect:effect.effect, host_cursor_state:effect.cursor_state,
+        guest_cursor_state:effect.guest_cursor_state,
+        message_byte:v & 0xff, completion_byte:v & 0xff, dispatched:1
+    ];
+    return OTAApplicationAbiLastInputNotify;
+}
+
+function OTAApplicationAbiNotifyInput(world, value) {
+    var plan = OTAApplicationAbiPrepareNotifyInput(world, value);
+    return OTAApplicationAbiDispatchPreparedNotifyInput(world, plan);
+}
+
+// Reuse the existing R system manager cancel-by-type contract.  The PE wrapper
+// 0x4247A0 always returns 0; the manager's 0x41E3E0 handler reads frame[0] and
+// runs the same app+0x1A20 vtable+0x0C loop.
+function OTAAppAbiCancelByType(world, frame) {
+    if (frame <= 0)
+        throw new global.Exception('OTA_APPLICATION_ABI_FRAME_INVALID:4247A0');
+    var invoke = OTAAppAbiGlobal('RSceneSystemManagerNativeInvoke');
+    if (OTAAppAbiIsFunction(invoke) != 1)
+        throw new global.Exception('OTA_APPLICATION_ABI_MANAGER_INVOKE_MISSING');
+    return invoke(world, 0x41e3e0, frame);
+}
+
+// Read only the pointer-to-handle shape proven for the app+0x9C0 list helpers.
+// The host release path remains unbound for non-null identities.
+function OTAAppAbiRead32(world, address, code) {
+    var read32 = OTAAppAbiGlobal('RMemoryRead32');
+    if (address <= 0 || OTAAppAbiMissing(world)
+        || OTAAppAbiMissing(world.memory)
+        || OTAAppAbiIsFunction(read32) != 1)
+        throw new global.Exception('OTA_APP_9C0_LIST_MEMORY_API_UNAVAILABLE:' + code);
+    try { return (0 + read32(world.memory, address & 0xffffffff)) & 0xffffffff; }
+    catch (eRead) {
+        throw new global.Exception('OTA_APP_9C0_LIST_READ_FAILED:' + code
+            + ':' + (0 + address));
+    }
+}
+
+function OTAAppAbiListIdentity(world, frame, handler) {
+    if (frame <= 0)
+        throw new global.Exception('OTA_APP_9C0_LIST_FRAME_INVALID:' + handler);
+    var listOffset = ((0 + handler) == 0x42a610) ? 0x200 : 0x1d8;
+    var slot = OTAAppAbiRead32(world, frame, 'handle-slot');
+    if (slot == 0)
+        throw new global.Exception('OTA_APP_9C0_LIST_HANDLE_SLOT_NULL:' + handler);
+    var object = OTAAppAbiRead32(world, slot, 'object-identity');
+    return %[list_offset:listOffset, slot:slot, object:object,
+             null_identity:(object == 0) ? 1 : 0];
+}
+
+function OTAAppAbiWrite8(world, address, value, code) {
+    var write8 = OTAAppAbiGlobal('RMemoryWrite8');
+    if (address <= 0 || OTAAppAbiMissing(world)
+        || OTAAppAbiMissing(world.memory)
+        || OTAAppAbiIsFunction(write8) != 1)
+        throw new global.Exception('OTA_APPLICATION_ABI_WRITE8_API_UNAVAILABLE:' + code);
+    try { write8(world.memory, address & 0xffffffff, value & 0xff); }
+    catch (eWrite8) {
+        throw new global.Exception('OTA_APPLICATION_ABI_WRITE8_FAILED:' + code
+            + ':' + (0 + address));
+    }
+}
+
+// The two native helpers search a circular sentinel list by exact pointer:
+//   node+0 next, node+4 prev, node+8 object
+// The sentinel is the head pointer stored at receiver+0x200 / receiver+0x1D8.
+// A null object returns 1; a non-null object absent from the exact native list
+// returns 2; only a found object can reach the destructor path.
+function OTAAppAbiListState(world, handler) {
+    // 0x5299D4 is the PE-proven app+0x9C0 receiver slot.  The AS receiver
+    // producer publishes the exact 0x44B800 subobject before this read; it
+    // never zero-fills the slot or substitutes the R 0x530C9C container.
+    var ensureReceiver = OTAAppAbiGlobal('OTAApp9C0ReceiverEnsure');
+    if (OTAAppAbiIsFunction(ensureReceiver) != 1)
+        throw new global.Exception('OTA_APP_9C0_RECEIVER_MODULE_MISSING:'
+            + (0 + handler));
+    if ((0 + ensureReceiver(world)) != 1)
+        throw new global.Exception('OTA_APP_9C0_RECEIVER_INSTALL_FAILED:'
+            + (0 + handler));
+    var receiver = OTAAppAbiRead32(world, 0x5299d4, 'receiver');
+    if (receiver == 0)
+        throw new global.Exception('OTA_APP_9C0_LIST_RECEIVER_NULL:'
+            + (0 + handler));
+    var offset = ((0 + handler) == 0x42a610) ? 0x200 : 0x1d8;
+    var head = OTAAppAbiRead32(world, receiver + offset, 'head');
+    var count = OTAAppAbiRead32(world, receiver + offset + 4, 'count');
+    return %[receiver:receiver, offset:offset, head:head, count:count];
+}
+
+function OTAAppAbiListFind(world, state, object) {
+    if (state.head == 0)
+        return %[state:'unmaterialized', node:0, count:state.count];
+    var node = OTAAppAbiRead32(world, state.head, 'first');
+    var guard = 0;
+    while (node != 0 && node != state.head && guard < 0x1000) {
+        var value = OTAAppAbiRead32(world, node + 8, 'object');
+        if (value == object)
+            return %[state:'found', node:node, count:state.count];
+        node = OTAAppAbiRead32(world, node, 'next');
+        guard = guard + 1;
+    }
+    if (node == 0)
+        throw new global.Exception('OTA_APP_9C0_LIST_CHAIN_BROKEN:'
+            + state.offset);
+    if (guard >= 0x1000)
+        throw new global.Exception('OTA_APP_9C0_LIST_CHAIN_GUARD:'
+            + state.offset);
+    return %[state:'absent', node:0, count:state.count];
+}
+
+function OTAAppAbiListClass(world, handler, object) {
+    var vtable = OTAAppAbiRead32(world, object, 'vtable');
+    if ((0 + handler) == 0x42a610) {
+        if (vtable == 0x512798) return '0XC0_CHILD';
+        return 'VTABLE_UNPROVEN';
+    }
+    if (vtable == 0x51465c) return '0X50_BITMAP';
+    return 'VTABLE_UNPROVEN';
+}
+
+// The script-VM subsystem's +0x14C is a vector of 0x148-byte sound slots.
+// The length is +0x1EC and
+// the pointer array is +0x1F0.  A slot with child==0 and handle==0 is the
+// cleared branch; its native finish/dispose result is fully determined by the
+// mode byte +0x142, the receiver mode bytes +0x201/+0x202/+0x203, and the
+// wrapper's boolean argument.
+function OTAAppAbiVectorState(world, frame, handler) {
+    // The PE-proven script-VM subsystem +0x14C vector is materialized lazily.
+    // The producer publishes only 0x529DD0; it never substitutes the R
+    // 0x530C9C container or the app+0x9C0 receiver.
+    var ensureSound = OTAAppAbiGlobal('OTAAsVmSoundEnsure');
+    if (OTAAppAbiIsFunction(ensureSound) == 1) {
+        if ((0 + ensureSound(world)) != 1)
+            throw new global.Exception('OTA_SYSTEM_14C_VECTOR_ENSURE_FAILED:'
+                + (0 + handler));
+    }
+    var receiver = OTAAppAbiRead32(world, 0x529dd0, 'receiver');
+    if (receiver == 0)
+        throw new global.Exception('OTA_SYSTEM_14C_VECTOR_RECEIVER_NULL:'
+            + (0 + handler));
+    var length = OTAAppAbiRead32(world, receiver + 0x1ec, 'length');
+    var entries = OTAAppAbiRead32(world, receiver + 0x1f0, 'entries');
+    var index = OTAAppAbiRead32(world, frame, 'index');
+    if (index < 0 || index >= length)
+        return %[state:'index_invalid', receiver:receiver, index:index,
+            length:length, entry:0, child:0, handle:0, mode:0, phase:0];
+    if (entries == 0)
+        throw new global.Exception('OTA_SYSTEM_14C_VECTOR_ENTRIES_NULL:'
+            + (0 + handler));
+    var entry = OTAAppAbiRead32(world, entries + index * 4, 'entry');
+    if (entry == 0)
+        throw new global.Exception('OTA_SYSTEM_14C_VECTOR_ENTRY_NULL:'
+            + (0 + index));
+    var child = OTAAppAbiRead32(world, entry, 'child');
+    var handle = OTAAppAbiRead32(world, entry + 0x144, 'handle');
+    var mode = OTAAppAbiRead32(world, entry + 0x142, 'mode') & 0xff;
+    var phase = OTAAppAbiRead32(world, entry + 0x140, 'phase') & 0xff;
+    return %[state:'entry', receiver:receiver, index:index, length:length,
+        entry:entry, child:child, handle:handle, mode:mode, phase:phase];
+}
+
+function OTAAppAbiVectorFinishCleared(world, slot, modeArg) {
+    var selected = 0;
+    if (slot.mode == 1)
+        selected = OTAAppAbiRead32(world, slot.receiver + 0x201, 'mode1') & 0xff;
+    else if (slot.mode == 2)
+        selected = OTAAppAbiRead32(world, slot.receiver + 0x202, 'mode2') & 0xff;
+    else if (slot.mode == 4)
+        selected = OTAAppAbiRead32(world, slot.receiver + 0x203, 'mode4') & 0xff;
+    var phase = (modeArg + 1) & 0xff;
+    OTAAppAbiWrite8(world, slot.entry + 0x140, phase, 'finish-phase');
+    return %[value:(selected != 0) ? 0 : -1, phase:phase,
+        mode:slot.mode, selected:selected];
+}
+
+function OTAAppAbiVectorDisposeCleared(world, slot) {
+    OTAAppAbiWrite8(world, slot.entry + 0x140, 0, 'dispose-phase');
+    return %[value:0, phase:0];
+}
+
+function OTAApplicationAbiInvoke(address, world, paramBase, payload) {
+    var a = 0 + address;
+    OTAApplicationAbiCalls = OTAApplicationAbiCalls + 1;
+    var frame = OTAAppAbiFramePointer(paramBase);
+    var row = %[
+        schema:'ota-application-abi-row/1',
+        address:a, handler:'', value:0, handled:0, gap:'', frame:frame,
+        depth_before:(0 + OTAApplicationAbiPriorityDepth),
+        depth_after:(0 + OTAApplicationAbiPriorityDepth),
+        priority_app:0, priority_blocked:-1, priority_mode:'unknown',
+        priority_action:'', priority_handle_present:-1,
+        manager_result:void, source:'', code:''
+    ];
+    try {
+        if (a == OTAApplicationAbiEnterHandler) {
+            row.handler = '0x418920';
+            var enter = OTAAppAbiEnterCritical(world);
+            row.value = enter.value;
+            row.handled = 1;
+            row.source = 'pe-0x413230-live-app-state-and-thread-priority-host-route';
+            row.depth_before = enter.count_before;
+            row.depth_after = enter.count_after;
+            row.priority_app = enter.app;
+            row.priority_blocked = enter.blocked;
+            row.priority_mode = enter.mode;
+            row.priority_action = enter.action;
+            row.priority_handle_present = enter.handle_present;
+            OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+            OTAApplicationAbiLast = row;
+            OTAApplicationAbiRows.push(row);
+            OTAAppAbiLog('enter value=' + row.value + ' depth=' + row.depth_before
+                + '->' + row.depth_after + ' mode=' + row.priority_mode
+                + ' action=' + row.priority_action + ' source=' + row.source);
+            return row;
+        }
+        if (a == OTAApplicationAbiLeaveHandler) {
+            row.handler = '0x418930';
+            var leave = OTAAppAbiLeaveCritical(world);
+            row.value = leave.value;
+            row.handled = 1;
+            row.source = 'pe-0x4132C0-live-app-state-and-thread-priority-host-route';
+            row.depth_before = leave.count_before;
+            row.depth_after = leave.count_after;
+            row.priority_app = leave.app;
+            row.priority_blocked = leave.blocked;
+            row.priority_mode = leave.mode;
+            row.priority_action = leave.action;
+            row.priority_handle_present = leave.handle_present;
+            OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+            OTAApplicationAbiLast = row;
+            OTAApplicationAbiRows.push(row);
+            OTAAppAbiLog('leave value=' + row.value + ' depth=' + row.depth_before
+                + '->' + row.depth_after + ' mode=' + row.priority_mode
+                + ' action=' + row.priority_action + ' source=' + row.source);
+            return row;
+        }
+        if (a == OTAApplicationAbiCancelByTypeHandler) {
+            row.handler = '0x4247A0';
+            row.manager_result = OTAAppAbiCancelByType(world, frame);
+            // The PE wrapper discards the vtable result and returns 0.
+            row.value = 0;
+            row.handled = 1;
+            row.source = 'RSceneSystemManagerNativeInvoke:0x41E3E0 cancelByType';
+            OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+            OTAApplicationAbiLast = row;
+            OTAApplicationAbiRows.push(row);
+            OTAAppAbiLog('cancel_by_type frame=' + frame + ' value=0 source=' + row.source);
+            return row;
+        }
+        if (a == 0x42a610 || a == 0x424cd0) {
+            var identity = OTAAppAbiListIdentity(world, frame, a);
+            row.handler = (a == 0x42a610) ? '0x42A610' : '0x424CD0';
+            row.list_offset = identity.list_offset;
+            row.handle_slot = identity.slot;
+            row.object_identity = identity.object;
+            row.source = 'pe-app+0x9C0-list-family';
+            if ((0 + identity.null_identity) == 1) {
+                row.value = 1;
+                row.handled = 1;
+                row.source = 'PE helper null-identity result';
+                OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+                OTAApplicationAbiLast = row;
+                OTAApplicationAbiRows.push(row);
+                OTAAppAbiLog('list_remove null_identity handler=' + row.handler
+                    + ' list_offset=' + row.list_offset + ' value=1 source=' + row.source);
+                return row;
+            }
+            var listState = OTAAppAbiListState(world, a);
+            var listFound = OTAAppAbiListFind(world, listState,
+                identity.object);
+            row.receiver = listState.receiver;
+            row.receiver_source = 'ota-app9c0-receiver-native';
+            row.list_count = listState.count;
+            row.list_node = 0;
+            row.object_class = '';
+            if (listFound.state == 'absent') {
+                row.value = 2;
+                row.handled = 1;
+                row.source = 'PE helper exact-pointer absent result';
+                OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+                OTAApplicationAbiLast = row;
+                OTAApplicationAbiRows.push(row);
+                OTAAppAbiLog('list_remove absent handler=' + row.handler
+                    + ' list_offset=' + row.list_offset
+                    + ' identity=' + row.object_identity
+                    + ' value=2 source=' + row.source);
+                return row;
+            }
+            if (listFound.state == 'found') {
+                row.list_node = listFound.node;
+                row.object_class = OTAAppAbiListClass(world, a,
+                    identity.object);
+                row.gap = OTAApplicationAbiGapCode(a) + ':NATIVE_'
+                    + row.object_class + '_DESTRUCTOR_BACKEND_UNPROVEN';
+            } else {
+                row.gap = 'OTA_APP_9C0_LIST_UNMATERIALIZED:' + a;
+            }
+            row.handled = 0;
+            OTAApplicationAbiBlocked = OTAApplicationAbiBlocked + 1;
+            OTAApplicationAbiLastError = row.gap;
+            OTAApplicationAbiLast = row;
+            OTAApplicationAbiRows.push(row);
+            OTAAppAbiLog('list_remove gap handler=' + row.handler
+                + ' list_offset=' + row.list_offset
+                + ' identity=' + row.object_identity
+                + ' node=' + (0 + row.list_node)
+                + ' class=' + ('' + row.object_class)
+                + ' code=' + row.gap);
+            return row;
+        }
+        if (a == 0x42c840 || a == 0x42c860) {
+            var vector = OTAAppAbiVectorState(world, frame, a);
+            row.vector_index = vector.index;
+            row.vector_length = vector.length;
+            row.source = 'pe-script-vm-subsystem+0x14C-vector-family';
+            if (vector.state == 'index_invalid') {
+                row.value = 1;
+                row.handled = 1;
+                row.source = 'PE 0x4660D0/0x466250 invalid-index result';
+                OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+                OTAApplicationAbiLast = row;
+                OTAApplicationAbiRows.push(row);
+                OTAAppAbiLog('vector index_invalid handler='
+                    + ((a == 0x42c840) ? '0x42C840' : '0x42C860')
+                    + ' index=' + row.vector_index
+                    + ' length=' + row.vector_length + ' value=1');
+                return row;
+            }
+            var modeArg = 0;
+            if (a == 0x42c840)
+                modeArg = OTAAppAbiRead32(world, frame + 4,
+                    'mode-argument') & 0xff;
+            var hostSlot = OTAAppAbiGlobal('OTAAsVmSoundHostSlot');
+            if (OTAAppAbiIsFunction(hostSlot) == 1
+                && (0 + hostSlot(world, vector.entry, vector.child,
+                    vector.handle)) == 1) {
+                var hostRow = void;
+                if (a == 0x42c840) {
+                    var startFn = OTAAppAbiGlobal('OTAAsVmSoundStart');
+                    if (OTAAppAbiIsFunction(startFn) != 1)
+                        throw new global.Exception('OTA_AS_VM_SOUND_START_MISSING');
+                    hostRow = startFn(world, vector.entry, modeArg);
+                } else {
+                    var disposeFn = OTAAppAbiGlobal('OTAAsVmSoundDispose');
+                    if (OTAAppAbiIsFunction(disposeFn) != 1)
+                        throw new global.Exception('OTA_AS_VM_SOUND_DISPOSE_MISSING');
+                    hostRow = disposeFn(world, vector.entry);
+                }
+                row.vector_host = 1;
+                row.vector_entry = vector.entry;
+                row.vector_child = vector.child;
+                row.vector_handle = vector.handle;
+                row.vector_mode = vector.mode;
+                row.vector_lane = hostRow.lane;
+                row.vector_phase = hostRow.phase;
+                row.value = hostRow.value;
+                row.source = (a == 0x42c840)
+                    ? 'host-owned sound slot: existing uiAudio lane start'
+                    : 'host-owned sound slot: existing uiAudio lane stop';
+                row.backend = 'uiAudioSeEnsure/uiAudioPlaySe/uiAudioStopSe';
+                if ((0 + hostRow.ok) != 1) {
+                    row.handled = 0;
+                    row.gap = 'OTA_AS_VM_SOUND_HOST_BACKEND_TYPED:'
+                        + ('' + hostRow.code);
+                    OTAApplicationAbiBlocked = OTAApplicationAbiBlocked + 1;
+                    OTAApplicationAbiLastError = row.gap;
+                } else {
+                    row.handled = 1;
+                    OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+                }
+                OTAApplicationAbiLast = row;
+                OTAApplicationAbiRows.push(row);
+                OTAAppAbiLog('vector host handler='
+                    + ((a == 0x42c840) ? '0x42C840' : '0x42C860')
+                    + ' index=' + row.vector_index
+                    + ' lane=' + row.vector_lane
+                    + ' value=' + row.value
+                    + ' handled=' + row.handled
+                    + ' code=' + row.gap);
+                return row;
+            }
+            if (vector.child == 0 && vector.handle == 0) {
+                var cleared = void;
+                if (a == 0x42c840) {
+                    cleared = OTAAppAbiVectorFinishCleared(world, vector,
+                        modeArg);
+                } else {
+                    cleared = OTAAppAbiVectorDisposeCleared(world, vector);
+                }
+                row.value = cleared.value;
+                row.vector_phase = cleared.phase;
+                row.handled = 1;
+                row.source = (a == 0x42c840)
+                    ? 'PE 0x4660D0 cleared-entry result'
+                    : 'PE 0x466250 cleared-entry result';
+                OTAApplicationAbiHandled = OTAApplicationAbiHandled + 1;
+                OTAApplicationAbiLast = row;
+                OTAApplicationAbiRows.push(row);
+                OTAAppAbiLog('vector cleared handler='
+                    + ((a == 0x42c840) ? '0x42C840' : '0x42C860')
+                    + ' index=' + row.vector_index
+                    + ' value=' + row.value
+                    + ' phase=' + row.vector_phase
+                    + ' source=' + row.source);
+                return row;
+            }
+            row.vector_entry = vector.entry;
+            row.vector_child = vector.child;
+            row.vector_handle = vector.handle;
+            row.vector_mode = vector.mode;
+            row.gap = OTAApplicationAbiGapCode(a)
+                + ':NATIVE_SOUND_BUFFER_OR_COM_HANDLE_BACKEND_UNPROVEN';
+            row.handled = 0;
+            OTAApplicationAbiBlocked = OTAApplicationAbiBlocked + 1;
+            OTAApplicationAbiLastError = row.gap;
+            OTAApplicationAbiLast = row;
+            OTAApplicationAbiRows.push(row);
+            OTAAppAbiLog('vector gap handler='
+                + ((a == 0x42c840) ? '0x42C840' : '0x42C860')
+                + ' index=' + row.vector_index
+                + ' entry=' + row.vector_entry
+                + ' child=' + row.vector_child
+                + ' handle=' + row.vector_handle
+                + ' code=' + row.gap);
+            return row;
+        }
+        var gap = OTAApplicationAbiGapCode(a);
+        if (gap != '') {
+            row.gap = gap;
+            row.handled = 0;
+            row.source = (a == 0x42c840 || a == 0x42c860)
+                ? 'pe-script-vm-subsystem+0x14C-vector-family'
+                : 'pe-app+0x9C0-list-family';
+            OTAApplicationAbiBlocked = OTAApplicationAbiBlocked + 1;
+            OTAApplicationAbiLastError = gap;
+            OTAApplicationAbiLast = row;
+            OTAApplicationAbiRows.push(row);
+            OTAAppAbiLog('gap address=' + a + ' code=' + gap);
+            return row;
+        }
+        throw new global.Exception('OTA_APPLICATION_ABI_NOT_OWNED:' + a);
+    } catch (e) {
+        row.code = OTAAppAbiErrorText(e);
+        OTAApplicationAbiBlocked = OTAApplicationAbiBlocked + 1;
+        OTAApplicationAbiLastError = row.code;
+        OTAApplicationAbiLast = row;
+        OTAApplicationAbiRows.push(row);
+        OTAAppAbiLog('blocked address=' + a + ' code=' + row.code);
+        throw e;
+    }
+}
+
+function OTAApplicationAbiReset() {
+    // Reset telemetry only. The PE state lives in the guest process memory.
+    OTAApplicationAbiPriorityDepth = -1;
+    OTAApplicationAbiPriorityBlocked = -1;
+    OTAApplicationAbiPriorityMode = 'unknown';
+    OTAApplicationAbiCalls = 0;
+    OTAApplicationAbiHandled = 0;
+    OTAApplicationAbiBlocked = 0;
+    OTAApplicationAbiLast = void;
+    OTAApplicationAbiLastError = '';
+    OTAApplicationAbiLastInputNotify = void;
+    OTAApplicationAbiRows = [];
+    return 1;
+}
+
+function OTAApplicationAbiPriorityHostContract() {
+    return %[
+        schema:'ota-application-priority-host-contract/1',
+        callback:'global.OTAApplicationAbiPriorityHost(request)',
+        request_schema:'ota-application-priority-host-request/1',
+        state_source:'world.memory: app=[0x5299CC], count=[0x5299C4], blocked=byte[app+0xE87], route=byte[app+0x1C]',
+        modes:[
+            %[mode:'current-thread', resolve:'GetCurrentThread import 0x51118C; null means no handle'],
+            %[mode:'application-thread-provider', resolve:'app+0xC44 vtable slot+8; false means no handle, true calls slot+0x2C; null result means no handle']
+        ],
+        actions:[
+            %[action:'resolve_thread', result:'%[has_handle:0|1, handle:<opaque>]'],
+            %[action:'set_priority', fields:'handle=<opaque>, priority=-2|0',
+              return_value:'ignored like PE SetThreadPriority BOOL']
+        ],
+        no_handle:'enter increments count and returns 2; final leave decrements and skips SetThreadPriority',
+        missing_callback:'typed block before count mutation'
+    ];
+}
+
+var OTAApplicationAbiPrioritySelfCheckHandle = 0;
+var OTAApplicationAbiPrioritySelfCheckCalls = [];
+
+function OTAAppAbiPrioritySelfCheckHost(request) {
+    OTAApplicationAbiPrioritySelfCheckCalls.push(request);
+    if (request.action == 'resolve_thread') {
+        if ((0 + OTAApplicationAbiPrioritySelfCheckHandle) == 0)
+            return %[has_handle:0];
+        return %[has_handle:1, handle:OTAApplicationAbiPrioritySelfCheckHandle];
+    }
+    return 0;
+}
+
+function OTAApplicationAbiDescribe() {
+    var host = OTAAppAbiGlobal('OTAApplicationAbiPriorityHost');
+    var notifyHost = OTAAppAbiGlobal('OTAApplicationAbiNotifyHost');
+    return %[
+        schema:'ota-application-abi/1',
+        version:OTAApplicationAbiVersion,
+        handles:[OTAApplicationAbiEnterHandler, OTAApplicationAbiLeaveHandler,
+                 OTAApplicationAbiCancelByTypeHandler],
+        gap_handles:OTAApplicationAbiGapAddresses,
+        priority_blocked:(0 + OTAApplicationAbiPriorityBlocked),
+        priority_depth:(0 + OTAApplicationAbiPriorityDepth),
+        priority_mode:OTAApplicationAbiPriorityMode,
+        priority_state_source:'guest world.memory; unknown until a handler reads it',
+        priority_host_bound:(OTAAppAbiIsFunction(host) == 1) ? 1 : 0,
+        priority_host_contract:OTAApplicationAbiPriorityHostContract(),
+        notify_host_bound:(OTAAppAbiIsFunction(notifyHost) == 1) ? 1 : 0,
+        notify_host_contract:OTAApplicationAbiNotifyHostContract(),
+        last_input_notify:OTAApplicationAbiLastInputNotify,
+        calls:(0 + OTAApplicationAbiCalls),
+        handled:(0 + OTAApplicationAbiHandled),
+        blocked:(0 + OTAApplicationAbiBlocked),
+        last:OTAApplicationAbiLast,
+        last_error:OTAApplicationAbiLastError,
+        rows:OTAApplicationAbiRows,
+        unobserved_handles:[0x42c820],
+        policy:'0x418920/0x418930 read and mutate the live guest app/count and require OTAApplicationAbiPriorityHost for exact thread-priority side effects; 0x4247A0 reuses RSceneSystemManagerNativeInvoke 0x41E3E0; app+0x9C0 list removals return the proven 1 for null identity, 2 for exact-pointer absence, and keep the proven 0x50/0xC0 native destructor backend typed; script-VM-subsystem+0x14C cleared sound-slot entries implement the exact finish/dispose result, while host-owned lane entries use the existing uiAudio contract and native sound-buffer/COM-handle entries stay typed; declared 0x42C820 remains unclaimed by this ABI; no fabricated 0'
+    ];
+}
+
+function OTAApplicationAbiSelfCheck() {
+    var checks = [];
+    var savedDepth = 0 + OTAApplicationAbiPriorityDepth;
+    var savedBlocked = 0 + OTAApplicationAbiPriorityBlocked;
+    var savedMode = '' + OTAApplicationAbiPriorityMode;
+    var savedHost = OTAAppAbiGlobal('OTAApplicationAbiPriorityHost');
+    var savedMockHandle = 0 + OTAApplicationAbiPrioritySelfCheckHandle;
+    var savedMockCalls = OTAApplicationAbiPrioritySelfCheckCalls;
+    var failed = 0;
+    try {
+        global.OTAApplicationAbiPriorityHost = OTAAppAbiPrioritySelfCheckHost;
+        OTAApplicationAbiPrioritySelfCheckHandle = 0x1234;
+        OTAApplicationAbiPrioritySelfCheckCalls = [];
+        var state = %[app:0x1000, blocked:0, app_thread:0, count:0,
+            mode:'current-thread', provider:0];
+        var e1 = OTAAppAbiPriorityEnterPlan(state);
+        if (e1.action == 'set_priority') OTAAppAbiPrioritySet(state, e1.handle, -2);
+        state.count = e1.count;
+        var firstOk = (e1.value == 0 && e1.count == 1
+            && OTAApplicationAbiPrioritySelfCheckCalls.count == 2
+            && OTAApplicationAbiPrioritySelfCheckCalls[0].action == 'resolve_thread'
+            && OTAApplicationAbiPrioritySelfCheckCalls[1].priority == -2) ? 1 : 0;
+        checks.push(%[name:'enter_resolves_and_sets_minus2', ok:firstOk,
+            detail:'' + e1.value + '/' + e1.count + '/calls='
+                + OTAApplicationAbiPrioritySelfCheckCalls.count]);
+        if (firstOk != 1) failed = failed + 1;
+
+        var e2 = OTAAppAbiPriorityEnterPlan(state);
+        state.count = e2.count;
+        var nestedOk = (e2.value == 1 && e2.count == 2
+            && OTAApplicationAbiPrioritySelfCheckCalls.count == 2) ? 1 : 0;
+        checks.push(%[name:'nested_enter_skips_host', ok:nestedOk,
+            detail:'' + e2.value + '/' + e2.count]);
+        if (nestedOk != 1) failed = failed + 1;
+
+        var l1 = OTAAppAbiPriorityLeavePlan(state);
+        state.count = l1.count;
+        var nestedLeaveOk = (l1.value == 2 && l1.count == 1
+            && OTAApplicationAbiPrioritySelfCheckCalls.count == 2) ? 1 : 0;
+        checks.push(%[name:'nested_leave_skips_host', ok:nestedLeaveOk,
+            detail:'' + l1.value + '/' + l1.count]);
+        if (nestedLeaveOk != 1) failed = failed + 1;
+
+        var l2 = OTAAppAbiPriorityLeavePlan(state);
+        state.count = l2.count;
+        if (l2.action == 'set_priority') OTAAppAbiPrioritySet(state, l2.handle, 0);
+        var lastOk = (l2.value == 1 && l2.count == 0
+            && OTAApplicationAbiPrioritySelfCheckCalls.count == 4
+            && OTAApplicationAbiPrioritySelfCheckCalls[3].priority == 0) ? 1 : 0;
+        checks.push(%[name:'last_leave_restores_zero', ok:lastOk,
+            detail:'' + l2.value + '/' + l2.count + '/calls='
+                + OTAApplicationAbiPrioritySelfCheckCalls.count]);
+        if (lastOk != 1) failed = failed + 1;
+
+        OTAApplicationAbiPrioritySelfCheckHandle = 0;
+        state.count = 0;
+        var noHandle = OTAAppAbiPriorityEnterPlan(state);
+        state.count = noHandle.count;
+        var noHandleOk = (noHandle.value == 2 && noHandle.count == 1
+            && noHandle.action == 'no_thread_handle') ? 1 : 0;
+        checks.push(%[name:'explicit_no_handle_is_pe_2', ok:noHandleOk,
+            detail:'' + noHandle.value + '/' + noHandle.count]);
+        if (noHandleOk != 1) failed = failed + 1;
+
+        var beforeBlockedCalls = OTAApplicationAbiPrioritySelfCheckCalls.count;
+        var blockedState = %[app:0x1000, blocked:1, app_thread:0, count:3,
+            mode:'current-thread', provider:0];
+        var blockedEnter = OTAAppAbiPriorityEnterPlan(blockedState);
+        var blockedLeave = OTAAppAbiPriorityLeavePlan(blockedState);
+        var blockedOk = (blockedEnter.value == -1 && blockedEnter.count == 3
+            && blockedLeave.value == 3 && blockedLeave.count == 3
+            && OTAApplicationAbiPrioritySelfCheckCalls.count == beforeBlockedCalls) ? 1 : 0;
+        checks.push(%[name:'blocked_preserves_guest_count', ok:blockedOk,
+            detail:'' + blockedEnter.value + '/' + blockedLeave.value]);
+        if (blockedOk != 1) failed = failed + 1;
+
+        OTAApplicationAbiPrioritySelfCheckHandle = 0x2345;
+        var providerState = %[app:0x1000, blocked:0, app_thread:1, count:0,
+            mode:'application-thread-provider', provider:0x1c44];
+        OTAApplicationAbiPrioritySelfCheckCalls = [];
+        var providerEnter = OTAAppAbiPriorityEnterPlan(providerState);
+        var providerOk = (providerEnter.value == 0
+            && OTAApplicationAbiPrioritySelfCheckCalls[0].mode
+                == 'application-thread-provider'
+            && OTAApplicationAbiPrioritySelfCheckCalls[0].provider == 0x1c44) ? 1 : 0;
+        checks.push(%[name:'provider_route_is_explicit', ok:providerOk,
+            detail:'' + providerEnter.action]);
+        if (providerOk != 1) failed = failed + 1;
+
+        var listClaim = (OTAApplicationAbiClaims(0x42a610) == 1
+            && OTAApplicationAbiClaims(0x424cd0) == 1) ? 1 : 0;
+        checks.push(%[name:'app_list_routes_claimed', ok:listClaim, detail:'' + listClaim]);
+        if (listClaim != 1) failed = failed + 1;
+        var vectorClaim = (OTAApplicationAbiClaims(0x42c840) == 1
+            && OTAApplicationAbiClaims(0x42c860) == 1) ? 1 : 0;
+        checks.push(%[name:'app14c_finish_dispose_claimed', ok:vectorClaim,
+            detail:'' + vectorClaim]);
+        if (vectorClaim != 1) failed = failed + 1;
+        var removeUnclaimed = (OTAApplicationAbiClaims(0x42c820) == 0
+            && OTAApplicationAbiGapCode(0x42c820)
+                == 'OTA_SYSTEM_14C_VECTOR_REMOVE_DECLARED_UNOBSERVED') ? 1 : 0;
+        checks.push(%[name:'app14c_remove_unobserved_unclaimed', ok:removeUnclaimed,
+            detail:'' + removeUnclaimed]);
+        if (removeUnclaimed != 1) failed = failed + 1;
+    } catch (eSelf) {
+        checks.push(%[name:'selfcheck_exception', ok:0, detail:OTAAppAbiErrorText(eSelf)]);
+        failed = failed + 1;
+    }
+    global.OTAApplicationAbiPriorityHost = savedHost;
+    OTAApplicationAbiPrioritySelfCheckHandle = savedMockHandle;
+    OTAApplicationAbiPrioritySelfCheckCalls = savedMockCalls;
+    OTAApplicationAbiPriorityDepth = savedDepth;
+    OTAApplicationAbiPriorityBlocked = savedBlocked;
+    OTAApplicationAbiPriorityMode = savedMode;
+    var ok = (failed == 0) ? 1 : 0;
+    OTAAppAbiLog('selfcheck ' + ((ok == 1) ? 'PASS' : 'FAIL')
+        + ' checks=' + checks.count + ' failed=' + failed);
+    return %[ok:ok, failed:failed, checks:checks];
+}
+
+function OTAApplicationAbiInstall() {
+    global.OTAApplicationAbiInvoke = OTAApplicationAbiInvoke;
+    global.OTAApplicationAbiHandles = OTAApplicationAbiHandles;
+    global.OTAApplicationAbiClaims = OTAApplicationAbiClaims;
+    global.OTAApplicationAbiGapCode = OTAApplicationAbiGapCode;
+    global.OTAApplicationAbiDescribe = OTAApplicationAbiDescribe;
+    global.OTAApplicationAbiPriorityHostContract = OTAApplicationAbiPriorityHostContract;
+    global.OTAApplicationAbiNotifyHostContract = OTAApplicationAbiNotifyHostContract;
+    global.OTAApplicationAbiPrepareNotifyInput = OTAApplicationAbiPrepareNotifyInput;
+    global.OTAApplicationAbiDispatchPreparedNotifyInput = OTAApplicationAbiDispatchPreparedNotifyInput;
+    global.OTAApplicationAbiNotifyInput = OTAApplicationAbiNotifyInput;
+    global.OTAApplicationAbiSelfCheck = OTAApplicationAbiSelfCheck;
+    global.OTAApplicationAbiReset = OTAApplicationAbiReset;
+    global.OTAApplicationAbiVersionValue = OTAApplicationAbiVersion;
+    return 1;
+}
+
+// Explicit exports: the adapter / diagnostic interface can be read immediately
+// after Scripts.execStorage, without requiring a separate Install call.
+global.OTAApplicationAbiInvoke = OTAApplicationAbiInvoke;
+global.OTAApplicationAbiHandles = OTAApplicationAbiHandles;
+global.OTAApplicationAbiClaims = OTAApplicationAbiClaims;
+global.OTAApplicationAbiGapCode = OTAApplicationAbiGapCode;
+global.OTAApplicationAbiDescribe = OTAApplicationAbiDescribe;
+global.OTAApplicationAbiPriorityHostContract = OTAApplicationAbiPriorityHostContract;
+global.OTAApplicationAbiNotifyHostContract = OTAApplicationAbiNotifyHostContract;
+global.OTAApplicationAbiPrepareNotifyInput = OTAApplicationAbiPrepareNotifyInput;
+global.OTAApplicationAbiDispatchPreparedNotifyInput = OTAApplicationAbiDispatchPreparedNotifyInput;
+global.OTAApplicationAbiNotifyInput = OTAApplicationAbiNotifyInput;
+global.OTAApplicationAbiSelfCheck = OTAApplicationAbiSelfCheck;
+global.OTAApplicationAbiReset = OTAApplicationAbiReset;
+global.OTAApplicationAbiVersionValue = OTAApplicationAbiVersion;

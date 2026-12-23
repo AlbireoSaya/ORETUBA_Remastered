@@ -1,0 +1,1316 @@
+// k09_system_app_config_install.tjs
+// -----------------------------------------------------------------------------
+// K09 target-world system app-config wiring.
+//
+// The observed title has 19 read_ok app fields and two fixed globals:
+//   0x530C94 : dword app pointer
+//   0x529E70 : word  config mirror (observed 512)
+// The current target scene reaches selector 8 with RMemoryRead/Write but has no
+// mapping at 0x530C94 (UNMAPPED_MEMORY 5442708).  This module adds only that
+// missing state to world.memory; it does not replace the memory model, make a
+// second memory/VM, or call the native config module or dispatcher directly.
+//
+// Origin data:
+//   * Values are NOT embedded in this code file.
+//   * A generated, ignored TJS data file must define
+//       global.K09SystemAppConfigObservedData
+//     before this module's prepare_world wrapper runs.  The tiny exporter
+//     export_system_app_config_data.py creates it from an explicit final
+//     read_ok sample.  Its field rows are numeric only.
+//
+// Target memory shape:
+//   * one writable sparse app region at a free target address.  Only the 19
+//     observed byte runs are readable; every other app byte raises
+//     MEMORY_UNMAPPED exactly as an unmapped read did before.
+//   * the target app address is independent of the dead original-process
+//     pointer.  0x530C94 is written with the target-owned address.  Native
+//     dispatch reads that global, so relocation is natural.
+//   * 0x529E70 is a separate 2-byte writable provider with the observed value.
+//   * app+0x1A3E is NOT prefilled.  It is writable and becomes readable only
+//     after the original selector-1 writer writes it through RMemoryWrite8.
+//     The getter does not read it.
+//   * menu/main/secondary-window values are old-ABI opaque tokens.  No HWND is
+//     translated, no CUA is used and no real window is touched.
+//
+// Install boundary:
+//   * loaded after r_first_scene_product_composition.tjs and
+//     k09_native_source_control_install.tjs;
+//   * wraps the existing K09CompositionOwner.prepare_world chain;
+//   * calls the previous chain first and mutates memory only after it succeeds;
+//   * therefore the wiring is present before source execution starts.
+//
+// Idempotence:
+//   * a repeated ensure for the same world/memory does not reseed values;
+//   * a second world that shares the same canonical memory adopts the existing
+//     provider without rewriting it;
+//   * a cloned/canonical-copied provider is detected from 0x530C94 and is
+//     adopted without reseeding observed bytes.
+// -----------------------------------------------------------------------------
+
+var K09SystemAppConfigInstallVersion = 'k09-system-app-config-install/1';
+var K09SystemAppConfigAppSlot = 0x530c94;
+var K09SystemAppConfigGlobalConfigSlot = 0x529e70;
+var K09SystemAppConfigAppSpan = 0x1a3f; // through app+0x1A3E inclusive
+var K09SystemAppConfigUnobservedSelector1Offset = 0x1a3e;
+var K09SystemAppConfigAppBaseStart = 0x00600000;
+var K09SystemAppConfigAppBaseLimit = 0x70000000;
+var K09SystemAppConfigAppBaseAlign = 0x1000;
+
+var K09SystemAppConfigExpectedFields = [
+    %[offset:0x0150,width:4,label:'main_window_150_dword'],
+    %[offset:0x0dda,width:1,label:'dda_byte'],
+    %[offset:0x0ddd,width:1,label:'ddd_byte'],
+    %[offset:0x0e47,width:1,label:'e47_byte'],
+    %[offset:0x0e48,width:2,label:'e48_word'],
+    %[offset:0x0e4a,width:1,label:'e4a_byte'],
+    %[offset:0x0e54,width:4,label:'secondary_window_e54_dword'],
+    %[offset:0x0e6c,width:4,label:'e6c_dword_menu'],
+    %[offset:0x0efd,width:1,label:'efd_byte'],
+    %[offset:0x0eff,width:1,label:'eff_byte'],
+    %[offset:0x0f01,width:1,label:'f01_byte'],
+    %[offset:0x0f03,width:2,label:'f03_word'],
+    %[offset:0x0f06,width:1,label:'f06_byte'],
+    %[offset:0x0fd0,width:1,label:'fd0_byte'],
+    %[offset:0x0fd1,width:1,label:'fd1_byte'],
+    %[offset:0x0fd2,width:1,label:'fd2_byte'],
+    %[offset:0x0fd3,width:1,label:'fd3_byte'],
+    %[offset:0x0fd4,width:1,label:'fd4_byte'],
+    %[offset:0x0fdc,width:1,label:'fdc_byte']
+];
+var K09SystemAppConfigExpectedFieldCount = 19;
+
+function K09SACMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function K09SACIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function K09SACIsFunction(fn)
+{
+    if (K09SACMissing(fn)) return 0;
+    try { return (fn instanceof 'Function') ? 1 : 0; } catch(e) { return 0; }
+}
+
+function K09SACInt(v, d)
+{
+    if (K09SACIsInteger(v)) return 0 + v;
+    return d;
+}
+
+function K09SACGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function K09SACOneLine(v)
+{
+    if (K09SACMissing(v)) return '';
+    var s = '' + v;
+    var n = s.indexOf('\n');
+    if (n >= 0) s = s.substring(0, n);
+    n = s.indexOf('\r');
+    if (n >= 0) s = s.substring(0, n);
+    if (s.length > 240) s = s.substring(0, 240);
+    return s;
+}
+
+function K09SACErrorText(e)
+{
+    if (K09SACMissing(e)) return 'void';
+    try { if (!K09SACMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function K09SACErrorCode(e, fallback)
+{
+    var s = K09SACErrorText(e);
+    var p = s.indexOf(':');
+    if (p > 0) return s.substring(0, p);
+    if (s != '') return s;
+    return fallback;
+}
+
+function K09SACFail(code, detail)
+{
+    var s = '' + code;
+    if (!K09SACMissing(detail) && ('' + detail) != '')
+        s = s + ':' + K09SACOneLine(detail);
+    throw new global.Exception(s);
+}
+
+function K09SACFailUnmapped()
+{
+    // Deliberately keep the canonical memory-failure code.  A byte outside the
+    // observed sparse map must look exactly like an unmapped read to callers.
+    throw new global.Exception('MEMORY_UNMAPPED');
+}
+
+function K09SACLog(code, message)
+{
+    try { Debug.message('[K09][SYSTEM-APP-CONFIG][' + ('' + code) + '] ' + ('' + message)); } catch(e) { }
+}
+
+function K09SACTick()
+{
+    try { return 0 + System.getTickCount(); } catch(e) { return 0; }
+}
+
+var K09SACExistingOwner = K09SACGlobal('K09SystemAppConfigInstallOwner');
+var K09SystemAppConfigInstallOwner = K09SACExistingOwner;
+if (K09SACMissing(K09SystemAppConfigInstallOwner))
+{
+    K09SystemAppConfigInstallOwner = %[
+        kind:'k09-system-app-config-install-owner',
+        version:K09SystemAppConfigInstallVersion,
+        installed:0,
+        composition_wrapped:0,
+        previous_prepare_world:void,
+        previous_is_source_control_wrapper:0,
+        live_session_patched:0,
+        data_seen:0,
+        validated_data:void,
+        validation_error:void,
+        bindings:[],
+        ensures:0,
+        installs:0,
+        adoptions:0,
+        pending_install:0,
+        pending_reason:'',
+        last_bind:void,
+        last_error:void
+    ];
+}
+
+var K09SystemAppConfigObservedData = K09SACGlobal('K09SystemAppConfigObservedData');
+if (!K09SACMissing(K09SystemAppConfigObservedData))
+    K09SystemAppConfigInstallOwner.data_seen = 1;
+
+function K09SACExpectedAt(offset)
+{
+    var i = 0;
+    while (i < K09SystemAppConfigExpectedFields.count)
+    {
+        var f = K09SystemAppConfigExpectedFields[i];
+        if (K09SACInt(f.offset, -1) == (0 + offset)) return f;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SACFieldDataAt(data, offset)
+{
+    if (K09SACMissing(data) || K09SACMissing(data.fields)
+        || !K09SACIsInteger(data.fields.count)) return void;
+    var i = 0;
+    while (i < data.fields.count)
+    {
+        var row = data.fields[i];
+        if (!K09SACMissing(row) && typeof row == 'Object'
+            && K09SACInt(row.count, 0) >= 4
+            && K09SACInt(row[1], -1) == (0 + offset)) return row;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SACValueFits(value, width)
+{
+    if (!K09SACIsInteger(value) || value < 0) return 0;
+    if (width == 1) return (value <= 255) ? 1 : 0;
+    if (width == 2) return (value <= 65535) ? 1 : 0;
+    // TJS2 Integer is signed.  All accepted observed dwords are below 2^31.
+    if (width == 4) return (value <= 0x7fffffff) ? 1 : 0;
+    return 0;
+}
+
+function K09SACValueBytes(value, width)
+{
+    var out = [];
+    var v = 0 + value;
+    var i = 0;
+    while (i < width)
+    {
+        var b = v % 256;
+        out.push(0 + b);
+        v = (v - b) / 256;
+        i = i + 1;
+    }
+    return out;
+}
+
+function K09SACAddress(base, offset)
+{
+    return ((0 + base) + (0 + offset)) & 0xffffffff;
+}
+
+function K09SACValidateData(data)
+{
+    if (K09SACMissing(data) || typeof data != 'Object')
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_MISSING',
+            'global.K09SystemAppConfigObservedData is required');
+    if (K09SACInt(data.schema_version, -1) != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_SCHEMA',
+            '' + K09SACInt(data.schema_version, -1));
+    if (K09SACInt(data.observations, 0) < 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_OBSERVATIONS', '');
+    if (K09SACInt(data.field_count, -1) != K09SystemAppConfigExpectedFieldCount)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_COUNT',
+            '' + K09SACInt(data.field_count, -1));
+
+    var appPointer = K09SACInt(data.app_pointer, -1);
+    if (appPointer <= 0 || appPointer > 0x7fffffff)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_APP_POINTER', '' + appPointer);
+
+    if (K09SACMissing(data.fields) || !K09SACIsInteger(data.fields.count))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELDS', '');
+    if (data.fields.count != K09SystemAppConfigExpectedFieldCount)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELDS_COUNT',
+            '' + data.fields.count);
+
+    var sparse = %[];
+    var seen = %[];
+    var knownBytes = 0;
+    var i = 0;
+    while (i < data.fields.count)
+    {
+        var row = data.fields[i];
+        if (K09SACMissing(row) || typeof row != 'Object'
+            || K09SACInt(row.count, 0) != 4)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_ROW', '' + i);
+
+        var address = row[0];
+        var offset = row[1];
+        var width = row[2];
+        var value = row[3];
+        if (!K09SACIsInteger(address) || !K09SACIsInteger(offset)
+            || !K09SACIsInteger(width) || !K09SACIsInteger(value))
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_NON_INTEGER', '' + i);
+        address = 0 + address;
+        offset = 0 + offset;
+        width = 0 + width;
+        value = 0 + value;
+
+        var expected = K09SACExpectedAt(offset);
+        if (K09SACMissing(expected))
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_UNKNOWN', '' + offset);
+        if (width != K09SACInt(expected.width, -1))
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_WIDTH',
+                expected.label + ':' + width);
+        if (K09SACInt(seen['' + offset], 0) == 1)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_DUPLICATE', '' + offset);
+        if (address != K09SACAddress(appPointer, offset))
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_ADDRESS',
+                expected.label + ':' + address);
+        if (offset < 0 || (offset + width) > K09SystemAppConfigAppSpan)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_RANGE', expected.label);
+        if (offset <= K09SystemAppConfigUnobservedSelector1Offset
+            && K09SystemAppConfigUnobservedSelector1Offset < (offset + width))
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_HITS_UNOBSERVED', expected.label);
+        if (K09SACValueFits(value, width) != 1)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_VALUE',
+                expected.label + ':' + value);
+
+        var bytes = K09SACValueBytes(value, width);
+        var b = 0;
+        while (b < bytes.count)
+        {
+            var key = '' + (offset + b);
+            var old = sparse[key];
+            if (K09SACIsInteger(old))
+            {
+                if ((0 + old) != (0 + bytes[b]))
+                    K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_OVERLAP', key);
+            }
+            else
+            {
+                sparse[key] = 0 + bytes[b];
+                knownBytes = knownBytes + 1;
+            }
+            b = b + 1;
+        }
+        seen['' + offset] = 1;
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < K09SystemAppConfigExpectedFields.count)
+    {
+        var f = K09SystemAppConfigExpectedFields[i];
+        if (K09SACInt(seen['' + f.offset], 0) != 1)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_FIELD_MISSING', f.label);
+        i = i + 1;
+    }
+
+    var ga = data.global_app;
+    if (K09SACMissing(ga) || typeof ga != 'Object'
+        || K09SACInt(ga.count, 0) != 3
+        || !K09SACIsInteger(ga[0]) || !K09SACIsInteger(ga[1])
+        || !K09SACIsInteger(ga[2]))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_GLOBAL_APP', '');
+    if ((0 + ga[0]) != K09SystemAppConfigAppSlot || (0 + ga[1]) != 4)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_GLOBAL_APP_SHAPE', '');
+    if ((0 + ga[2]) != appPointer)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_GLOBAL_APP_POINTER', '');
+
+    var gc = data.global_config;
+    if (K09SACMissing(gc) || typeof gc != 'Object'
+        || K09SACInt(gc.count, 0) != 3
+        || !K09SACIsInteger(gc[0]) || !K09SACIsInteger(gc[1])
+        || !K09SACIsInteger(gc[2]))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_GLOBAL_CONFIG', '');
+    if ((0 + gc[0]) != K09SystemAppConfigGlobalConfigSlot || (0 + gc[1]) != 2)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_GLOBAL_CONFIG_SHAPE', '');
+    if (K09SACValueFits(0 + gc[2], 2) != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_GLOBAL_CONFIG_VALUE', '' + gc[2]);
+
+    return %[
+        ok:1,
+        data:data,
+        app_pointer:appPointer,
+        observations:K09SACInt(data.observations, 0),
+        fields:data.fields,
+        field_count:data.fields.count,
+        sparse:sparse,
+        known_byte_count:knownBytes,
+        global_app_observed:0 + ga[2],
+        global_config_value:0 + gc[2]
+    ];
+}
+
+function K09SACRequireValidated()
+{
+    var o = K09SystemAppConfigInstallOwner;
+    var data = K09SACGlobal('K09SystemAppConfigObservedData');
+    if (K09SACMissing(data))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_MISSING',
+            'load generated system_app_config_observed_data.generated.tjs first');
+    if (o.validated_data !== data)
+    {
+        o.validated_data = void;
+        o.validation_error = void;
+        try { o.validated_data = K09SACValidateData(data); }
+        catch(e)
+        {
+            o.validation_error = K09SACErrorText(e);
+            o.data_seen = 1;
+            throw e;
+        }
+        o.data_seen = 1;
+    }
+    return o.validated_data;
+}
+
+function K09SACRequireMemory(world)
+{
+    if (K09SACMissing(world) || typeof world != 'Object')
+        K09SACFail('K09_SYSTEM_APP_CONFIG_WORLD_MISSING', 'world is required');
+    var mem = void;
+    try { mem = world.memory; } catch(e) { mem = void; }
+    if (K09SACMissing(mem) || K09SACMissing(mem.regions)
+        || !K09SACIsInteger(mem.regions.count))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_WORLD_MEMORY_MISSING', 'world.memory');
+    return mem;
+}
+
+function K09SACRead8(mem, address)
+{
+    var fn = K09SACGlobal('RMemoryRead8');
+    if (K09SACIsFunction(fn) != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_RMEMORY_READ8_MISSING', '');
+    var v = fn(mem, (0 + address) & 0xffffffff);
+    if (!K09SACIsInteger(v))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_RMEMORY_NON_INTEGER', '' + address);
+    return v & 255;
+}
+
+function K09SACWrite8(mem, address, value)
+{
+    var fn = K09SACGlobal('RMemoryWrite8');
+    if (K09SACIsFunction(fn) != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_RMEMORY_WRITE8_MISSING', '');
+    var r = fn(mem, (0 + address) & 0xffffffff, (0 + value) & 255);
+    if (r === false)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_RMEMORY_WRITE8_FAILED', '' + address);
+}
+
+function K09SACReadValue(mem, address, width)
+{
+    var v = 0;
+    var mul = 1;
+    var i = 0;
+    while (i < width)
+    {
+        v = v + K09SACRead8(mem, (0 + address) + i) * mul;
+        mul = mul * 256;
+        i = i + 1;
+    }
+    return 0 + v;
+}
+
+function K09SACWriteValue(mem, address, width, value)
+{
+    var bytes = K09SACValueBytes(value, width);
+    var i = 0;
+    while (i < bytes.count)
+    {
+        K09SACWrite8(mem, (0 + address) + i, bytes[i]);
+        i = i + 1;
+    }
+}
+
+function K09SACWriteBytes(mem, address, bytes)
+{
+    var i = 0;
+    while (i < bytes.count)
+    {
+        K09SACWrite8(mem, (0 + address) + i, bytes[i]);
+        i = i + 1;
+    }
+}
+
+function K09SACAppReadByte(off)
+{
+    var r = this;
+    if (K09SACMissing(r) || K09SACMissing(r.sparse))
+        K09SACFailUnmapped();
+    if (!K09SACIsInteger(off) || off < 0 || off >= r.size)
+        K09SACFailUnmapped();
+    var v = r.sparse['' + off];
+    if (!K09SACIsInteger(v))
+        K09SACFailUnmapped();
+    return v & 255;
+}
+
+function K09SACBytesReadByte(off)
+{
+    var r = this;
+    if (K09SACMissing(r) || K09SACMissing(r.bytes))
+        K09SACFailUnmapped();
+    if (!K09SACIsInteger(off) || off < 0 || off >= r.size)
+        K09SACFailUnmapped();
+    var v = r.bytes[off];
+    if (!K09SACIsInteger(v))
+        K09SACFailUnmapped();
+    return v & 255;
+}
+
+function K09SACOverlap(aBase, aSize, bBase, bSize)
+{
+    if (!K09SACIsInteger(aBase) || !K09SACIsInteger(aSize)
+        || !K09SACIsInteger(bBase) || !K09SACIsInteger(bSize)) return 0;
+    if (aSize <= 0 || bSize <= 0) return 0;
+    return (((0 + aBase) < ((0 + bBase) + (0 + bSize)))
+        && ((0 + bBase) < ((0 + aBase) + (0 + aSize)))) ? 1 : 0;
+}
+
+function K09SACAnyOverlap(mem, base, size)
+{
+    var i = 0;
+    while (i < mem.regions.count)
+    {
+        var r = mem.regions[i];
+        if (!K09SACMissing(r) && K09SACIsInteger(r.base) && K09SACIsInteger(r.size)
+            && K09SACOverlap(base, size, r.base, r.size) == 1) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function K09SACFindRegionAt(mem, address, size)
+{
+    var i = 0;
+    while (i < mem.regions.count)
+    {
+        var r = mem.regions[i];
+        if (!K09SACMissing(r) && K09SACIsInteger(r.base) && K09SACIsInteger(r.size))
+        {
+            var rb = 0 + r.base;
+            var re = rb + (0 + r.size);
+            var qb = 0 + address;
+            var qe = qb + (0 + size);
+            if (qb >= rb && qe <= re) return r;
+        }
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SACReservedOverlap(base, size)
+{
+    if (K09SACOverlap(base, size, K09SystemAppConfigAppSlot, 4) == 1) return 1;
+    if (K09SACOverlap(base, size, K09SystemAppConfigGlobalConfigSlot, 2) == 1) return 1;
+    return 0;
+}
+
+function K09SACAddSparseRegion(mem, base, size, sparse, kind)
+{
+    if (size <= 0)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_APP_REGION_SIZE', '' + size);
+    if (K09SACAnyOverlap(mem, base, size) == 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_APP_REGION_OVERLAP', '' + base);
+    var region = %[
+        base:(0 + base),
+        size:(0 + size),
+        writable:1,
+        sparse:sparse,
+        kind:'' + kind,
+        k09_system_app_config_region:1,
+        k09_system_app_config_app:1
+    ];
+    region.read_byte = K09SACAppReadByte incontextof region;
+    mem.regions.push(region);
+    return region;
+}
+
+function K09SACAddBytesRegion(mem, base, bytes, kind)
+{
+    var size = bytes.count;
+    if (size <= 0)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_SCALAR_REGION_SIZE', '' + size);
+    if (K09SACAnyOverlap(mem, base, size) == 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_SCALAR_REGION_OVERLAP', '' + base);
+    var copy = [];
+    var i = 0;
+    while (i < bytes.count)
+    {
+        copy.push(0 + bytes[i]);
+        i = i + 1;
+    }
+    var region = %[
+        base:(0 + base),
+        size:(0 + size),
+        writable:1,
+        bytes:copy,
+        kind:'' + kind,
+        k09_system_app_config_region:1
+    ];
+    region.read_byte = K09SACBytesReadByte incontextof region;
+    mem.regions.push(region);
+    return region;
+}
+
+function K09SACAllocateAppBase(mem)
+{
+    var base = K09SystemAppConfigAppBaseStart;
+    while ((base + K09SystemAppConfigAppSpan) <= K09SystemAppConfigAppBaseLimit)
+    {
+        if (K09SACAnyOverlap(mem, base, K09SystemAppConfigAppSpan) == 0
+            && K09SACReservedOverlap(base, K09SystemAppConfigAppSpan) == 0)
+            return base;
+        base = base + K09SystemAppConfigAppBaseAlign;
+    }
+    K09SACFail('K09_SYSTEM_APP_CONFIG_NO_FREE_APP_RANGE',
+        '' + K09SystemAppConfigAppSpan);
+}
+
+function K09SACPreflightScalar(mem, address, width, value, code)
+{
+    var region = K09SACFindRegionAt(mem, address, width);
+    if (K09SACMissing(region)) return 1;
+    var current = void;
+    try { current = K09SACReadValue(mem, address, width); }
+    catch(e)
+    {
+        K09SACFail('' + code + '_READ_FAILED', K09SACErrorText(e));
+    }
+    if (current == value) return 1;
+    if (current == 0)
+    {
+        if (K09SACInt(region.writable, 0) != 1)
+            K09SACFail('' + code + '_NOT_WRITABLE', '' + address);
+        return 1;
+    }
+    K09SACFail('' + code + '_CONFLICT', '' + current);
+}
+
+function K09SACSetScalarExact(mem, address, width, value, kind, code)
+{
+    var region = K09SACFindRegionAt(mem, address, width);
+    if (K09SACMissing(region))
+    {
+        var bytes = K09SACValueBytes(value, width);
+        region = K09SACAddBytesRegion(mem, address, bytes, kind);
+        K09SACWriteBytes(mem, address, bytes);
+        return %[ok:1, created:1, value:value, region:region];
+    }
+    var current = void;
+    try { current = K09SACReadValue(mem, address, width); }
+    catch(e)
+    {
+        K09SACFail('' + code + '_READ_FAILED', K09SACErrorText(e));
+    }
+    if (current == value)
+        return %[ok:1, created:0, value:current, region:region];
+    if (current == 0 && K09SACInt(region.writable, 0) == 1)
+    {
+        K09SACWriteValue(mem, address, width, value);
+        return %[ok:1, created:0, changed_zero:1, value:value, region:region];
+    }
+    K09SACFail('' + code + '_CONFLICT', '' + current);
+}
+
+function K09SACEnsureScalarMissing(mem, address, width, value, kind)
+{
+    var region = K09SACFindRegionAt(mem, address, width);
+    if (!K09SACMissing(region))
+        return %[ok:1, created:0, region:region];
+    var bytes = K09SACValueBytes(value, width);
+    region = K09SACAddBytesRegion(mem, address, bytes, kind);
+    K09SACWriteBytes(mem, address, bytes);
+    return %[ok:1, created:1, region:region];
+}
+
+function K09SACPreflightGlobals(mem, vd, appBase)
+{
+    K09SACPreflightScalar(mem, K09SystemAppConfigAppSlot, 4, appBase,
+        'K09_SYSTEM_APP_CONFIG_GLOBAL_APP');
+    K09SACPreflightScalar(mem, K09SystemAppConfigGlobalConfigSlot, 2,
+        vd.global_config_value, 'K09_SYSTEM_APP_CONFIG_GLOBAL_CONFIG');
+    return 1;
+}
+
+function K09SACSetGlobalApp(mem, appBase)
+{
+    return K09SACSetScalarExact(mem, K09SystemAppConfigAppSlot, 4, appBase,
+        'k09_system_app_config_global_app', 'K09_SYSTEM_APP_CONFIG_GLOBAL_APP');
+}
+
+function K09SACSetGlobalConfig(mem, value)
+{
+    return K09SACSetScalarExact(mem, K09SystemAppConfigGlobalConfigSlot, 2, value,
+        'k09_system_app_config_global_config', 'K09_SYSTEM_APP_CONFIG_GLOBAL_CONFIG');
+}
+
+function K09SACEnsureGlobalConfigMissing(mem, value)
+{
+    return K09SACEnsureScalarMissing(mem, K09SystemAppConfigGlobalConfigSlot, 2, value,
+        'k09_system_app_config_global_config');
+}
+
+function K09SACMarkMemory(mem, vd, appBase, adopted)
+{
+    try
+    {
+        mem.k09_system_app_config_wired = 1;
+        mem.k09_system_app_config_version = K09SystemAppConfigInstallVersion;
+        mem.k09_system_app_config_app_base = 0 + appBase;
+        mem.k09_system_app_config_observed_app_pointer = vd.app_pointer;
+        mem.k09_system_app_config_field_count = vd.field_count;
+        mem.k09_system_app_config_adopted = adopted;
+    }
+    catch(e)
+    {
+        K09SACFail('K09_SYSTEM_APP_CONFIG_MEMORY_MARK_FAILED', K09SACErrorText(e));
+    }
+}
+
+function K09SACVerifyFieldsReadable(mem, appBase, vd)
+{
+    var i = 0;
+    while (i < vd.fields.count)
+    {
+        var row = vd.fields[i];
+        var offset = K09SACInt(row[1], -1);
+        var width = K09SACInt(row[2], -1);
+        var expected = K09SACExpectedAt(offset);
+        try { K09SACReadValue(mem, K09SACAddress(appBase, offset), width); }
+        catch(e)
+        {
+            K09SACFail('K09_SYSTEM_APP_CONFIG_FIELD_NOT_READABLE',
+                ((K09SACMissing(expected)) ? ('' + offset) : expected.label)
+                + ':' + K09SACErrorText(e));
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+function K09SACVerifyInitial(mem, appBase, vd)
+{
+    var i = 0;
+    while (i < vd.fields.count)
+    {
+        var row = vd.fields[i];
+        var offset = K09SACInt(row[1], -1);
+        var width = K09SACInt(row[2], -1);
+        var value = K09SACInt(row[3], -2);
+        var expected = K09SACExpectedAt(offset);
+        var current = K09SACReadValue(mem, K09SACAddress(appBase, offset), width);
+        if (current != value)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_FIELD_VERIFY',
+                ((K09SACMissing(expected)) ? ('' + offset) : expected.label)
+                + ':' + current + '!=' + value);
+        i = i + 1;
+    }
+
+    var appSlot = K09SACReadValue(mem, K09SystemAppConfigAppSlot, 4);
+    if (appSlot != appBase)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_GLOBAL_APP_VERIFY', '' + appSlot);
+    var configValue = K09SACReadValue(mem, K09SystemAppConfigGlobalConfigSlot, 2);
+    if (configValue != vd.global_config_value)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_GLOBAL_CONFIG_VERIFY', '' + configValue);
+
+    // The unobserved selector-1 byte must remain unreadable until the original
+    // writer stores it.  This proves that no zero page was installed.
+    var unknownRejected = 0;
+    try { K09SACReadValue(mem, K09SACAddress(appBase, K09SystemAppConfigUnobservedSelector1Offset), 1); }
+    catch(eUnknown) { unknownRejected = 1; }
+    if (unknownRejected != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_UNOBSERVED_PREFILLED', '');
+
+    return %[ok:1,unobserved_unknown_read_rejected:1];
+}
+
+function K09SACFindBindingByWorld(world)
+{
+    var o = K09SystemAppConfigInstallOwner;
+    var i = 0;
+    while (i < o.bindings.count)
+    {
+        var b = o.bindings[i];
+        if (!K09SACMissing(b) && b.world === world) return b;
+        i = i + 1;
+    }
+    return void;
+}
+
+function K09SACWorldId(world)
+{
+    try { if (!K09SACMissing(world.id)) return '' + world.id; } catch(e) { }
+    return 'world@' + K09SACTick();
+}
+
+function K09SACNewBinding(world, mem, appBase, vd, adopted, reason)
+{
+    var o = K09SystemAppConfigInstallOwner;
+    var b = %[
+        world:world,
+        world_id:K09SACWorldId(world),
+        memory:mem,
+        app_base:(0 + appBase),
+        observed_app_pointer:vd.app_pointer,
+        adopted:(0 + adopted),
+        reason:'' + reason,
+        installed_tick:K09SACTick()
+    ];
+    o.bindings.push(b);
+    o.last_bind = b;
+    return b;
+}
+
+function K09SACDetectExisting(mem, vd)
+{
+    var appBase = -1;
+    var source = '';
+    try
+    {
+        if (K09SACInt(mem.k09_system_app_config_wired, 0) == 1)
+        {
+            appBase = K09SACInt(mem.k09_system_app_config_app_base, -1);
+            source = 'memory_marker';
+        }
+    }
+    catch(e0) { appBase = -1; }
+
+    if (appBase <= 0)
+    {
+        try { appBase = K09SACReadValue(mem, K09SystemAppConfigAppSlot, 4); }
+        catch(e1) { return void; }
+        source = 'global_app_slot';
+    }
+    if (appBase <= 0) return void;
+
+    var region = K09SACFindRegionAt(mem, appBase, K09SystemAppConfigAppSpan);
+    if (K09SACMissing(region) || K09SACInt(region.writable, 0) != 1)
+        return void;
+
+    var i = 0;
+    while (i < vd.fields.count)
+    {
+        var row = vd.fields[i];
+        var offset = K09SACInt(row[1], -1);
+        var width = K09SACInt(row[2], -1);
+        try { K09SACReadValue(mem, K09SACAddress(appBase, offset), width); }
+        catch(e2) { return void; }
+        i = i + 1;
+    }
+    return %[app_base:appBase,region:region,source:source];
+}
+
+function K09SACBindingReport(b, state, vd)
+{
+    var mem = b.memory;
+    var appBase = 0 + b.app_base;
+    var fields = [];
+    var i = 0;
+    while (i < K09SystemAppConfigExpectedFields.count)
+    {
+        var e = K09SystemAppConfigExpectedFields[i];
+        var row = K09SACFieldDataAt(vd.data, e.offset);
+        var initial = -1;
+        if (!K09SACMissing(row)) initial = K09SACInt(row[3], -1);
+        var current = void;
+        var readOk = 0;
+        var err = '';
+        try
+        {
+            current = K09SACReadValue(mem, K09SACAddress(appBase, e.offset), e.width);
+            readOk = 1;
+        }
+        catch(eRead) { err = K09SACErrorText(eRead); }
+        fields.push(%[
+            label:e.label,
+            offset:e.offset,
+            width:e.width,
+            initial:initial,
+            current:current,
+            read_ok:readOk,
+            error:err
+        ]);
+        i = i + 1;
+    }
+
+    var appSlot = -1;
+    var configSlot = -1;
+    var appSlotOk = 0;
+    var configSlotOk = 0;
+    try { appSlot = K09SACReadValue(mem, K09SystemAppConfigAppSlot, 4); appSlotOk = 1; } catch(e3) { }
+    try { configSlot = K09SACReadValue(mem, K09SystemAppConfigGlobalConfigSlot, 2); configSlotOk = 1; } catch(e4) { }
+
+    var unobservedReadable = 0;
+    var unobservedValue = void;
+    try
+    {
+        unobservedValue = K09SACReadValue(mem,
+            K09SACAddress(appBase, K09SystemAppConfigUnobservedSelector1Offset), 1);
+        unobservedReadable = 1;
+    }
+    catch(e5) { }
+
+    var region = K09SACFindRegionAt(mem, appBase, K09SystemAppConfigAppSpan);
+    return %[
+        ok:1,
+        state:'' + state,
+        world_id:'' + b.world_id,
+        app_base:appBase,
+        observed_app_pointer:b.observed_app_pointer,
+        relocated:((appBase == b.observed_app_pointer) ? 0 : 1),
+        adopted:b.adopted,
+        reason:b.reason,
+        app_region_base:((K09SACMissing(region)) ? -1 : 0 + region.base),
+        app_region_size:((K09SACMissing(region)) ? -1 : 0 + region.size),
+        field_count:vd.field_count,
+        known_byte_count:vd.known_byte_count,
+        fields:fields,
+        global_app_slot:K09SystemAppConfigAppSlot,
+        global_app_slot_value:appSlot,
+        global_app_slot_read_ok:appSlotOk,
+        global_config_slot:K09SystemAppConfigGlobalConfigSlot,
+        global_config_slot_value:configSlot,
+        global_config_slot_read_ok:configSlotOk,
+        unobserved_selector1_offset:K09SystemAppConfigUnobservedSelector1Offset,
+        unobserved_selector1_prefilled:0,
+        unobserved_selector1_readable_now:unobservedReadable,
+        unobserved_selector1_value_now:unobservedValue,
+        unknown_read_policy:'MEMORY_UNMAPPED',
+        menu_window_tokens_opaque:1,
+        host_callbacks_bound:0,
+        cua_calls:0,
+        real_window_operations:0,
+        uses_existing_world_memory:1,
+        second_memory_created:0,
+        second_vm_created:0
+    ];
+}
+
+function K09SACAdoptExisting(world, mem, vd, detected, reason)
+{
+    var appBase = 0 + detected.app_base;
+    var region = K09SACFindRegionAt(mem, appBase, K09SystemAppConfigAppSpan);
+    if (K09SACMissing(region))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_ADOPT_REGION_MISSING', '' + appBase);
+
+    // Re-assert only the global binding; do not touch any observed app byte.
+    K09SACSetGlobalApp(mem, appBase);
+    K09SACSeedSharedFlags(world, mem, appBase);
+    K09SACInstallInitialData(world, mem, appBase);
+    K09SACEnsureGlobalConfigMissing(mem, vd.global_config_value);
+    K09SACVerifyFieldsReadable(mem, appBase, vd);
+    K09SACMarkMemory(mem, vd, appBase, 1);
+
+    var b = K09SACNewBinding(world, mem, appBase, vd, 1, reason);
+    K09SystemAppConfigInstallOwner.adoptions = K09SystemAppConfigInstallOwner.adoptions + 1;
+    K09SACLog('ADOPT', 'world=' + b.world_id + ' app=' + appBase
+        + ' source=' + detected.source + ' reason=' + reason);
+    return K09SACBindingReport(b, 'adopted_existing', vd);
+}
+
+
+// The app region is now the canonical shared state.  Let the flags service
+// materialise its constructor/observed scalar window through the same
+// RMemory writer; this is the bridge that makes non-0x4116F0 app writes and
+// flags reads observe one state.  If the flags module is absent this is a
+// no-op; if present and it fails, fail the app binding instead of running with
+// a split state.
+function K09SACSeedSharedFlags(world, mem, appBase)
+{
+    var fn = K09SACGlobal('RSceneNativeFlagsSeedAppShared');
+    if (K09SACIsFunction(fn) != 1)
+        return %[ok:1, present:0];
+    try
+    {
+        var r = fn(world, mem, appBase);
+        return %[ok:1, present:1, result:r];
+    }
+    catch (eSeed)
+    {
+        K09SACFail('K09_SYSTEM_APP_CONFIG_SHARED_FLAGS_SEED_FAILED',
+            K09SACErrorText(eSeed));
+    }
+}
+
+
+function K09SACInstallInitialData(world, mem, appBase)
+{
+    var fn = K09SACGlobal('RSceneAppInitialDataInstall');
+    if (K09SACIsFunction(fn) != 1)
+        return %[ok:1, present:0, installed:0];
+    var r = fn(world, mem, appBase, %[]);
+    if (K09SACMissing(r) || !K09SACIsInteger(r.ok))
+        K09SACFail('K09_SYSTEM_APP_CONFIG_INITIAL_DATA_INVALID', '');
+    if ((0 + r.ok) == 1)
+    {
+        K09SystemAppConfigInstallOwner.initial_data_last = r;
+        K09SACLog('INITIAL_DATA', 'installed=' + K09SACInt(r.installed, 0)
+            + ' preexisting=' + K09SACInt(r.preexisting, 0)
+            + ' length=' + K09SACInt(r.copy_length, -1));
+        return %[ok:1, present:1, missing:0, result:r];
+    }
+    var code = K09SACMissing(r.code) ? '' : ('' + r.code);
+    if (code == 'APP_INITIAL_DATA_MISSING')
+    {
+        // Precise unresolved state: do not write or mark f34 initialized.
+        K09SystemAppConfigInstallOwner.initial_data_missing = r;
+        K09SACLog('INITIAL_DATA_MISSING', 'source=0x52839C');
+        return %[ok:1, present:1, missing:1, result:r];
+    }
+    K09SACFail('K09_SYSTEM_APP_CONFIG_INITIAL_DATA_FAILED', code + ':' + K09SACErrorText(r));
+}
+
+function K09SACInstallFresh(world, mem, vd, reason)
+{
+    var appBase = K09SACAllocateAppBase(mem);
+    K09SACPreflightGlobals(mem, vd, appBase);
+
+    var region = K09SACAddSparseRegion(mem, appBase, K09SystemAppConfigAppSpan,
+        vd.sparse, 'k09_system_app_config_app');
+    region.observed_app_pointer = vd.app_pointer;
+    region.target_app_base = appBase;
+    region.field_count = vd.field_count;
+
+    // Seed only the observed bytes, through the canonical RMemory writer.  No
+    // surrounding app byte is materialised or zero-filled.
+    var i = 0;
+    while (i < vd.fields.count)
+    {
+        var row = vd.fields[i];
+        K09SACWriteValue(mem, K09SACAddress(appBase, K09SACInt(row[1], -1)),
+            K09SACInt(row[2], -1), K09SACInt(row[3], -1));
+        i = i + 1;
+    }
+
+    var ga = K09SACSetGlobalApp(mem, appBase);
+    K09SACSeedSharedFlags(world, mem, appBase);
+    K09SACInstallInitialData(world, mem, appBase);
+    var gc = K09SACSetGlobalConfig(mem, vd.global_config_value);
+    var verify = K09SACVerifyInitial(mem, appBase, vd);
+    K09SACMarkMemory(mem, vd, appBase, 0);
+
+    var b = K09SACNewBinding(world, mem, appBase, vd, 0, reason);
+    K09SystemAppConfigInstallOwner.installs = K09SystemAppConfigInstallOwner.installs + 1;
+    K09SACLog('INSTALL', 'world=' + b.world_id + ' app=' + appBase
+        + ' observed_app=' + vd.app_pointer + ' fields=' + vd.field_count
+        + ' known_bytes=' + vd.known_byte_count + ' reason=' + reason);
+    var report = K09SACBindingReport(b, 'installed', vd);
+    report.global_app_created = ga.created;
+    report.global_config_created = gc.created;
+    report.unobserved_unknown_read_rejected = verify.unobserved_unknown_read_rejected;
+    return report;
+}
+
+function K09SystemAppConfigEnsureWorld(world, reason)
+{
+    var o = K09SystemAppConfigInstallOwner;
+    o.ensures = o.ensures + 1;
+    var why = K09SACMissing(reason) ? 'ensure' : ('' + reason);
+    try
+    {
+        var vd = K09SACRequireValidated();
+        var mem = K09SACRequireMemory(world);
+        var known = K09SACFindBindingByWorld(world);
+        if (!K09SACMissing(known))
+        {
+            if (known.memory !== mem)
+                K09SACFail('K09_SYSTEM_APP_CONFIG_WORLD_MEMORY_CHANGED',
+                    'same world now has a different canonical memory');
+            var again = K09SACBindingReport(known, 'already_installed', vd);
+            o.last_bind = known;
+            return again;
+        }
+
+        var detected = K09SACDetectExisting(mem, vd);
+        if (!K09SACMissing(detected))
+            return K09SACAdoptExisting(world, mem, vd, detected, why);
+
+        return K09SACInstallFresh(world, mem, vd, why);
+    }
+    catch(e)
+    {
+        o.last_error = K09SACErrorText(e);
+        K09SACLog('FAIL', o.last_error);
+        throw e;
+    }
+}
+
+// Call the previous composition/source-control prepare chain first.  Memory is
+// changed only after that chain has returned success, and before source code is
+// allowed to run.
+function K09SystemAppConfigPrepareWorld(session, world)
+{
+    var o = K09SystemAppConfigInstallOwner;
+    var previous = o.previous_prepare_world;
+    if (K09SACIsFunction(previous) != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_PREPARE_WORLD_MISSING', '');
+
+    var result = previous(session, world);
+    if (result === false) return result;
+    if (!K09SACMissing(result) && typeof result == 'Object'
+        && !K09SACMissing(result.ok) && (0 + result.ok) != 1)
+        return result;
+
+    K09SystemAppConfigEnsureWorld(world, 'prepare_world');
+    return result;
+}
+
+function K09SystemAppConfigInstallComposition()
+{
+    var o = K09SystemAppConfigInstallOwner;
+    if (K09SACInt(o.installed, 0) == 1)
+        return %[
+            ok:1, installed:1, state:'already_installed',
+            composition_wrapped:o.composition_wrapped,
+            live_session_patched:o.live_session_patched
+        ];
+
+    var composition = K09SACGlobal('K09CompositionOwner');
+    if (K09SACMissing(composition) || K09SACIsFunction(composition.prepare_world) != 1)
+        K09SACFail('K09_SYSTEM_APP_CONFIG_COMPOSITION_OWNER_MISSING', '');
+
+    var previous = composition.prepare_world;
+    var sourceControlWrapper = K09SACGlobal('K09NativeSourceControlPrepareWorld');
+    o.previous_is_source_control_wrapper =
+        (K09SACIsFunction(sourceControlWrapper) == 1 && previous === sourceControlWrapper) ? 1 : 0;
+    o.previous_prepare_world = previous;
+    composition.prepare_world = K09SystemAppConfigPrepareWorld;
+    o.composition_wrapped = 1;
+
+    var live = K09SACGlobal('K09ProductSession');
+    var patched = 0;
+    if (!K09SACMissing(live) && !K09SACMissing(live.services)
+        && live.services.prepare_world === previous)
+    {
+        live.services.prepare_world = K09SystemAppConfigPrepareWorld;
+        patched = 1;
+    }
+    o.live_session_patched = patched;
+    o.installed = 1;
+    o.pending_install = 0;
+    o.pending_reason = '';
+    K09SACLog('WRAP', 'prepare_world previous_is_source_control='
+        + o.previous_is_source_control_wrapper + ' live_patched=' + patched);
+    return %[
+        ok:1, installed:1, state:'installed',
+        previous_is_source_control_wrapper:o.previous_is_source_control_wrapper,
+        live_session_patched:patched
+    ];
+}
+
+function K09SystemAppConfigAttachObservedData(data)
+{
+    if (K09SACMissing(data) || typeof data != 'Object')
+        K09SACFail('K09_SYSTEM_APP_CONFIG_DATA_MISSING', '');
+    global.K09SystemAppConfigObservedData = data;
+    K09SystemAppConfigInstallOwner.validated_data = void;
+    K09SystemAppConfigInstallOwner.data_seen = 1;
+    return K09SACRequireValidated();
+}
+
+function K09SystemAppConfigStatus()
+{
+    var o = K09SystemAppConfigInstallOwner;
+    var dataStatus = %[present:0];
+    var raw = K09SACGlobal('K09SystemAppConfigObservedData');
+    if (!K09SACMissing(raw))
+    {
+        try
+        {
+            var vd = K09SACRequireValidated();
+            dataStatus = %[
+                present:1,
+                valid:1,
+                observations:vd.observations,
+                field_count:vd.field_count,
+                known_byte_count:vd.known_byte_count,
+                observed_app_pointer:vd.app_pointer,
+                global_config_value:vd.global_config_value
+            ];
+        }
+        catch(eData)
+        {
+            dataStatus = %[present:1, valid:0, error:K09SACErrorText(eData)];
+        }
+    }
+
+    var bindings = [];
+    var i = 0;
+    while (i < o.bindings.count)
+    {
+        var b = o.bindings[i];
+        try
+        {
+            var vd2 = K09SACRequireValidated();
+            bindings.push(K09SACBindingReport(b, 'bound', vd2));
+        }
+        catch(eBind)
+        {
+            bindings.push(%[ok:0,world_id:'' + b.world_id,error:K09SACErrorText(eBind)]);
+        }
+        i = i + 1;
+    }
+
+    return %[
+        ok:1,
+        kind:'k09-system-app-config-install-status',
+        version:K09SystemAppConfigInstallVersion,
+        installed:o.installed,
+        composition_wrapped:o.composition_wrapped,
+        previous_prepare_world_is_function:(K09SACIsFunction(o.previous_prepare_world) ? 1 : 0),
+        previous_is_source_control_wrapper:o.previous_is_source_control_wrapper,
+        live_session_patched:o.live_session_patched,
+        pending_install:o.pending_install,
+        pending_reason:o.pending_reason,
+        data:dataStatus,
+        bindings:bindings,
+        binding_count:o.bindings.count,
+        ensures:o.ensures,
+        installs:o.installs,
+        adoptions:o.adoptions,
+        last_error:o.last_error,
+        app_slot:K09SystemAppConfigAppSlot,
+        global_config_slot:K09SystemAppConfigGlobalConfigSlot,
+        expected_field_count:K09SystemAppConfigExpectedFieldCount,
+        unobserved_writable_offsets:[K09SystemAppConfigUnobservedSelector1Offset],
+        unknown_read_policy:'MEMORY_UNMAPPED',
+        menu_window_tokens_opaque:1,
+        host_callbacks_bound:0,
+        cua_calls:0,
+        real_window_operations:0,
+        second_memory_created:0,
+        second_vm_created:0
+    ];
+}
+
+// Optional explicit fixture.  It is not auto-run.  It uses only canonical
+// RMemoryCreate/RMemoryRead8/RMemoryWrite8 and two real world objects; it does
+// not clone the memory implementation and does not create a VM.
+function K09SystemAppConfigRunFixture()
+{
+    var tag = '[CASE][K09-SYSTEM-APP-CONFIG]';
+    var nonce = K09SACGlobal('RNI_Nonce');
+    if (K09SACMissing(nonce)) nonce = 'void';
+    try
+    {
+        var mk = K09SACGlobal('RMemoryCreate');
+        if (K09SACIsFunction(mk) != 1)
+            K09SACFail('K09_SYSTEM_APP_CONFIG_FIXTURE_RMEMORY_MISSING', '');
+        var vd = K09SACRequireValidated();
+        var memA = mk([]);
+        var memB = mk([]);
+        var worldA = %[id:'k09-sac-fixture-a',memory:memA];
+        var worldB = %[id:'k09-sac-fixture-b',memory:memB];
+
+        var a1 = K09SystemAppConfigEnsureWorld(worldA, 'fixture_a');
+        if (K09SACInt(a1.ok, 0) != 1) K09SACFail('FIXTURE_A_INSTALL', '');
+        var appA = K09SACInt(a1.app_base, -1);
+        var e47 = K09SACFieldDataAt(vd.data, 0x0e47);
+        var before = K09SACReadValue(memA, appA + 0x0e47, 1);
+        var changed = (before == 0) ? 1 : 0;
+        K09SACWrite8(memA, appA + 0x0e47, changed);
+
+        var a2 = K09SystemAppConfigEnsureWorld(worldA, 'fixture_a_reensure');
+        if (a2.state != 'already_installed') K09SACFail('FIXTURE_REENSURE_STATE', a2.state);
+        if (K09SACReadValue(memA, appA + 0x0e47, 1) != changed)
+            K09SACFail('FIXTURE_REENSURE_RESET_VALUE', '');
+
+        var unknownRejected = 0;
+        try { K09SACReadValue(memA, appA + K09SystemAppConfigUnobservedSelector1Offset, 1); }
+        catch(eUnknown) { unknownRejected = 1; }
+        if (unknownRejected != 1) K09SACFail('FIXTURE_1A3E_PREFILLED', '');
+        K09SACWrite8(memA, appA + K09SystemAppConfigUnobservedSelector1Offset, 1);
+        if (K09SACReadValue(memA, appA + K09SystemAppConfigUnobservedSelector1Offset, 1) != 1)
+            K09SACFail('FIXTURE_1A3E_WRITE_READBACK', '');
+
+        var b1 = K09SystemAppConfigEnsureWorld(worldB, 'fixture_b');
+        var appB = K09SACInt(b1.app_base, -1);
+        if (worldA === worldB) K09SACFail('FIXTURE_WORLD_NOT_DISTINCT', '');
+        if (memA === memB) K09SACFail('FIXTURE_MEMORY_NOT_DISTINCT', '');
+        if (K09SACReadValue(memB, K09SystemAppConfigAppSlot, 4) != appB)
+            K09SACFail('FIXTURE_B_GLOBAL_POINTER', '');
+        if (K09SACReadValue(memB, K09SystemAppConfigGlobalConfigSlot, 2)
+            != K09SACInt(vd.global_config_value, -1))
+            K09SACFail('FIXTURE_B_GLOBAL_CONFIG', '');
+        if (K09SACReadValue(memA, appA + 0x0e47, 1) != changed)
+            K09SACFail('FIXTURE_A_CHANGED_BY_B', '');
+
+        Debug.message(tag + ' PASS nonce=' + nonce + ' fields=' + vd.field_count
+            + ' known_bytes=' + vd.known_byte_count + ' appA=' + appA
+            + ' appB=' + appB + ' reensure_preserved=1 two_worlds=1');
+        return %[ok:1, nonce:nonce, fields:vd.field_count, app_a:appA, app_b:appB];
+    }
+    catch(e)
+    {
+        var code = K09SACErrorCode(e, 'FIXTURE_EXCEPTION');
+        K09SACLog('FIXTURE_FAIL', code + ':' + K09SACErrorText(e));
+        Debug.message(tag + ' FAIL nonce=' + nonce + ' code=' + code
+            + ' detail=' + K09SACOneLine(K09SACErrorText(e)));
+        return %[ok:0, nonce:nonce, code:code, error:K09SACErrorText(e)];
+    }
+}
+
+// Load-order gate: composition and the native source-control wrapper must
+// already exist.  This module then becomes the outermost prepare_world layer.
+var K09SACLoadComposition = K09SACGlobal('K09CompositionOwner');
+var K09SACLoadSourceControl = K09SACGlobal('K09NativeSourceControlInstallOwner');
+var K09SACLoadReady = 0;
+if (!K09SACMissing(K09SACLoadComposition)
+    && K09SACIsFunction(K09SACLoadComposition.prepare_world) == 1
+    && !K09SACMissing(K09SACLoadSourceControl)
+    && K09SACInt(K09SACLoadSourceControl.installed, 0) == 1)
+    K09SACLoadReady = 1;
+
+if (K09SACLoadReady == 1)
+{
+    K09SystemAppConfigInstallComposition();
+}
+else
+{
+    K09SystemAppConfigInstallOwner.pending_install = 1;
+    K09SystemAppConfigInstallOwner.pending_reason =
+        'composition_or_native_source_control_absent_at_load';
+    K09SACLog('PENDING', K09SystemAppConfigInstallOwner.pending_reason);
+}

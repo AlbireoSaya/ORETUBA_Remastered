@@ -1,0 +1,988 @@
+// ============================================================
+// otv_character_lifecycle_adapter.tjs — OTV 角色身份/动作替换/
+//                                     渐变完成/CG 前后显隐与释放
+//
+// 目标：替换主前端里“按整串 :Number 建槽”的旧角色状态，按真实源
+// 的 chrNNN 身份（表号 + 个别号）复用同一角色槽；动作/表情只换图，
+// 不新增槽位；CharacterDelete 按源 Fade/FadeWait 立即或渐变完成；
+// CharacterOpenBS/Action/Move 不再产生“旧图不退”的重影。
+//
+// 接入（最小、精确；不覆盖主前端其它成果）：
+//   1) 在 otv_scene_bundle.tjs 之后执行本文件；
+//   2) 调 otvClInstall()；
+//   3) 把主前端以下调用点改成 otvCl*：
+//        otvCharDrawTo(layer, wantBs) -> otvClDrawTo(layer, wantBs)
+//        otvCharTick()                -> otvClTick()
+//        otvCharOpen(t,isBs)          -> otvClOpen(t,isBs)
+//        otvCharMove(t)               -> otvClMove(t)
+//        otvCharAction(t)             -> otvClAction(t)
+//        otvCharActionEnd(t)          -> otvClActionEnd(t)
+//        otvCharWait(t)               -> otvClWait(t)
+//        otvCharDelete(t)             -> otvClDelete(t)
+//   OTV_CHARS 仍由主前端持有；本模块直接操作该数组，场景切换
+//   (OTV_CHARS=[]) / otvCancelAll 的既有清空语义不变。
+//
+// 源证据（只读本机真实源/成熟实现）：
+//   * chrNNN.txt：:CharacterNumber N；[Sprite] :Character a,b,c,d
+//     ⇒ 源 :Number N,a,b,c,d 的前两项 (N,a) 是“角色表 + 个别号”；
+//     第 3/4 项才是表情/差分。旧前端用整串匹配把同一角色的每个
+//     表情都当成新角色（M01_02 同一人开 7 个槽，M02_04 达 12 个）。
+//   * PSV演出/立绘事件流_说明.md §2.3：同族换差分件未再被引用时
+//     复用原槽（reuse_swap）；同族确有并存证据才开新槽（coexist）。
+//     本 adapter 以 (表号,个别号) 为身份，既保留 CIN 群演的不同个别
+//     号，也把普通角色的表情差分收束到同一槽。
+//   * CharacterDelete：无 :Number/无子块 = 全部角色退场；有 :Number
+//      = 只退该角色。源 :Fade 存在时按其帧数渐变；无 :Fade 或
+//     :Fade 0 时瞬时退场（成熟实现：chr_remove 无 :Time ⇒ 瞬时；
+//     本 adapter 以 Fade/FadeWait 为准，不硬编码 30 帧）。
+//   * CharacterOpen/Action 的 :Fade/:FadeWait：有 Fade 才渐变；等待
+//     只在 FadeWait=1 时按 Fade 帧数完成。源大量 Fade=0,FadeWait=1
+//     的“等 0 帧完成”不再被旧前端的固定 15 帧改写。
+//   * CG/人物显隐：源 :Priority 0=最前…10=最后；事件 CG 967x725
+//     (SpriteBG/BS 全屏件) 在其 Priority 小于角色 cpri 时真实位于
+//     角色之前。主前端旧合成永远把非 BS 角色画在所有 sprite 之后，
+//     所以 M01_02 MIS72(pri2)/MIS72a(pri5) 仍被 cpri8 的美咲立绘压住。
+//     本 adapter 只在“全屏 sprite 的源优先级更靠前且覆盖角色”时
+//     暂不绘制该角色（不删状态）；CG 退去/换成背景后角色按源状态
+//     自动恢复，CharacterDelete 仍由源任务显式释放。
+//   * 几何完全沿用主前端现有 x/y/offsetY/action 合成；本文件不调整
+//     坐标、不套用新缩放。
+//
+// 未决/边界：
+//   * Candidate consumes per-child char_specs and preserves raw Position/Center/Scale/Priority/Color/Grayscale.
+//   * Center/Scale-to-renderer and Color/tint pixel mapping remain unproven and are not applied.
+//   * CharacterPriority 任务未接入（本 adapter 只消费 Open/Action 的
+//     :Priority；多处角色 Priority 字段为未给出，按“保持上次值”）。
+//   * 全屏 sprite 与角色部分重叠时，本 adapter 以“CG 覆盖角色中心
+//     过半”作为隐藏阈值；原引擎若做逐像素遮罩，不属于本模块。
+// ============================================================
+
+var OTV_CL_VERSION = "3";
+var OTV_CL_INSTALLED = false;
+var OTV_CL_PRIORITY_SORT = false;
+
+function otvClInstall()
+{
+	OTV_CL_INSTALLED = true;
+	otvClLog("INSTALL version=" + OTV_CL_VERSION
+		+ " identity=table:individual multispec=source action=replace fade=source cg=priority_occlusion fields=raw_preserved priority=source_slot_z stop=wait_motion");
+}
+
+function otvClLog(s)
+{
+	try { otvLog("[CL] " + s); } catch(e) { }
+}
+
+function otvClTickNow()
+{
+	try { return OTV_TICK; } catch(e) { return -1; }
+}
+
+function otvClSceneId()
+{
+	try { return (OTV_SCENE !== null && OTV_SCENE !== void) ? OTV_SCENE.id : "boot"; }
+	catch(e) { return "boot"; }
+}
+
+function otvClFail(code)
+{
+	try { otvFail(code); } catch(e) { }
+}
+
+function otvClDigit(c)
+{
+	if(c == "0") return 0;
+	if(c == "1") return 1;
+	if(c == "2") return 2;
+	if(c == "3") return 3;
+	if(c == "4") return 4;
+	if(c == "5") return 5;
+	if(c == "6") return 6;
+	if(c == "7") return 7;
+	if(c == "8") return 8;
+	if(c == "9") return 9;
+	return -1;
+}
+
+function otvClParseDigits(s)
+{
+	var n = 0;
+	var any = false;
+	for(var i = 0; i < s.length; i++)
+	{
+		var d = otvClDigit(s.charAt(i));
+		if(d < 0) continue;
+		n = n * 10 + d;
+		any = true;
+	}
+	return any ? n : -1;
+}
+
+function otvClInts(v)
+{
+	var s = otvStr(v);
+	var out = [];
+	var cur = "";
+	var neg = false;
+	for(var i = 0; i <= s.length; i++)
+	{
+		var c = (i < s.length) ? s.charAt(i) : ",";
+		if(c >= "0" && c <= "9") { cur += c; continue; }
+		if(c == "-" && cur == "") { neg = true; continue; }
+		if(cur != "")
+		{
+			var n = otvClParseDigits(cur);
+			if(n >= 0) out.push(neg ? -n : n);
+			cur = "";
+			neg = false;
+		}
+		else if(c != "-") neg = false;
+	}
+	return out;
+}
+
+function otvClIdentity(number)
+{
+	var a = otvClInts(number);
+	if(a.count >= 2) return a[0] + ":" + a[1];
+	return "raw:" + otvStr(number);
+}
+
+function otvClPropGet(props, key)
+{
+	if(props === null || props === void) return null;
+	for(var i = 0; i < props.count; i++)
+	{
+		if(props[i].k == key) return props[i].v;
+	}
+	return null;
+}
+
+function otvClTaskProp(t, key)
+{
+	if(t === null || t === void) return null;
+	return otvClPropGet(t.props, key);
+}
+
+function otvClParamProp(t, key)
+{
+	if(t === null || t === void || t.params === void) return null;
+	for(var i = 0; i < t.params.count; i++)
+	{
+		var v = otvClPropGet(t.params[i].props, key);
+		if(v !== null) return v;
+	}
+	return null;
+}
+
+function otvClSpecCount(t)
+{
+	if(t.char_specs !== void && t.char_specs !== null && t.char_specs.count > 0)
+		return t.char_specs.count;
+	return 1;
+}
+
+function otvClSpecAt(t, i)
+{
+	if(t.char_specs !== void && t.char_specs !== null && t.char_specs.count > 0)
+		return t.char_specs[i];
+	return t;
+}
+
+function otvClSpecValue(t, spec, key, taskKey)
+{
+	if(spec !== t)
+	{
+		var v = spec[key];
+		if(v !== void && v !== null) return v;
+	}
+	return t[taskKey];
+}
+
+function otvClParamPropsForNumber(t, number)
+{
+	if(t === null || t === void || t.params === null || t.params === void) return null;
+	var target = otvStr(number);
+	if(target == "") return null;
+	for(var i = 0; i < t.params.count; i++)
+	{
+		var props = t.params[i].props;
+		var n = otvClPropGet(props, "Number");
+		if(n !== null && otvStr(n) == target) return props;
+	}
+	return null;
+}
+
+function otvClSourceValue(t, spec, key)
+{
+	var number = (spec === t) ? t.char_number : spec.number;
+	var props = otvClParamPropsForNumber(t, number);
+	var v = otvClPropGet(props, key);
+	if(v === null) v = otvClTaskProp(t, key);
+	return v;
+}
+
+function otvClCaptureSource(c, t, spec)
+{
+	var v = otvClSourceValue(t, spec, "Position");
+	if(v !== null) c.sourcePosition = otvStr(v);
+	v = otvClSourceValue(t, spec, "Center");
+	if(v !== null) c.sourceCenter = otvStr(v);
+	v = otvClSourceValue(t, spec, "Scale");
+	if(v !== null) c.sourceScale = otvStr(v);
+	v = otvClSourceValue(t, spec, "Priority");
+	if(v !== null) c.sourcePriority = otvStr(v);
+	v = otvClSourceValue(t, spec, "Color");
+	if(v === null && spec !== t && spec.color !== void) v = spec.color;
+	if(v !== null && v !== void) c.sourceColor = otvStr(v);
+	v = otvClSourceValue(t, spec, "Grayscale");
+	if(v === null && spec !== t && spec.grayscale !== void) v = spec.grayscale;
+	if(v !== null && v !== void) c.sourceGrayscale = otvStr(v);
+}
+function otvClHasField(t, key)
+{
+	if(otvClParamProp(t, key) !== null) return true;
+	return otvClTaskProp(t, key) !== null;
+}
+
+function otvClFind(number)
+{
+	var key = otvClIdentity(number);
+	for(var i = 0; i < OTV_CHARS.count; i++)
+	{
+		if(OTV_CHARS[i].key == key) return i;
+	}
+	var s = otvStr(number);
+	if(s != "")
+	{
+		for(var j = 0; j < OTV_CHARS.count; j++)
+		{
+			if(OTV_CHARS[j].number == s) return j;
+		}
+	}
+	return -1;
+}
+
+function otvClSetResFields(c, res, name, number)
+{
+	var key = otvStr(res);
+	if(key == "") return true;
+	var lay = null;
+	try { lay = otvImage(key); } catch(e) { lay = null; }
+	if(lay === null) return false;
+	c.res = key;
+	c.layer = lay;
+	c.w = otvImgW(lay);
+	c.h = otvImgH(lay);
+	c.sprite = otvStr(name);
+	c.number = otvStr(number);
+	return true;
+}
+
+function otvClSetRes(c, t)
+{
+	return otvClSetResFields(c, t.char_res, t.char_name, t.char_number);
+}
+function otvClNew(t, isBs, spec)
+{
+	var number = otvStr(otvClSpecValue(t, spec, "number", "char_number"));
+	var a = otvClInts(number);
+	var x = 640, y = 0;
+	if(spec !== t)
+	{
+		x = otvInt(otvClSpecValue(t, spec, "x", "pos_x"), 640);
+		y = otvInt(otvClSpecValue(t, spec, "y", "pos_y"), 0);
+	}
+	else if(otvClHasField(t, "Position")) { x = t.pos_x; y = t.pos_y; }
+	var pr = 0;
+	var rawPriority = otvClSourceValue(t, spec, "Priority");
+	if(rawPriority !== null) pr = otvInt(rawPriority, 0);
+	else if(spec !== t) pr = otvInt(spec.priority, 0);
+	else pr = otvInt(t.char_priority, 0);
+	return %[
+		key: otvClIdentity(number),
+		table: (a.count > 0) ? a[0] : -1,
+		individual: (a.count > 1) ? a[1] : -1,
+		number: number, sprite: "", res: "", layer: null, w: 0, h: 0,
+		x: x, y: y, offsetY: otvInt(otvClSpecValue(t, spec, "offset_y", "char_offset_y"), 0),
+		opacity: 255, target: 255, fadeFrom: 255,
+		fadeFrames: 0, fadeLeft: 0, fadeOut: 0,
+		priority: pr, z: pr, bs: isBs ? 1 : 0,
+		sourcePosition: null, sourceCenter: null, sourceScale: null,
+		sourcePriority: null, sourceColor: null, sourceGrayscale: null,
+		actionFrames: [], actionLeft: 0, actionTotal: 0, actionLoop: 0,
+		actionX: 0, actionY: 0,
+		moveFromX: x, moveToX: x, moveFromY: y, moveToY: y,
+		moveFrames: 0, moveLeft: 0,
+		occluded: 0
+	];
+}
+function otvClFadeFrames(t)
+{
+	// CharacterDelete 的 K builder 不写 char_fade（只对 Open/Action 写），
+	// 但所有任务都写 fade_frames = 源 :Fade；两者取非零，再兜底原始 props。
+	var f = otvInt(t.char_fade, 0);
+	if(f <= 0) f = otvInt(t.fade_frames, 0);
+	if(f <= 0)
+	{
+		var raw = otvClTaskProp(t, "Fade");
+		if(raw !== null) f = otvInt(raw, 0);
+	}
+	if(f < 0) f = 0;
+	if(f > 180) f = 180;
+	return f;
+}
+
+function otvClOpenOne(t, spec, isBs, fr, wait, index, count)
+{
+	var number = otvStr(otvClSpecValue(t, spec, "number", "char_number"));
+	if(number == "") { otvClFail("char_number_missing"); return false; }
+	var idx = otvClFind(number);
+	var c = null;
+	var replaced = 0;
+	if(idx < 0)
+	{
+		c = otvClNew(t, isBs, spec);
+		OTV_CHARS.push(c);
+	}
+	else { c = OTV_CHARS[idx]; replaced = 1; }
+	var res = otvClSpecValue(t, spec, "res", "char_res");
+	var name = otvClSpecValue(t, spec, "name", "char_name");
+	if(!otvClSetResFields(c, res, name, number)) { otvClFail("char_image"); return false; }
+	var a = otvClInts(number);
+	c.key = otvClIdentity(number);
+	if(a.count > 0) c.table = a[0];
+	if(a.count > 1) c.individual = a[1];
+	c.bs = isBs ? 1 : 0;
+	var rawPosition = otvClSourceValue(t, spec, "Position");
+	if(rawPosition !== null || idx < 0)
+	{
+		c.x = otvInt(otvClSpecValue(t, spec, "x", "pos_x"), 640);
+		c.y = otvInt(otvClSpecValue(t, spec, "y", "pos_y"), 0);
+		c.moveFrames = 0;
+		c.moveLeft = 0;
+		c.moveFromX = c.x;
+		c.moveFromY = c.y;
+	}
+	var rawPriority = otvClSourceValue(t, spec, "Priority");
+	if(rawPriority !== null) c.priority = otvInt(rawPriority, 0);
+	else if(idx < 0) c.priority = otvInt(otvClSpecValue(t, spec, "priority", "char_priority"), 0);
+	c.z = c.priority;
+	c.offsetY = otvInt(otvClSpecValue(t, spec, "offset_y", "char_offset_y"), 0);
+	otvClCaptureSource(c, t, spec);
+	c.actionFrames = [];
+	c.actionLeft = 0;
+	c.actionTotal = 0;
+	c.actionLoop = 0;
+	c.actionX = 0;
+	c.actionY = 0;
+	c.fadeOut = 0;
+	c.target = 255;
+	if(fr > 0)
+	{
+		c.fadeFrom = 0;
+		c.opacity = 0;
+		c.fadeFrames = fr;
+		c.fadeLeft = fr;
+	}
+	else
+	{
+		c.fadeFrom = 255;
+		c.opacity = 255;
+		c.fadeFrames = 0;
+		c.fadeLeft = 0;
+	}
+	c.occluded = 0;
+	otvClLog("CHAR op=" + (replaced ? "replace" : "open")
+		+ " id=" + t.id + " key=" + c.key + " number=" + number
+		+ " spec=" + (index + 1) + "/" + count + " res=" + name
+		+ " bs=" + c.bs + " priority=" + c.priority + " fade=" + fr
+		+ " wait=" + (wait ? 1 : 0)
+		+ " center_unapplied=" + ((c.sourceCenter !== null) ? 1 : 0)
+		+ " scale_unapplied=" + ((c.sourceScale !== null) ? 1 : 0)
+		+ " color_unapplied=" + ((c.sourceColor !== null || c.sourceGrayscale !== null) ? 1 : 0)
+		+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+	return true;
+}
+
+function otvClOpen(t, isBs)
+{
+	var count = otvClSpecCount(t);
+	var fr = otvClFadeFrames(t);
+	var wait = (t.char_fade_wait == 1);
+	for(var i = 0; i < count; i++)
+	{
+		if(!otvClOpenOne(t, otvClSpecAt(t, i), isBs, fr, wait, i, count)) return;
+	}
+	if(fr > 0 && wait) otvWait(t, "timer", fr);
+	else otvEndTask(t);
+}
+function otvClMove(t)
+{
+	var number = otvStr(t.char_number);
+	var idx = otvClFind(number);
+	var c = null;
+	if(idx < 0)
+	{
+		c = otvClNew(t, false, t);
+		OTV_CHARS.push(c);
+		otvClLog("CHAR op=move_missing id=" + t.id + " key=" + c.key
+			+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+	}
+	else c = OTV_CHARS[idx];
+	if(!otvClSetRes(c, t)) { otvClFail("char_move_image"); return; }
+	var rawPosition = otvClSourceValue(t, t, "Position");
+	if(rawPosition !== null)
+	{
+		var frames = otvInt(t.char_move_time, 0);
+		c.moveFromX = c.x;
+		c.moveFromY = c.y;
+		c.moveToX = t.pos_x;
+		c.moveToY = t.pos_y;
+		c.moveFrames = frames;
+		c.moveLeft = frames;
+		if(frames <= 0) { c.x = t.pos_x; c.y = t.pos_y; }
+	}
+	var rawPriority = otvClSourceValue(t, t, "Priority");
+	if(rawPriority !== null) c.priority = otvInt(rawPriority, 0);
+	otvClCaptureSource(c, t, t);
+	var framesForWait = otvInt(t.char_move_time, 0);
+	otvClLog("CHAR op=move id=" + t.id + " key=" + c.key
+		+ " to=" + t.pos_x + "," + t.pos_y + " frames=" + framesForWait
+		+ " color_unapplied=" + ((c.sourceColor !== null || c.sourceGrayscale !== null) ? 1 : 0)
+		+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+	if(t.char_move_wait == 1 && framesForWait > 0) otvWait(t, "timer", framesForWait);
+	else otvEndTask(t);
+}
+function otvClActionOne(t, spec, index, count)
+{
+	var number = otvStr(otvClSpecValue(t, spec, "number", "char_number"));
+	var idx = otvClFind(number);
+	var c = null;
+	var replaced = 0;
+	if(idx < 0)
+	{
+		c = otvClNew(t, false, spec);
+		OTV_CHARS.push(c);
+	}
+	else { c = OTV_CHARS[idx]; replaced = 1; }
+	var res = otvClSpecValue(t, spec, "res", "char_res");
+	var name = otvClSpecValue(t, spec, "name", "char_name");
+	if(!otvClSetResFields(c, res, name, number)) { otvClFail("char_action_image"); return 0; }
+	var rawPosition = otvClSourceValue(t, spec, "Position");
+	if(rawPosition !== null || idx < 0)
+	{
+		c.x = otvInt(otvClSpecValue(t, spec, "x", "pos_x"), 640);
+		c.y = otvInt(otvClSpecValue(t, spec, "y", "pos_y"), 0);
+	}
+	var rawPriority = otvClSourceValue(t, spec, "Priority");
+	if(rawPriority !== null) c.priority = otvInt(rawPriority, 0);
+	else if(idx < 0) c.priority = otvInt(otvClSpecValue(t, spec, "priority", "char_priority"), 0);
+	c.offsetY = otvInt(otvClSpecValue(t, spec, "offset_y", "char_offset_y"), 0);
+	otvClCaptureSource(c, t, spec);
+	c.actionFrames = otvClSpecValue(t, spec, "action_frames", "char_action_frames");
+	c.actionTotal = otvInt(otvClSpecValue(t, spec, "action_total", "char_action_total"), 0);
+	c.actionLeft = c.actionTotal;
+	c.actionLoop = otvInt(otvClSpecValue(t, spec, "action_loop", "char_action_loop"), 0);
+	c.actionX = 0;
+	c.actionY = 0;
+	otvClLog("CHAR op=action id=" + t.id + " key=" + c.key
+		+ " number=" + number + " action=" + otvClSpecValue(t, spec, "action", "char_action")
+		+ " spec=" + (index + 1) + "/" + count
+		+ " frames=" + c.actionTotal + " loop=" + c.actionLoop
+		+ " replaced=" + replaced + " n=" + OTV_CHARS.count
+		+ " tick=" + otvClTickNow());
+	return c.actionTotal;
+}
+
+function otvClAction(t)
+{
+	var count = otvClSpecCount(t);
+	var maxf = 0;
+	for(var i = 0; i < count; i++)
+	{
+		var f = otvClActionOne(t, otvClSpecAt(t, i), i, count);
+		if(f > maxf) maxf = f;
+	}
+	var ew = (t.char_end_wait == 1);
+	if(ew && maxf > 0) otvWait(t, "timer", maxf);
+	else otvEndTask(t);
+}
+function otvClActionEnd(t)
+{
+	var number = otvStr(t.char_number);
+	if(number == "")
+	{
+		// 源 expr_end 可无名（成熟立绘事件流 92 行无 ps_name）：结束当前
+		// 正在播放的动作，而不是伪造 raw 身份或新开角色。
+		var nend = 0;
+		for(var i = 0; i < OTV_CHARS.count; i++)
+		{
+			var a = OTV_CHARS[i];
+			if(a.actionFrames.count <= 0 && a.actionLeft <= 0) continue;
+			a.actionFrames = [];
+			a.actionLeft = 0;
+			a.actionX = 0;
+			a.actionY = 0;
+			nend++;
+			otvClLog("CHAR op=action_end id=" + t.id + " key=" + a.key
+				+ " unnamed=1 res=" + t.char_name + " n=" + OTV_CHARS.count
+				+ " tick=" + otvClTickNow());
+		}
+		if(nend == 0)
+		{
+			otvClLog("CHAR op=action_end id=" + t.id
+				+ " missing_slot=1 unnamed=1 n=" + OTV_CHARS.count
+				+ " tick=" + otvClTickNow());
+		}
+		otvEndTask(t);
+		return;
+	}
+	var idx = otvClFind(number);
+	if(idx < 0)
+	{
+		otvClLog("CHAR op=action_end id=" + t.id + " key=" + otvClIdentity(number)
+			+ " missing_slot=1 n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+		otvEndTask(t);
+		return;
+	}
+	var c = OTV_CHARS[idx];
+	if(!otvClSetRes(c, t)) { otvClFail("char_end_image"); return; }
+	c.actionFrames = [];
+	c.actionLeft = 0;
+	c.actionX = 0;
+	c.actionY = 0;
+	otvClLog("CHAR op=action_end id=" + t.id + " key=" + c.key
+		+ " res=" + t.char_name + " n=" + OTV_CHARS.count
+		+ " tick=" + otvClTickNow());
+	otvEndTask(t);
+}
+
+function otvClMaxFrames()
+{
+	var maxf = 0;
+	for(var i = 0; i < OTV_CHARS.count; i++)
+	{
+		var c = OTV_CHARS[i];
+		if(c.moveLeft > maxf) maxf = c.moveLeft;
+		if(c.actionLeft > maxf) maxf = c.actionLeft;
+		if(c.fadeLeft > maxf) maxf = c.fadeLeft;
+	}
+	return maxf;
+}
+
+function otvClWait(t)
+{
+	var maxf = otvClMaxFrames();
+	otvClLog("CHAR op=wait id=" + t.id + " frames=" + maxf
+		+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+	if(maxf > 0) otvWait(t, "actor_idle", 0);
+	else otvEndTask(t);
+}
+
+// Native CharacterStop settles the scene controller's interpolation now and
+// advances the task list in the same call; it is not an idle barrier.
+function otvClSettle(c)
+{
+	var n = 0;
+	if(c.fadeLeft > 0)
+	{
+		c.fadeLeft = 0;
+		c.opacity = (c.fadeOut == 1) ? 0 : c.target;
+		n++;
+	}
+	if(c.moveLeft > 0)
+	{
+		c.moveLeft = 0;
+		c.x = c.moveToX;
+		c.y = c.moveToY;
+		n++;
+	}
+	if(c.actionFrames.count > 0 && c.actionLeft > 0)
+	{
+		c.actionX = 0;
+		c.actionY = 0;
+		c.actionFrames = [];
+		c.actionLeft = 0;
+		n++;
+	}
+	return n;
+}
+
+function otvClStop(t)
+{
+	var n = 0;
+	for(var i = 0; i < OTV_CHARS.count; i++) n += otvClSettle(OTV_CHARS[i]);
+	otvClLog("CHAR op=stop id=" + t.id + " settled=" + n
+		+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+	otvEndTask(t);
+}
+
+// CharacterPriority changes only the character-layer z of the live slot
+// addressed by :Number; it does not change cpri (the CG-occlusion field),
+// image, position or fade.
+function otvClPriority(t)
+{
+	var number = otvStr(t.char_number);
+	if(number == "") number = otvStr(otvClTaskProp(t, "Number"));
+	var p = otvInt(t.char_priority, -1);
+	if(p < 0) p = otvInt(otvClTaskProp(t, "Priority"), -1);
+	var idx = otvClFind(number);
+	if(idx < 0 || p < 0)
+	{
+		otvClLog("CHAR op=priority_missing id=" + t.id + " number=" + number + " p=" + p
+			+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+		otvEndTask(t);
+		return;
+	}
+	if(p > 10) p = 10;
+	var c = OTV_CHARS[idx];
+	c.z = p;
+	OTV_CL_PRIORITY_SORT = true;
+	otvClLog("CHAR op=priority id=" + t.id + " key=" + c.key + " cpri=" + c.priority
+		+ " z=" + c.z + " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+	try { otvRender(); } catch(ePR) { }
+	otvEndTask(t);
+}
+
+function otvClSceneReset()
+{
+	OTV_CL_PRIORITY_SORT = false;
+}
+
+function otvClDeleteNumbers(t)
+{
+	var out = [];
+	if(t.params !== null && t.params !== void)
+	{
+		for(var i = 0; i < t.params.count; i++)
+		{
+			var v = otvClPropGet(t.params[i].props, "Number");
+			var n = (v !== null) ? otvStr(v) : "";
+			if(n == "") continue;
+			var seen = false;
+			for(var j = 0; j < out.count; j++) if(out[j] == n) seen = true;
+			if(!seen) out.push(n);
+		}
+	}
+	if(out.count == 0)
+	{
+		var v = otvClTaskProp(t, "Character");
+		if(v !== null && otvStr(v) != "") out.push(otvStr(v));
+	}
+	if(out.count == 0)
+	{
+		var v = otvClTaskProp(t, "Number");
+		if(v !== null && otvStr(v) != "") out.push(otvStr(v));
+	}
+	return out;
+}
+function otvClRemoveAt(i)
+{
+	for(var q = i; q < OTV_CHARS.count - 1; q++) OTV_CHARS[q] = OTV_CHARS[q + 1];
+	OTV_CHARS.pop();
+}
+
+function otvClMarkDelete(c, fade)
+{
+	if(fade > 0)
+	{
+		c.fadeOut = 1;
+		c.target = 0;
+		c.fadeFrom = c.opacity;
+		c.fadeFrames = fade;
+		c.fadeLeft = fade;
+		return fade;
+	}
+	c.layer = null;
+	c.opacity = 0;
+	c.fadeOut = 1;
+	c.fadeLeft = 0;
+	return 0;
+}
+
+function otvClDelete(t)
+{
+	var nums = otvClDeleteNumbers(t);
+	var fade = otvClFadeFrames(t);
+	var wait = (t.char_fade_wait == 1) || (otvClTaskProp(t, "FadeWait") == "1");
+	var affected = 0;
+	var waitf = 0;
+	var named = (nums.count > 0) ? 1 : 0;
+	var keys = "";
+	if(nums.count == 0)
+	{
+		var i = 0;
+		while(i < OTV_CHARS.count)
+		{
+			var f = otvClMarkDelete(OTV_CHARS[i], fade);
+			if(f > waitf) waitf = f;
+			affected++;
+			if(keys != "") keys += ",";
+			keys += OTV_CHARS[i].key;
+			if(fade > 0) i++;
+			else otvClRemoveAt(i);
+		}
+	}
+	else
+	{
+		// 收集对象后再处理，避免立即释放导致的索引漂移。
+		var victims = [];
+		for(var n = 0; n < nums.count; n++)
+		{
+			var idx = otvClFind(nums[n]);
+			if(idx >= 0)
+			{
+				var c = OTV_CHARS[idx];
+				var dup = false;
+				for(var d = 0; d < victims.count; d++) if(victims[d] === c) dup = true;
+				if(!dup) victims.push(c);
+			}
+		}
+		for(var v = 0; v < victims.count; v++)
+		{
+			var ff = otvClMarkDelete(victims[v], fade);
+			if(ff > waitf) waitf = ff;
+			affected++;
+			if(keys != "") keys += ",";
+			keys += victims[v].key;
+		}
+		if(fade <= 0)
+		{
+			var k = 0;
+			while(k < OTV_CHARS.count)
+			{
+				if(OTV_CHARS[k].fadeOut == 1 && OTV_CHARS[k].layer === null) otvClRemoveAt(k);
+				else k++;
+			}
+		}
+	}
+	otvClLog("CHAR op=delete id=" + t.id + " named=" + named
+		+ " fade=" + fade + " wait=" + (wait ? 1 : 0)
+		+ " affected=" + affected + " keys=" + keys
+		+ " n=" + OTV_CHARS.count
+		+ " instant=" + ((fade <= 0) ? 1 : 0) + " tick=" + otvClTickNow());
+	if(fade > 0 && wait && waitf > 0) otvWait(t, "timer", waitf);
+	else otvEndTask(t);
+}
+
+function otvClTick()
+{
+	var i = 0;
+	while(i < OTV_CHARS.count)
+	{
+		var c = OTV_CHARS[i];
+		if(c.fadeLeft > 0)
+		{
+			c.fadeLeft--;
+			if(c.fadeLeft <= 0)
+			{
+				c.fadeLeft = 0;
+				c.opacity = (c.fadeOut == 1) ? 0 : c.target;
+			}
+			else if(c.fadeOut == 1)
+			{
+				c.opacity = Math.floor(c.fadeFrom * c.fadeLeft / c.fadeFrames);
+			}
+			else
+			{
+				c.opacity = Math.floor(c.target * (1.0 - c.fadeLeft * 1.0 / c.fadeFrames));
+			}
+			if(c.opacity < 0) c.opacity = 0;
+			if(c.opacity > 255) c.opacity = 255;
+		}
+		if(c.moveLeft > 0)
+		{
+			c.moveLeft--;
+			var mt = (c.moveFrames > 0) ? (1.0 - c.moveLeft * 1.0 / c.moveFrames) : 1.0;
+			c.x = c.moveFromX + (c.moveToX - c.moveFromX) * mt;
+			c.y = c.moveFromY + (c.moveToY - c.moveFromY) * mt;
+			if(c.moveLeft <= 0)
+			{
+				c.x = c.moveToX;
+				c.y = c.moveToY;
+				c.moveLeft = 0;
+			}
+		}
+		if(c.actionFrames.count > 0 && c.actionLeft > 0)
+		{
+			var elapsed = c.actionTotal - c.actionLeft;
+			var f0 = c.actionFrames[0];
+			var f1 = c.actionFrames[0];
+			for(var k = 0; k < c.actionFrames.count; k++)
+			{
+				if(c.actionFrames[k].f <= elapsed) f0 = c.actionFrames[k];
+				if(c.actionFrames[k].f > elapsed) { f1 = c.actionFrames[k]; break; }
+			}
+			var span = f1.f - f0.f;
+			var pr = (span > 0) ? (elapsed - f0.f) * 1.0 / span : 1.0;
+			c.actionX = f0.x + (f1.x - f0.x) * pr;
+			c.actionY = f0.y + (f1.y - f0.y) * pr;
+			c.actionLeft--;
+			if(c.actionLeft <= 0)
+			{
+				if(c.actionLoop == 1) c.actionLeft = c.actionTotal;
+				else
+				{
+					c.actionX = 0;
+					c.actionY = 0;
+					c.actionFrames = [];
+					c.actionLeft = 0;
+				}
+			}
+		}
+		if(c.fadeOut == 1 && c.fadeLeft <= 0 && c.opacity <= 0)
+		{
+			c.layer = null;
+			var nn = OTV_CHARS.count - 1;
+			otvClLog("CHAR op=release key=" + c.key + " reason=fade_done"
+				+ " n=" + nn + " tick=" + otvClTickNow());
+			otvClRemoveAt(i);
+			continue;
+		}
+		i++;
+	}
+}
+
+function otvClAddObstacle(arr, s, pri)
+{
+	if(s === null || s === void) return;
+	if(otvInt(s.opacity, 0) <= 0) return;
+	var h = otvInt(s.h, 0);
+	if(h < 700) return;
+	var sc = s.scale;
+	if(sc <= 0) sc = 1.0;
+	var w = Math.floor(s.w * sc);
+	var hh = Math.floor(h * sc);
+	if(w < 600 || hh < 700) return;
+	var dx = s.x - Math.floor(w / 2);
+	var dy = s.y - Math.floor(hh / 2);
+	arr.push(%[ pri: pri, x: dx, y: dy, w: w, h: hh, tex: s.tex_id ]);
+}
+
+function otvClObstacles()
+{
+	var arr = [];
+	for(var p = 0; p <= 10; p++) otvClAddObstacle(arr, OTV_SLOTS[p], p);
+	if(OTV_BS !== null && OTV_BS !== void) otvClAddObstacle(arr, OTV_BS, otvInt(OTV_BS.priority, 0));
+	if(OTV_FG !== null && OTV_FG !== void) otvClAddObstacle(arr, OTV_FG, otvInt(OTV_FG.priority, 0));
+	return arr;
+}
+
+function otvClOccluded(c, obstacles)
+{
+	if(obstacles === null || obstacles.count == 0) return false;
+	var cw = c.w;
+	var ch = c.h;
+	if(cw <= 0 || ch <= 0) return false;
+	var cx0 = c.x - Math.floor(cw / 2);
+	var cx1 = cx0 + cw;
+	var cy0 = OTV_H - ch + c.y + c.offsetY;
+	var cy1 = cy0 + ch;
+	for(var i = 0; i < obstacles.count; i++)
+	{
+		var o = obstacles[i];
+		// 源 :Priority 0=最前…10=最后；全屏件数值更小才在角色之前。
+		if(o.pri >= c.priority) continue;
+		var ox0 = o.x;
+		var ox1 = o.x + o.w;
+		var oy0 = o.y;
+		var oy1 = o.y + o.h;
+		var hov = Math.min(cx1, ox1) - Math.max(cx0, ox0);
+		var vov = Math.min(cy1, oy1) - Math.max(cy0, oy0);
+		if(hov * 2 >= cw && vov * 2 >= ch) return true;
+	}
+	return false;
+}
+
+function otvClZ(c)
+{
+	var z = otvInt(c.z, -1);
+	if(z < 0) z = otvInt(c.priority, 0);
+	if(z < 0) z = 0;
+	if(z > 10) z = 10;
+	return z;
+}
+
+// Draw order: larger z (source :Priority 10) is further back and is drawn
+// first; ties keep the live-array order.  The sort is enabled only after a
+// source CharacterPriority task has changed a slot's z, so scenes without that
+// task keep their existing order.
+function otvClDrawOrder()
+{
+	var order = [];
+	for(var i = 0; i < OTV_CHARS.count; i++) order.push(i);
+	if(OTV_CL_PRIORITY_SORT != true) return order;
+	for(var si = 1; si < order.count; si++)
+	{
+		var v = order[si];
+		var j = si - 1;
+		while(j >= 0 && otvClZ(OTV_CHARS[order[j]]) < otvClZ(OTV_CHARS[v]))
+		{
+			order[j + 1] = order[j];
+			j--;
+		}
+		order[j + 1] = v;
+	}
+	return order;
+}
+
+// SpritePriority scenes: draw the CharacterOpenBS images inside the sprite
+// layer at their source z instead of the legacy "all BS before all sprites"
+// pass.  Non-BS characters remain in the character-layer pass.
+function otvClDrawBsAt(layer, p)
+{
+	if(layer === null) return;
+	for(var i = 0; i < OTV_CHARS.count; i++)
+	{
+		var c = OTV_CHARS[i];
+		if(c.bs != 1) continue;
+		if(c.opacity <= 0 || c.layer === null) continue;
+		if(otvClZ(c) != p) continue;
+		var w = c.w, h = c.h;
+		if(w <= 0 || h <= 0) continue;
+		var dx = c.x - Math.floor(w / 2) + c.actionX;
+		var dy = OTV_H - h + c.y + c.offsetY + c.actionY;
+		layer.operateStretch(dx, dy, w, h, c.layer, 0, 0, w, h, omAlpha,
+			Math.floor(c.opacity), stNearest);
+	}
+}
+
+function otvClDrawTo(layer, wantBs)
+{
+	if(layer === null) return;
+	var obstacles = (wantBs == true) ? null : otvClObstacles();
+	var order = otvClDrawOrder();
+	for(var oi = 0; oi < order.count; oi++)
+	{
+		var c = OTV_CHARS[order[oi]];
+		if(c.opacity <= 0 || c.layer === null) continue;
+		if((c.bs == 1) != wantBs) continue;
+		var w = c.w, h = c.h;
+		if(w <= 0 || h <= 0) continue;
+		if(wantBs != true)
+		{
+			if(otvClOccluded(c, obstacles))
+			{
+				if(c.occluded != 1)
+				{
+					c.occluded = 1;
+					otvClLog("CHAR op=hide key=" + c.key + " reason=cg_front"
+						+ " cpri=" + c.priority + " n=" + OTV_CHARS.count
+						+ " tick=" + otvClTickNow());
+				}
+				continue;
+			}
+			if(c.occluded == 1)
+			{
+				c.occluded = 0;
+				otvClLog("CHAR op=show key=" + c.key + " reason=cg_clear"
+					+ " n=" + OTV_CHARS.count + " tick=" + otvClTickNow());
+			}
+		}
+		var dx = c.x - Math.floor(w / 2) + c.actionX;
+		var dy = OTV_H - h + c.y + c.offsetY + c.actionY;
+		layer.operateStretch(dx, dy, w, h, c.layer, 0, 0, w, h, omAlpha,
+			Math.floor(c.opacity), stNearest);
+	}
+}

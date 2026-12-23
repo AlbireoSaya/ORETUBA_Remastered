@@ -1,0 +1,292 @@
+// Core7 retained-live-wait ownership. Trusted-script API guards, not a sandbox.
+// Only namespace-audited, media-free components borrow; full adapters do not.
+var UHBorrowLease=void,UHBorrowOperating=false,UHBorrowInInput=false;
+var UHBorrowRevision=0,UHBorrowNonce=0,UHSourceEpoch=0,UHLastBorrow=%[state:"none"];
+var UHReleasing=false;
+var UHKeysDown=%[],UHKeyNames=[],UHButtonsDown=%[],UHButtonNames=[];
+function UHBorrowError(why){throw new Exception("HOST_BORROW_"+why);}
+function UHBorrowSourceContinue(sequence,sourceEpoch,phase)
+{
+ if(UHIsTerminal(UHCurrent.state) || UHSequence!=sequence || UHSourceEpoch!=sourceEpoch)
+  UHBorrowError("LIFECYCLE_TERMINATED:"+phase);
+}
+function UHBorrowContinue(l,phase)
+{
+ UHBorrowSourceContinue(l.sequence,l.sourceEpoch,phase);
+ if(UHBorrowLease!==l)UHBorrowError("LIFECYCLE_TERMINATED:"+phase);
+}
+function UHBorrowRecordInput(e)
+{
+ var map=void,names=void,key="",down=0;
+ if(e.kind=="keyDown" || e.kind=="keyUp")
+ {map=UHKeysDown;names=UHKeyNames;key=""+e.key;down=e.kind=="keyDown"?1:0;}
+ else if(e.kind=="mouseDown" || e.kind=="mouseUp")
+ {map=UHButtonsDown;names=UHButtonNames;key=""+e.button;down=e.kind=="mouseDown"?1:0;}
+ else return;
+ if(map[key]===void)names.push(key);map[key]=down;
+}
+function UHBorrowNoHeld()
+{
+ for(var i=0;i<UHKeyNames.count;i++)if(UHGet(UHKeysDown,UHKeyNames[i],0)!=0)return false;
+ for(var j=0;j<UHButtonNames.count;j++)if(UHGet(UHButtonsDown,UHButtonNames[j],0)!=0)return false;
+ return true;
+}
+function UHBorrowOwnedCount(group)
+{
+ var count=0;
+ for(var i=0;i<UHOwned.count;i++)if(UHGet(UHOwned[i],"group",0)==group)count++;
+ return count;
+}
+function UHBorrowSummary()
+{
+ if(UHBorrowLease===void)return UHLastBorrow;
+ var l=UHBorrowLease;
+ return %[state:l.state,id:l.hooks.id,nonce:l.nonce,sourceEpoch:l.sourceEpoch,
+  waitEpoch:l.waitEpoch,group:l.group,ownedRemaining:UHBorrowOwnedCount(l.group),
+  stopError:l.stopError,cleanupError:l.cleanupError];
+}
+function UHBorrowCheckRoot(receipt)
+{
+ if(UHHost===void || UHAdapter===void || UHIsTerminal(UHCurrent.state))UHBorrowError("SOURCE_NOT_ACTIVE");
+ if(UHStarting || UHStopping || UHClosing || UHBorrowOperating || UHBorrowInInput)UHBorrowError("LIFECYCLE_IN_PROGRESS");
+ if(receipt===void || receipt===null || receipt.runId!=UHHost.runId ||
+    receipt.sourceId!=UHAdapter.id || receipt.sourceEpoch!=UHSourceEpoch)UHBorrowError("SOURCE_RECEIPT_IDENTITY");
+ if((typeof receipt.waitEpoch!="Integer" && typeof receipt.waitEpoch!="String") || ""+receipt.waitEpoch=="")
+  UHBorrowError("WAIT_EPOCH_REQUIRED");
+ if(receipt.noActiveEffects!==true)UHBorrowError("SOURCE_EFFECTS_UNCONFIRMED");
+ var methods=["suspend","validateSuspended","resumeSuspended","cancelSuspended"];
+ for(var i=0;i<methods.count;i++)if(!(UHAdapter[methods[i]] instanceof "Function"))UHBorrowError("OWNER_HOOK:"+methods[i]);
+ if(!UHBorrowNoHeld())UHBorrowError("INPUT_HELD");
+}
+function UHBorrowCheckMedia(receipt)
+{
+ var carry=UHGet(receipt,"carriedBackgroundAudio",[]);
+ for(var i=0;i<UHOwned.count;i++)
+ {
+  var item=UHOwned[i],o=item.object,k=item.kind;
+  if(UHGet(item,"group",0)!=0 || !(isvalid o))continue;
+  if(k=="timer" && o.enabled)UHBorrowError("SOURCE_TIMER_ACTIVE");
+  if(k=="video")UHBorrowError("SOURCE_VIDEO_OWNER_UNSUPPORTED");
+  if(k=="audio" && o.status=="play")
+  {
+   var allowed=false;
+   for(var c=0;c<carry.count;c++)if(carry[c]===o){allowed=true;break;}
+   if(!allowed)UHBorrowError("SOURCE_AUDIO_ACTIVE");
+  }
+ }
+ // A listed background handle must be registered to the original group.
+ for(var c=0;c<carry.count;c++)
+ {
+  var found=false;
+  for(var i=0;i<UHOwned.count;i++)if(UHGet(UHOwned[i],"group",0)==0 && UHOwned[i].kind=="audio" && UHOwned[i].object===carry[c]){found=true;break;}
+  if(!found)UHBorrowError("FOREIGN_CARRIED_AUDIO");
+ }
+}
+function UHBorrowShared(object)
+{
+ if(UHHost!==void && (object===UHHost.window || object===UHHost.stage || object===UHHost.text || object===UHHost.window.primary))return true;
+ var l=UHBorrowLease;
+ return l!==void && l.host!==void && (object===l.host.stage || object===l.host.text);
+}
+function UHBorrowOwn(object,kind)
+{
+ var l=UHBorrowLease;
+ if(l===void || (l.state!="preparing" && l.state!="starting" && l.state!="active"))UHBorrowError("OWN_WITHOUT_LEASE");
+ if(kind!="layer")UHBorrowError("COMPONENT_RESOURCE_KIND:"+kind);
+ for(var i=0;i<UHOwned.count;i++)if(UHOwned[i].object===object)
+ {
+  if(UHGet(UHOwned[i],"group",0)!=l.group)UHBorrowError("FOREIGN_OWNED_OBJECT");
+  return object;
+ }
+ return UHOwnToGroup(object,kind,l.group);
+}
+function UHBorrowPresent(text,options)
+{
+ if(UHBorrowLease===void || UHBorrowLease.host===void)UHBorrowError("PRESENT_WITHOUT_LEASE");
+ return UHPresentOn(UHBorrowLease.host,text,options);
+}
+function UHBorrowRefresh()
+{
+ if(UHBorrowLease===void || UHBorrowLease.host===void)UHBorrowError("PRESENT_WITHOUT_LEASE");
+ return UHRefreshOn(UHBorrowLease.host);
+}
+function UHBorrowNoMedia(){UHBorrowError("COMPONENT_MEDIA_POLICY_NONE");}
+function UHBorrowFinish(state,reason,detail)
+{
+ if(state!="failed" && state!="blocked")UHBorrowError("EXPLICIT_RETURN_REQUIRED");
+ return UHFinish(state,"borrow:"+reason,detail);
+}
+class UHBorrowServicePort
+{
+ var lease;
+ function UHBorrowServicePort(l){lease=l;}
+ function check(){if(UHBorrowLease!==lease)UHBorrowError("STALE_SERVICE_PORT");}
+ function log(code,detail){check();return UHLog(code,detail);}
+ function resolve(ns,relative){check();return UHResolve(ns,relative);}
+ function own(object,kind){check();return UHBorrowOwn(object,kind);}
+ function presentText(text,options){check();return UHBorrowPresent(text,options);}
+ function refreshText(){check();return UHBorrowRefresh();}
+ function finish(state,reason,detail){check();return UHBorrowFinish(state,reason,detail);}
+ function audioPlay(){check();return UHBorrowNoMedia();}
+ function audioStop(){check();return UHBorrowNoMedia();}
+ function returnBorrow(token,outcome){check();return UHReturnBorrow(token,outcome);}
+}
+function UHBorrowMakeHost(l)
+{
+ var w=UHHost.width,h=UHHost.height,stage=new Layer(UHHost.window,UHHost.window.primary);
+ l.stage=stage;stage.setImageSize(w,h);stage.setSizeToImageSize();stage.type=ltAlpha;stage.visible=false;
+ var text=new Layer(UHHost.window,stage);l.text=text;
+ text.setImageSize(w,h);text.setSizeToImageSize();text.type=ltAlpha;text.visible=true;text.font.face=UHHost.text.font.face;
+ return %[window:UHHost.window,stage:stage,text:text,textLayout:void,width:w,height:h,runId:UHHost.runId,
+  sourceEpoch:UHSourceEpoch,resourceRoots:UHHost.resourceRoots,request:l.request,source:%[],
+  services:new UHBorrowServicePort(l)];
+}
+function UHBorrowDestroySurface(l)
+{
+ var errors=[];
+ try{if(l.text!==void && isvalid l.text)invalidate l.text;}catch(eText){errors.push("text:"+UHError(eText));}
+ try{if(l.stage!==void && isvalid l.stage)invalidate l.stage;}catch(eStage){errors.push("stage:"+UHError(eStage));}
+ if(errors.count>0)throw new Exception("HOST_BORROW_SURFACE_RELEASE_FAILED:"+errors.join("|"));
+}
+function UHBorrowStopChild(l,reason)
+{
+ var first=void,errorsBefore=UHCleanupErrors.count;
+ if(!l.stopAttempted)
+ {
+  l.stopAttempted=true;
+  try{if(l.host!==void)l.hooks.stop(l.host,reason,l.token);}catch(eStop){l.stopError=UHError(eStop);first=eStop;}
+ }
+ UHCleanup(l.group);
+ try{UHBorrowDestroySurface(l);}catch(eSurface){l.cleanupError=UHError(eSurface);if(first===void)first=eSurface;}
+ if(UHCleanupErrors.count!=errorsBefore || UHBorrowOwnedCount(l.group)!=0)l.cleanupError="HOST_BORROW_CHILD_CLEANUP_FAILED";
+ if(first!==void)throw first;
+ if(l.stopError!="")throw new Exception(l.stopError);
+ if(l.cleanupError!="")throw new Exception(l.cleanupError);
+}
+function UHBorrowAbort(reason)
+{
+ var l=UHBorrowLease;if(l===void)return;
+ l.state="stopping";
+ var error=void;
+ try{UHBorrowStopChild(l,reason);}catch(eStop){error=eStop;}
+ UHLastBorrow=%[state:"aborted",id:l.hooks.id,nonce:l.nonce,sourceEpoch:l.sourceEpoch,waitEpoch:l.waitEpoch,ownedRemaining:UHBorrowOwnedCount(l.group),stopError:l.stopError,cleanupError:l.cleanupError];
+ UHBorrowLease=void;UHBorrowRevision++;
+ if(error!==void)throw error;
+}
+function UHBeginBorrow(receipt,hooks,request)
+{
+ UHBorrowCheckRoot(receipt);
+ if(UHBorrowLease!==void)UHBorrowError("ALREADY_ACTIVE");
+ if(hooks===void || hooks.id===void || hooks.version===void || hooks.mediaPolicy!="none" || hooks.isolation!="namespace-component")
+  UHBorrowError("COMPONENT_DECLARATION");
+ var methods=["prepare","start","poll","input","stop"];
+ for(var i=0;i<methods.count;i++)if(!(hooks[methods[i]] instanceof "Function"))UHBorrowError("COMPONENT_HOOK:"+methods[i]);
+ UHBorrowOperating=true;
+ var nonce=UHBorrowNonce+1;UHBorrowNonce=nonce;
+ var l=%[state:"suspending",hooks:hooks,request:request,host:void,stage:void,text:void,stopAttempted:false,stopError:"",cleanupError:"",
+  receipt:receipt,handle:void,runId:UHHost.runId,sequence:UHSequence,sourceEpoch:UHSourceEpoch,
+  waitEpoch:receipt.waitEpoch,nonce:nonce,group:nonce,sourceVisible:UHHost.stage.visible];
+ l.token=%[runId:l.runId,sequence:l.sequence,sourceEpoch:l.sourceEpoch,waitEpoch:l.waitEpoch,nonce:l.nonce];
+ try
+ {
+  l.handle=UHAdapter.suspend(UHHost,receipt);
+  UHBorrowSourceContinue(l.sequence,l.sourceEpoch,"suspend");
+  UHBorrowLease=l;
+  var valid=UHAdapter.validateSuspended(UHHost,l.handle,receipt);UHBorrowContinue(l,"begin_validate");
+  if(valid!==true)UHBorrowError("OWNER_VALIDATION");
+  UHBorrowCheckMedia(receipt);
+  l.host=UHBorrowMakeHost(l);l.state="preparing";hooks.prepare(l.host,request,l.token);
+  UHBorrowContinue(l,"prepare");
+  l.state="starting";hooks.start(l.host,request,l.token);
+  UHBorrowContinue(l,"start");
+  UHHost.stage.visible=false;l.host.stage.visible=true;l.state="active";UHBorrowRevision++;
+  UHLog("BORROW_BEGIN","id="+hooks.id+" nonce="+l.nonce+" waitEpoch="+l.waitEpoch+" sourceEpoch="+l.sourceEpoch);
+  UHBorrowOperating=false;return l.token;
+ }
+ catch(e){UHBorrowOperating=false;UHFail("borrow_start",e);throw e;}
+}
+function UHBorrowCheckToken(token)
+{
+ var l=UHBorrowLease;
+ if(l===void || token!==l.token || token.runId!=l.runId || token.sequence!=l.sequence ||
+    token.sourceEpoch!=l.sourceEpoch || token.waitEpoch!==l.waitEpoch || token.nonce!=l.nonce ||
+    l.sourceEpoch!=UHSourceEpoch || l.sequence!=UHSequence)UHBorrowError("TOKEN_REJECTED");
+ return l;
+}
+function UHReturnBorrow(token,outcome)
+{
+ if(UHBorrowOperating || UHBorrowInInput || UHStarting || UHStopping || UHClosing)UHBorrowError("LIFECYCLE_IN_PROGRESS");
+ var l=UHBorrowCheckToken(token);
+ if(l.state!="active")UHBorrowError("NOT_ACTIVE");
+ if(outcome===void || (outcome.kind!="success" && outcome.kind!="cancel"))UHBorrowError("OUTCOME_REQUIRED");
+ if(!UHBorrowNoHeld())return %[state:"pending_input_release",nonce:l.nonce];
+ UHBorrowOperating=true;l.state="returning";
+ try
+ {
+  var valid=UHAdapter.validateSuspended(UHHost,l.handle,l.receipt);UHBorrowContinue(l,"return_validate");
+  if(valid!==true)UHBorrowError("OWNER_CHANGED");
+  UHBorrowStopChild(l,"borrow_return:"+outcome.kind);
+  UHBorrowContinue(l,"child_stop");
+  if(!UHBorrowNoHeld())UHBorrowError("INPUT_DURING_RETURN");
+  valid=UHAdapter.validateSuspended(UHHost,l.handle,l.receipt);UHBorrowContinue(l,"return_revalidate");
+  if(valid!==true)UHBorrowError("OWNER_CHANGED_AFTER_CLEANUP");
+  UHHost.stage.visible=l.sourceVisible;UHBorrowLease=void;UHBorrowRevision++;
+  UHLastBorrow=%[state:"returned",kind:outcome.kind,id:l.hooks.id,nonce:l.nonce,sourceEpoch:l.sourceEpoch,waitEpoch:l.waitEpoch,ownedRemaining:0];
+  // Consume the token before invoking a potentially effectful source resume.
+  if(outcome.kind=="success")UHAdapter.resumeSuspended(UHHost,l.handle,outcome);
+  else UHAdapter.cancelSuspended(UHHost,l.handle);
+  UHLog("BORROW_RETURN","kind="+outcome.kind+" nonce="+l.nonce+" sourceEpoch="+l.sourceEpoch);
+  UHBorrowOperating=false;return %[state:"returned",kind:outcome.kind,nonce:l.nonce];
+ }
+ catch(e){UHBorrowOperating=false;UHFail("borrow_return",e);throw e;}
+}
+function UHBorrowPoll()
+{
+ var l=UHBorrowLease;
+ if(l===void || l.state!="active")UHBorrowError("POLL_WITHOUT_LEASE");
+ var result=l.hooks.poll(l.host,l.token);
+ // A component cannot turn its completion into completion of the source epoch.
+ // A successful return consumes the lease and is handled by the tick revision.
+ if(UHBorrowLease===l)
+ {
+  var state=UHGet(result,"state","");
+  if(state!="running" && state!="waiting" && state!="failed" && state!="blocked")
+   UHBorrowError("EXPLICIT_RETURN_REQUIRED:"+state);
+ }
+ return result;
+}
+function UHBorrowInput(event)
+{
+ var l=UHBorrowLease;if(l===void || l.state!="active")return;
+ UHBorrowInInput=true;
+ try{l.hooks.input(l.host,event,l.token);}catch(eInput){UHBorrowInInput=false;throw eInput;}
+ UHBorrowInInput=false;
+}
+function UHTransferOwner(receipt,nextRequest)
+{
+ UHBorrowCheckRoot(receipt);
+ if(UHBorrowLease!==void)UHBorrowError("TRANSFER_DURING_BORROW");
+ if(!(UHAdapter.retireSuspended instanceof "Function"))UHBorrowError("OWNER_RETIRE_HOOK_REQUIRED");
+ if(nextRequest===void || nextRequest.source===void || nextRequest.profile===void || nextRequest.manifestSha256===void)
+  UHBorrowError("TRANSFER_REQUEST_IDENTITY");
+ if(typeof nextRequest.source!="String" || nextRequest.source=="" || typeof nextRequest.profile!="String" || nextRequest.profile=="" ||
+  typeof nextRequest.manifestSha256!="String" || nextRequest.manifestSha256.length!=64)UHBorrowError("TRANSFER_REQUEST_IDENTITY");
+ for(var i=0;i<64;i++)if("0123456789abcdefABCDEF".indexOf(nextRequest.manifestSha256.charAt(i))<0)UHBorrowError("TRANSFER_REQUEST_IDENTITY");
+ UHBorrowOperating=true;
+ try
+ {
+  var sequence=UHSequence,sourceEpoch=UHSourceEpoch;
+  var handle=UHAdapter.suspend(UHHost,receipt);
+  UHBorrowSourceContinue(sequence,sourceEpoch,"transfer_suspend");
+  var valid=UHAdapter.validateSuspended(UHHost,handle,receipt);UHBorrowSourceContinue(sequence,sourceEpoch,"transfer_validate");
+  if(valid!==true)UHBorrowError("OWNER_VALIDATION");
+  UHBorrowCheckMedia(receipt);UHAdapter.retireSuspended(UHHost,handle,nextRequest);
+  UHBorrowSourceContinue(sequence,sourceEpoch,"transfer_retire");
+  UHLastBorrow=%[state:"transferred",sourceEpoch:UHSourceEpoch,waitEpoch:receipt.waitEpoch,
+   nextSource:nextRequest.source,requiresNewCommonHost:true];
+  UHLog("SOURCE_TRANSFER","next="+nextRequest.source+" requires_new_common_host=1");
+  var result=UHFinish("completed","SOURCE_TRANSFER_REQUIRES_NEW_COMMON_HOST",%[nextRequest:nextRequest,routeComplete:false]);
+  UHBorrowOperating=false;return result;
+ }
+ catch(e){UHBorrowOperating=false;UHFail("source_transfer",e);throw e;}
+}

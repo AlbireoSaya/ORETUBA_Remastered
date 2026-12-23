@@ -1,0 +1,903 @@
+// ============================================================
+// otv_entry_state_adapter.tjs - OTV original entry / initial story state
+//
+// Source-derived, no TVP/VM/GUI/process start. This module is the consumable
+// target-entry adapter for the six-component OTV graph.
+//
+// Proven source facts:
+//   * adv.txt is the engine startup table (/media/script/adv.txt in the ELF)
+//     and has five [StartScene] entries:
+//       StartScene0 = S01_01   (natural main entry; component 5)
+//       StartScene1 = P03_01A  (explicit Prelude start; component 3)
+//       StartScene2 = P01_01A  (explicit Prelude start; component 1)
+//       StartScene3 = P02_01A  (explicit Prelude start; component 2)
+//       StartScene4 = P04_01A  (explicit Prelude start; component 4)
+//     M01_01 is NOT a StartScene.  It is the continuation entered from
+//     S01_14J2 task 1050 (NextScene "M01_01"; component 0).
+//   * [Flag] has 33 per-save flags and [GlobalFlag] has 30 system flags.
+//     Every :Param is 0.  The ELF parser reads Flag/Flag%d/Param and
+//     GlobalFlag/GlobalFlag%d/Param and stores the value as both default and
+//     current.  So the source initial value is explicit 0, not an assumed 0.
+//   * Every scene FlagName and MessageNFlag reference resolves to one of those
+//     tables: 15 save names, 15 global names, 7 message save names; 0 unknown,
+//     0 ambiguous among referenced names.  There is no separate local flag
+//     namespace for the story tasks.
+//
+// State policy:
+//   * natural new game: reset the 33 save flags to their source defaults;
+//     global flags persist (cold boot may clear state10 explicitly);
+//     scene-transient stage/message state is the caller's scene loader job.
+//   * explicit Prelude start: the start index is source-verified; the save
+//     state is caller-provided.  resetSave=1 is fresh-save; resetSave=0 keeps
+//     only a previously restored/selected save. Global flags persist.
+//   * seam S01_14J2 -> M01_01: carry all save and global flags; only
+//     scene-transient state resets.  Never re-zero at the seam.
+//   * checkpoints are accepted only at a scene-entry task boundary (index 0)
+//     with no pending choice; incomplete/legacy local-only snapshots reject.
+//   * M01_01 is not an entry.  OtvEntryStateCanStart(M01_01, 1/2) is 0;
+//     only proof 3 with the source predecessor is accepted.
+//
+// Flag scope:
+//   * FlagOperation / FlagSwitch_Tag / MessageNFlag -> per-save flags.
+//   * GlobalFlagOperation / GlobalFlagSwitch_Tag remain state10's job; this
+//     adapter rejects a global name in the non-global APIs instead of
+//     creating a second global store.
+//
+// API:
+//   OtvEntryStateInit(logFn)
+//   OtvEntryStateCanStart(scene, proof[, startIndex])  1/0/-1
+//   OtvEntryStateRequires(scene)                       1 natural / 2 alternate / 3 seam / -1
+//   OtvEntryStateNaturalScene()                        "S01_01"
+//   OtvEntryStateStartCount() / StartInfo(index) / FindStart(scene)
+//   OtvEntryStateBeginNatural(proof, resetSave)
+//   OtvEntryStateBeginAlternate(startIndex, proof, resetSave)
+//   OtvEntryStateBeginSeam(fromScene, toScene, proof)
+//   OtvEntryStateBeginExplicit(scene, proof, resetSave)
+//   OtvEntryStateBeginResume(snapshot)
+//   OtvEntryStateSceneEnter(scene)
+//   OtvEntryStateCanContinue(scene)
+//   OtvEntryStateComponentOf(scene)
+//   OtvEntryStateSceneEntry(scene)
+//   OtvEntryStateResetBoundary(kind)
+//   OtvEntryStateColdBootGlobals()
+//   OtvEntryStateFlagScope(name) / FlagIndex(name)
+//   OtvEntryStateFlagGet/Has/Apply(name[,op,value,task])
+//   OtvEntryStateFlagOperation(t) / FlagSwitch(t)
+//   OtvEntryStateMessageSwitchInfo(t) / Target(t,choice) / Label(t,choice)
+//   OtvEntryStateSnapshot(scene, taskIndex) / Restore(snapshot)
+//   OtvEntryStateCheckpointCapture(scene, taskIndex)
+//   OtvEntryStateCheckpointValidate(snapshot) / CheckpointRestore(snapshot)
+//
+// A persisted checkpoint is legal only at scene entry (taskIndex=0), with no
+// pending choice. It carries save flags, state10 flags/achievements, backlog
+// metadata, route provenance and choice-commit deduplication. It deliberately
+// does not serialize renderer, media, wait, or original-game save bytes.
+//   OtvEntryStateStats() / LastError() / Clear()
+//
+// Proof codes:
+//   1 = natural StartScene0 (S01_01), source initial table
+//   2 = explicit source StartSceneN (N=1..4), caller adds save state
+//   3 = source seam S01_14J2 -> M01_01, carry state
+//   4 = explicit component test/resume scene, never called natural
+// ============================================================
+
+var OTV_ES_LOG_FN = null;
+var OTV_ES_LAST_ERROR = "";
+var OTV_ES_SAVE = [];
+var OTV_ES_SAVE_SET = [];
+var OTV_ES_GLOBAL_FALLBACK = %[];
+var OTV_ES_MSG_DONE = %[];
+var OTV_ES_MSG_DONE_ORDER = [];
+var OTV_ES_SAVE_RESTORED = false;
+var OTV_ES_CURRENT = null;
+var OTV_ES_STATS = %[ begins: 0, save_ops: 0, switches: 0, messages: 0, resets: 0 ];
+
+var OTV_ES_NATURAL_SCENE = "S01_01";
+var OTV_ES_SEAM_FROM = "S01_14J2";
+var OTV_ES_SEAM_TO = "M01_01";
+var OTV_ES_SAVE_COUNT = 33;
+var OTV_ES_GLOBAL_COUNT = 30;
+
+var OTV_ES_STARTS = [
+	%[ index: 0, scene: "S01_01",  component: 5, mode: "natural",   source: "adv.txt:StartScene0", window_type: 0, next_jump: 0 ],
+	%[ index: 1, scene: "P03_01A", component: 3, mode: "alternate", source: "adv.txt:StartScene1", window_type: 0, next_jump: 0 ],
+	%[ index: 2, scene: "P01_01A", component: 1, mode: "alternate", source: "adv.txt:StartScene2", window_type: 0, next_jump: 0 ],
+	%[ index: 3, scene: "P02_01A", component: 2, mode: "alternate", source: "adv.txt:StartScene3", window_type: 0, next_jump: 0 ],
+	%[ index: 4, scene: "P04_01A", component: 4, mode: "alternate", source: "adv.txt:StartScene4", window_type: 0, next_jump: 0 ]
+];
+
+// @OTV_ES_FLAG_TABLE_BEGIN
+// generated from adv.txt; names are opaque runtime keys
+var OTV_ES_SAVE_NAMES = ["asu_pts", "miy_pts", "hiy_pts", "nar_pts", "miya_clear", "miya_h", "kyoutsu_rt", "HIY25", "ai_rt", "miya_flag", "miya_hflag", "nar_sister", "one_second", "two_second", "three_second", "asuka_chk", "miyako_chk", "naru_chk", "ai_chk", "reserved", "count", "calc0", "calc1", "calc2", "calc3", "calc4", "calc5", "calc6", "calc7", "calc8", "calc9", "XXXXXXXX", "XXXXXXXX"];
+var OTV_ES_SAVE_DEFAULT = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+var OTV_ES_GLOBAL_NAMES = ["asuka_ed", "miyako_ed", "ai_ed", "naru_ed", "one_clear", "two_clear", "three_clear", "four_clear", "youji_hint", "SCRIPT_NAME", "all_clear", "Pre_asuka", "Pre_miyako", "Pre_misaki", "Pre_karuo", "hiyoko_ed", "kobato_ed", "misaki_ed", "コメッチョ予備", "コメッチョ予備", "忍術１", "忍術２", "忍術３", "忍術４", "忍術５", "忍術６", "忍術予備", "忍術予備", "忍術予備", "忍術予備"];
+var OTV_ES_GLOBAL_DEFAULT = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+var OTV_ES_NAME_SCOPE = %[];
+OTV_ES_NAME_SCOPE["HIY25"] = "S7";
+OTV_ES_NAME_SCOPE["Pre_asuka"] = "G11";
+OTV_ES_NAME_SCOPE["Pre_karuo"] = "G14";
+OTV_ES_NAME_SCOPE["Pre_misaki"] = "G13";
+OTV_ES_NAME_SCOPE["Pre_miyako"] = "G12";
+OTV_ES_NAME_SCOPE["SCRIPT_NAME"] = "G9";
+OTV_ES_NAME_SCOPE["XXXXXXXX"] = "AMB";
+OTV_ES_NAME_SCOPE["ai_chk"] = "S18";
+OTV_ES_NAME_SCOPE["ai_ed"] = "G2";
+OTV_ES_NAME_SCOPE["ai_rt"] = "S8";
+OTV_ES_NAME_SCOPE["all_clear"] = "G10";
+OTV_ES_NAME_SCOPE["asu_pts"] = "S0";
+OTV_ES_NAME_SCOPE["asuka_chk"] = "S15";
+OTV_ES_NAME_SCOPE["asuka_ed"] = "G0";
+OTV_ES_NAME_SCOPE["calc0"] = "S21";
+OTV_ES_NAME_SCOPE["calc1"] = "S22";
+OTV_ES_NAME_SCOPE["calc2"] = "S23";
+OTV_ES_NAME_SCOPE["calc3"] = "S24";
+OTV_ES_NAME_SCOPE["calc4"] = "S25";
+OTV_ES_NAME_SCOPE["calc5"] = "S26";
+OTV_ES_NAME_SCOPE["calc6"] = "S27";
+OTV_ES_NAME_SCOPE["calc7"] = "S28";
+OTV_ES_NAME_SCOPE["calc8"] = "S29";
+OTV_ES_NAME_SCOPE["calc9"] = "S30";
+OTV_ES_NAME_SCOPE["count"] = "S20";
+OTV_ES_NAME_SCOPE["four_clear"] = "G7";
+OTV_ES_NAME_SCOPE["hiy_pts"] = "S2";
+OTV_ES_NAME_SCOPE["hiyoko_ed"] = "G15";
+OTV_ES_NAME_SCOPE["kobato_ed"] = "G16";
+OTV_ES_NAME_SCOPE["kyoutsu_rt"] = "S6";
+OTV_ES_NAME_SCOPE["misaki_ed"] = "G17";
+OTV_ES_NAME_SCOPE["miy_pts"] = "S1";
+OTV_ES_NAME_SCOPE["miya_clear"] = "S4";
+OTV_ES_NAME_SCOPE["miya_flag"] = "S9";
+OTV_ES_NAME_SCOPE["miya_h"] = "S5";
+OTV_ES_NAME_SCOPE["miya_hflag"] = "S10";
+OTV_ES_NAME_SCOPE["miyako_chk"] = "S16";
+OTV_ES_NAME_SCOPE["miyako_ed"] = "G1";
+OTV_ES_NAME_SCOPE["nar_pts"] = "S3";
+OTV_ES_NAME_SCOPE["nar_sister"] = "S11";
+OTV_ES_NAME_SCOPE["naru_chk"] = "S17";
+OTV_ES_NAME_SCOPE["naru_ed"] = "G3";
+OTV_ES_NAME_SCOPE["one_clear"] = "G4";
+OTV_ES_NAME_SCOPE["one_second"] = "S12";
+OTV_ES_NAME_SCOPE["reserved"] = "S19";
+OTV_ES_NAME_SCOPE["three_clear"] = "G6";
+OTV_ES_NAME_SCOPE["three_second"] = "S14";
+OTV_ES_NAME_SCOPE["two_clear"] = "G5";
+OTV_ES_NAME_SCOPE["two_second"] = "S13";
+OTV_ES_NAME_SCOPE["youji_hint"] = "G8";
+OTV_ES_NAME_SCOPE["コメッチョ予備"] = "AMB";
+OTV_ES_NAME_SCOPE["忍術予備"] = "AMB";
+OTV_ES_NAME_SCOPE["忍術１"] = "G20";
+OTV_ES_NAME_SCOPE["忍術２"] = "G21";
+OTV_ES_NAME_SCOPE["忍術３"] = "G22";
+OTV_ES_NAME_SCOPE["忍術４"] = "G23";
+OTV_ES_NAME_SCOPE["忍術５"] = "G24";
+OTV_ES_NAME_SCOPE["忍術６"] = "G25";
+// @OTV_ES_FLAG_TABLE_END
+
+function OtvEntryStateLog(s)
+{
+	if(OTV_ES_LOG_FN !== null)
+	{
+		try { OTV_ES_LOG_FN("ENTRY_STATE " + s); return; } catch(e) { }
+	}
+	try { Debug.message("[OTV_ENTRY_STATE] " + s); } catch(e2) { }
+}
+
+function OtvEntryStateLastError() { return OTV_ES_LAST_ERROR; }
+
+function OtvEsError(code)
+{
+	OTV_ES_LAST_ERROR = "" + code;
+	OtvEntryStateLog("error code=" + OTV_ES_LAST_ERROR);
+	return -1;
+}
+
+function OtvEsInt(v, d)
+{
+	var n = d;
+	try { n = Math.floor(0 + v); } catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+
+function OtvEsQuoted(s, index)
+{
+	var n = 0;
+	var start = -1;
+	var str = "" + s;
+	for(var i = 0; i < str.length; i++)
+	{
+		if(str.charAt(i) != '"') continue;
+		if(start < 0) start = i;
+		else
+		{
+			if(n == index) return str.substring(start + 1, i);
+			n++;
+			start = -1;
+		}
+	}
+	return "";
+}
+
+function OtvEsField(t, key, d)
+{
+	if(t === null || t === void) return d;
+	try
+	{
+		var a = t.props;
+		if(a !== null && a !== void)
+			for(var i = 0; i < a.count; i++)
+				if(("" + a[i].k) == key) return "" + a[i].v;
+	}
+	catch(e) { }
+	try { if(t[key] !== void && t[key] !== null) return "" + t[key]; } catch(e2) { }
+	return d;
+}
+
+function OtvEsStrip(s)
+{
+	var str = "" + s;
+	var out = "";
+	for(var i = 0; i < str.length; i++)
+	{
+		var c = str.charAt(i);
+		if(c == " " || c == "\t" || c == "\r" || c == "\n" || c == '"' || c == "\\") continue;
+		out += c;
+	}
+	return out;
+}
+
+function OtvEsParseAction(raw)
+{
+	return OtvEsStrip(raw);
+}
+
+function OtvEsSaveReset()
+{
+	OTV_ES_SAVE = [];
+	OTV_ES_SAVE_SET = [];
+	OTV_ES_MSG_DONE = %[];
+	OTV_ES_MSG_DONE_ORDER = [];
+	OTV_ES_SAVE_RESTORED = false;
+	for(var i = 0; i < OTV_ES_SAVE_NAMES.count; i++)
+	{
+		OTV_ES_SAVE.push(OtvEsInt(OTV_ES_SAVE_DEFAULT[i], 0));
+		OTV_ES_SAVE_SET.push(1);
+	}
+	OTV_ES_STATS.resets++;
+}
+
+function OtvEsSaveGetIndex(i)
+{
+	if(i < 0 || i >= OTV_ES_SAVE.count) return -1;
+	return OtvEsInt(OTV_ES_SAVE[i], 0);
+}
+
+function OtvEsSaveSetIndex(i, v)
+{
+	if(i < 0 || i >= OTV_ES_SAVE.count) return -1;
+	OTV_ES_SAVE[i] = OtvEsInt(v, 0);
+	OTV_ES_SAVE_SET[i] = 1;
+	return 1;
+}
+
+function OtvEntryStateFlagScope(name)
+{
+	var code = "";
+	try { code = OTV_ES_NAME_SCOPE[name]; } catch(e) { code = ""; }
+	if(code === null || code === void) code = "";
+	if(code == "AMB") return "ambiguous";
+	if(code.length < 2) return "unknown";
+	if(code.charAt(0) == "S") return "save";
+	if(code.charAt(0) == "G") return "global";
+	return "unknown";
+}
+
+function OtvEntryStateFlagIndex(name)
+{
+	var code = "";
+	try { code = OTV_ES_NAME_SCOPE[name]; } catch(e) { code = ""; }
+	if(code === null || code === void || code.length < 2) return -1;
+	if(code == "AMB") return -1;
+	return OtvEsInt(+code.substring(1), -1);
+}
+
+function OtvEntryStateGlobalGet(name)
+{
+	var v = -1;
+	try { v = OtvStoryFlagGet(name); } catch(e) { v = -1; }
+	if(v !== null && v !== void && v >= 0) return 0 + v;
+	var f = null;
+	try { f = OTV_ES_GLOBAL_FALLBACK[name]; } catch(e2) { f = null; }
+	if(f === null || f === void) return 0;
+	return OtvEsInt(f, 0);
+}
+
+function OtvEntryStateGlobalHas(name)
+{
+	var h = false;
+	try { h = OtvStoryFlagHas(name); } catch(e) { h = false; }
+	if(h == true) return true;
+	var f = null;
+	try { f = OTV_ES_GLOBAL_FALLBACK[name]; } catch(e2) { f = null; }
+	return (f !== null && f !== void);
+}
+
+function OtvEntryStateFlagGet(name)
+{
+	var sc = OtvEntryStateFlagScope(name);
+	if(sc == "save") return OtvEsSaveGetIndex(OtvEntryStateFlagIndex(name));
+	if(sc == "global") return OtvEntryStateGlobalGet(name);
+	return -1;
+}
+
+function OtvEntryStateFlagHas(name)
+{
+	var sc = OtvEntryStateFlagScope(name);
+	if(sc == "save")
+	{
+		var idx = OtvEntryStateFlagIndex(name);
+		if(idx < 0 || idx >= OTV_ES_SAVE_SET.count) return false;
+		return (OTV_ES_SAVE_SET[idx] == 1);
+	}
+	if(sc == "global") return OtvEntryStateGlobalHas(name);
+	return false;
+}
+
+function OtvEntryStateFlagApply(name, op, value, task)
+{
+	var sc = OtvEntryStateFlagScope(name);
+	if(sc == "ambiguous") return OtvEsError("flag_name_ambiguous");
+	if(sc == "unknown") return OtvEsError("flag_name_unknown");
+	if(sc == "global") return OtvEsError("flag_scope_global_use_state10");
+	var idx = OtvEntryStateFlagIndex(name);
+	if(idx < 0) return OtvEsError("flag_index");
+	var v = OtvEsInt(value, -999);
+	if(v == -999) return OtvEsError("flag_value");
+	var old = OtvEsSaveGetIndex(idx);
+	if(old < 0) return OtvEsError("flag_read");
+	var nv = old;
+	if(op == "=") nv = v;
+	else if(op == "+") nv = old + v;
+	else if(op == "-") nv = old - v;
+	else return OtvEsError("flag_op");
+	OtvEsSaveSetIndex(idx, nv);
+	OTV_ES_STATS.save_ops++;
+	OtvEntryStateLog("save_flag task=" + task + " index=" + idx + " op=" + op
+		+ " value=" + v + " before=" + old + " after=" + nv
+		+ " ops=" + OTV_ES_STATS.save_ops);
+	return 1;
+}
+
+function OtvEntryStateFlagOperation(t)
+{
+	var flag = OtvEsQuoted(OtvEsField(t, "FlagName", ""), 0);
+	if(flag == "") flag = OtvEsStrip(OtvEsField(t, "FlagName", ""));
+	var raw = OtvEsParseAction(OtvEsField(t, "Action", ""));
+	if(flag == "" || raw == "") return OtvEsError("flag_task_empty");
+	var op = raw.charAt(0);
+	if(op != "=" && op != "+" && op != "-") return OtvEsError("flag_action");
+	var rhs = raw.substring(1);
+	if(rhs.charAt(0) == ",") rhs = rhs.substring(1);
+	var n = OtvEsInt(rhs, -999);
+	if(n == -999) return OtvEsError("flag_action_value");
+	return OtvEntryStateFlagApply(flag, op, n, t.id);
+}
+
+function OtvEntryStateFlagSwitch(t)
+{
+	var flag = OtvEsQuoted(OtvEsField(t, "FlagName", ""), 0);
+	if(flag == "") flag = OtvEsStrip(OtvEsField(t, "FlagName", ""));
+	var op = OtvEsQuoted(OtvEsField(t, "Operator", ""), 0);
+	if(op == "") op = OtvEsStrip(OtvEsField(t, "Operator", ""));
+	var param = OtvEsInt(OtvEsField(t, "Param", ""), -999);
+	if(flag == "" || op == "" || param == -999) return OtvEsError("flag_switch_empty");
+	var sc = OtvEntryStateFlagScope(flag);
+	if(sc == "global") return OtvEsError("flag_scope_global_use_state10");
+	if(sc == "ambiguous") return OtvEsError("flag_name_ambiguous");
+	if(sc == "unknown") return OtvEsError("flag_name_unknown");
+	var v = OtvEntryStateFlagGet(flag);
+	var r = 0;
+	if(op == "==") r = (v == param);
+	else if(op == "!=") r = (v != param);
+	else if(op == "<") r = (v < param);
+	else if(op == "<=") r = (v <= param);
+	else if(op == ">") r = (v > param);
+	else if(op == ">=") r = (v >= param);
+	else return OtvEsError("flag_switch_operator");
+	if(r == 1)
+	{
+		var nt = OtvEsQuoted(OtvEsField(t, "NextTag", ""), 0);
+		// The generated bundle stores NextTag unquoted (59/59 source
+		// switches); fall back to the same stripped form used above.
+		if(nt == "") nt = OtvEsStrip(OtvEsField(t, "NextTag", ""));
+		if(nt == "") return OtvEsError("flag_switch_next_tag");
+	}
+	OTV_ES_STATS.switches++;
+	OtvEntryStateLog("switch task=" + t.id + " index=" + OtvEntryStateFlagIndex(flag)
+		+ " op=" + op + " param=" + param + " value=" + v + " result=" + (r ? 1 : 0));
+	return r ? 1 : 0;
+}
+
+function OtvEntryStateMessageSwitchInfo(t)
+{
+	var n = OtvEsInt(OtvEsField(t, "AnswerMax", ""), -1);
+	if(n != 2 && n != 3) return null;
+	var frame = OtvEsInt(OtvEsField(t, "Frame", "0"), 0);
+	return %[ count: n, frame: frame, task: t.id ];
+}
+
+function OtvEntryStateMessageSwitchLabel(t, choice)
+{
+	var n = OtvEntryStateMessageSwitchInfo(t);
+	if(n === null) return "";
+	var c = OtvEsInt(choice, -1);
+	if(c < 0 || c >= n.count) return "";
+	return OtvEsQuoted(OtvEsField(t, "AnswerMessageNumber" + c, ""), 1);
+}
+
+function OtvEntryStateMessageFlagApply(raw, task)
+{
+	var parts = ("" + raw).split(",");
+	if(parts.count < 3) return OtvEsError("message_flag_shape");
+	var name = OtvEsStrip(parts[0]);
+	var op = OtvEsStrip(parts[1]);
+	var val = OtvEsStrip(parts[2]);
+	if(name == "" || op == "" || val == "") return OtvEsError("message_flag_shape");
+	return OtvEntryStateFlagApply(name, op, val, task);
+}
+
+function OtvEntryStateMessageSwitchCommit(t, choice, tag, rawFlag)
+{
+	if(t === null || t === void) return OtvEsError("message_commit_task");
+	var n = OtvEntryStateMessageSwitchInfo(t);
+	if(n === null) return OtvEsError("message_commit_count");
+	var c = OtvEsInt(choice, -1);
+	if(c < 0 || c >= n.count) return OtvEsError("message_commit_choice");
+	var target = "" + tag;
+	if(target == "") return OtvEsError("message_commit_target");
+	if(OTV_ES_CURRENT === null || OTV_ES_CURRENT === void || OTV_ES_CURRENT.scene == "")
+		return OtvEsError("message_commit_entry");
+	var doneKey = OTV_ES_CURRENT.scene + ":" + t.id + ":" + c;
+	var done = null;
+	try { done = OTV_ES_MSG_DONE[doneKey]; } catch(eD) { done = null; }
+	if(done !== null && done !== void)
+	{
+		if(done == 1 || done == target) return 1;
+		return OtvEsError("message_commit_conflict");
+	}
+	var raw = "" + rawFlag;
+	if(raw == "") raw = OtvEsField(t, "Message" + c + "Flag", "");
+	if(raw != "" && OtvEntryStateMessageFlagApply(raw, t.id) < 0) return -1;
+	OTV_ES_MSG_DONE[doneKey] = target;
+	OTV_ES_MSG_DONE_ORDER.push(%[ key: doneKey, target: target ]);
+	OTV_ES_STATS.messages++;
+	OtvEntryStateLog("message_commit task=" + t.id + " choice=" + c + " target_len=" + target.length
+		+ " flag=" + (raw == "" ? 0 : 1) + " count=" + OTV_ES_STATS.messages);
+	return 1;
+}
+
+function OtvEntryStateMessageSwitchTarget(t, choice)
+{
+	var n = OtvEntryStateMessageSwitchInfo(t);
+	if(n === null) return "";
+	var c = OtvEsInt(choice, -1);
+	if(c < 0 || c >= n.count) return "";
+	var tag = OtvEsQuoted(OtvEsField(t, "AnswerMessageNumber" + c, ""), 0);
+	if(tag == "") return "";
+	var raw = OtvEsField(t, "Message" + c + "Flag", "");
+	if(OtvEntryStateMessageSwitchCommit(t, c, tag, raw) < 0) return "";
+	return tag;
+}
+
+function OtvEntryStateNaturalScene() { return OTV_ES_NATURAL_SCENE; }
+
+function OtvEntryStateStartCount() { return OTV_ES_STARTS.count; }
+
+function OtvEntryStateStartInfo(index)
+{
+	var n = OtvEsInt(index, -1);
+	for(var i = 0; i < OTV_ES_STARTS.count; i++)
+	{
+		if(OTV_ES_STARTS[i].index != n) continue;
+		var s = OTV_ES_STARTS[i];
+		return %[ index: s.index, scene: s.scene, component: s.component, mode: s.mode,
+			source: s.source, window_type: s.window_type, next_jump: s.next_jump ];
+	}
+	return null;
+}
+
+function OtvEntryStateFindStart(scene)
+{
+	for(var i = 0; i < OTV_ES_STARTS.count; i++)
+		if(OTV_ES_STARTS[i].scene == scene) return OTV_ES_STARTS[i].index;
+	return -1;
+}
+
+function OtvEntryStateCanStart(scene, proof, startIndex)
+{
+	var p = OtvEsInt(proof, 0);
+	if(scene == OTV_ES_NATURAL_SCENE)
+	{
+		if(p == 1) { OtvEntryStateLog("can_start scene=" + scene + " proof=1 mode=natural ok=1"); return 1; }
+		OtvEntryStateLog("can_start scene=" + scene + " proof=" + p + " mode=natural ok=0 want=1");
+		return 0;
+	}
+	var si = OtvEntryStateFindStart(scene);
+	if(si > 0)
+	{
+		var want = OtvEsInt(startIndex, si);
+		if(p == 2 && want == si) { OtvEntryStateLog("can_start scene=" + scene + " proof=2 start=" + si + " ok=1"); return 1; }
+		OtvEntryStateLog("can_start scene=" + scene + " proof=" + p + " start=" + want + " ok=0 want=2/" + si);
+		return 0;
+	}
+	if(scene == OTV_ES_SEAM_TO)
+	{
+		if(p == 3) { OtvEntryStateLog("can_start scene=" + scene + " proof=3 mode=seam ok=1"); return 1; }
+		OtvEntryStateLog("can_start scene=" + scene + " proof=" + p + " mode=seam ok=0 want=3");
+		return 0;
+	}
+	OtvEntryStateLog("can_start scene=" + scene + " action=unknown_scene");
+	return OtvEsError("entry_unknown_scene");
+}
+
+function OtvEntryStateRequires(scene)
+{
+	if(scene == OTV_ES_NATURAL_SCENE) return 1;
+	var si = OtvEntryStateFindStart(scene);
+	if(si > 0) return 2;
+	if(scene == OTV_ES_SEAM_TO) return 3;
+	return -1;
+}
+
+function OtvEntryStateComponentOf(scene)
+{
+	var s = "" + scene;
+	if(s.length < 3) return -1;
+	if(s.charAt(0) == "M") return 0;
+	if(s.charAt(0) == "S") return 5;
+	if(s.substring(0, 2) == "P0")
+	{
+		var d = s.charAt(2);
+		if(d == "1") return 1;
+		if(d == "2") return 2;
+		if(d == "3") return 3;
+		if(d == "4") return 4;
+	}
+	return -1;
+}
+
+function OtvEntryStateSceneEntry(scene)
+{
+	var comp = OtvEntryStateComponentOf(scene);
+	if(comp < 0) return null;
+	if(comp == 0)
+	{
+		return %[ component: 0, mode: "seam", start_index: -1, start_scene: OTV_ES_SEAM_TO,
+			from: OTV_ES_SEAM_FROM, to: OTV_ES_SEAM_TO, proof: 3 ];
+	}
+	for(var i = 0; i < OTV_ES_STARTS.count; i++)
+	{
+		if(OTV_ES_STARTS[i].component != comp) continue;
+		var s = OTV_ES_STARTS[i];
+		return %[ component: comp, mode: s.mode, start_index: s.index, start_scene: s.scene,
+			from: "", to: "", proof: (s.mode == "natural" ? 1 : 2) ];
+	}
+	return null;
+}
+
+function OtvEsSetCurrent(mode, scene, component, startIndex, proof, resetSave, resetGlobal, carry, fromScene)
+{
+	OTV_ES_CURRENT = %[ mode: mode, scene: scene, component: component,
+		start_index: startIndex, proof: proof, reset_save: resetSave,
+		reset_global: resetGlobal, carry: carry, from: fromScene ];
+	OTV_ES_STATS.begins++;
+	OtvEntryStateLog("begin mode=" + mode + " scene=" + scene + " component=" + component
+		+ " start=" + startIndex + " proof=" + proof + " save_reset=" + resetSave
+		+ " global_reset=" + resetGlobal + " carry=" + carry
+		+ " begins=" + OTV_ES_STATS.begins);
+	return OTV_ES_CURRENT;
+}
+
+function OtvEntryStateBeginNatural(proof, resetSave)
+{
+	var p = OtvEsInt(proof, 0);
+	if(p != 1) { OtvEsError("natural_proof"); return null; }
+	var rs = 1;
+	if(resetSave !== void && resetSave !== null) rs = OtvEsInt(resetSave, 1);
+	if(rs != 0) OtvEsSaveReset();
+	return OtvEsSetCurrent("natural", OTV_ES_NATURAL_SCENE, 5, 0, 1, (rs ? 1 : 0), 0, 0, "");
+}
+
+function OtvEntryStateBeginAlternate(startIndex, proof, resetSave)
+{
+	var p = OtvEsInt(proof, 0);
+	var si = OtvEsInt(startIndex, -1);
+	if(p != 2) { OtvEsError("alternate_proof"); return null; }
+	var info = OtvEntryStateStartInfo(si);
+	if(info === null || si == 0) { OtvEsError("alternate_index"); return null; }
+	var rs = 0;
+	if(resetSave !== void && resetSave !== null) rs = OtvEsInt(resetSave, 0);
+	if(rs == 0 && OTV_ES_SAVE_RESTORED != true)
+	{
+		OtvEsError("alternate_saved_state_required");
+		return null;
+	}
+	if(rs != 0) OtvEsSaveReset();
+	return OtvEsSetCurrent("alternate", info.scene, info.component, si, 2, (rs ? 1 : 0), 0, (rs ? 0 : 1), "");
+}
+
+function OtvEntryStateBeginSeam(fromScene, toScene, proof)
+{
+	var p = OtvEsInt(proof, 0);
+	if(p != 3) { OtvEsError("seam_proof"); return null; }
+	if(fromScene != OTV_ES_SEAM_FROM || toScene != OTV_ES_SEAM_TO) { OtvEsError("seam_edge"); return null; }
+	if(OTV_ES_CURRENT === null || OTV_ES_CURRENT === void
+		|| OTV_ES_CURRENT.scene != OTV_ES_SEAM_FROM || OTV_ES_CURRENT.component != 5)
+	{
+		OtvEsError("seam_predecessor_required");
+		return null;
+	}
+	return OtvEsSetCurrent("seam", OTV_ES_SEAM_TO, 0, -1, 3, 0, 0, 1, OTV_ES_SEAM_FROM);
+}
+
+function OtvEntryStateBeginExplicit(scene, proof, resetSave)
+{
+	var p = OtvEsInt(proof, 0);
+	if(p != 4) { OtvEsError("explicit_proof"); return null; }
+	var comp = OtvEntryStateComponentOf(scene);
+	if(comp < 0) { OtvEsError("explicit_scene"); return null; }
+	var rs = 0;
+	if(resetSave !== void && resetSave !== null) rs = OtvEsInt(resetSave, 0);
+	if(rs == 0 && OTV_ES_SAVE_RESTORED != true)
+	{
+		OtvEsError("explicit_saved_state_required");
+		return null;
+	}
+	if(rs != 0) OtvEsSaveReset();
+	return OtvEsSetCurrent("explicit", scene, comp, OtvEntryStateFindStart(scene), 4, (rs ? 1 : 0), 0, (rs ? 0 : 1), "");
+}
+
+function OtvEntryStateBeginResume(snapshot)
+{
+	if(OtvEntryStateCheckpointRestore(snapshot) < 0) return null;
+	return OTV_ES_CURRENT;
+}
+
+function OtvEntryStateSceneEnter(scene)
+{
+	if(OTV_ES_CURRENT === null || OTV_ES_CURRENT === void) return OtvEsError("no_current_entry");
+	var comp = OtvEntryStateComponentOf(scene);
+	if(comp < 0) return OtvEsError("scene_component");
+	if(comp == OTV_ES_CURRENT.component)
+	{
+		OTV_ES_CURRENT.scene = "" + scene;
+		return 1;
+	}
+	if(OTV_ES_CURRENT.component == 5 && OTV_ES_CURRENT.scene == OTV_ES_SEAM_FROM && scene == OTV_ES_SEAM_TO)
+	{
+		OTV_ES_CURRENT.scene = OTV_ES_SEAM_TO;
+		OTV_ES_CURRENT.component = 0;
+		OTV_ES_CURRENT.carry = 1;
+		OTV_ES_CURRENT.from = OTV_ES_SEAM_FROM;
+		return 3;
+	}
+	return OtvEsError("scene_cross_component");
+}
+
+function OtvEntryStateCanContinue(scene)
+{
+	if(OTV_ES_CURRENT === null || OTV_ES_CURRENT === void) return 0;
+	var comp = OtvEntryStateComponentOf(scene);
+	if(comp < 0) return -1;
+	if(comp == OTV_ES_CURRENT.component) return 1;
+	if(OTV_ES_CURRENT.component == 5 && OTV_ES_CURRENT.scene == OTV_ES_SEAM_FROM && scene == OTV_ES_SEAM_TO) return 3;
+	return 0;
+}
+
+function OtvEntryStateResetBoundary(kind)
+{
+	var k = "" + kind;
+	if(k == "new_game") return %[ kind: k, save: 1, global_reset: 0, transient: 1 ];
+	if(k == "cold_boot") return %[ kind: k, save: 1, global_reset: 1, transient: 1 ];
+	if(k == "alternate_new") return %[ kind: k, save: 1, global_reset: 0, transient: 1 ];
+	if(k == "alternate_carry") return %[ kind: k, save: 0, global_reset: 0, transient: 1 ];
+	if(k == "scene") return %[ kind: k, save: 0, global_reset: 0, transient: 1 ];
+	if(k == "seam") return %[ kind: k, save: 0, global_reset: 0, transient: 1 ];
+	if(k == "resume") return %[ kind: k, save: 0, global_reset: 0, transient: 1 ];
+	return null;
+}
+
+function OtvEntryStateColdBootGlobals()
+{
+	try { OtvStoryStateClear(); OTV_ES_GLOBAL_FALLBACK = %[]; }
+	catch(e) { OtvEntryStateLog("cold_boot_globals=state10_missing"); return 0; }
+	OtvEntryStateLog("cold_boot_globals=1");
+	return 1;
+}
+
+function OtvEsSnapshotInt(v)
+{
+	var n = -999;
+	try { n = 0 + v; } catch(e) { return -999; }
+	if(n != n || Math.floor(n) != n) return -999;
+	return n;
+}
+
+function OtvEntryStateCheckpointCapture(scene, taskIndex)
+{
+	if(OTV_ES_CURRENT === null || OTV_ES_CURRENT === void) return OtvEsError("checkpoint_no_entry");
+	var s = "" + scene;
+	var ti = OtvEsSnapshotInt(taskIndex);
+	if(s == "" || s != OTV_ES_CURRENT.scene) return OtvEsError("checkpoint_scene");
+	if(ti != 0) return OtvEsError("checkpoint_scene_entry_only");
+	if(OtvEntryStateComponentOf(s) != OTV_ES_CURRENT.component) return OtvEsError("checkpoint_component");
+	if(typeof OtvChoiceCount == "void") return OtvEsError("checkpoint_choice_api");
+	if(OtvChoiceCount() > 0) return OtvEsError("checkpoint_choice_pending");
+	if(typeof OtvStoryStateSnapshot == "void" || typeof OtvBacklogSnapshot == "void")
+		return OtvEsError("checkpoint_state_api");
+	var save = [];
+	for(var i = 0; i < OTV_ES_SAVE.count; i++) save.push(OtvEsSaveGetIndex(i));
+	var done = [];
+	for(var j = 0; j < OTV_ES_MSG_DONE_ORDER.count; j++)
+		done.push(%[ key: OTV_ES_MSG_DONE_ORDER[j].key, target: OTV_ES_MSG_DONE_ORDER[j].target ]);
+	return %[ schema: "otv-story-route-checkpoint/1", boundary: "scene_entry",
+		task_index: ti, scene: s, mode: OTV_ES_CURRENT.mode,
+		component: OTV_ES_CURRENT.component, start_index: OTV_ES_CURRENT.start_index,
+		proof: OTV_ES_CURRENT.proof, reset_save: OTV_ES_CURRENT.reset_save,
+		reset_global: OTV_ES_CURRENT.reset_global, carry: OTV_ES_CURRENT.carry,
+		from: OTV_ES_CURRENT.from, save: save, story: OtvStoryStateSnapshot(),
+		backlog: OtvBacklogSnapshot(), message_done: done ];
+}
+
+function OtvEntryStateCheckpointValidate(snapshot)
+{
+	if(snapshot === null || snapshot === void) return OtvEsError("checkpoint_missing");
+	var schema = "", boundary = "", scene = "", mode = "", from = "";
+	var save = null, done = null;
+	try
+	{
+		schema = "" + snapshot.schema; boundary = "" + snapshot.boundary;
+		scene = "" + snapshot.scene; mode = "" + snapshot.mode; from = "" + snapshot.from;
+		save = snapshot.save; done = snapshot.message_done;
+	}
+	catch(e) { return OtvEsError("checkpoint_shape"); }
+	if(schema != "otv-story-route-checkpoint/1" || boundary != "scene_entry")
+		return OtvEsError("checkpoint_schema");
+	if(OtvEsSnapshotInt(snapshot.task_index) != 0) return OtvEsError("checkpoint_task_index");
+	var comp = OtvEsSnapshotInt(snapshot.component);
+	var startIndex = OtvEsSnapshotInt(snapshot.start_index);
+	var proof = OtvEsSnapshotInt(snapshot.proof);
+	var resetSave = OtvEsSnapshotInt(snapshot.reset_save);
+	var resetGlobal = OtvEsSnapshotInt(snapshot.reset_global);
+	var carry = OtvEsSnapshotInt(snapshot.carry);
+	if(scene == "" || comp < 0 || OtvEntryStateComponentOf(scene) != comp)
+		return OtvEsError("checkpoint_scene_component");
+	if(mode != "natural" && mode != "alternate" && mode != "seam" && mode != "explicit" && mode != "resume")
+		return OtvEsError("checkpoint_mode");
+	if(startIndex < -1 || startIndex > 4 || proof < 1 || proof > 4
+		|| (resetSave != 0 && resetSave != 1) || (resetGlobal != 0 && resetGlobal != 1)
+		|| (carry != 0 && carry != 1)) return OtvEsError("checkpoint_route_fields");
+	var atSeam = (scene == OTV_ES_SEAM_TO && comp == 0 && from == OTV_ES_SEAM_FROM && carry == 1);
+	var atMContinuation = (comp == 0 && from == OTV_ES_SEAM_FROM && carry == 1);
+	if((mode == "natural" && (proof != 1 || startIndex != 0
+			|| (comp != 5 && !atSeam && !atMContinuation)))
+		|| (mode == "alternate" && (proof != 2 || startIndex < 1 || comp == 0 || comp == 5))
+		|| (mode == "seam" && (proof != 3 || !atSeam || startIndex != -1))
+		|| ((mode == "explicit" || mode == "resume")
+			&& (proof != 4 || (comp == 0 && !atSeam))))
+		return OtvEsError("checkpoint_route_proof");
+	if(save === null || save === void || save.count != OTV_ES_SAVE_COUNT)
+		return OtvEsError("checkpoint_save_shape");
+	for(var i = 0; i < save.count; i++)
+		if(OtvEsSnapshotInt(save[i]) == -999) return OtvEsError("checkpoint_save_value");
+	if(done === null || done === void) return OtvEsError("checkpoint_message_done_shape");
+	var seen = %[];
+	for(var j = 0; j < done.count; j++)
+	{
+		var row = done[j], key = "", target = "";
+		try { key = "" + row.key; target = "" + row.target; } catch(eD) { return OtvEsError("checkpoint_message_done_row"); }
+		if(key == "" || target == "" || seen[key] == 1) return OtvEsError("checkpoint_message_done_value");
+		seen[key] = 1;
+	}
+	if(typeof OtvStoryStateValidateSnapshot == "void" || OtvStoryStateValidateSnapshot(snapshot.story) < 0)
+		return OtvEsError("checkpoint_story_state");
+	if(typeof OtvBacklogValidateSnapshot == "void" || OtvBacklogValidateSnapshot(snapshot.backlog) < 0)
+		return OtvEsError("checkpoint_backlog_state");
+	return 1;
+}
+
+function OtvEntryStateCheckpointRestore(snapshot)
+{
+	if(OtvEntryStateCheckpointValidate(snapshot) < 0) return -1;
+	if(typeof OtvChoiceCount == "void") return OtvEsError("restore_choice_api");
+	if(OtvChoiceCount() > 0) return OtvEsError("restore_choice_pending");
+	// All external fields are validated before the first mutation.
+	if(OtvStoryStateRestoreSnapshot(snapshot.story) < 0) return -1;
+	if(OtvBacklogRestore(snapshot.backlog) < 0) return -1;
+	for(var i = 0; i < OTV_ES_SAVE_COUNT; i++) OtvEsSaveSetIndex(i, snapshot.save[i]);
+	OTV_ES_MSG_DONE = %[];
+	OTV_ES_MSG_DONE_ORDER = [];
+	for(var j = 0; j < snapshot.message_done.count; j++)
+	{
+		var row = snapshot.message_done[j];
+		var key = "" + row.key, target = "" + row.target;
+		OTV_ES_MSG_DONE[key] = target;
+		OTV_ES_MSG_DONE_ORDER.push(%[ key: key, target: target ]);
+	}
+	var scene = "" + snapshot.scene;
+	var comp = 0 + snapshot.component;
+	var mode = "" + snapshot.mode;
+	OTV_ES_CURRENT = %[ mode: "resume", saved_mode: mode, scene: scene, component: comp,
+		start_index: OtvEsSnapshotInt(snapshot.start_index), proof: 4,
+		reset_save: 0, reset_global: 0, carry: 1, from: "" + snapshot.from ];
+	OTV_ES_SAVE_RESTORED = true;
+	OTV_ES_LAST_ERROR = "";
+	OtvEntryStateLog("checkpoint_restore scene=" + scene + " component=" + comp + " mode=" + mode
+		+ " save=" + OTV_ES_SAVE.count + " done=" + OTV_ES_MSG_DONE_ORDER.count);
+	return 1;
+}
+
+function OtvEntryStateSnapshot(scene, taskIndex)
+{
+	return OtvEntryStateCheckpointCapture(scene, taskIndex);
+}
+
+function OtvEntryStateRestore(snapshot)
+{
+	return OtvEntryStateCheckpointRestore(snapshot);
+}
+
+function OtvEntryStateStats()
+{
+	var scene = "";
+	var mode = "";
+	var comp = -1;
+	if(OTV_ES_CURRENT !== null && OTV_ES_CURRENT !== void)
+	{
+		scene = OTV_ES_CURRENT.scene;
+		mode = OTV_ES_CURRENT.mode;
+		comp = OTV_ES_CURRENT.component;
+	}
+	return %[ save_count: OTV_ES_SAVE.count, global_count: OTV_ES_GLOBAL_NAMES.count,
+		name_scope: OTV_ES_NAME_SCOPE.count, starts: OTV_ES_STARTS.count,
+		begins: OTV_ES_STATS.begins, save_ops: OTV_ES_STATS.save_ops,
+		switches: OTV_ES_STATS.switches, messages: OTV_ES_STATS.messages,
+		resets: OTV_ES_STATS.resets, mode: mode, scene: scene, component: comp,
+		last_error: OTV_ES_LAST_ERROR ];
+}
+
+function OtvEntryStateInit(logFn)
+{
+	OTV_ES_LOG_FN = logFn;
+	OTV_ES_LAST_ERROR = "";
+	OTV_ES_CURRENT = null;
+	OTV_ES_STATS = %[ begins: 0, save_ops: 0, switches: 0, messages: 0, resets: 0 ];
+	OTV_ES_MSG_DONE = %[];
+	OTV_ES_GLOBAL_FALLBACK = %[];
+	if(OTV_ES_SAVE_NAMES.count != OTV_ES_SAVE_COUNT)
+	{
+		OtvEsError("flag_table_save_count=" + OTV_ES_SAVE_NAMES.count);
+		return -1;
+	}
+	if(OTV_ES_GLOBAL_NAMES.count != OTV_ES_GLOBAL_COUNT)
+	{
+		OtvEsError("flag_table_global_count=" + OTV_ES_GLOBAL_NAMES.count);
+		return -1;
+	}
+	OtvEsSaveReset();
+	OtvEntryStateLog("init save=" + OTV_ES_SAVE.count + " global=" + OTV_ES_GLOBAL_NAMES.count
+		+ " scope=" + OTV_ES_NAME_SCOPE.count + " starts=" + OTV_ES_STARTS.count
+		+ " natural=" + OTV_ES_NATURAL_SCENE + " seam=" + OTV_ES_SEAM_FROM + "->" + OTV_ES_SEAM_TO);
+	return 1;
+}
+
+function OtvEntryStateClear()
+{
+	OTV_ES_CURRENT = null;
+	OTV_ES_LAST_ERROR = "";
+	OTV_ES_STATS = %[ begins: 0, save_ops: 0, switches: 0, messages: 0, resets: 0 ];
+	OTV_ES_MSG_DONE = %[];
+	OtvEsSaveReset();
+	OtvEntryStateLog("clear current=0 save_reset=1");
+	return 1;
+}

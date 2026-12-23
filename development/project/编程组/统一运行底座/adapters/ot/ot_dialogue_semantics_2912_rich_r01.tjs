@@ -1,0 +1,107 @@
+// S2910 rich development r01, limited to 352 actual body-start numeric tags.
+// Extends the one existing 2912 state. Common presentText owns the only renderer.
+var OTD2912RichBaseSubmit=OTDialogue2912Submit;
+var OTD2912RichBaseStart=OTDialogue2912Start;
+var OTD2912RichBaseStep=OTDialogue2912Step;
+function OTDialogue2912RichHeight(value)
+{
+    // Target common-text API range; no claim that the original has this clamp.
+    if(value!=Math.floor(value) || value<1 || value>256)
+        throw new Exception("OT_DIALOGUE2912_RICH_UNSUPPORTED_HEIGHT:"+value);
+    return value;
+}
+function OTDialogue2912RichInstall(s, fontOwner)
+{
+    if(!(fontOwner.present instanceof "Function"))throw new Exception("OT_DIALOGUE2912_RICH_PRESENT_REQUIRED");
+    OTDialogue2912RichHeight(fontOwner.height);
+    s.rich=%[font:fontOwner,saved:0,controls:0,paintHeight:0];
+    // Logical source font state is distinct from already-painted body pixels.
+    // Restoring the logical height at EOF must not repaint the existing body.
+    s.io.dialogueRichState=s;
+    s.io.present=function(text){var r=this.dialogueRichState.rich;return r.font.present(text,
+        text!="" && r.paintHeight!=0 ? r.paintHeight : r.font.height);};
+}
+function OTDialogue2912RichRestore(s)
+{
+    if(s.rich===void || s.rich.saved==0)return;
+    s.rich.font.height=s.rich.saved;s.rich.saved=0;s.io.write32(s.record+0x30,0);
+}
+function OTDialogue2912RichSubmit(s,pointer,text,moduleKey)
+{
+    var src=""+text,prefix=0;
+    if(src.indexOf("#")==0)
+    {
+        prefix=src.indexOf("$");if(prefix<0)throw new Exception("OT_DIALOGUE2912_NAME_TERMINATOR");prefix++;
+        while(prefix<src.length && (src.substr(prefix,1)=="$" || src.substr(prefix,1)=="&"))prefix++;
+    }
+    if(src.substr(prefix,1)!="<")return OTD2912RichBaseSubmit(s,pointer,text,moduleKey);
+    if(s.rich===void)throw new Exception("OT_DIALOGUE2912_RICH_OWNER_REQUIRED");
+    if((s.io.read8(s.manager+0x20)&255)==0)return -1;
+    var end=prefix+1,sign=1,value=0,digits=0;
+    if(src.substr(end,1)=="-"){sign=-1;end++;}
+    while(end<src.length)
+    {
+        var code=#(src.substr(end,1));if(code<48 || code>57)break;
+        value=value*10+code-48;digits++;end++;
+        if(value>2147483647)throw new Exception("OT_DIALOGUE2912_RICH_INTEGER_RANGE");
+    }
+    if(digits==0 || src.substr(end,1)!=">")throw new Exception("OT_DIALOGUE2912_RICH_FORMAT");
+    value*=sign;end++;if(src.substr(end,1)=="\\")end++;
+    var ends=[],bytes=0,rd=s.io.read8;
+    for(var k=0;k<src.length;k++)
+    {
+        var b=rd(pointer+3+bytes)&255;
+        if(b==0)throw new Exception("OT_DIALOGUE2912_DECODED_SOURCE_MISMATCH");
+        bytes+=((b>=0x81 && b<=0x9F)||(b>=0xE0 && b<=0xFC))?2:1;ends.push(bytes);
+        if(bytes>65536)throw new Exception("OT_DIALOGUE2912_UNTERMINATED");
+    }
+    if((rd(pointer+3+bytes)&255)!=0)throw new Exception("OT_DIALOGUE2912_SOURCE_LENGTH_MISMATCH");
+    var tokens=[%[type:7,value:value,end:ends[end-1]]];
+    for(var i=end;i<src.length;i++)
+    {
+        var ch=src.substr(i,1);
+        if(ch=="$")
+        {
+            if(i!=src.length-1)throw new Exception("OT_DIALOGUE2912_RICH_INTERNAL_WAIT_OUTSIDE_CORPUS");
+            tokens.push(%[type:1,kind:3,end:ends[i]]);
+        }
+        else
+        {
+            if(ch=="&" || ch=="<" || ch=="[" || ch=="\\" || ch=="@" || ch=="%")
+                throw new Exception("OT_DIALOGUE2912_LAYOUT_CONTROL_UNPROVEN:"+(#ch));
+            tokens.push(%[type:0,glyph:ch,end:ends[i]]);
+        }
+    }
+    var scope=rd(pointer)&255,id=(rd(pointer+1)&255)|((rd(pointer+2)&255)<<8);
+    if(scope!=0)throw new Exception("OT_DIALOGUE2912_SCOPE_BINDING_REQUIRED:"+scope);
+    s.ptr=pointer;s.key=""+moduleKey+":"+scope+":"+id;s.managerSeen=s.io.readBit(s.key)!=0?1:0;
+    s.text=src;s.tokens=tokens;s.next=0;s.cursor=prefix==0?0:ends[prefix-1];s.submitted++;
+    s.io.write8(s.manager+0x1C,s.managerSeen);s.io.write8(s.manager+0x1D,scope);
+    s.io.write8(s.manager+0x1E,id&255);s.io.write8(s.manager+0x1F,(id>>8)&255);
+    s.io.write32(s.manager+8,pointer+3+s.cursor);s.io.write8(s.manager+0x38,1);
+    OTDialogue2912Mirror(s);OTDialogue2912Log(s,"submit-rich");return 0;
+}
+function OTDialogue2912RichStart(s,callerFlag)
+{
+    OTDialogue2912RichRestore(s);
+    if(s.rich!==void)s.rich.paintHeight=0;
+    return OTD2912RichBaseStart(s,callerFlag);
+}
+function OTDialogue2912RichStep(s,burst)
+{
+    var before=s.glyphs;
+    if(s.rich!==void && s.next<s.tokens.count && s.tokens[s.next].type==7)
+    {
+        var t=s.tokens[s.next],old=Math.abs(s.rich.font.height);
+        var height=OTDialogue2912RichHeight(old+t.value);
+        if(s.rich.saved==0){s.rich.saved=old;s.io.write32(s.record+0x30,old);}
+        s.rich.font.height=height;s.rich.controls++;s.next++;s.cursor=t.end;
+    }
+    var active=s.rich!==void ? s.rich.font.height : 0;
+    OTD2912RichBaseStep(s,burst);
+    if(s.rich!==void && s.glyphs>before)s.rich.paintHeight=active;
+    if(s.status==3)OTDialogue2912RichRestore(s);
+}
+OTDialogue2912Submit=OTDialogue2912RichSubmit;
+OTDialogue2912Start=OTDialogue2912RichStart;
+OTDialogue2912Step=OTDialogue2912RichStep;

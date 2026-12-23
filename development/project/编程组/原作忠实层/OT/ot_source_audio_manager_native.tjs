@@ -1,0 +1,455 @@
+// Source-backed OT audio manager state and lifecycle provider.
+//
+// The record mirrors only fields proven by ORE_TUBA.EXE's constructor,
+// parent-app initialization, resize, and query paths.  It is a guest-memory
+// provider for those fields, not a DirectSound implementation.  Poison bytes
+// remain in unproved locations so they cannot silently become null defaults.
+
+var OTK10SourceAudioManagerNativeVersion = "ot-source-audio-manager-native/1";
+var OTK10SourceAudioManagerState = void;
+var OTK10SourceAudioManagerNextGuestBase = 0x62000000;
+var OTK10SourceAudioManagerGuestChannelLimit = 0x400;
+
+function OTK10SourceAudioManagerRegionOverlaps(base, size)
+{
+    if (typeof OTK10Segments == "void" || OTK10Segments === null)
+        throw new Exception("OTK10_AUDIO_MANAGER_GUEST_SEGMENT_TABLE_MISSING");
+    for (var i = 0; i < OTK10Segments.count; i++)
+    {
+        var existing = OTK10Segments[i];
+        if (base < existing.base + existing.size &&
+            existing.base < base + size) return 1;
+    }
+    return 0;
+}
+
+function OTK10SourceAudioManagerAllocateRegion(size, label)
+{
+    if (typeof size != "Integer" || size <= 0)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:invalid_region_size:" + label);
+    var rounded = size;
+    while ((rounded % 0x1000) != 0) rounded = rounded + 1;
+    var base = OTK10SourceAudioManagerNextGuestBase;
+    var attempts = 0;
+    while (OTK10SourceAudioManagerRegionOverlaps(base, rounded) == 1)
+    {
+        base = base + rounded + 0x1000;
+        attempts = attempts + 1;
+        if (attempts >= 4096)
+            throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:guest_region_exhausted:" + label);
+    }
+    var segment = OTK10AddSegment(base, rounded);
+    for (var i = 0; i < rounded; i++) segment.bytes[i] = 0xCC;
+    OTK10SourceAudioManagerNextGuestBase = base + rounded + 0x1000;
+    return %[base: base, size: rounded, segment: segment, label: label,
+             lifecycle: "live"];
+}
+
+function OTK10SourceAudioManagerWrite8(region, offset, value)
+{
+    OTK10Write8(region.base + offset, value);
+}
+
+function OTK10SourceAudioManagerWrite32(region, offset, value)
+{
+    OTK10Write32(region.base + offset, value);
+}
+
+function OTK10SourceAudioManagerMarkRegionRetired(region)
+{
+    if (region === void || region === null) return;
+    // The shared VM memory map has no unmap API.  The owning manager/vector
+    // drops the pointer and records retirement; backing bytes stay mapped so
+    // unrelated guest aliases are not invalidated.
+    region.lifecycle = "retired";
+    try { region.segment.lifecycle = "retired"; } catch (eSegment) { }
+}
+
+function OTK10SourceAudioManagerWriteManagerField(manager, offset, value)
+{
+    OTK10Write32(manager.native_pointer + offset, value);
+}
+
+function OTK10SourceAudioManagerBuildFixedChild(manager, offset, label)
+{
+    var address = manager.native_pointer + offset;
+    OTK10Write32(address, 0x004EFA8C);
+    OTK10Write32(address + 4, 0);
+    OTK10Write32(address + 0x64, 0x004EFAE0);
+    return %[native_address: address, primary_vtable: 0x004EFA8C,
+             nested_vtable: 0x004EFAE0, backend_interface: 0,
+             query_status: void, label: label, destroyed: 0];
+}
+
+function OTK10SourceAudioManagerWriteInitialFields(manager)
+{
+    OTK10Write32(manager.native_pointer, 0x004EDE58);
+    manager.fixed_children = [
+        OTK10SourceAudioManagerBuildFixedChild(manager, 4, "first"),
+        OTK10SourceAudioManagerBuildFixedChild(manager, 0xF0, "second")
+    ];
+    OTK10Write32(manager.native_pointer + 0x1DC, manager.native_pointer + 4);
+    OTK10Write32(manager.native_pointer + 0x1E0, 0x100);
+    OTK10Write32(manager.native_pointer + 0x1E4, 0);
+    OTK10Write32(manager.native_pointer + 0x1E8, 0);
+    OTK10Write32(manager.native_pointer + 0x1EC, 0);
+    OTK10Write32(manager.native_pointer + 0x1F0, 0);
+    OTK10Write32(manager.native_pointer + 0x1F4, 0xFFFFFFFF);
+    OTK10Write32(manager.native_pointer + 0x1F8, 0xFFFFFFFF);
+    OTK10Write32(manager.native_pointer + 0x1FC, 0xFFFFFFFF);
+    OTK10Write8(manager.native_pointer + 0x200, 1);
+    OTK10Write8(manager.native_pointer + 0x201, 1);
+    OTK10Write8(manager.native_pointer + 0x202, 1);
+    OTK10Write8(manager.native_pointer + 0x203, 1);
+    OTK10Write8(manager.native_pointer + 0x204, 0);
+    // +0x208 is deliberately still poison: 0x452450 does not initialize it.
+    OTK10Write32(manager.native_pointer + 0x20C, 0);
+    // Parent application initialization sets manager+0x234 to null.
+    OTK10Write32(manager.native_pointer + 0x234, 0);
+}
+
+function OTK10SourceAudioManagerCreateProvider()
+{
+    if (OTK10SourceAudioManagerState !== void &&
+        OTK10SourceAudioManagerState !== null)
+        return OTK10SourceAudioManagerState;
+    if (OTK10IsFunction(OTK10SegmentAt) != 1 ||
+        OTK10IsFunction(OTK10AddSegment) != 1 ||
+        OTK10IsFunction(OTK10Write32) != 1 ||
+        typeof OTK10Segments == "void")
+        throw new Exception("OTK10_AUDIO_MANAGER_GUEST_MEMORY_PROVIDER_MISSING");
+
+    var appRegion = OTK10SourceAudioManagerAllocateRegion(0x3000, "app+manager");
+    var settingsRegion = OTK10SourceAudioManagerAllocateRegion(0x1000, "app-settings");
+    var managerAddress = appRegion.base + 0x138;
+    var manager = %[
+        provider_kind: "ot-source-audio-manager-native/1",
+        memory_region: appRegion,
+        app_base: appRegion.base,
+        native_pointer: managerAddress,
+        source_context: appRegion.base + 0x19A8,
+        app_settings: settingsRegion.base,
+        channels: [],
+        channel_count: 0,
+        native_channel_array: 0,
+        channel_array_region: void,
+        channel_slot_regions: [],
+        fixed_children: [],
+        status_a: OTK10SourceAudioManagerStatusA,
+        status_b: OTK10SourceAudioManagerStatusB,
+        state_byte: 0,
+        metadata: 0,
+        tick_scale: 0x100,
+        active_controller: 0,
+        control_context_208: void,
+        tick_context: void,
+        native_number_from_string: void,
+        destroyed: 0,
+        resize_generation: 0,
+        settings_region: settingsRegion,
+        settings_default_0xea9: 0x41,
+        resize_provider: OTK10SourceAudioManagerResize,
+        destroy_provider: OTK10SourceAudioManagerDestroy,
+        provider_memory_semantics: "source-proven fields; unproved bytes are 0xCC poison",
+        host_channel_capacity: OTK10SourceAudioManagerGuestChannelLimit
+    ];
+
+    // The source app constructor publishes its subobjects at app+0x138 and
+    // app+0x19A8.  The latter's object type remains opaque; known early paths
+    // only test this pointer for null and do not dereference it.
+    OTK10SourceAudioManagerWriteInitialFields(manager);
+    OTK10Write8(manager.app_settings + 0xEA9, 0x41);
+    OTK10SourceAudioManagerState = manager;
+    return manager;
+}
+
+function OTK10SourceAudioManagerReadFixedChildStatus(index)
+{
+    if (OTK10SourceAudioManagerState === void ||
+        OTK10SourceAudioManagerState === null)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:fixed_children_unbound");
+    var children = OTK10SourceAudioManagerState.fixed_children;
+    var child = children[index];
+    if (child === void || child === null)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:fixed_child_unbound:" + index);
+    if (child.backend_interface === void)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:fixed_child_backend_unbound:" + index);
+    if (child.backend_interface === null || child.backend_interface == 0) return 0;
+    if (OTK10IsFunction(child.query_status) != 1)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:fixed_child_status_dispatch:" + index);
+    return child.query_status(0, 0) & 255;
+}
+
+function OTK10SourceAudioManagerStatusA()
+{
+    return OTK10SourceAudioManagerReadFixedChildStatus(0);
+}
+
+function OTK10SourceAudioManagerStatusB()
+{
+    return OTK10SourceAudioManagerReadFixedChildStatus(1);
+}
+
+function OTK10SourceAudioManagerCreateChannelSlot(manager)
+{
+    var region = OTK10SourceAudioManagerAllocateRegion(0x148, "channel-slot");
+    var base = region.base;
+    // 0x48FDF0 / 0x480A90 child constructor writes retained here are limited
+    // to concrete fields. Event/heap/API-backed fields remain poison.
+    OTK10Write32(base + 0x04, 0x004EFA8C);
+    OTK10Write32(base + 0x08, 0);
+    OTK10Write32(base + 0x0C, 0x100);
+    OTK10Write32(base + 0x10, 0);
+    OTK10Write32(base + 0x44, 0);
+    OTK10Write32(base + 0x48, 0);
+    OTK10Write32(base + 0x4C, 0);
+    OTK10Write32(base + 0x50, 0);
+    OTK10Write32(base + 0x54, 0);
+    OTK10Write8(base + 0x58, 0);
+    OTK10Write32(base + 0x64, 0);
+    OTK10Write32(base + 0x68, 0x004EFAE0);
+    OTK10Write8(base + 0x59, 0);
+    OTK10Write32(base + 0xC8, base + 4);
+    OTK10Write32(base + 0xCC, 0);
+    OTK10Write32(base + 0xD8, 0);
+
+    OTK10Write32(base + 0xE0, 0x004EF470);
+    OTK10Write32(base + 0xE4, 0);
+    OTK10Write32(base + 0xE8, 0x100);
+    OTK10Write32(base + 0xEC, 0);
+    OTK10Write8(base + 0x114, 0);
+    OTK10Write32(base + 0x120, 0);
+    OTK10Write32(base + 0x124, 0);
+    OTK10Write8(base + 0x128, 0);
+    OTK10Write8(base + 0x129, 0);
+    OTK10Write8(base + 0x12A, 0);
+    OTK10Write32(base + 0x130, 0);
+
+    OTK10Write32(base, 0);
+    OTK10Write32(base + 0xDC, 0);
+    OTK10Write32(base + 0x134, 100);
+    OTK10Write32(base + 0x138, 0x100);
+    OTK10Write32(base + 0x13C, 0);
+    OTK10Write8(base + 0x140, 0);
+    OTK10Write8(base + 0x141, 0);
+    OTK10Write8(base + 0x142, 1);
+    OTK10Write32(base + 0x144, 0);
+
+    var slot = %[
+        native_address: base,
+        memory_region: region,
+        primary: 0,
+        primary_object: void,
+        primary_child_backend: 0,
+        embedded_e0: base + 0xE0,
+        embedded_resource_40: 0,
+        embedded_resource_50: 0,
+        raw_dc: 0,
+        volume_134: 100,
+        scale_138: 0x100,
+        raw_13c: 0,
+        flag_140: 0,
+        flag_141: 0,
+        flag_142: 1,
+        raw_144: 0,
+        controller_object: void,
+        released: 0
+    ];
+    manager.channel_slot_regions.push(region);
+    return slot;
+}
+
+function OTK10SourceAudioManagerCancelManagerController(manager)
+{
+    if (manager.active_controller === void)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:active_controller_field_unbound");
+    if (manager.active_controller === null || manager.active_controller == 0) return 0;
+    if (OTK10IsFunction(manager.cancel_active_controller) != 1)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:manager_controller_cancel_dispatch");
+    manager.cancel_active_controller(0x2713);
+    manager.active_controller = 0;
+    OTK10SourceAudioManagerWriteManagerField(manager, 0x20C, 0);
+    return 1;
+}
+
+function OTK10SourceAudioManagerReleaseChannelSlot(manager, slot, index)
+{
+    if (slot === void || slot === null || slot == 0)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_FAULT:null_channel_slot:" + index);
+    if (slot.released == 1) return 0;
+    if (slot.primary === void)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_primary_unbound:" + index);
+    if (slot.primary !== null && slot.primary != 0)
+    {
+        if (slot.primary_object === void || slot.primary_object === null ||
+            OTK10IsFunction(slot.primary_object.method_10) != 1)
+            throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_primary_stop_dispatch:" + index);
+        slot.primary_object.method_10();
+        slot.primary = 0;
+    }
+    if (slot.raw_dc === void)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_auxiliary_field_unbound:" + index);
+    if (slot.raw_dc !== null && slot.raw_dc != 0)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_auxiliary_allocator:" + index);
+    if (slot.raw_144 === void)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_controller_field_unbound:" + index);
+    if (slot.raw_144 !== null && slot.raw_144 != 0)
+    {
+        if (manager.control_context_208 === void)
+            throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:manager_plus208_controller_context:" + index);
+        if (manager.control_context_208 !== null && manager.control_context_208 != 0)
+        {
+            if (OTK10IsFunction(manager.cancel_channel_controller) != 1)
+                throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_controller_cancel_dispatch:" + index);
+            manager.cancel_channel_controller(slot.controller_object,
+                                               slot.raw_144, 0x2713);
+        }
+    }
+    if (slot.embedded_resource_40 === void || slot.embedded_resource_50 === void)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:embedded_channel_resources_unbound:" + index);
+    if (slot.embedded_resource_40 != 0 || slot.embedded_resource_50 != 0)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:embedded_channel_resource_free:" + index);
+
+    if (OTK10IsFunction(OTK10SeSourceStopChannel) != 1)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:source_audio_stop_service_unbound");
+    OTK10SeSourceStopChannel(index);
+    OTK10Write8(slot.embedded_e0 + 0x60, 0);
+    slot.released = 1;
+    OTK10SourceAudioManagerMarkRegionRetired(slot.memory_region);
+    return 1;
+}
+
+function OTK10SourceAudioManagerResize(manager, requestedCount)
+{
+    if (manager === void || manager === null ||
+        manager.provider_kind != "ot-source-audio-manager-native/1")
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:provider_not_bound");
+    if (manager.destroyed == 1)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_FAULT:resize_after_destroy");
+    if (typeof requestedCount != "Integer")
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:resize_count_not_integer");
+    var oldChannels = manager.channels;
+    if (oldChannels === void || oldChannels === null)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_array_unbound");
+    var oldCount = oldChannels.count;
+    if (requestedCount == oldCount) return 0;
+    if (requestedCount <= 0) return 1;
+    if (requestedCount > OTK10SourceAudioManagerGuestChannelLimit)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:host_guest_channel_capacity:" + requestedCount);
+
+    // 0x453200 allocates the replacement pointer vector first, preserves the
+    // leading min(old,new) slots, retires only the tail, then appends new slots.
+    var newArrayRegion = OTK10SourceAudioManagerAllocateRegion(
+        requestedCount * 4, "channel-pointer-vector");
+    var preservedCount = requestedCount < oldCount ? requestedCount : oldCount;
+    var nextChannels = [];
+    for (var i = 0; i < preservedCount; i++)
+    {
+        var preserved = oldChannels[i];
+        nextChannels.push(preserved);
+        OTK10Write32(newArrayRegion.base + i * 4, preserved.native_address);
+    }
+
+    if (oldCount > 0) OTK10SourceAudioManagerCancelManagerController(manager);
+    for (var j = preservedCount; j < oldCount; j++)
+        OTK10SourceAudioManagerReleaseChannelSlot(manager, oldChannels[j], j);
+    for (var k = oldCount; k < requestedCount; k++)
+    {
+        var slot = OTK10SourceAudioManagerCreateChannelSlot(manager);
+        nextChannels.push(slot);
+        OTK10Write32(newArrayRegion.base + k * 4, slot.native_address);
+    }
+
+    OTK10SourceAudioManagerMarkRegionRetired(manager.channel_array_region);
+    manager.channels = nextChannels;
+    manager.channel_count = requestedCount;
+    manager.native_channel_array = newArrayRegion.base;
+    manager.channel_array_region = newArrayRegion;
+    manager.resize_generation = manager.resize_generation + 1;
+    OTK10SourceAudioManagerWriteManagerField(manager, 0x1EC, requestedCount);
+    OTK10SourceAudioManagerWriteManagerField(manager, 0x1F0,
+                                              newArrayRegion.base);
+    return 0;
+}
+
+function OTK10SourceAudioManagerH671(manager, framePtr)
+{
+    if (manager.source_context === void)
+        OTK10F658TypedGap(671, framePtr, 5, "source_context_global_unbound");
+    if (manager.source_context === null || manager.source_context == 0) return 1;
+    if (manager.native_pointer === void)
+        OTK10F658TypedGap(671, framePtr, 5, "audio_manager_global_unbound");
+    if (manager.native_pointer === null || manager.native_pointer == 0) return 1;
+    var channels = OTK10F658RequireChannelArray(manager, 671);
+    var sourcePointer = OTK10Read32(framePtr + 4);
+    var channelIndex = OTK10F658Signed32(OTK10Read32(framePtr + 8));
+    var sourceFlag = OTK10Read32(framePtr + 16) != 0 ? 1 : 0;
+    if (sourcePointer != 0)
+    {
+        // 0x453570 rejects out-of-range slots before dereferencing source or
+        // embedded channel objects. Its nonzero return is converted to 2.
+        if (channelIndex < 0 || channelIndex >= channels.count) return 2;
+        OTK10F658TypedGap(671, framePtr, 5,
+                          "active_channel_native_source_dispatch:flag=" + sourceFlag);
+    }
+    if (channelIndex < 0 || channelIndex >= channels.count) return 3;
+    var slot = channels[channelIndex];
+    if (slot === void || slot === null || slot == 0)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_FAULT:null_channel_slot:" + channelIndex);
+    if (slot.primary === void)
+        OTK10F658TypedGap(671, framePtr, 5,
+                          "channel_primary_pointer_unbound:" + channelIndex);
+    if (slot.primary === null || slot.primary == 0) return 3;
+    OTK10F658TypedGap(671, framePtr, 5,
+                      "active_channel_controller_transition:" + channelIndex);
+}
+
+function OTK10SourceAudioManagerDestroy(manager)
+{
+    if (manager === void || manager === null ||
+        manager.provider_kind != "ot-source-audio-manager-native/1")
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:provider_not_bound");
+    if (manager.destroyed == 1) return 0;
+    OTK10SourceAudioManagerCancelManagerController(manager);
+    var channels = manager.channels;
+    if (channels === void || channels === null)
+        throw new Exception("OTK10_AUDIO_MANAGER_TYPED_GAP:channel_array_unbound");
+    for (var i = 0; i < channels.count; i++)
+        OTK10SourceAudioManagerReleaseChannelSlot(manager, channels[i], i);
+    OTK10SourceAudioManagerMarkRegionRetired(manager.channel_array_region);
+    manager.channels = [];
+    manager.channel_count = 0;
+    manager.native_channel_array = 0;
+    manager.channel_array_region = void;
+    manager.destroyed = 1;
+    OTK10SourceAudioManagerWriteManagerField(manager, 0x1EC, 0);
+    OTK10SourceAudioManagerWriteManagerField(manager, 0x1F0, 0);
+    OTK10SourceAudioManagerWriteManagerField(manager, 0x20C, 0);
+    // The native destructor leaves [0x503630] to its parent owner.
+    manager.manager_global_owner = "parent-app";
+    return 0;
+}
+
+function OTK10SourceAudioManagerSummary()
+{
+    var manager = OTK10SourceAudioManagerState;
+    if (manager === void || manager === null)
+        return %[version: OTK10SourceAudioManagerNativeVersion,
+                 initialized: 0, status: "manager_state_unbound"];
+    return %[
+        version: OTK10SourceAudioManagerNativeVersion,
+        initialized: 1,
+        native_pointer: manager.native_pointer,
+        source_context: manager.source_context,
+        app_settings: manager.app_settings,
+        settings_0xea9: OTK10Read8(manager.app_settings + 0xEA9),
+        channel_count: manager.channels.count,
+        channel_array: manager.native_channel_array,
+        state_byte: manager.state_byte,
+        metadata: manager.metadata,
+        active_controller: manager.active_controller,
+        plus_208: "typed-gap (constructor leaves it untouched)",
+        tick_context: "typed-gap",
+        audio_av: "not established by this provider"
+    ];
+}

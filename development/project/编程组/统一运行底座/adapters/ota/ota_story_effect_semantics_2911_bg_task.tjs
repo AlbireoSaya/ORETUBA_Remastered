@@ -1,0 +1,181 @@
+// Isolated consumer of the existing object manager, source parameter frame,
+// common Layer ownership and existing effect Timer. No automatic installation.
+var OTA2911BGTasks=[],OTA2911BGTaskInstalled=0,OTA2911BGTaskCalls=0,OTA2911BGTaskTicks=0;
+var OTA2911BGOldFor=void,OTA2911BGOldTick=void,OTA2911BGOldIdle=void;
+var OTA2911BGOldRelease=void,OTA2911BGOldSync=void,OTA2911BGOldVisible=void;
+function OTA2911BGTaskFor(manager,bank) {
+    for(var i=0;i<OTA2911BGTasks.count;i++) if(OTA2911BGTasks[i].manager===manager && OTA2911BGTasks[i].bank==bank) return OTA2911BGTasks[i];
+    return void;
+}
+function OTA2911BGActive() {
+    for(var i=0;i<OTA2911BGTasks.count;i++) if(OTA2911BGTasks[i].active) return 1;
+    return 0;
+}
+function OTA2911BGIdle() { if(!OTA2911BGActive()) return OTA2911BGOldIdle(); }
+function OTA2911BGNow(task) {return task.binding.clock===void?OTAEffectsNow():task.binding.clock();}
+function OTA2911BGFloatBits(value) {
+    if(value==0) return 0;
+    var sign=value<0?0x80000000:0,v=Math.abs(value),e=Math.floor(Math.log(v)/Math.log(2));
+    if(e<-126 || e>127) throw new Exception('OTA2911_BG_ENDPOINT_FLOAT_RANGE');
+    var m=Math.floor((v/Math.pow(2,e)-1)*8388608+0.5);
+    if(m==8388608) {e++;m=0;}
+    return (sign|((e+127)<<23)|m)&0xffffffff;
+}
+function OTA2911BGStore(task,geometry) {
+    var world=task.manager.world,base=task.obj.base;
+    OTAObjMemWrite32(world,base+0x50,geometry.left);OTAObjMemWrite32(world,base+0x54,geometry.top);
+    if(geometry.kind=='crop') {
+        for(var i=0;i<4;i++) OTAObjMemWrite32(world,base+0x58+i*4,geometry.rect[i]);
+        OTAObjMemWrite32(world,base+0x68,0);
+    } else {
+        OTAObjMemWrite32(world,base+0x58,0xffffffff);
+        OTAObjMemWrite32(world,base+0x68,OTA2911BGFloatBits(geometry.scale));
+        OTAObjMemWrite32(world,base+0x6c,geometry.angle_index);
+    }
+    task.obj.x=geometry.left;task.obj.y=geometry.top;
+    task.endpoint_offsets=geometry.kind=='crop'?[0x50,0x54,0x58,0x5c,0x60,0x64,0x68]:[0x50,0x54,0x58,0x68,0x6c];
+    task.endpoint_words=[];
+    for(var k=0;k<task.endpoint_offsets.count;k++) task.endpoint_words.push(OTAObjMem32(world,base+task.endpoint_offsets[k])&0xffffffff);
+}
+function OTA2911BGRequireStableViewport(task) {
+    if(task.layer===void) return;
+    for(var k=0;k<task.endpoint_offsets.count;k++) if((OTAObjMem32(task.manager.world,task.obj.base+task.endpoint_offsets[k])&0xffffffff)!=task.endpoint_words[k])
+        throw new Exception('OTA2911_BG_EXTERNAL_VIEWPORT_CHANGE_REQUIRES_OWNER_HANDOFF');
+}
+function OTA2911BGShow(task) {
+    if(task.layer===void) return;
+    task.layer.visible=task.obj.visible==1;
+    if(task.obj.layer!==void) task.obj.layer.visible=false;
+    if(task.obj.layer_patch!==void) task.obj.layer_patch.visible=false;
+}
+function OTA2911BGCancel(manager,bank,ownerRelease=0) {
+    var task=OTA2911BGTaskFor(manager,bank);
+    if(task===void) return 0;
+    task.active=0;task.cancelled=1;
+    // Removing the native task does not destroy host+58 or commit a new
+    // viewport. Keep the last frame until the visual owner replaces/releases
+    // it. A real object release/next start explicitly drops that canvas.
+    if(ownerRelease) {
+        if(task.layer!==void) UOTAReleaseLayer(task.layer,'ota_bg2911_owner_release');
+        task.layer=void;task.source=void;
+    }
+    OTA2911BGIdle();return 1;
+}
+function OTA2911BGQueryForWorld(world,bank) {
+    bank=bank?1:0;
+    for(var i=0;i<OTA2911BGTasks.count;i++) {
+        var task=OTA2911BGTasks[i];
+        if(task.manager.world!==world || task.bank!=bank) continue;
+        if(task.error!='') throw new Exception(task.error);
+        return task.active?-1:0;
+    }
+    return 0;
+}
+function OTA2911BGCancelForWorld(world,bank) {
+    bank=bank?1:0;
+    for(var i=0;i<OTA2911BGTasks.count;i++) {
+        var task=OTA2911BGTasks[i];
+        if(task.manager.world===world && task.bank==bank) return OTA2911BGCancel(task.manager,bank,0);
+    }
+    return 0;
+}
+function OTA2911BGFinish(task) {
+    var g=task.geometry,s=task.camera,b=task.binding;
+    task.layer.fillRect(0,0,b.canvas_width,b.canvas_height,b.background_color&0xffffff);
+    if(g.kind=='crop') {
+        // Endpoint crop is the source ROI, stretched to the host surface.
+        OTA2911BGOperateCrop(task.layer,task.source,g.rect,b.canvas_width,b.canvas_height);
+    } else {
+        var points=OTA2911BGViewportPoints(g,s.trig,s.width,s.height,b.host_x,b.host_y);
+        OTA2911BGOperateQuad(task.layer,task.source,points,s.width,s.height,255,0,b.background_color);
+    }
+    task.active=0;task.complete=1;OTA2911BGShow(task);OTA2911BGIdle();
+}
+function OTA2911BGTaskTick(now) {
+    var result=OTA2911BGOldTick(now);
+    for(var i=0;i<OTA2911BGTasks.count;i++) {
+        var task=OTA2911BGTasks[i];if(!task.active) continue;
+        try {
+            var step=OTA2911BGStep(task.camera,OTA2911BGNow(task));task.updates++;OTA2911BGTaskTicks++;
+            if(step.result) OTA2911BGFinish(task);
+            else if(step.draw!==void) {OTA2911BGOperate(task.layer,task.source,step.draw,task.binding.source_mode,task.camera.width,task.camera.height);task.draws++;}
+            OTA2911BGShow(task);
+        } catch(e) {task.error='OTA2911_BG_TASK_FAILED:'+e.message;task.active=0;throw e;}
+    }
+    return result;
+}
+function OTA2911BGRelease(manager,index,releasing) {
+    OTA2911BGCancel(manager,index,1);return OTA2911BGOldRelease(manager,index);
+}
+function OTA2911BGSync(manager,obj) {
+    var task=OTA2911BGTaskFor(manager,obj.index);
+    if(task!==void && task.layer!==void) {OTA2911BGRequireStableViewport(task);OTA2911BGShow(task);return 1;}
+    return OTA2911BGOldSync(manager,obj);
+}
+function OTA2911BGSetVisible(manager,index,visible) {
+    var result=OTA2911BGOldVisible(manager,index,visible),task=OTA2911BGTaskFor(manager,index);
+    if(task!==void && task.layer!==void) {OTA2911BGRequireStableViewport(task);OTA2911BGShow(task);}
+    return result;
+}
+function OTA2911BGStart(world,values) {
+    var manager=OTAObjectManagerForWorld(world),bank=(values[10]&255)?1:0,obj=OTAObjectAcquire(manager,bank);
+    if(world.ota_bg49_source_binding===void) throw new Exception('OTA2911_BG_SOURCE_BINDING_REQUIRED');
+    var binding=world.ota_bg49_source_binding(world,obj,bank);
+    if(binding===void || binding.native_bpp===void || binding.host_x===void || binding.host_y===void || binding.config_byte===void || binding.skip===void || binding.flag0===void || binding.flag1===void || binding.canvas_width===void || binding.canvas_height===void || binding.background_color===void)
+        throw new Exception('OTA2911_BG_EXPLICIT_NATIVE_METADATA_REQUIRED');
+    if(binding.native_bpp!=8 && binding.native_bpp!=24 && binding.native_bpp!=32) throw new Exception('OTA2911_BG_SOURCE_ALPHA_METADATA_REQUIRED');
+    binding.source_mode=binding.native_bpp==32?2:0;
+    if(values[9]&255) throw new Exception('OTA2911_BG_NONZERO_BLEND_PROFILE_UNPROVEN');
+    var source=obj.layer;
+    if(source===void || !(isvalid source)) return 5;
+    var camera=OTA2911BGNewCamera(values,OTA2911BGTrig,source.imageWidth,source.imageHeight,binding.prior_cache_y);
+    if(!camera.affine && camera.x==camera.y && binding.prior_cache_y===void)
+        throw new Exception('OTA2911_BG_STRETCH_PRIOR_HEAP_CACHE_REQUIRED');
+    var geometry=OTA2911BGGeometry(camera,binding.host_x,binding.host_y);
+    var enabled=(binding.config_byte&1) && !binding.skip && !binding.flag0 && !binding.flag1;
+    if(enabled && binding.creation_failure===1) return 3;
+    OTA2911BGCancel(manager,bank,1);
+    var host=OTAObjectLayerEffectHost(manager,bank),layer=UOTANewLayer(host.win,host.host);
+    layer.type=ltOpaque;layer.setImageSize(binding.canvas_width,binding.canvas_height);layer.setSizeToImageSize();layer.visible=false;
+    layer.left=0;layer.top=0;layer.opacity=source.opacity;layer.order=source.order;
+    var task=%[manager:manager,obj:obj,bank:bank,binding:binding,source:source,layer:layer,camera:camera,geometry:geometry,active:enabled?1:0,complete:0,cancelled:0,error:'',updates:0,draws:0];
+    var previous=OTA2911BGTaskFor(manager,bank);
+    if(previous!==void) for(var p=OTA2911BGTasks.count-1;p>=0;p--) if(OTA2911BGTasks[p]===previous) OTA2911BGTasks.erase(p);
+    OTA2911BGTasks.push(task);OTA2911BGStore(task,geometry);
+    if(!enabled) {OTA2911BGFinish(task);return 0;}
+    layer.fillRect(0,0,binding.canvas_width,binding.canvas_height,binding.background_color&0xffffff);
+    if(camera.initial.count==1) layer.copyRect(0,0,source,0,0,Math.min(source.imageWidth,binding.canvas_width),Math.min(source.imageHeight,binding.canvas_height));
+    for(var i=0;i<camera.initial.count;i++) {OTA2911BGOperate(layer,source,camera.initial[i],binding.source_mode,camera.width,camera.height);task.draws++;}
+    OTA2911BGShow(task);
+    if(OTAEffectsEnsureTimer()!=1) throw new Exception('OTA2911_BG_EXISTING_TIMER_REQUIRED');
+    OTAEffectsTimer.enabled=true;return 0;
+}
+function OTA2911BGAction49(a,b,c,d,e) {
+    var cx=OTAEffectsFrameContext(a,b,c,d,e),world=cx.world,p=cx.param_base,values=[];
+    for(var i=0;i<11;i++) {
+        var raw=OTAEffectsRead32(world,p+i*8+4);
+        if(i==0 || i==1) {if(!OTAEffectsRowPresent(world,p,i)) raw=i==0?400:300;}
+        else if(i==2 || i==3 || i==4 || i==5 || i==8) {if(raw) raw=OTAEffectsReadString(world,raw,128);}
+        values.push(raw);
+    }
+    var status=OTA2911BGStart(world,values);OTA2911BGTaskCalls++;
+    Debug.message('[OTA][BG2911] op49 bank='+((values[10]&255)?1:0)+' helper='+status+' handler=0');return 0;
+}
+function OTA2911BGForOpcode(op) {
+    for(var i=0;i<OTA2911BGTasks.count;i++) {
+        if(OTA2911BGTasks[i].error!='') throw new Exception(OTA2911BGTasks[i].error);
+        OTA2911BGRequireStableViewport(OTA2911BGTasks[i]);
+    }
+    return op==49?OTA2911BGAction49:OTA2911BGOldFor(op);
+}
+function OTA2911BGInstall() {
+    if(OTA2911BGTaskInstalled) return 1;
+    if(UOTAG('OTAObjectManagerCurrent')!==void) throw new Exception('OTA2911_BG_INSTALL_REQUIRES_PRE_SESSION');
+    OTA2911BGOldFor=global.OTAActionForOpcode;OTA2911BGOldTick=global.OTAEffectsTick;OTA2911BGOldIdle=global.OTAEffectsStopTimerIfIdle;
+    OTA2911BGOldRelease=global.OTAObjectLayerRelease;
+    OTA2911BGOldSync=global.OTAObjectLayerSync;OTA2911BGOldVisible=global.OTAObjectSetVisible;
+    global.OTAActionForOpcode=OTA2911BGForOpcode;global.OTAEffectsTick=OTA2911BGTaskTick;global.OTAEffectsStopTimerIfIdle=OTA2911BGIdle;
+    global.OTAObjectLayerRelease=OTA2911BGRelease;global.OTAObjectLayerSync=OTA2911BGSync;
+    global.OTAObjectSetVisible=OTA2911BGSetVisible;
+    OTA2911BGTaskInstalled=1;return 1;
+}

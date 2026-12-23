@@ -1,0 +1,115 @@
+var BGRouteReleased=[];
+
+function BGRouteForget(task) {
+    for (var i=0;i<OTA2911BGTasks.count;i++) {
+        if (OTA2911BGTasks[i]===task) {
+            OTA2911BGTasks.erase(i);
+            return;
+        }
+    }
+    throw new Exception('OTA3213_CAMERA_TASK_NOT_REGISTERED');
+}
+function BGRouteOwnedTask(task,manager,bank) {
+    return task.manager===manager && task.obj===manager.objects[bank] && task.bank==bank &&
+        task.source===task.obj.layer && task.layer!==void && (isvalid task.layer);
+}
+function BGRouteSetName(a,b,c,d,e) {
+    var cx=BG3213Context(a,b,c,d,e,34),s=BG3213State,w=s.world,m=s.banks.manager;
+    var bank=RSceneMemRead8(w.memory,cx.param_base+12),old=OTA2911BGTaskFor(m,bank);
+    if (old===void) return BG3213SetName(a,b,c,d,e);
+    BG3213Require(BGRouteOwnedTask(old,m,bank) && bank==1,'SETTER_CAMERA_OWNER_MISMATCH');
+    var layer=old.layer,priorUpdates=old.updates,priorActive=old.active,base=old.obj.base;
+    var result=BG3213SetName(a,b,c,d,e);
+    BG3213Require(old.layer===void && old.source===void && !(isvalid layer) &&
+        old.active==0 && old.cancelled==1,'SETTER_CAMERA_NOT_RELEASED');
+    BGRouteForget(old);
+    BGRouteReleased.push(%[task:old,updates:priorUpdates]);
+    UOTALog('BGROUTE_RELEASE','offset='+w.current_desc.start+' bank='+bank+' descriptor='+base+
+        ' prior_active='+priorActive+' updates='+priorUpdates+' released=1');
+    return result;
+}
+function BGRouteCross(a,b,c,d,e) {
+    BG3213Context(a,b,c,d,e,93);
+    var s=BG3213State,m=s.banks.manager,w=s.world,desc=w.current_desc;
+    var front=OTA2911BGTaskFor(m,0),back=OTA2911BGTaskFor(m,1);
+    if (front===void && back===void) return BG3213StartCross(a,b,c,d,e);
+    // The carried task belongs to its descriptor. The existing 3013 helper
+    // swaps the two descriptors; the owner rekeys the renderer task together
+    // with that swap. Use this path for the synchronous next-camera handoff.
+    var next=RScenePlayerRecordAt(w.bundle,desc.end);
+    BG3213Require(front!==void && back===void && BGRouteOwnedTask(front,m,0) &&
+        next!==void && next.opcode==49,'CAMERA_HANDOFF_UNSUPPORTED');
+    BGRouteForget(front);
+    var result=void;
+    try {
+        result=BG3213StartCross(a,b,c,d,e);
+    } catch (error) {
+        front.bank=front.obj.index;
+        OTA2911BGTasks.push(front);
+        throw error;
+    }
+    front.bank=front.obj.index;
+    OTA2911BGTasks.push(front);
+    BG3213Require(front.bank==1 && BGRouteOwnedTask(front,m,1) && s.transition!==void,
+        'CAMERA_LOGICAL_DESCRIPTOR_DID_NOT_MOVE');
+    s.transition.old=front.layer;
+    UOTALog('BGROUTE_REKEY','offset='+desc.start+' next='+next.start+' descriptor='+front.obj.base+
+        ' bank=1 active='+front.active+' updates='+front.updates+' layer_valid=1');
+    return result;
+}
+function BGRouteContinuation50(a,b,c,d,e) {
+    BG3213Context(a,b,c,d,e,50);
+    var s=BG3213State,w=s.world;
+    // Original 4362A0 enters the same 435B50/438330 finish boundary.
+    // Preserve the existing handler for the path expression itself.
+    if (s.transition!==void) {
+        BG3213Require(s.transition.wait===void,'CAMERA_PATH_WHILE_QUERY_WAITING');
+        BG3213Commit(s,'camera-path');
+        RSceneMemWrite8(w.memory,w.ctx+0x6725,0);
+        UOTALog('BGROUTE_PATH_PREFIX','offset='+w.current_desc.start+' front='+s.banks.front.name);
+    }
+    return BG3213BeforeAction(50)(a,b,c,d,e);
+}
+function BGRouteCamera(a,b,c,d,e) {
+    BG3213Context(a,b,c,d,e,49);
+    var s=BG3213State,w=s.world,offset=w.current_desc.start;
+    var prior=OTA2911BGTaskFor(s.banks.manager,1),old=s.banks.front;
+    var oldLayer=prior!==void?prior.layer:old.layer;
+    BG3213Require(s.transition!==void && s.transition.last==-1 && oldLayer!==void &&
+        (isvalid oldLayer),'CAMERA_REQUIRES_UNPAINTED_CROSS');
+    oldLayer.saveLayerImage(BGRouteStorage('old-'+offset+'.bmp'),'bmp');
+    var expected=s.banks.back,resource=expected.resource;
+    var result=BG3213Camera(a,b,c,d,e);
+    var task=OTA2911BGTaskFor(s.banks.manager,0);
+    BG3213Require(task!==void && task.obj===expected && task.source===resource.layer &&
+        task.obj!==old && task.source!==old.layer && task.active==1 &&
+        task.updates==0 && task.layer.visible && !task.source.visible,'CAMERA_REQUIRES_NEW_LIVE_IMAGE');
+    if(prior!==void)BG3213Require(!prior.layer.visible && !old.layer.visible,'OLD_EFFECT_STILL_VISIBLE');
+    task.layer.saveLayerImage(BGRouteStorage('camera-'+offset+'.bmp'),'bmp');
+    if (offset==2923) BGRouteObserveCamera(task);
+    BGRouteCameraCount++;
+    BGRouteLastCameraEnd=w.current_desc.end;
+    UOTALog('BGROUTE_CAMERA','offset='+offset+' end='+BGRouteLastCameraEnd+' native='+result+
+        ' loaded='+expected.base+' old='+old.base+' selected='+task.obj.base+' rgb_source='+resource.original_sha256+
+        ' pivot='+task.binding.host_x+'/'+task.binding.host_y+' active='+task.active+' draws='+task.draws+
+        ' updates='+task.updates+' old_effect='+(prior!==void));
+    return result;
+}
+function BGRouteQuery(a,b,c,d,e) {
+    BG3213Context(a,b,c,d,e,91);
+    var s=BG3213State,w=s.world,desc=w.current_desc;
+    var result=BG3213Query(a,b,c,d,e);
+    UOTALog('BGROUTE_QUERY','offset='+desc.start+' end='+desc.end+' native='+result+
+        ' wait='+(!OTANormalMissing(w.pending_wait)));
+    return result;
+}
+function BGRouteFor(op) {
+    if (op==34) return BGRouteSetName;
+    if (op==93) return BGRouteCross;
+    if (op==49) return BGRouteCamera;
+    if (op==50) return BGRouteContinuation50;
+    if (op==91) return BGRouteQuery;
+    return BG3213Action(op);
+}
+
+

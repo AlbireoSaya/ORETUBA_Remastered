@@ -1,0 +1,75 @@
+# Inherited-scene verification already walks every permitted picture operation.
+# Use the same ordered descriptors to issue CPU-only work ahead of the current
+# request. Selection, fresh file authentication, composition and GPU upload stay
+# in the original preflight call. Cancellation joins exactly this window's jobs.
+class RestoreHints extends RefCounted:
+	var paths:={}
+	var order:Array=[]
+	var owned:={}
+	var at:=0
+	var consumed:={}
+
+	func start()->void:
+		order=paths.keys()
+		FastArt.poll()
+		pump()
+
+	func pump()->void:
+		if not consumed.is_empty():
+			for path:String in consumed.keys():
+				var task:Variant=FastArt._running.get(path)
+				if task==null or owned.get(path)!=task.id:
+					consumed.erase(path)
+				elif WorkerThreadPool.is_task_completed(task.id):
+					FastArt._join(path,true)
+					consumed.erase(path)
+		while at<order.size():
+			var path:String=order[at]
+			if FastArt._resident.has(path) or FastArt._running.has(path):
+				at+=1
+				continue
+			if not FastArt.warm(path,true):
+				# Only defer for other outstanding work. A lone miss, such
+				# as a low memory budget, must never block the rest.
+				if not FastArt._running.is_empty():return
+				at+=1
+				continue
+			owned[path]=FastArt._running[path].id
+			at+=1
+
+	func finish()->void:
+		for path:String in owned:
+			var task:Variant=FastArt._running.get(path)
+			if task!=null and task.id==owned[path]:
+				FastArt._join(path,false)
+		owned.clear()
+		paths.clear()
+		consumed.clear()
+		order.clear()
+
+
+func _note_parts(row:Dictionary, plan:RestoreHints, reached:bool)->void:
+	var rendition:Dictionary=row.get("rendition",{})
+	if row.get("gate_policy",{}).get("kind")!="exact_original_dispatch" or rendition.get("binding_provider") not in ["r09","exact-source-art-gap-r01"] \
+			or rendition.get("operation") not in ["file","replace_rgba"] or row.has("platform_native_view") or row.has("cross_name_native_view") or row.has("solid_source_view"):
+		return
+	var parts:Variant=rendition.get("parts")
+	if not parts is Array or parts.size() not in [1,2]:return
+	if not reached and _preflight_decoded.has(var_to_bytes([rendition,row.get("composition",{})])):return
+	for piece:Variant in parts:
+		if not piece is Dictionary:continue
+		var key:Variant=piece.get("sha256")
+		if not _digest(key) or not _parts.has(key):continue
+		var known:Dictionary=_parts[key]
+		if known.path!="objects/%s/%s.png"%[key.left(2),key] or piece.get("path")!=known.path:continue
+		var path:=_root.path_join(known.path)
+		if reached:
+			if plan.owned.has(path) and FastArt._running.has(path):plan.consumed[path]=true
+			continue
+		if plan.paths.has(path) or plan.paths.size()>=128 or FastArt._resident.has(path):continue
+		var encoded:=FastArt.info(path)
+		if encoded.is_empty() or (int(encoded[4])<24576 and encoded[6]=="") or int(encoded[0])!=int(known.bytes):continue
+		if int(encoded[1])*int(encoded[2])*4 > (32 if FastArt._capture else 84)*FastArt.MIB:continue
+		var live:WeakRef=_textures.get("sha256:"+key)
+		if live!=null and live.get_ref()!=null:continue
+		plan.paths[path]=true

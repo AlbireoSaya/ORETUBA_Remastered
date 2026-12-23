@@ -1,0 +1,90 @@
+var OTSourceImageProbeChecks=0;
+function OTSourceImageAssert(label,expected,actual)
+{
+    if(expected!=actual)throw new Exception("OT_IMAGE_CONFORMANCE:"+label+":expected="+expected+":actual="+actual);
+    OTSourceImageProbeChecks++;
+}
+function OTSourceImageProbeName(value)
+{
+    var address=OTK10ScratchBase+0x1100;
+    for(var i=0;i<value.length;i++)OTK10Write8(address+i,OTK10AsciiCode(value.substr(i,1)));
+    OTK10Write8(address+value.length,0);return address;
+}
+function OTSourceImageProbeNative(va,frame)
+{
+    var code=OTK10ScratchBase+0x1300,result=OTK10ScratchBase+0x1200;
+    var words=[5,va,frame,result,1],sp=OTK10Read32(OTK10Context+12);
+    for(var w=0;w<words.count;w++)OTK10Write32(code+w*4,words[w]);
+    RVMEntry(OTK10Read32,OTK10Write32,OTK10Context,code,0);
+    try
+    {
+        RVMStep(OTK10Read32,OTK10Write32,OTK10Context,OTK10Native);
+        var ret=RVMStep(OTK10Read32,OTK10Write32,OTK10Context,OTK10Native);
+        OTSourceImageAssert("VM-native-return",0,ret[2]);
+    }
+    catch(e){OTK10Write32(OTK10Context+12,sp);throw e;}
+    OTSourceImageAssert("VM-native-stack",sp,OTK10Read32(OTK10Context+12));
+    return OTK10Read32(result);
+}
+function OTSourceImageProbeRelease(pointer)
+{
+    var frame=OTK10ScratchBase+0x1000,slot=OTK10ScratchBase+0x1210;
+    OTK10Write32(slot,pointer);OTK10Write32(frame,slot);
+    var result=OTSourceImageProbeNative(0x426AF0,frame);
+    OTSourceImageAssert("owned-release-result",0,result);
+    OTSourceImageAssert("owned-release-slot",0,OTK10Read32(slot));
+}
+function OTSourceImageRunProbe(host,request)
+{
+    var frame=OTK10ScratchBase+0x1000,slot=OTK10ScratchBase+0x1210;
+    var examples=[%[name:"EC1_NAME",variant:228],%[name:"RULE000",variant:228],
+                  %[name:"RULE000",variant:229],%[name:"EC1_NAME",variant:229]];
+    for(var e=0;e<examples.count;e++)
+    {
+        var example=examples[e],meta=void;
+        for(var m=0;m<OTSystemResourceIndex.rows.count;m++)if(OTSystemResourceIndex.rows[m].name==example.name){meta=OTSystemResourceIndex.rows[m];break;}
+        if(meta===void)throw new Exception("OT_IMAGE_PROBE_METADATA");
+        OTK10Write32(frame,OTSourceImageProbeName(meta.source_name));OTK10Write32(frame+4,0xA5A50000);
+        var pointer=OTSourceImageProbeNative(example.variant==228?0x426920:0x426950,frame);
+        var row=OTSourceImageLookup(pointer),blob=OTSourceImageBlobs[""+meta.hash+":"+example.variant];
+        OTSourceImageAssert("surface-vtable",0x4EE290,OTK10Read32(pointer));
+        OTSourceImageAssert("width",meta.width,OTK10Read32(pointer+4));
+        OTSourceImageAssert("height",meta.height,OTK10Read32(pointer+8));
+        OTSourceImageAssert("native-destination-bpp",example.variant==228?32:8,OTK10Read8(pointer+0x40));
+        OTSourceImageAssert("ELG-origin-x",meta.offset_x,OTK10Read32(pointer+0x24));
+        OTSourceImageAssert("ELG-origin-y",meta.offset_y,OTK10Read32(pointer+0x28));
+        OTSourceImageAssert("source-count",1,OTK10Read32(OTSourceImageManager+0x1B0));
+        // All prepared bytes were independently SHA-compared with actual
+        // original cache conversion before launch. Check the complete target
+        // copy too; counting this loop as a single assertion avoids inflating
+        // coverage by calling every copied byte a separate semantic case.
+        var equal=1;
+        for(var b=0;b<row.byte_count;b++)if(row.pixels[b]!=blob.bytes[b]){equal=0;break;}
+        OTSourceImageAssert("all-source-pixel-bytes",1,equal);
+        OTSourceImageAssert("source-palette-size",blob.palette_bytes,row.palette.count);
+        if(row.layer!==void)OTSourceImageAssert("resource-never-auto-displayed",0,row.layer.visible?1:0);
+        var before=OTSourceImageReadPixel(pointer,0,0);
+        OTSourceImageWritePixel(pointer,0,0,row.bpp==8?73:0xFF010203);
+        OTSourceImageAssert("mutable-current-pixel",row.bpp==8?73:0xFF010203,OTSourceImageReadPixel(pointer,0,0));
+        OTSourceImageAssert("write-invalidates-initial-texture",0,row.texture_current);
+        OTSourceImageAssert("pixel-revision-recorded",1,row.pixel_revision>0?1:0);
+        OTSourceImageWritePixel(pointer,0,0,before);
+        OTSourceImageProbeRelease(pointer);
+        OTSourceImageAssert("source-count-after-release",0,OTK10Read32(OTSourceImageManager+0x1B0));
+        host.services.log("OT_IMAGE_CONFORMANCE_CASE",example.name+" native="+example.variant+" original_pixels_sha="+blob.rows_sha256+" bytes="+row.byte_count+" raw_palette="+blob.palette_bytes+" source_done=0");
+    }
+    OTK10Write32(slot,0);OTK10Write32(frame,slot);
+    OTSourceImageAssert("null-pointer-result",1,OTSourceImageProbeNative(0x426AF0,frame));
+    OTSourceImageAssert("null-slot-preserved",0,OTK10Read32(slot));
+    OTK10Write32(slot,0x12345678);
+    OTSourceImageAssert("unknown-pointer-result",2,OTSourceImageProbeNative(0x426AF0,frame));
+    OTSourceImageAssert("unknown-slot-preserved",0x12345678,OTK10Read32(slot));
+    OTK10Write32(frame,OTSourceImageProbeName("SYS\\EC1_NAME.ELG"));OTK10Write32(frame+4,2);
+    var blocked=0;
+    try{OTSourceImageProbeNative(0x426920,frame);}
+    catch(eFlag){if(OTK10ExceptionText(eFlag).indexOf("region_flag2_semantics_not_installed")>=0)blocked=1;else throw eFlag;}
+    OTSourceImageAssert("unproven-region-flag-typed-gap",1,blocked);
+    OTSourceImageAssert("gap-did-not-register-resource",0,OTK10Read32(OTSourceImageManager+0x1B0));
+    host.services.log("OT_IMAGE_CONFORMANCE","cases=4 checks="+OTSourceImageProbeChecks+" source_pixels=original-warm-cache-oracle native_VM=opcode5 resource_done=0 source_done=0");
+    host.services.finish("completed","source_image_resource_conformance_only",%[checks:OTSourceImageProbeChecks]);
+}

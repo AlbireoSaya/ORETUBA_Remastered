@@ -1,0 +1,365 @@
+// OTA scene audio continuity.
+//
+// - op115 source IDs resolve to the real BGM.LPK entries already extracted in
+//   the shared audio assets; duration/flag drive a target-equivalent fade.
+// - Generated scene-table BGM does not overwrite a source-driven BGM once a
+//   source op115 has been seen.
+// - Verification-only `audiomute.txt` makes this process's own BGM/voice/SE
+//   buffers volume 0.  Normal entry removes it; no system/user volume or
+//   external audio session is touched.
+
+var OTAAudioVersion = 'ota-scene-audio/1';
+var OTAAudioInstalled = 0;
+var OTAAudioTestMute = 0;
+var OTAAudioSourceSeen = 0;
+var OTAAudioSourceCall = 0;
+var OTAAudioCurrentId = -1;
+var OTAAudioCurrentPath = '';
+var OTAAudioOriginalBgm = void;
+var OTAAudioOriginalVoice = void;
+var OTAAudioOriginalSe = void;
+var OTAAudioOriginalApplyVolume = void;
+var OTAAudioMuteTimer = void;
+var OTAAudioFadeTimer = void;
+var OTAAudioFadeState = void;
+var OTAAudioBgmCount = 0;
+var OTAAudioBgmMissing = 0;
+var OTAAudioLastError = '';
+
+function OTAAudioMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function OTAAudioLog(s) { try { Debug.message(s); } catch (e) {} }
+function OTAAudioError(e) {
+    if (OTAAudioMissing(e)) return 'void';
+    try { if (!OTAAudioMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+function OTAAudioPad2(n) {
+    var v = 0 + n;
+    return (v < 10) ? ('0' + v) : ('' + v);
+}
+function OTAAudioTargetVolume() {
+    if (OTAAudioTestMute == 1) return 0;
+    var mute = false;
+    try { mute = (('' + UISettingGet('mute_vol_bgm')) == 'on'); } catch (e) {}
+    if (mute) return 0;
+    var v = 80;
+    try { v = uiAudioScaleVol(uiAudioVol('vol_bgm')); } catch (e2) { v = 80000; }
+    return v;
+}
+function OTAAudioSetBgmVolume(v) {
+    var x = 0 + v;
+    if (x < 0) x = 0;
+    if (x > 100000) x = 100000;
+    try { if (!OTAAudioMissing(UIAudioBgm)) UIAudioBgm.volume = x; } catch (e) {}
+    try { if (!OTAAudioMissing(UIAudioBgmOk) && UIAudioBgmOk == true) UIAudioBgm.volume = x; } catch (e2) {}
+}
+function OTAAudioMuteBuffers() {
+    if (OTAAudioTestMute != 1) return;
+    try { if (!OTAAudioMissing(UIAudioBgm)) UIAudioBgm.volume = 0; } catch (e) {}
+    try { if (!OTAAudioMissing(UIAudioVoice)) UIAudioVoice.volume = 0; } catch (e2) {}
+    try { if (!OTAAudioMissing(UIStageSe)) UIStageSe.volume = 0; } catch (e3) {}
+}
+function OTAAudioMuteTick() {
+    OTAAudioMuteBuffers();
+}
+function OTAAudioEnsureMuteTimer() {
+    if (OTAAudioTestMute != 1) return 0;
+    if (!OTAAudioMissing(OTAAudioMuteTimer)) return 1;
+    try {
+        OTAAudioMuteTimer = new Timer(OTAAudioMuteTick, '');
+        OTAAudioMuteTimer.interval = 30;
+        OTAAudioMuteTimer.enabled = true;
+        OTAAudioMuteBuffers();
+        OTAAudioLog('[OTA][AUDIO] test mute timer enabled 100ms (own buffers only)');
+        return 1;
+    } catch (e) {
+        OTAAudioLastError = OTAAudioError(e);
+        OTAAudioLog('[OTA][AUDIO] test mute timer failed=' + OTAAudioLastError);
+        return 0;
+    }
+}
+
+function OTAAudioBgmPath(id, flag) {
+    var n = 0 + id;
+    if (n <= 0) return '';
+    var padded = OTAAudioPad2(n);
+    var suffix = ((0 + flag) == 2) ? 'b' : 'a';
+    var candidates = [
+        'audio_assets_ota/bgm/bgm' + padded + suffix + '.ogg',
+        'audio_assets_ota/bgm/bgm' + padded + 'a.ogg',
+        'audio_assets_ota/bgm/bgm' + padded + 'b.ogg',
+        'audio_assets_ota/bgm/bgm' + padded + '.ogg'
+    ];
+    for (var i = 0; i < candidates.count; i = i + 1) {
+        var ex = false;
+        try { ex = Storages.isExistentStorage(candidates[i]); } catch (e) { ex = false; }
+        if (ex) return candidates[i];
+    }
+    return '';
+}
+
+function OTAAudioStopFade() {
+    if (!OTAAudioMissing(OTAAudioFadeTimer)) {
+        try { OTAAudioFadeTimer.enabled = false; } catch (e) {}
+    }
+    OTAAudioFadeTimer = void;
+    OTAAudioFadeState = void;
+}
+function OTAAudioFadeTick() {
+    if (OTAAudioMissing(OTAAudioFadeState)) return;
+    var s = OTAAudioFadeState;
+    var now = 0;
+    try { now = 0 + RSceneEngineHostTick(); } catch (e) { now = 0; }
+    var elapsed = now - (0 + s.start);
+    if (elapsed < 0) elapsed = 0;
+    var dur = 0 + s.duration;
+    var a = (dur <= 0) ? 1.0 : (elapsed / dur);
+    if (a > 1.0) a = 1.0;
+    var v0 = 0 + s.from;
+    var v1 = 0 + s.to;
+    var vol = v0 + Math.floor((v1 - v0) * a);
+    OTAAudioSetBgmVolume(vol);
+    if (a >= 1.0) {
+        if (s.stop_end == 1) {
+            try { uiAudioStopBgm(); } catch (e2) {}
+            OTAAudioCurrentPath = '';
+            OTAAudioCurrentId = 0;
+        }
+        OTAAudioStopFade();
+    }
+}
+function OTAAudioStartFade(from, to, duration, stopEnd) {
+    OTAAudioStopFade();
+    if (OTAAudioTestMute == 1) to = 0;
+    var d = 0 + duration;
+    if (d <= 0) {
+        OTAAudioSetBgmVolume(to);
+        if (stopEnd == 1) {
+            try { uiAudioStopBgm(); } catch (e0) {}
+            OTAAudioCurrentPath = '';
+            OTAAudioCurrentId = 0;
+        }
+        return;
+    }
+    var now = 0;
+    try { now = 0 + RSceneEngineHostTick(); } catch (e1) { now = 0; }
+    OTAAudioFadeState = %[from: 0 + from, to: 0 + to, duration: d,
+                          start: now, stop_end: (stopEnd == 1) ? 1 : 0];
+    try {
+        OTAAudioFadeTimer = new Timer(OTAAudioFadeTick, '');
+        OTAAudioFadeTimer.interval = 33;
+        OTAAudioFadeTimer.enabled = true;
+    } catch (e2) {
+        OTAAudioLastError = OTAAudioError(e2);
+        OTAAudioSetBgmVolume(to);
+    }
+}
+
+function OTAAudioPlaySource(id, duration, flag) {
+    var n = 0 + id;
+    var d = 0 + duration;
+    var f = (0 + flag) & 0xff;
+    OTAAudioSourceSeen = 1;
+    OTAAudioLog('[OTA][AUDIO] op115 id=' + n + ' duration=' + d +
+        ' flag=' + f + ' test_mute=' + OTAAudioTestMute);
+    if (n == 0) {
+        if (d > 0) OTAAudioStartFade(OTAAudioTargetVolume(), 0, d, 1);
+        else {
+            OTAAudioStopFade();
+            try { uiAudioStopBgm(); } catch (e0) {}
+            OTAAudioCurrentId = 0;
+            OTAAudioCurrentPath = '';
+            OTAAudioLog('[OTA][AUDIO] bgm_stop immediate');
+        }
+        return 0;
+    }
+    var path = OTAAudioBgmPath(n, f);
+    if (path == '') {
+        OTAAudioBgmMissing = OTAAudioBgmMissing + 1;
+        OTAAudioLog('[OTA][AUDIO] bgm_asset_missing id=' + n + ' flag=' + f +
+            ' tried=audio_assets_ota/bgm/bgm' + OTAAudioPad2(n) + '*.ogg');
+        return 0;
+    }
+    if (OTAAudioCurrentPath == path && OTAAudioCurrentId == n) {
+        OTAAudioLog('[OTA][AUDIO] bgm_same id=' + n + ' path=' + path);
+        return 0;
+    }
+    var ok = false;
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    OTAAudioSourceCall = 1;
+    try { ok = OTAAudioOriginalBgm(path); }
+    catch (e1) { ok = false; OTAAudioLastError = OTAAudioError(e1); }
+    OTAAudioSourceCall = 0;
+    if (ok != true) {
+        OTAAudioLog('[OTA][AUDIO] bgm_load_failed id=' + n + ' path=' + path);
+        return 0;
+    }
+    OTAAudioCurrentId = n;
+    OTAAudioCurrentPath = path;
+    OTAAudioBgmCount = OTAAudioBgmCount + 1;
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    if (d > 0) OTAAudioStartFade(0, OTAAudioTargetVolume(), d, 0);
+    else OTAAudioSetBgmVolume(OTAAudioTargetVolume());
+    OTAAudioLog('[OTA][AUDIO] bgm_play id=' + n + ' path=' + path +
+        ' fade_ms=' + d + ' target_volume=' + OTAAudioTargetVolume());
+    return 0;
+}
+
+function OTAAudioOnBgm(cx) {
+    if (OTAAudioMissing(cx) || OTAAudioMissing(cx.world) ||
+        OTAAudioMissing(cx.param_base)) {
+        OTAAudioLog('[OTA][AUDIO] op115 context missing');
+        return 0;
+    }
+    var mem = cx.world.memory;
+    var pb = 0 + cx.param_base;
+    var id = 0, dur = 0, flag = 0;
+    try { id = 0 + RSceneMemRead32(mem, (pb + 4) & 0xffffffff); }
+    catch (e0) { id = -1; }
+    try { dur = 0 + RSceneMemRead32(mem, (pb + 12) & 0xffffffff); }
+    catch (e1) { dur = 0; }
+    try { flag = 0 + (RSceneMemRead32(mem, (pb + 20) & 0xffffffff) & 0xff); }
+    catch (e2) { flag = 0; }
+    return OTAAudioPlaySource(id, dur, flag);
+}
+
+
+var OTAAudioVoiceMapped = 0;
+var OTAAudioSeMapped = 0;
+function OTAAudioMapAssetPath(rel, kind) {
+    var p = '' + rel;
+    if (p == '') return p;
+    var ex0 = false;
+    try { ex0 = Storages.isExistentStorage(p); } catch (e0) { ex0 = false; }
+    if (ex0) return p;
+    var name = p;
+    var slash = -1;
+    var si = 0;
+    while (si < name.length) {
+        var ch = name.charAt(si);
+        if (ch == '/' || ch == '\\') slash = si;
+        si = si + 1;
+    }
+    if (slash >= 0) name = name.substr(slash + 1);
+    if (kind == 'voice' && name.indexOf('vo__') == 0) name = name.substr(4);
+    if (kind == 'se' && name.indexOf('se__') == 0) name = name.substr(4);
+    if (name.indexOf('ota_') == 0) name = name.substr(4);
+    var mapped = 'audio_assets_ota/' + kind + '/' + name;
+    var ex = false;
+    try { ex = Storages.isExistentStorage(mapped); } catch (e1) { ex = false; }
+    if (ex) {
+        if (kind == 'voice') OTAAudioVoiceMapped = OTAAudioVoiceMapped + 1;
+        else OTAAudioSeMapped = OTAAudioSeMapped + 1;
+        return mapped;
+    }
+    return p;
+}
+
+function OTAAudioPlayBgmWrapper(path) {
+    if (OTAAudioSourceCall == 0 && OTAAudioSourceSeen == 1) {
+        OTAAudioLog('[OTA][AUDIO] generated_bgm_suppressed path=' + ('' + path));
+        return true;
+    }
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    var r = OTAAudioOriginalBgm(path);
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    return r;
+}
+function OTAAudioPlayVoiceWrapper(rel) {
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    var mapped = OTAAudioMapAssetPath(rel, 'voice');
+    if (mapped != ('' + rel))
+        OTAAudioLog('[OTA][AUDIO] voice_map src=' + ('' + rel) + ' path=' + mapped);
+    var r = OTAAudioOriginalVoice(mapped);
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    return r;
+}
+function OTAAudioPlaySeWrapper(rel) {
+    if (OTAAudioTestMute == 1) {
+        try { if (!OTAAudioMissing(global.uiStagingEnsureSe)) global.uiStagingEnsureSe(); } catch (eEns) {}
+        OTAAudioMuteBuffers();
+    }
+    var mapped = OTAAudioMapAssetPath(rel, 'se');
+    if (mapped != ('' + rel))
+        OTAAudioLog('[OTA][AUDIO] se_map src=' + ('' + rel) + ' path=' + mapped);
+    var r = OTAAudioOriginalSe(mapped);
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    return r;
+}
+function OTAAudioApplyVolumeWrapper() {
+    if (OTAAudioTestMute == 1) {
+        OTAAudioMuteBuffers();
+        return;
+    }
+    OTAAudioOriginalApplyVolume();
+}
+
+function OTAAudioOnScene(id) {
+    OTAAudioLog('[OTA][AUDIO] scene=' + id + ' source_seen=' + OTAAudioSourceSeen +
+        ' current_id=' + OTAAudioCurrentId + ' current=' + OTAAudioCurrentPath);
+    if (OTAAudioTestMute == 1) OTAAudioMuteBuffers();
+    return 1;
+}
+
+
+var OTAAudioOriginalProviderInvoke = void;
+function OTAAudioProviderInvoke(addr, ctx, paramBase, payload) {
+    var op = -1;
+    try { if (!OTAAudioMissing(payload) && !OTAAudioMissing(payload.opcode)) op = 0 + payload.opcode; } catch (e0) {}
+    OTAAudioLog('[OTA][AUDIO] provider addr=' + ('' + addr) + ' payload_opcode=' + op +
+        ' test_mute=' + OTAAudioTestMute);
+    if (op < 0 && (0 + addr) == 0) {
+        OTAAudioLog('[OTA][AUDIO] standalone_native_zero_projection result=0 reason=UNBOUND_GROUP1_UNRESOLVED');
+        return 0;
+    }
+    return OTAAudioOriginalProviderInvoke(addr, ctx, paramBase, payload);
+}
+
+function OTAAudioInstall() {
+    if (OTAAudioInstalled == 1) return 1;
+    try { OTAAudioTestMute = Storages.isExistentStorage('audiomute.txt') ? 1 : 0; }
+    catch (e0) { OTAAudioTestMute = 0; }
+    if (!OTAAudioMissing(global.uiAudioPlayBgm)) {
+        OTAAudioOriginalBgm = global.uiAudioPlayBgm;
+        global.uiAudioPlayBgm = OTAAudioPlayBgmWrapper;
+    }
+    if (!OTAAudioMissing(global.uiAudioPlayVoice)) {
+        OTAAudioOriginalVoice = global.uiAudioPlayVoice;
+        global.uiAudioPlayVoice = OTAAudioPlayVoiceWrapper;
+    }
+    if (!OTAAudioMissing(global.uiStagingPlaySe)) {
+        OTAAudioOriginalSe = global.uiStagingPlaySe;
+        global.uiStagingPlaySe = OTAAudioPlaySeWrapper;
+    }
+    if (!OTAAudioMissing(global.uiAudioApplyVolume)) {
+        OTAAudioOriginalApplyVolume = global.uiAudioApplyVolume;
+        global.uiAudioApplyVolume = OTAAudioApplyVolumeWrapper;
+    }
+    if (!OTAAudioMissing(global.OTANativeProviderInvoke) &&
+        OTAAudioMissing(OTAAudioOriginalProviderInvoke)) {
+        OTAAudioOriginalProviderInvoke = global.OTANativeProviderInvoke;
+        global.OTANativeProviderInvoke = OTAAudioProviderInvoke;
+    }
+    OTAAudioMuteBuffers();
+    OTAAudioEnsureMuteTimer();
+    OTAAudioInstalled = 1;
+    OTAAudioLog('[OTA][AUDIO] install version=' + OTAAudioVersion +
+        ' test_mute=' + OTAAudioTestMute +
+        ' bgm=' + OTAAudioMissing(OTAAudioOriginalBgm) +
+        ' voice=' + OTAAudioMissing(OTAAudioOriginalVoice) +
+        ' se=' + OTAAudioMissing(OTAAudioOriginalSe));
+    return 1;
+}
+
+function OTAAudioDescribe() {
+    return %[schema: 'ota-scene-audio/1', version: OTAAudioVersion,
+        installed: OTAAudioInstalled, test_mute: OTAAudioTestMute,
+        source_seen: OTAAudioSourceSeen, current_id: OTAAudioCurrentId,
+        current_path: OTAAudioCurrentPath, bgm_count: OTAAudioBgmCount,
+        bgm_missing: OTAAudioBgmMissing, last_error: OTAAudioLastError,
+        target_volume: OTAAudioTargetVolume(),
+        voice_mapped: OTAAudioVoiceMapped, se_mapped: OTAAudioSeMapped];
+}

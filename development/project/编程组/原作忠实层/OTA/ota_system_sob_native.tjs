@@ -1,0 +1,844 @@
+// OTA system-SOB Call/Return bridge for the frozen native control family.
+//
+// This module is a runtime adapter, not a second dispatcher.  The only
+// consumer it calls is the existing same-world
+//   RSceneSystemSobDispatch(state, world, request)
+// from G's R/scene_system_sob_dispatch.tjs.  The existing provider
+// (RSceneSystemSobLoad + RSobContainerRead + RSobCopyRelocate), the existing
+// R VM (RVMEntry/RVMStep), the existing world resolver (RSceneCbResolveExpr)
+// and the existing K09 step boundary are reused unchanged.
+//
+// Native facts (read-only sibling PE, no PE bytes embedded):
+//   0x421740 mode 1 Jump (no depth increment)
+//   0x421760 mode 2 Call (inc ebp; inc dword [0x52e1f0])
+//   0x421780 mode 3 Return (unwind path dec dword [0x52e1f0])
+//   0x422150 formats SCRIPT\%s.SOB; the null-terminated name buffer is
+//   0x52e1f4 (260 bytes), mode is 0x52e2f8, depth is 0x52e1f0.
+//
+// Call is the only native intent routed to RSceneSystemSobDispatch.  Jump is
+// a transfer and Return is an unwind; both are explicit blocks.  No fake
+// return 0, no PC jump, no generated next scene, no double dispatch.
+//
+// The 13_5a source Call is produced by the standalone expression at
+// 455..903.  The existing K09 boundary resumes that standalone with its
+// retained token and only then reaches next_rel=903.  Therefore this module
+// refuses to dispatch while world.pending_standalone is still present: the
+// parent cursor at dispatch must be source_base+903, not source_base+455.
+// This guard is the difference between a real return to 903 and a plausible
+// but wrong early dispatch.
+
+var OTASystemSobVersion = 'ota-system-sob/3';
+var OTASystemSobInstalled = 0;
+var OTASystemSobBundleFile = 'ota_system_sob_bundles.tjs';
+var OTASystemSobBundleLoaded = 0;
+var OTASystemSobBundleError = '';
+var OTASystemSobDispatched = 0;
+var OTASystemSobCompleted = 0;
+var OTASystemSobPending = 0;
+var OTASystemSobBlocked = 0;
+var OTASystemSobDeferred = 0;
+var OTASystemSobResumeWrapped = 0;
+var OTASystemSobOriginalResume = void;
+var OTASystemSobResumeCalls = 0;
+var OTASystemSobLastResume = void;
+var OTASystemSobLast = '';
+var OTASystemSobLastError = '';
+var OTASystemSobLastReturnOffset = -1;
+
+var OTASystemSobBufferAddress = 0x52e1f4;
+var OTASystemSobModeAddress = 0x52e2f8;
+var OTASystemSobDepthAddress = 0x52e1f0;
+var OTASystemSobBufferSize = 260;
+
+var OTASystemSobIntents = [
+    %[mode:1, handler:0x421740, intent:'jump', depth_delta:0,
+      evidence:'0x432d07 jump branch; 0x521238 jump load error; 0x522670 system-script jump rejection; no depth change'],
+    %[mode:2, handler:0x421760, intent:'call', depth_delta:1,
+      evidence:'0x432cfe inc ebp; 0x521214 call load error; 0x422337 inc dword [0x52e1f0]'],
+    %[mode:3, handler:0x421780, intent:'return', depth_delta:-1,
+      evidence:'0x432de4 returns -1; 0x4222c4 unwind path decrements 0x52e1f0']
+];
+
+function OTASystemSobMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTASystemSobFunction(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTASystemSobLog(line) {
+    try { OTASceneLog('[OTA][SSOB] ' + line); }
+    catch (e) { try { Debug.message('[OTA][SSOB] ' + line); } catch (e2) {} }
+}
+
+function OTASystemSobError(e) {
+    if (OTASystemSobMissing(e)) return 'void';
+    try { if (!OTASystemSobMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTASystemSobSafeField(obj, name) {
+    if (OTASystemSobMissing(obj)) return void;
+    try { return obj[name]; } catch (e) { return void; }
+}
+
+function OTASystemSobIntentForMode(mode) {
+    var m = 0 + mode;
+    for (var i = 0; i < OTASystemSobIntents.count; i = i + 1) {
+        if ((0 + OTASystemSobIntents[i].mode) == m) return OTASystemSobIntents[i];
+    }
+    return void;
+}
+
+function OTASystemSobFormatNativeName(name) {
+    return 'SCRIPT\\' + ('' + name) + '.SOB';
+}
+
+// The existing provider indexes provider data by the lowercase base name.
+// RSceneSystemSobLoad() applies toLowerCase() again, so case does not change
+// the lookup.  A path, drive or traversal is rejected before any load.
+function OTASystemSobProviderKey(nativeName) {
+    var raw = '' + nativeName;
+    if (raw == '')
+        return %[ok:0, key:'', native_name:raw, code:'RSOB_SYSTEM_SOURCE_EMPTY'];
+    var s = raw;
+    if (s.length > 7 && s.substring(0, 7).toLowerCase() == 'script\\')
+        s = s.substring(7);
+    var lower = s.toLowerCase();
+    if (lower.length > 4 && lower.substring(lower.length - 4) == '.sob')
+        s = s.substring(0, s.length - 4);
+    if (s == '')
+        return %[ok:0, key:'', native_name:raw, code:'RSOB_SYSTEM_SOURCE_EMPTY'];
+    if (s.indexOf('\\') >= 0 || s.indexOf('/') >= 0 || s.indexOf(':') >= 0
+        || s.indexOf('..') >= 0)
+        return %[ok:0, key:'', native_name:raw, code:'RSOB_SYSTEM_SOURCE_PATH_INVALID'];
+    return %[ok:1, key:s.toLowerCase(), native_name:raw, code:''];
+}
+
+function OTASystemSobDepth(world) {
+    var depth = 0;
+    try { depth = 0 + world.ota_system_sob_depth; } catch (e) { depth = 0; }
+    if (typeof depth != 'Integer' || depth < 0) depth = 0;
+    return depth;
+}
+
+function OTASystemSobFrameCount(world) {
+    var count = 0;
+    try { count = 0 + world.system_sob_frames.count; } catch (e) { count = 0; }
+    return count;
+}
+
+function OTASystemSobStandalonePending(world) {
+    var p = void;
+    try { p = world.pending_standalone; } catch (e) { p = void; }
+    return OTASystemSobMissing(p) ? 0 : 1;
+}
+
+function OTASystemSobEnsureBundles() {
+    if (OTASystemSobBundleLoaded == 1) return 1;
+    var installed = 0;
+    try { installed = 0 + global.OTASystemSobBundleInstalled; } catch (e0) { installed = 0; }
+    if (installed == 1) { OTASystemSobBundleLoaded = 1; return 1; }
+    var data = void;
+    try { data = global.RSceneSystemSobData; } catch (e1) { data = void; }
+    if (!OTASystemSobMissing(data)) {
+        var probe = void;
+        try { probe = data['eyecatch']; } catch (e2) { probe = void; }
+        if (!OTASystemSobMissing(probe)) { OTASystemSobBundleLoaded = 1; return 1; }
+    }
+    try { Scripts.execStorage(OTASystemSobBundleFile); }
+    catch (e3) {
+        OTASystemSobBundleError = OTASystemSobError(e3);
+        OTASystemSobLog('bundle_load_failed=' + OTASystemSobBundleError);
+        return 0;
+    }
+    try { installed = 0 + global.OTASystemSobBundleInstalled; } catch (e4) { installed = 0; }
+    try { data = global.RSceneSystemSobData; } catch (e5) { data = void; }
+    if (installed != 1 && OTASystemSobMissing(data)) {
+        OTASystemSobBundleError = 'RSOB_SYSTEM_BUNDLE_DATA_MISSING';
+        OTASystemSobLog(OTASystemSobBundleError);
+        return 0;
+    }
+    OTASystemSobBundleLoaded = 1;
+    OTASystemSobLog('bundle_loaded keys=eyecatch,func_lib sha=da168b68.../c7f3d30b...');
+    return 1;
+}
+
+function OTASystemSobResolveContext(state, status) {
+    var reuse = OTASystemSobFunction('OTANativeArgsResolveActiveContext');
+    if (!OTASystemSobMissing(reuse)) {
+        try {
+            var known = reuse(state, status);
+            if (!OTASystemSobMissing(known) && !OTASystemSobMissing(known.ok)
+                && (0 + known.ok) == 1)
+                return known;
+        } catch (e0) {}
+    }
+    var playerState = state;
+    var wid = void;
+    try { if (!OTASystemSobMissing(state.player_state)) playerState = state.player_state; }
+    catch (e1) {}
+    try { wid = state.world_id; } catch (e2) { wid = void; }
+    if (OTASystemSobMissing(wid)) {
+        try { wid = status.world_id; } catch (e3) { wid = void; }
+    }
+    var world = void;
+    try { world = global.RSceneActiveOwner.world; } catch (e4) { world = void; }
+    if (!OTASystemSobMissing(world))
+        return %[ok:1, player_state:playerState, world:world,
+                 world_id:world.id];
+    var get = OTASystemSobFunction('RScenePlayerGetWorld');
+    if (OTASystemSobMissing(get) || OTASystemSobMissing(wid))
+        return %[ok:0, player_state:playerState, world:void, world_id:''];
+    try { world = get(playerState, wid); } catch (e5) { world = void; }
+    if (OTASystemSobMissing(world))
+        return %[ok:0, player_state:playerState, world:void, world_id:''];
+    return %[ok:1, player_state:playerState, world:world, world_id:world.id];
+}
+
+function OTASystemSobBlockResult(req, code, phase) {
+    req.consumer_status = 'blocked';
+    req.consumer_error = code;
+    req.consumer_terminal = 1;
+    req.blocked = 1;
+    req.awaiting_resume = 0;
+    if (OTASystemSobMissing(req.depth_state))
+        req.depth_state = 'entered_blocked';
+    OTASystemSobBlocked = OTASystemSobBlocked + 1;
+    OTASystemSobLastError = code;
+    OTASystemSobLast = 'blocked phase=' + ('' + phase) + ' source=' + ('' + req.provider_key)
+        + ' intent=' + ('' + req.intent) + ' code=' + code;
+    OTASystemSobLog(OTASystemSobLast);
+    return %[handled:1, pending:1, completed:0, blocked:1, terminal:1,
+             error:code, phase:('' + phase), source_id:('' + req.provider_key),
+             blocker_owner:(('' + req.blocker_owner) == '' ? 'ota-system-sob' : ('' + req.blocker_owner))];
+}
+
+function OTASystemSobMarkWorld(world, req, code) {
+    if (OTASystemSobMissing(world)) return;
+    world.ota_native_script_pending = req;
+    var alreadyBlocked = 0;
+    try { alreadyBlocked = 0 + world.blocked; } catch (eBlocked) { alreadyBlocked = 0; }
+    if (alreadyBlocked != 1) {
+        var block = OTASystemSobFunction('RScenePlayerNextBlockWorld');
+        if (!OTASystemSobMissing(block)) {
+            try {
+                block(world, code, 'native system SOB control blocked',
+                      %[system_sob:('' + req.provider_key),
+                        native_name:('' + req.native_name),
+                        intent:('' + req.intent),
+                        native_handler:(0 + req.handler),
+                        blocker_owner:(('' + req.blocker_owner) == ''
+                            ? 'ota-system-sob' : ('' + req.blocker_owner))]);
+            } catch (eBlock) {
+                OTASystemSobLog('block_world_failed=' + OTASystemSobError(eBlock));
+            }
+        }
+    }
+}
+
+function OTASystemSobBlock(world, req, code, phase, out) {
+    req.consumer_terminal = 1;
+    if (!OTASystemSobMissing(out)) world.ota_native_script_last_result = out;
+    OTASystemSobMarkWorld(world, req, code);
+    return OTASystemSobBlockResult(req, code, phase);
+}
+
+function OTASystemSobReject(world, req, code) {
+    OTASystemSobMarkWorld(world, req, code);
+    return OTASystemSobBlockResult(req, code, 'pre_dispatch');
+}
+
+// Observe the existing dispatcher's result.  A completed Call has already
+// restored the parent PC/SP inside RSceneSystemSobDispatch; world.cursor is
+// the parent cursor captured at dispatch (the standalone resume set it to
+// source_base+903).  Never invent a return offset.
+function OTASystemSobObserve(out, world, req, phase) {
+    if (OTASystemSobMissing(out))
+        return OTASystemSobBlock(world, req, 'RSOB_SYSTEM_DISPATCH_NO_RESULT', phase);
+    var handled = OTASystemSobSafeField(out, 'handled');
+    if (OTASystemSobMissing(handled) || (0 + handled) != 1) {
+        var reason = OTASystemSobSafeField(out, 'error');
+        var code = 'RSOB_SYSTEM_DISPATCH_NOT_HANDLED:'
+            + (OTASystemSobMissing(reason) ? 'void' : ('' + reason));
+        req.blocker_owner = 'existing-consumer';
+        return OTASystemSobBlock(world, req, code, phase, out);
+    }
+    var completed = OTASystemSobSafeField(out, 'completed');
+    if (!OTASystemSobMissing(completed) && (0 + completed) == 1) {
+        req.consumer_status = 'completed';
+        req.consumer_error = '';
+        req.consumer_terminal = 0;
+        req.completed = 1;
+        req.blocked = 0;
+        req.awaiting_resume = 0;
+        var before = req.depth_before;
+        if (OTASystemSobMissing(before) || typeof before != 'Integer') before = 0;
+        req.depth_after = before;
+        req.depth_restored = 1;
+        world.ota_system_sob_depth = before;
+        var cursor = OTASystemSobSafeField(out, 'parent_cursor');
+        if (OTASystemSobMissing(cursor) || typeof cursor != 'Integer')
+            cursor = req.parent_cursor_at_dispatch;
+        req.return_cursor = cursor;
+        req.return_source_offset = -1;
+        try { req.return_source_offset = (0 + cursor) - (0 + world.source_base); }
+        catch (eCursor) { req.return_source_offset = -1; }
+        var bundleId = OTASystemSobSafeField(out, 'parent_bundle_id');
+        req.return_bundle_id = OTASystemSobMissing(bundleId) ? '' : ('' + bundleId);
+        req.expected_return_offset = 903;
+        req.return_offset_matches_903 = (req.return_source_offset == 903) ? 1 : 0;
+        if (req.return_offset_matches_903 != 1)
+            req.return_offset_warning = 'RSOB_SYSTEM_RETURN_OFFSET_NOT_903';
+        world.ota_native_script = req;
+        world.ota_native_script_last_result = out;
+        world.ota_native_script_pending = void;
+        OTASystemSobCompleted = OTASystemSobCompleted + 1;
+        OTASystemSobLastReturnOffset = req.return_source_offset;
+        OTASystemSobLast = 'completed source=' + ('' + req.provider_key)
+            + ' intent=' + ('' + req.intent) + ' depth=' + before
+            + ' return_offset=' + req.return_source_offset
+            + ' bundle=' + req.return_bundle_id;
+        OTASystemSobLog(OTASystemSobLast);
+        var clear = OTASystemSobFunction('OTANativeArgsClearPending');
+        if (!OTASystemSobMissing(clear)) {
+            try { clear(); } catch (eClear) {}
+        }
+        return %[handled:1, pending:0, completed:1, blocked:0, result:out,
+                 return_source_offset:req.return_source_offset,
+                 return_bundle_id:req.return_bundle_id,
+                 return_offset_matches_903:req.return_offset_matches_903];
+    }
+    var blocked = OTASystemSobSafeField(out, 'blocked');
+    if (!OTASystemSobMissing(blocked) && (0 + blocked) == 1) {
+        var blockedReason = OTASystemSobSafeField(out, 'error');
+        if (OTASystemSobMissing(blockedReason) || ('' + blockedReason) == '')
+            blockedReason = 'RSOB_SYSTEM_BLOCKED';
+        req.blocker_owner = 'existing-consumer';
+        return OTASystemSobBlock(world, req, '' + blockedReason, phase, out);
+    }
+    var pending = OTASystemSobSafeField(out, 'pending');
+    if (!OTASystemSobMissing(pending) && (0 + pending) == 1) {
+        req.consumer_status = 'pending';
+        req.consumer_error = '';
+        req.consumer_terminal = 0;
+        req.pending = 1;
+        req.blocked = 0;
+        req.awaiting_resume = 1;
+        var beforePending = req.depth_before;
+        if (OTASystemSobMissing(beforePending) || typeof beforePending != 'Integer')
+            beforePending = 0;
+        req.depth_after = beforePending + 1;
+        world.ota_system_sob_depth = req.depth_after;
+        world.ota_native_script_pending = req;
+        world.ota_native_script_last_result = out;
+        OTASystemSobPending = OTASystemSobPending + 1;
+        OTASystemSobLast = 'pending source=' + ('' + req.provider_key)
+            + ' intent=' + ('' + req.intent) + ' depth=' + req.depth_after
+            + ' cursor=' + req.parent_source_offset
+            + ' reason=' + (OTASystemSobMissing(OTASystemSobSafeField(out, 'reason'))
+                ? 'child_active' : ('' + OTASystemSobSafeField(out, 'reason')));
+        OTASystemSobLog(OTASystemSobLast);
+        return %[handled:1, pending:1, completed:0, blocked:0, result:out];
+    }
+    return OTASystemSobBlock(world, req, 'RSOB_SYSTEM_DISPATCH_NO_RESULT', phase, out);
+}
+
+
+// ---------------------------------------------------------------------------
+// Live-host integration helpers (proven by the D58 private probe runs).
+// ---------------------------------------------------------------------------
+
+// Install the manager-consumer adapter (0x424b00/0x42a4d0/0x42ada0/...) into
+// the active world.  The adapter is the only writer of the existing
+// RSceneSystemManagerNativeHandles/Invoke pair; this function only calls its
+// public install entry and reports the exact failure.
+function OTASystemSobEnsureManager(world) {
+    var ensure = OTASystemSobFunction('OTASystemManagerAdapterInstall');
+    if (OTASystemSobMissing(ensure)) {
+        OTASystemSobLog('manager_adapter_missing; dispatch uses existing R manager only');
+        return 0;
+    }
+    try {
+        var ok = 0 + ensure(world);
+        if (ok != 1) {
+            OTASystemSobLastError = 'OTA_SYSTEM_MANAGER_ADAPTER_INSTALL_RETURNED_ZERO';
+            OTASystemSobLog(OTASystemSobLastError);
+        }
+        return ok;
+    } catch (eEnsure) {
+        OTASystemSobLastError = 'OTA_SYSTEM_MANAGER_ADAPTER_INSTALL_FAILED:'
+            + OTASystemSobError(eEnsure);
+        OTASystemSobLog(OTASystemSobLastError);
+        return 0;
+    }
+}
+
+// The OTA scene layer projects the native global window 0x518000..0x519000 as
+// a 4 KB zero-backed region.  Three real PE ranges live inside that window and
+// must stay owned by the existing low-control installer:
+//   0x518180 +0x18 script constants, 0x5181DC +4 import identity,
+//   0x518F44 +0x20 low handler table.
+// Split the projection around exactly those ranges.  Every read keeps reading
+// the same source bytes at the same offset; only the region ownership changes.
+function OTASystemSobProjectionSpanRead(offset) {
+    var o = this;
+    return o.src.read_byte(o.delta + offset);
+}
+
+function OTASystemSobReconcileGlobalProjection(world) {
+    var regions = void;
+    try { regions = world.memory.regions; } catch (e0) { regions = void; }
+    if (OTASystemSobMissing(regions) || OTASystemSobMissing(regions.count)) return 0;
+    var target = void;
+    var index = -1;
+    var i = 0;
+    while (i < regions.count) {
+        var r = regions[i];
+        var kind = '';
+        var base = -1;
+        try { kind = '' + r.kind; } catch (eK) {}
+        try { base = 0 + r.base; } catch (eB) {}
+        if (kind == 'ota_native_global_projection' && base == 0x518000) {
+            target = r;
+            index = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if (index < 0 || OTASystemSobMissing(target)) return 0;
+    var base0 = 0 + target.base;
+    var end0 = base0 + (0 + target.size);
+    var holes = [[0x518180, 0x18], [0x5181dc, 4], [0x518f44, 0x20]];
+    var spans = [];
+    var cursor = base0;
+    var h = 0;
+    while (h < holes.count) {
+        var hs = 0 + holes[h][0];
+        var he = hs + (0 + holes[h][1]);
+        if (hs < base0 || he > end0) { h = h + 1; continue; }
+        if (hs > cursor) spans.push([cursor, hs]);
+        if (he > cursor) cursor = he;
+        h = h + 1;
+    }
+    if (cursor < end0) spans.push([cursor, end0]);
+    if (spans.count == 0) return 0;
+    regions.erase(index);
+    var s = 0;
+    while (s < spans.count) {
+        var sb = 0 + spans[s][0];
+        var se = 0 + spans[s][1];
+        if (se > sb) {
+            var owner = %[src:target, delta:sb - base0];
+            owner.read_byte = OTASystemSobProjectionSpanRead incontextof owner;
+            regions.push(%[base:sb, size:se - sb,
+                writable:target.writable,
+                read_byte:owner.read_byte,
+                kind:'ota_native_global_projection_span']);
+        }
+        s = s + 1;
+    }
+    OTASystemSobLog('global_projection_split spans=' + spans.count
+        + ' original=' + base0 + '+' + (end0 - base0));
+    return 1;
+}
+
+// The existing system-SOB dispatcher requires the product low-control service
+// of the same world and the same memory object.  Reuse the existing
+// RSceneProductLowControlCreate/Install pair.
+function OTASystemSobEnsureLowControl(world) {
+    var find = OTASystemSobFunction('RSceneProductLowControlFindService');
+    var create = OTASystemSobFunction('RSceneProductLowControlCreate');
+    var install = OTASystemSobFunction('RSceneProductLowControlInstall');
+    if (OTASystemSobMissing(find) || OTASystemSobMissing(create)
+        || OTASystemSobMissing(install)) {
+        OTASystemSobLastError = 'OTA_SYSTEM_LOW_CONTROL_API_MISSING';
+        OTASystemSobLog(OTASystemSobLastError);
+        return 0;
+    }
+    var known = void;
+    try { known = find(world); } catch (eFind) { known = void; }
+    if (!OTASystemSobMissing(known) && known.world === world
+        && known.memory === world.memory)
+        return 1;
+    OTASystemSobReconcileGlobalProjection(world);
+    var service = void;
+    try { service = create(world, %[label:'ota-system-call-low-control']); }
+    catch (eCreate) {
+        OTASystemSobLastError = 'OTA_SYSTEM_LOW_CONTROL_CREATE_FAILED:'
+            + OTASystemSobError(eCreate);
+        OTASystemSobLog(OTASystemSobLastError);
+        return 0;
+    }
+    if (OTASystemSobMissing(service)) {
+        OTASystemSobLastError = 'OTA_SYSTEM_LOW_CONTROL_CREATE_RETURNED_VOID';
+        OTASystemSobLog(OTASystemSobLastError);
+        return 0;
+    }
+    var out = void;
+    try { out = install(service); }
+    catch (eInstall) {
+        OTASystemSobLastError = 'OTA_SYSTEM_LOW_CONTROL_INSTALL_FAILED:'
+            + OTASystemSobError(eInstall);
+        OTASystemSobLog(OTASystemSobLastError);
+        return 0;
+    }
+    if (OTASystemSobMissing(out) || OTASystemSobMissing(out.ok)
+        || (0 + out.ok) != 1 || OTASystemSobMissing(out.installed)
+        || (0 + out.installed) != 1) {
+        var code = 'OTA_SYSTEM_LOW_CONTROL_INSTALL_INCOMPLETE';
+        if (!OTASystemSobMissing(out) && !OTASystemSobMissing(out.code)
+            && ('' + out.code) != '')
+            code = code + ':' + ('' + out.code);
+        OTASystemSobLastError = code;
+        OTASystemSobLog(OTASystemSobLastError);
+        return 0;
+    }
+    OTASystemSobLog('low_control_installed label=ota-system-call-low-control');
+    return 1;
+}
+
+function OTASystemSobDispatch(state, world, req) {
+    // The existing RSceneSystemSobVmNative hard-codes the 0x412790/0x412830
+    // string natives.  Ensure the hook module has wrapped it for the proven
+    // 0x418c90 wvsprintfA variant before the child starts.  If the hook is not
+    // loaded, the existing dispatcher will block on its own terms.
+    var ensureVm = OTASystemSobFunction('OTADispatchHooksEnsureSobVmNative418C90');
+    if (!OTASystemSobMissing(ensureVm)) {
+        try { ensureVm(); } catch (eEnsureVm) {
+            OTASystemSobLog('ensure_418c90_failed=' + OTASystemSobError(eEnsureVm));
+        }
+    }
+    if (OTASystemSobEnsureManager(world) != 1) {
+        OTASystemSobLog('manager_adapter_not_installed; unknown manager addresses stay blocked');
+    }
+    // The existing dispatcher binds its child VM to the product low-control
+    // service of the exact same world/memory.
+    if (OTASystemSobEnsureLowControl(world) != 1) {
+        req.blocker_owner = 'existing-low-control';
+        return OTASystemSobBlock(world, req,
+            (OTASystemSobMissing(OTASystemSobLastError)
+                ? 'OTA_SYSTEM_LOW_CONTROL_UNAVAILABLE' : OTASystemSobLastError),
+            'pre_dispatch');
+    }
+    // Canonical memory contract: RMemoryCreate always carries a dirty map.
+    // The OTA product session clone can hand the world a canonical memory dict
+    // without that field; RMemoryWrite8 would then index void.  Restore the
+    // empty dirty map only (no page, no value).
+    try {
+        if (world.memory.canonical == 1) {
+            var memDirty = void;
+            try { memDirty = world.memory.dirty; } catch (eDirty) { memDirty = void; }
+            if (OTASystemSobMissing(memDirty)) {
+                world.memory.dirty = %[];
+                OTASystemSobLog('canonical_memory_dirty_installed world=' + world.id);
+            }
+        }
+    } catch (eMemFix) {
+        OTASystemSobLog('canonical_memory_dirty_fix_failed=' + OTASystemSobError(eMemFix));
+    }
+    // The child VM owns the 0x5355C0 write: opcode 5 calls 0x418920 and
+    // writes that return to the destination word.  Do not seed the word with
+    // a fixed 2 here.  Only ensure the destination is writable; the child's
+    // own post-call wr32 is the value source.  RSceneSystemManagerEnsure-
+    // WritableRegion appends a zero-filled region when unmapped and never
+    // rewrites an existing value.
+    var ensureRegion = OTASystemSobFunction('RSceneSystemManagerEnsureWritableRegion');
+    if (OTASystemSobMissing(ensureRegion)) {
+        req.blocker_owner = 'existing-source-control';
+        return OTASystemSobBlock(world, req,
+            'OTA_SYSTEM_SOURCE_CONTROL_REGION_API_MISSING', 'pre_dispatch');
+    }
+    var stateRegion = void;
+    try { stateRegion = ensureRegion(world, 0x5355c0, 4, 'ota_source_control_state'); }
+    catch (eScw) {
+        req.blocker_owner = 'existing-source-control';
+        return OTASystemSobBlock(world, req,
+            'OTA_SYSTEM_SOURCE_CONTROL_REGION_FAILED:' + OTASystemSobError(eScw),
+            'pre_dispatch');
+    }
+    if (OTASystemSobMissing(stateRegion) || stateRegion.ok != 1) {
+        req.blocker_owner = 'existing-source-control';
+        return OTASystemSobBlock(world, req,
+            'OTA_SYSTEM_SOURCE_CONTROL_REGION_NOT_WRITABLE', 'pre_dispatch');
+    }
+    var dispatch = OTASystemSobFunction('RSceneSystemSobDispatch');
+    if (OTASystemSobMissing(dispatch)) {
+        req.blocker_owner = 'existing-consumer';
+        return OTASystemSobBlock(world, req, 'RSOB_SYSTEM_DISPATCH_MISSING',
+                                 'pre_dispatch');
+    }
+    if (OTASystemSobMissing(req.provider_key) || ('' + req.provider_key) == '')
+        return OTASystemSobReject(world, req, 'RSOB_SYSTEM_SOURCE_EMPTY');
+    var sob = %[
+        source_id:('' + req.provider_key),
+        seq:(OTASystemSobMissing(req.sequence) ? 0 : (0 + req.sequence)),
+        state:state,
+        world_id:req.world_id,
+        length:(OTASystemSobMissing(req.bytes) ? 0 : (0 + req.bytes)),
+        string_pointer:(OTASystemSobMissing(req.source_pointer) ? 0 : (0 + req.source_pointer)),
+        intent:('' + req.intent),
+        mode:(0 + req.mode),
+        native_handler:(0 + req.handler),
+        native_name:('' + req.native_name),
+        arg0:(OTASystemSobMissing(req.arg0) ? 0 : (0 + req.arg0))
+    ];
+    req.depth_before = OTASystemSobDepth(world);
+    req.depth_after = req.depth_before + 1;
+    req.depth_applied = 1;
+    req.depth_effect_proven = 1;
+    req.parent_cursor_at_dispatch = -1;
+    try { req.parent_cursor_at_dispatch = 0 + world.cursor; } catch (eCursor) {}
+    req.parent_source_offset = -1;
+    try {
+        req.parent_source_offset = req.parent_cursor_at_dispatch - (0 + world.source_base);
+    } catch (eOffset) {}
+    world.ota_system_sob_depth = req.depth_after;
+    world.ota_native_script_pending = req;
+    req.consumer_status = 'dispatching';
+    req.awaiting_resume = 0;
+    OTASystemSobDispatched = OTASystemSobDispatched + 1;
+    OTASystemSobLog('dispatch source=' + req.provider_key
+        + ' native=' + req.native_name + ' intent=' + req.intent
+        + ' handler=' + req.handler + ' depth=' + req.depth_before + '->'
+        + req.depth_after + ' cursor=' + req.parent_source_offset);
+    // The dispatcher's child VM binds the existing player callbacks
+    // (RSceneCbRd/Wr), which resolve RSceneActiveOwner.  A dispatch from the
+    // continuation tick runs outside the player's exec scope, so enter that
+    // scope around the existing dispatcher call and always leave it.
+    var execEnter = OTASystemSobFunction('RScenePlayerExecEnter');
+    var execLeave = OTASystemSobFunction('RScenePlayerExecLeave');
+    var savedExec = void;
+    if (!OTASystemSobMissing(execEnter)) {
+        try { savedExec = execEnter(state, world, void, void); }
+        catch (eEnter) {
+            OTASystemSobLog('player_exec_enter_failed=' + OTASystemSobError(eEnter));
+        }
+    }
+    var out = void;
+    var dispatchError = void;
+    try { out = dispatch(state, world, sob); }
+    catch (eDispatch) { dispatchError = eDispatch; }
+    if (!OTASystemSobMissing(execLeave) && !OTASystemSobMissing(savedExec)) {
+        try { execLeave(savedExec); }
+        catch (eLeave) { OTASystemSobLog('player_exec_leave_failed=' + OTASystemSobError(eLeave)); }
+    }
+    if (!OTASystemSobMissing(dispatchError)) {
+        var dtrace = '';
+        try { dtrace = '' + dispatchError.trace; } catch (eTrace) { dtrace = 'unavailable'; }
+        try { OTASystemSobLog('dispatch_exception_trace=' + dtrace); } catch (eLogT) {}
+        req.blocker_owner = 'existing-consumer';
+        return OTASystemSobBlock(world, req,
+            'RSOB_SYSTEM_DISPATCH_EXCEPTION:' + OTASystemSobError(dispatchError),
+            'dispatch');
+    }
+    return OTASystemSobObserve(out, world, req, 'dispatch');
+
+}
+
+function OTASystemSobResumeWrapper(state, worldId) {
+    var original = OTASystemSobOriginalResume;
+    if (OTASystemSobMissing(original))
+        throw new global.Exception('RSOB_SYSTEM_RESUME_ORIGINAL_MISSING');
+    var out = original(state, worldId);
+    try { OTASystemSobObserveExternal(state, worldId, out); }
+    catch (eObserve) {
+        OTASystemSobLog('resume_observe_failed=' + OTASystemSobError(eObserve));
+    }
+    return out;
+}
+
+// The existing K09 step boundary can resume a system frame before this
+// module's tick.  Observe that result once; never dispatch a second time.
+function OTASystemSobObserveExternal(state, worldId, out) {
+    var get = OTASystemSobFunction('RScenePlayerGetWorld');
+    if (OTASystemSobMissing(get)) return 0;
+    var world = void;
+    try { world = get(state, worldId); } catch (e0) { world = void; }
+    if (OTASystemSobMissing(world)) return 0;
+    var req = void;
+    try { req = world.ota_native_script_pending; } catch (e1) { req = void; }
+    if (OTASystemSobMissing(req)) return 0;
+    if (('' + req.intent) != 'call') return 0;
+    if (OTASystemSobMissing(req.awaiting_resume) || (0 + req.awaiting_resume) != 1)
+        return 0;
+    var handled = OTASystemSobSafeField(out, 'handled');
+    if (OTASystemSobMissing(handled) || (0 + handled) != 1) return 0;
+    OTASystemSobObserve(out, world, req, 'external_resume');
+    return 1;
+}
+
+function OTASystemSobEnsureResumeHook() {
+    if (OTASystemSobResumeWrapped == 1) return 1;
+    var resume = OTASystemSobFunction('RSceneSystemSobResumePending');
+    if (OTASystemSobMissing(resume)) return 0;
+    OTASystemSobOriginalResume = resume;
+    global.RSceneSystemSobResumePending = OTASystemSobResumeWrapper;
+    OTASystemSobResumeWrapped = 1;
+    OTASystemSobLog('resume_hook_install');
+    return 1;
+}
+
+function OTASystemSobTick(state, status) {
+    if (OTASystemSobResumeWrapped != 1) {
+        try { OTASystemSobEnsureResumeHook(); } catch (eHook) {}
+    }
+    var ctx = OTASystemSobResolveContext(state, status);
+    if (OTASystemSobMissing(ctx) || OTASystemSobMissing(ctx.ok) || (0 + ctx.ok) != 1)
+        return %[handled:0, pending:0, error:'RSOB_SYSTEM_ACTIVE_WORLD_MISSING'];
+    var world = ctx.world;
+    var playerState = ctx.player_state;
+    var req = void;
+    try { req = world.ota_native_script_pending; } catch (e0) { req = void; }
+    if (OTASystemSobMissing(req)) return %[handled:0, pending:0];
+    if (!OTASystemSobMissing(req.consumer_terminal)
+        && (0 + req.consumer_terminal) == 1) {
+        return %[handled:1, pending:1, completed:0, blocked:1, terminal:1,
+                 error:('' + req.consumer_error), source_id:('' + req.provider_key),
+                 blocker_owner:(('' + req.blocker_owner) == ''
+                    ? 'ota-system-sob' : ('' + req.blocker_owner))];
+    }
+    // The real 13_5a Call is created inside the standalone expression and the
+    // existing K09 boundary resumes that standalone before the product step.
+    // Dispatching here while pending_standalone still exists would save the
+    // parent cursor at 455 and return to 455.  Defer until the retained token
+    // has been resumed and the cursor is 903.
+    if (OTASystemSobStandalonePending(world) == 1) {
+        OTASystemSobDeferred = OTASystemSobDeferred + 1;
+        OTASystemSobLast = 'deferred standalone_pending source=' + ('' + req.provider_key)
+            + ' cursor=' + ((OTASystemSobMissing(world.cursor)) ? '?' : ('' + world.cursor));
+        return %[handled:1, pending:1, completed:0, blocked:0, deferred:1,
+                 error:'RSOB_SYSTEM_STANDALONE_RESUME_PENDING',
+                 source_id:('' + req.provider_key),
+                 blocker_owner:'K09-standalone-resume'];
+    }
+    var intent = '' + req.intent;
+    if (intent == 'jump')
+        return OTASystemSobReject(world, req, 'RSOB_SYSTEM_JUMP_NOT_MAPPED');
+    if (intent == 'return') {
+        var code = (OTASystemSobFrameCount(world) > 0)
+            ? 'RSOB_SYSTEM_NESTED_CONTROL_UNPROVEN'
+            : 'RSOB_SYSTEM_RETURN_WITHOUT_FRAME';
+        return OTASystemSobReject(world, req, code);
+    }
+    if (intent != 'call')
+        return OTASystemSobReject(world, req, 'RSOB_SYSTEM_CONTROL_INTENT_INVALID');
+    if (OTASystemSobFrameCount(world) > 0) {
+        // The K09 boundary resumes the retained standalone, then the child
+        // system frame stays active/awaiting_resume.  Run the existing
+        // RSceneSystemSobResumePending stack runner from this product tick;
+        // the installed wrapper observes its result.  If it is still pending,
+        // fall through to the existing defer (never dispatch a second time).
+        var resume = OTASystemSobFunction('RSceneSystemSobResumePending');
+        if (!OTASystemSobMissing(resume)) {
+            var resumeOut = void;
+            var resumeErr = void;
+            OTASystemSobResumeCalls = (0 + OTASystemSobResumeCalls) + 1;
+            try { resumeOut = resume(playerState, world.id); }
+            catch (eResume) { resumeErr = eResume; }
+            if (!OTASystemSobMissing(resumeErr)) {
+                OTASystemSobLastError = 'RSOB_SYSTEM_RESUME_EXCEPTION:'
+                    + OTASystemSobError(resumeErr);
+                return OTASystemSobBlock(world, req, OTASystemSobLastError, 'resume');
+            }
+            var rCompleted = 0;
+            var rBlocked = 0;
+            var rPending = 0;
+            try { rCompleted = 0 + resumeOut.completed; } catch (eRC) { rCompleted = 0; }
+            try { rBlocked = 0 + resumeOut.blocked; } catch (eRB) { rBlocked = 0; }
+            try { rPending = 0 + resumeOut.pending; } catch (eRP) { rPending = 0; }
+            OTASystemSobLastResume = %[completed:rCompleted, blocked:rBlocked,
+                pending:rPending, world_id:world.id,
+                error:(OTASystemSobMissing(resumeOut.error) ? '' : ('' + resumeOut.error))];
+            if (rCompleted == 1) {
+                var resumeOffset = -1;
+                try { resumeOffset = 0 + req.return_source_offset; } catch (eRO) { resumeOffset = -1; }
+                return %[handled:1, pending:0, completed:1, blocked:0,
+                         return_source_offset:resumeOffset,
+                         return_bundle_id:(OTASystemSobMissing(req.return_bundle_id)
+                             ? '' : ('' + req.return_bundle_id))];
+            }
+            if (rBlocked == 1) {
+                return OTASystemSobBlock(world, req,
+                    (OTASystemSobMissing(resumeOut.error)
+                        ? 'RSOB_SYSTEM_RESUME_BLOCKED'
+                        : ('' + resumeOut.error)), 'resume');
+            }
+        }
+        OTASystemSobDeferred = OTASystemSobDeferred + 1;
+        OTASystemSobLog('frame_active source=' + req.provider_key +
+            ' frames=' + OTASystemSobFrameCount(world) +
+            ' awaiting_resume=' + ((OTASystemSobMissing(req.awaiting_resume))
+                ? -1 : (0 + req.awaiting_resume)) +
+            ' resume_calls=' + OTASystemSobResumeCalls);
+        return %[handled:1, pending:1, completed:0, blocked:0, deferred:1,
+                 error:'RSOB_SYSTEM_FRAME_ACTIVE'];
+    }
+    if (!OTASystemSobMissing(req.awaiting_resume)
+        && (0 + req.awaiting_resume) == 1) {
+        return OTASystemSobReject(world, req, 'RSOB_SYSTEM_CALL_FRAME_LOST');
+    }
+    if (OTASystemSobEnsureBundles() != 1)
+        OTASystemSobLog('bundle_unavailable; dispatch will surface RSOB_SOURCE_NOT_FOUND');
+    return OTASystemSobDispatch(playerState, world, req);
+}
+
+function OTASystemSobHasPending() {
+    var world = void;
+    try { world = global.RSceneActiveOwner.world; } catch (e0) { world = void; }
+    if (!OTASystemSobMissing(world)) {
+        var req = void;
+        try { req = world.ota_native_script_pending; } catch (e1) { req = void; }
+        return OTASystemSobMissing(req) ? 0 : 1;
+    }
+    var seq = 0;
+    try { seq = 0 + global.OTANativeArgsPendingSequence; } catch (e2) { seq = 0; }
+    return (seq != 0) ? 1 : 0;
+}
+
+function OTASystemSobDescribe() {
+    return %[
+        schema:'ota-system-sob/3', version:OTASystemSobVersion,
+        installed:OTASystemSobInstalled, resume_wrapped:OTASystemSobResumeWrapped,
+        bundle_loaded:OTASystemSobBundleLoaded, bundle_error:OTASystemSobBundleError,
+        dispatched:OTASystemSobDispatched, completed:OTASystemSobCompleted,
+        pending:OTASystemSobPending, blocked:OTASystemSobBlocked,
+        deferred:OTASystemSobDeferred,
+        resume_calls:OTASystemSobResumeCalls,
+        last_resume:OTASystemSobLastResume,
+        last:OTASystemSobLast, last_error:OTASystemSobLastError,
+        last_return_offset:OTASystemSobLastReturnOffset,
+        buffer_address:OTASystemSobBufferAddress,
+        mode_address:OTASystemSobModeAddress,
+        depth_address:OTASystemSobDepthAddress,
+        buffer_size:OTASystemSobBufferSize,
+        intents:OTASystemSobIntents,
+        policy:'call through existing RSceneSystemSobDispatch; manager adapter and product low-control ensured; jump/return explicit blocks; dispatch only after standalone resume'
+    ];
+}
+
+function OTASystemSobInstall() {
+    if (OTASystemSobInstalled == 1) return 1;
+    if (OTASystemSobEnsureResumeHook() != 1)
+        OTASystemSobLog('resume_api_missing_at_install');
+    global.OTASystemSobTick = OTASystemSobTick;
+    global.OTASystemSobHasPending = OTASystemSobHasPending;
+    global.OTASystemSobDescribe = OTASystemSobDescribe;
+    global.OTASystemSobIntentForMode = OTASystemSobIntentForMode;
+    global.OTASystemSobFormatNativeName = OTASystemSobFormatNativeName;
+    global.OTASystemSobProviderKey = OTASystemSobProviderKey;
+    global.OTASystemSobDepth = OTASystemSobDepth;
+    global.OTASystemSobEnsureBundles = OTASystemSobEnsureBundles;
+    global.OTASystemSobEnsureManager = OTASystemSobEnsureManager;
+    global.OTASystemSobEnsureLowControl = OTASystemSobEnsureLowControl;
+    // Compatibility with the manager-consumer dispatch shim names.
+    global.OTASystemSobNativeInstallDispatch = OTASystemSobInstall;
+    global.OTASystemSobNativeDescribe = OTASystemSobDescribe;
+    OTASystemSobInstalled = 1;
+    OTASystemSobLog('install version=' + OTASystemSobVersion
+        + ' call=0x421760 jump=0x421740 return=0x421780'
+        + ' resume_wrapped=' + OTASystemSobResumeWrapped);
+    return 1;
+}

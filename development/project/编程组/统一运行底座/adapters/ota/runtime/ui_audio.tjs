@@ -1,0 +1,504 @@
+// ============================================================
+// ui_audio.tjs —— 编程组 · 音频层（语音 / BGM / 音效）
+//
+// 引擎侧原本**没有任何音频代码**（UI 组交付的是 UI 外壳）；本模块补上：
+//   * OGG 走 `wuvorbis.dll`、Opus 走 `kropus.dll`（本 krkrz 构建**无内建 MP3**）；
+//   * 现实现 **voice / bgm / se** 独立缓冲（互不顶替）。
+//     se 为 12 lane，每 lane 一个 WaveSoundBuffer，首次播放时才建立；
+//     BGM / voice 的既有播放与交叉淡变路径不变。
+//
+// ★ SE 的 uiAudioPlaySe/uiAudioStopSe 是顶层全局函数；媒体适配器里的
+//   RSMEGlobal(name) 只是读取 global[name] 的 helper，不是发布字典。
+//   本模块不向 RSMEGlobal 写入、替换或挂载任何方法。
+//
+// ★ 语音不中断（用户 2026-10-01 要求；机制见
+//   `工程记录\2026-09-18_对于Applique语音不中断的分析.md`）：
+//   等价于 KAGEX 的 `voicestopbyclick = "no"` 档 ——
+//     「次の音声が再生されるまで停止しません」
+//   落地＝**只有本行有语音时才播放**（新语音自动顶掉旧语音）；
+//   本行**无语音时什么都不做** ⇒ 上一句继续播完。
+//   实现见 uiAudioPlayVoice()：**没有**任何「推进即停」的入口。
+// ============================================================
+
+var UIAudioVoice    = null;
+var UIAudioBgm      = null;
+var UIAudioVoiceOk  = false;
+var UIAudioBgmOk    = false;
+var UIAudioBgmB     = null;
+var UIAudioBgmBOk   = false;
+var UIAudioLastVoice = "";
+var UIAudioVoiceCount = 0;
+var UIAudioBgmCur    = "";
+var UIAudioLinked    = false;
+
+var UIAudioSeLaneCount = 12;
+var UIAudioSe = [];
+var UIAudioSeOk = [];
+var UIAudioSeCur = [];
+var UIAudioSeCount = 0;
+var UIAudioSeLast = "";
+
+// 音量刻度：TJS 的 SoundBuffer.volume ∈ [0,100000]；设置仓里是 0..100。
+function uiAudioScaleVol(v)
+{
+	var x = 100;
+	try { x = 0 + v; } catch(e) { x = 100; }
+	if(x < 0) x = 0;
+	if(x > 100) x = 100;
+	return Math.floor(x * 1000);
+}
+
+function uiAudioVol(key)
+{
+	var v = 80;
+	try { v = UISettingGet(key); } catch(e) { v = 80; }
+	return v;
+}
+
+function uiAudioSeLaneFromString(s)
+{
+	if(s === void || s === null) return -1;
+	var t = "" + s;
+	if(t.length >= 2 && t.substring(0, 2) == "se") t = t.substring(2);
+	if(t.length == 0) return -1;
+	var n = 0;
+	var i = 0;
+	while(i < t.length)
+	{
+		var c = t.charAt(i);
+		var code = #c;
+		if(code < 48 || code > 57) return -1;
+		n = n * 10 + (code - 48);
+		i++;
+	}
+	if(n < 0 || n >= UIAudioSeLaneCount) return -1;
+	return n;
+}
+
+function uiAudioSeReadField(obj, name)
+{
+	try { return obj[name]; } catch(e) { return void; }
+}
+
+function uiAudioSeLaneOf(value, defaultLane)
+{
+	if(value === void || value === null) return defaultLane;
+	var t = typeof value;
+	if(t == 'Integer') return uiAudioSeLaneFromString("" + value);
+	if(t == 'Real')
+	{
+		var r = Math.floor(0 + value);
+		if(r >= 0 && r < UIAudioSeLaneCount) return r;
+		return -1;
+	}
+	if(t == 'String') return uiAudioSeLaneFromString("" + value);
+	if(t == 'Object' || t == 'Dictionary' || t == 'Instance')
+	{
+		var names = ["lane", "index", "channel", "channel_id", "object_or_channel", "target"];
+		var i = 0;
+		while(i < names.count)
+		{
+			var raw = uiAudioSeReadField(value, names[i]);
+			if(raw !== void && raw !== null)
+			{
+				var n = uiAudioSeLaneOf(raw, -1);
+				if(n >= 0) return n;
+			}
+			i++;
+		}
+		try
+		{
+			if(typeof value.count == 'Integer' && value.count > 0)
+			{
+				var first = value[0];
+				if(first !== void && first !== null)
+				{
+					var f = uiAudioSeLaneOf(first, -1);
+					if(f >= 0) return f;
+				}
+			}
+		}
+		catch(e2) { }
+	}
+	return -1;
+}
+
+function uiAudioSeLooksLikePath(value)
+{
+	if(value === void || value === null) return false;
+	if(typeof value != 'String') return false;
+	var s = "" + value;
+	if(s == "") return false;
+	if(s.indexOf("/") >= 0 || s.indexOf("\\") >= 0) return true;
+	if(s.length >= 4 && s.substring(s.length - 4) == ".ogg") return true;
+	return false;
+}
+
+function uiAudioSeExists(path)
+{
+	if(path === void || path === null) return false;
+	var p = "" + path;
+	if(p == "") return false;
+	try { return UOTAExistsStorage(p) ? true : false; } catch(e) { return false; }
+}
+
+function uiAudioSeVolume()
+{
+	var mute = false;
+	try { mute = (("" + UISettingGet("mute_vol_se")) == "on"); } catch(e) { mute = false; }
+	if(mute) return 0;
+	return uiAudioScaleVol(uiAudioVol("vol_se"));
+}
+
+function uiAudioSeInitArrays()
+{
+	UIAudioSe = [];
+	UIAudioSeOk = [];
+	UIAudioSeCur = [];
+	var i = 0;
+	while(i < UIAudioSeLaneCount)
+	{
+		UIAudioSe.push(null);
+		UIAudioSeOk.push(false);
+		UIAudioSeCur.push("");
+		i++;
+	}
+}
+
+uiAudioSeInitArrays();
+
+function uiAudioSeEnsure(lane)
+{
+	if(lane < 0 || lane >= UIAudioSeLaneCount) return null;
+	if(UIAudioSe[lane] !== null && UIAudioSe[lane] !== void) return UIAudioSe[lane];
+	if(!UIAudioLinked)
+	{
+		try { Plugins.link("wuvorbis.dll"); UIAudioLinked = true; } catch(e0) { }
+	}
+	try
+	{
+		var b = UOTANewAudio(Window);
+		b.volume = uiAudioSeVolume();
+		UIAudioSe[lane] = b;
+		UIAudioSeOk[lane] = true;
+		UIAudioSeCur[lane] = "";
+		Debug.message("[AUDIO] se lane " + lane + " 缓冲建立");
+		return b;
+	}
+	catch(e)
+	{
+		UIAudioSe[lane] = null;
+		UIAudioSeOk[lane] = false;
+		Debug.message("[AUDIO] se lane " + lane + " 缓冲建立失败：" + e.message);
+		return null;
+	}
+}
+
+function uiAudioInit()
+{
+	// 插件：优先 OGG（本工程语音/ BGM / SE 全为 .ogg）
+	try { Plugins.link("wuvorbis.dll"); UIAudioLinked = true; }
+	catch(e) { Debug.message("[AUDIO] wuvorbis.dll 链接失败（OGG 将不可播）：" + e.message); }
+	try { Plugins.link("kropus.dll"); } catch(e2) { }
+
+	try { UIAudioVoice = UOTANewAudio(Window); UIAudioVoiceOk = true; }
+	catch(e3) { Debug.message("[AUDIO] voice 缓冲建立失败：" + e3.message); }
+	try { UIAudioBgm = UOTANewAudio(Window); UIAudioBgmOk = true; }
+	catch(e4) { Debug.message("[AUDIO] bgm 缓冲建立失败：" + e4.message); }
+
+	uiAudioApplyVolume();
+	Debug.message("[AUDIO] init : linked=" + UIAudioLinked + " voice=" + UIAudioVoiceOk + " bgm=" + UIAudioBgmOk + " se_lanes=" + UIAudioSeLaneCount);
+}
+
+// 设置仓改动后调用（音量/静音实时生效）
+function uiAudioApplyVolume()
+{
+	var mute = false;
+	// ★★ 致命修复（一审阻断-1）：`mute_vol_*` 是 **enum 字符串**（"on"/"off"），
+	//   而 TJS2 的 `!=` 只要一侧是 String 就按**字符串**比 ⇒ `"off" != 0` 恒为 true
+	//   ⇒ 音量恒被设为 0（**全程无声**），而 open/play 全部成功、日志与自测都看不出来。
+	mute = (("" + UISettingGet("mute_vol_voice")) == "on");
+	if(UIAudioVoiceOk && UIAudioVoice !== null)
+	{
+		var v = mute ? 0 : uiAudioScaleVol(uiAudioVol("vol_voice"));
+		try { UIAudioVoice.volume = v; } catch(e2) { }
+		Debug.message("[AUDIO] voice 音量 = " + v + "（mute_vol_voice=" + UISettingGet("mute_vol_voice") + "）");
+	}
+	if(UIAudioBgmOk && UIAudioBgm !== null)
+	{
+		var mb = false;
+		try { mb = (("" + UISettingGet("mute_vol_bgm")) == "on"); } catch(e3) { mb = false; }
+		try { UIAudioBgm.volume = mb ? 0 : uiAudioScaleVol(uiAudioVol("vol_bgm")); } catch(e4) { }
+		Debug.message("[AUDIO] bgm 音量 = " + UIAudioBgm.volume + "（mute_vol_bgm=" + UISettingGet("mute_vol_bgm") + "）");
+	}
+	var sv = uiAudioSeVolume();
+	var si = 0;
+	while(si < UIAudioSeLaneCount)
+	{
+		if(UIAudioSeOk[si] && UIAudioSe[si] !== null)
+		{
+			try { UIAudioSe[si].volume = sv; } catch(e5) { }
+		}
+		si++;
+	}
+	var seMuteRaw = "off";
+	try { seMuteRaw = UISettingGet("mute_vol_se"); } catch(e6) { seMuteRaw = "off"; }
+	Debug.message("[AUDIO] se 音量 = " + sv + "（mute_vol_se=" + seMuteRaw + "）");
+}
+
+// ★ 语音：**只在本行有语音时调用**；无语音的行不调用本函数（这就是「不中断」）
+function uiAudioPlayVoice(rel)
+{
+	if(rel === void) return false;
+	var p = "" + rel;
+	if(p == "") return false;
+	if(!UIAudioVoiceOk || UIAudioVoice === null) return false;
+	// ★ 一审提示-8：先判存在再 open —— 不得用「抛异常再 catch」当控制流
+	//   （krkrz 对被 catch 的异常仍打整段 dump，会污染「EXCEPTION 0」判定）。
+	var ex = false;
+	try { ex = UOTAExistsStorage(p); } catch(e0) { ex = false; }
+	if(!ex) { Debug.message("[AUDIO] 语音件不存在，跳过：" + p); return false; }
+	try
+	{
+		UIAudioVoice.stop();
+		UIAudioVoice.open(UOTAStorageName(p));
+		UIAudioVoice.play();
+		UIAudioLastVoice = p;
+		UIAudioVoiceCount++;
+		Debug.message("[AUDIO] voice #" + UIAudioVoiceCount + " : " + p);
+		return true;
+	}
+	catch(e)
+	{
+		Debug.message("[AUDIO] 语音播放失败：" + p + " : " + e.message);
+		return false;
+	}
+}
+
+function uiAudioStopVoice()
+{
+	if(!UIAudioVoiceOk || UIAudioVoice === null) return;
+	try { UIAudioVoice.stop(); } catch(e) { }
+	UIAudioLastVoice = "";
+}
+
+// SE：每个 lane 独立 WaveSoundBuffer；只停同一 lane，绝不停 BGM/voice。
+function uiAudioPlaySe(rel, laneArg, extra)
+{
+	var path = void;
+	var laneValue = laneArg;
+	var t = typeof rel;
+
+	if(t == 'String' && ("" + rel) == "se")
+	{
+		// (kind, channel, path) or (kind, path)
+		if(uiAudioSeLooksLikePath(laneArg))
+		{
+			path = laneArg;
+			laneValue = 0;
+		}
+		else if(uiAudioSeLooksLikePath(extra))
+		{
+			path = extra;
+			laneValue = laneArg;
+		}
+		else if(laneArg !== void && laneArg !== null)
+		{
+			path = laneArg;
+			laneValue = 0;
+		}
+	}
+	else if(t == 'Object' || t == 'Dictionary' || t == 'Instance')
+	{
+		path = uiAudioSeReadField(rel, "resource_path");
+		if(path === void || path === null) path = uiAudioSeReadField(rel, "path");
+		if(path === void || path === null) path = uiAudioSeReadField(rel, "rel");
+		if(path === void || path === null) path = uiAudioSeReadField(rel, "resource_name");
+		if(path === void || path === null) path = uiAudioSeReadField(rel, "name");
+		if(laneArg === void || laneArg === null) laneValue = rel;
+	}
+	else if(t == 'String')
+	{
+		var maybeLane = uiAudioSeLaneFromString("" + rel);
+		if(maybeLane >= 0 && typeof laneArg == 'String' &&
+			uiAudioSeLaneFromString("" + laneArg) < 0)
+		{
+			laneValue = rel;
+			path = laneArg;
+		}
+		else
+			path = rel;
+	}
+	else if(t == 'Integer')
+	{
+		var n = 0 + rel;
+		if(n >= 0 && n < UIAudioSeLaneCount && typeof laneArg == 'String')
+		{
+			laneValue = rel;
+			path = laneArg;
+		}
+		else
+			return false;
+	}
+	else
+		return false;
+
+	if(path === void || path === null) return false;
+	var p = "" + path;
+	if(p == "") return false;
+	var lane = uiAudioSeLaneOf(laneValue, 0);
+	if(lane < 0)
+	{
+		Debug.message("[AUDIO] se lane 非法，跳过：" + laneValue + " : " + p);
+		return false;
+	}
+	var b = uiAudioSeEnsure(lane);
+	if(b === null) return false;
+	var resolved = p;
+	var resolver = global.RSceneSeAudioProductResolvePath;
+	if(resolver !== void && resolver !== null)
+	{
+		try
+		{
+			var rr = resolver(p, void);
+			if(rr !== void && rr !== null && rr.ok == 1 &&
+				rr.path !== void && ("" + rr.path) != "")
+				resolved = "" + rr.path;
+		}
+		catch(eResolve) { }
+	}
+	if(!uiAudioSeExists(resolved))
+	{
+		Debug.message("[AUDIO] se 件不存在，跳过：" + resolved);
+		return false;
+	}
+	try
+	{
+		b.stop();
+		b.open(UOTAStorageName(resolved));
+		b.play();
+		UIAudioSeCur[lane] = resolved;
+		UIAudioSeLast = resolved;
+		UIAudioSeCount++;
+		Debug.message("[AUDIO] se #" + UIAudioSeCount + " lane " + lane + " : " + resolved);
+		return true;
+	}
+	catch(e)
+	{
+		Debug.message("[AUDIO] se 播放失败 lane " + lane + " : " + resolved + " : " + e.message);
+		return false;
+	}
+}
+
+function uiAudioStopSe(laneArg, extra)
+{
+	var lane = uiAudioSeLaneOf(laneArg, -1);
+	if(lane < 0 && extra !== void && extra !== null)
+		lane = uiAudioSeLaneOf(extra, -1);
+	if(lane < 0 && (laneArg === void || laneArg === null))
+		return uiAudioStopSeAll();
+	if(lane < 0 && typeof laneArg == 'String' && ("" + laneArg) == "se")
+		return uiAudioStopSeAll();
+	if(lane < 0)
+	{
+		Debug.message("[AUDIO] se 停止 lane 非法：" + laneArg);
+		return false;
+	}
+	var b = UIAudioSe[lane];
+	if(b !== null && b !== void)
+	{
+		try { b.stop(); } catch(e) { }
+	}
+	UIAudioSeCur[lane] = "";
+	return true;
+}
+
+function uiAudioStopSeAll()
+{
+	var i = 0;
+	while(i < UIAudioSeLaneCount)
+	{
+		uiAudioStopSe(i);
+		i++;
+	}
+	UIAudioSeLast = "";
+	return true;
+}
+
+function uiAudioSeSummary()
+{
+	var active = 0;
+	var i = 0;
+	while(i < UIAudioSeLaneCount)
+	{
+		if(UIAudioSeCur[i] != "") active++;
+		i++;
+	}
+	return "SE lanes=" + UIAudioSeLaneCount + " calls=" + UIAudioSeCount +
+		" active=" + active + " last=" + UIAudioSeLast;
+}
+
+function uiAudioBgmSecondEnsure()
+{
+	if(UIAudioBgmB !== null) return UIAudioBgmB;
+	try
+	{
+		UIAudioBgmB = UOTANewAudio(Window);
+		UIAudioBgmBOk = true;
+	}
+	catch(e)
+	{
+		UIAudioBgmB = null;
+		UIAudioBgmBOk = false;
+		Debug.message("[AUDIO] bgm 第二缓冲建立失败：" + e.message);
+	}
+	return UIAudioBgmB;
+}
+
+function uiAudioBgmSecondStop()
+{
+	if(!UIAudioBgmBOk || UIAudioBgmB === null) return;
+	try { UIAudioBgmB.stop(); } catch(e) { }
+}
+
+function uiAudioPlayBgm(rel)
+{
+	if(rel === void) return false;
+	var p = "" + rel;
+	if(p == "") return false;
+	if(UIAudioBgmCur == p) return true;          // 同曲不重头
+	if(!UIAudioBgmOk || UIAudioBgm === null) return false;
+	var ex = false;
+	try { ex = UOTAExistsStorage(p); } catch(e0) { ex = false; }
+	if(!ex) { Debug.message("[AUDIO] BGM 件不存在，跳过：" + p); return false; }
+	try
+	{
+		uiAudioStopBgm();
+		UIAudioBgm.open(UOTAStorageName(p));
+		UIAudioBgm.play();
+		UIAudioBgmCur = p;
+		Debug.message("[AUDIO] bgm : " + p);
+		return true;
+	}
+	catch(e)
+	{
+		Debug.message("[AUDIO] BGM 播放失败：" + p + " : " + e.message);
+		return false;
+	}
+}
+
+function uiAudioStopBgm()
+{
+	if(UIAudioBgmOk && UIAudioBgm !== null)
+	{
+		try { UIAudioBgm.stop(); } catch(e) { }
+	}
+	uiAudioBgmSecondStop();
+	UIAudioBgmCur = "";
+}
+
+function uiAudioSummary()
+{
+	return "语音 " + UIAudioVoiceCount + " 次 | 末句 " + UIAudioLastVoice
+		+ " | BGM " + UIAudioBgmCur + " | linked=" + UIAudioLinked;
+}

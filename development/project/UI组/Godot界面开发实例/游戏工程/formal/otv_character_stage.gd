@@ -1,0 +1,242 @@
+extends Node
+## Bounded OTV portrait visual adapter: exact native actor-instance keys, source
+## asset/params/action endpoints/wait gates. Target anchor and interpolation are
+## approximate where default source renderer geometry/easing remain unproved.
+const Model=preload("res://formal/otv_character_action_model.gd")
+const AXIS_GRADE="source_position_native_geometry_exact_values_target_default_top_anchor_approximate"
+var _catalog
+var _front_node:Node2D
+var _spare_node:Node2D
+var _actors:Dictionary={}
+var _staged:Dictionary={}
+var _pins:Dictionary={}
+var _model:=Model.new()
+var _admission:Dictionary={}
+var _allowed:Array=[]
+var _cursor:=0
+var _epoch:=0
+var _paused:=false
+var saved_texture_fingerprint := ""
+func configure(path:String,sha:String,catalog,front:Node2D,spare:Node2D)->bool:
+ if not _model.configure(path,sha):return false
+ var d:Dictionary=JSON.parse_string(FileAccess.get_file_as_string(path));_pins={}
+ for s:Dictionary in d.scenes:
+  for r:Dictionary in s.rows:
+   if _pins.has(r.id):return false
+   _pins[r.id]={"scene":s.scene,"row":r.duplicate(true)}
+ if _pins.size()!=1362 or front==null or spare==null:return false
+ _catalog=catalog;_front_node=front;_spare_node=spare;return true
+func begin(admit:Dictionary,ids:Array,preserve:=false)->bool:
+ if admit.get("source")!="OTV" or admit.get("visual_preview_only")!=true or admit.get("epoch","").is_empty() or admit.get("visit_id","").is_empty():return false
+ var last:=-1
+ for id:String in ids:
+  if not _pins.has(id) or _pins[id].scene!=admit.get("scene"):return false
+  var row:Dictionary=_pins[id].row
+  if int(row.source_site.offset)<=last:return false
+  if row.source_fields.get("SpriteMax",row.children.size())!=row.children.size() and not (admit.get("allow_actor_count_projection")==true and ((admit.scene=="M01_04" and row.task=="Task170") or (admit.scene=="M07_01" and row.task=="Task1170"))):return false
+  last=int(row.source_site.offset)
+  for c:Dictionary in row.children:
+   if c.has("pose_binding") and _texture(c.pose_binding, row, admit.scene)==null:return false
+ if not preserve:clear()
+ _admission=admit.duplicate(true);_allowed=ids.duplicate();_cursor=0
+ return true
+func run(location:Dictionary,row:Dictionary)->Dictionary:
+ if _admission.is_empty() or _cursor>=_allowed.size() or location.get("source")!="OTV" or location.get("scene")!=_admission.scene or location.get("epoch")!=_admission.epoch or location.get("visit_id")!=_admission.visit_id or location.get("step")!=row.get("id") or row.id!=_allowed[_cursor] or _pins.get(row.id,{}).get("row")!=row:return _fail("otv_character_pin")
+ var gen:=_epoch;var f:Dictionary=row.source_fields
+ match row.kind:
+  "CharacterOpen","CharacterOpenBS":
+   var staged:bool=row.kind=="CharacterOpenBS"
+   var table:=_staged if staged else _actors
+   var parent:=_spare_node if staged else _front_node
+   var prepared:Array=[]
+   for c:Dictionary in row.children:
+    var tex:=_texture(c.pose_binding, row, _admission.scene)
+    if tex==null:return _fail("otv_character_exact_pose")
+    prepared.append({"child":c,"texture":tex,"fingerprint":saved_texture_fingerprint})
+   for item:Dictionary in prepared:
+    if not _open(table,parent,item.child,item.texture,staged,f):return _fail("otv_character_open")
+    var key:=str(int(item.child.actor_instance))
+    table[key]["saved_origin"]={"scene":_admission.scene,"id":row.id,
+     "use_id":item.child.pose_binding.use_id,"fingerprint":item.fingerprint}
+   if not staged and f.get("FadeWait",0)==1:
+    if not await _wait_finite(gen):return _fail("superseded")
+  "CharacterAction":
+   for c:Dictionary in row.children:
+    var key:=str(int(c.actor_instance))
+    if not _actors.has(key):continue
+    var actor:Dictionary=_actors[key];var a:Dictionary=c.action_binding
+    var d:Dictionary=_model.definitions.get(str(int(a.action)),{})
+    if d.is_empty() or d.raw_sha256!=a.definition_sha256:return _fail("otv_character_action_definition")
+    actor["action"]={"id":int(a.action),"frame":0.0}
+    _draw(actor)
+   if f.get("EndWait",1)==1:
+    if not await _wait_finite(gen):return _fail("superseded")
+  "CharacterActionEnd":
+   var keys:=_actors.keys()
+   if f.has("Character"):keys=[str(int(f.Character[0]))]
+   if f.get("EndWait",1)==1:
+    if not await _wait_finite(gen,keys):return _fail("superseded")
+   for key:String in keys:
+    if _actors.has(key):_actors[key]["action"]={};_draw(_actors[key])
+  "CharacterMove":
+   for c:Dictionary in row.children:
+    var key:=str(int(c.actor_instance))
+    if not _actors.has(key):continue
+    var a:Dictionary=_actors[key];var p:Array=c.fields.Position
+    if p.size()<2 or p.size()>4:return _fail("otv_character_move_shape")
+    if p.size()>2 and (p[2]!=0 or (p.size()>3 and p[3]!=0)):return _fail("otv_character_move_curve_held")
+    var duration:=maxf(0.0,float(f.get("Time",0))/60.0)
+    var target:=Vector2(p[0],p[1])
+    if duration==0:
+     a.base=target
+     if c.fields.has("Color"):a.color=_color(c.fields.Color)
+     if c.fields.has("Priority"):a.priority=int(c.fields.Priority)
+     _draw(a)
+    else:
+     a.move={"from":a.base,"to":target,"elapsed":0.0,"duration":duration,"from_color":a.color,"to_color":_color(c.fields.Color) if c.fields.has("Color") else a.color,"priority":int(c.fields.get("Priority",a.priority))}
+   if f.get("Wait",1)==1 and not await _wait_finite(gen):return _fail("superseded")
+  "CharacterWait":
+   if not await _wait_finite(gen):return _fail("superseded")
+  "CharacterDelete":
+   var keys:=_actors.keys() if f.get("SpriteMax",0)==0 else []
+   if f.get("SpriteMax",0)!=0:
+    for c:Dictionary in row.children:keys.append(str(int(c.actor_instance)))
+   for key:String in keys:
+    if not _actors.has(key):continue
+    var a:Dictionary=_actors[key];a.action={};a.move={}
+    var dur:=float(f.get("Fade",18))/60.0 if f.get("FadeOut",1)==1 else 0.0
+    if dur<=0.0:_remove(_actors,key)
+    else:a.fade={"from":float(a.fade_gain),"to":0.0,"elapsed":0.0,"duration":dur,"delete":true}
+   if f.get("FadeWait",0)==1 and not await _wait_finite(gen):return _fail("superseded")
+  _:return _fail("otv_character_unsupported")
+ if gen!=_epoch:return _fail("superseded")
+ _cursor+=1
+ return {"ok":true,"status":"otv_character_visual_preview_complete","site":row.source_site.offset,"task":row.task,"grade":"approximate","snapshot":snapshot()}
+func _open(table:Dictionary,parent:Node2D,c:Dictionary,tex:Texture2D,staged:bool,f:Dictionary)->bool:
+ var key:=str(int(c.actor_instance));var fields:Dictionary=c.fields;var geom:Dictionary=c.pose_binding.geometry
+ if not fields.get("Position") is Array or fields.Position.size()!=2:return false
+ var old:Dictionary=table.get(key,{})
+ var priority:int=int(fields.get("Priority",old.get("priority",0)))
+ if not old.is_empty():_remove(table,key)
+ var n:=Sprite2D.new();n.texture=tex;n.centered=true
+ parent.add_child(n)
+ if fields.has("Grayscale") or fields.has("Gamma"):
+  var sh:=Shader.new();sh.code="""shader_type canvas_item;
+uniform float grayscale=0.0;
+uniform vec3 gamma_value=vec3(1.0);
+void fragment(){vec4 c=texture(TEXTURE,UV)*COLOR;c.rgb=mix(c.rgb,vec3(dot(c.rgb,vec3(0.299,0.587,0.114))),grayscale);c.rgb=pow(max(c.rgb,vec3(0.00001)),gamma_value);COLOR=c;}"""
+  var mat:=ShaderMaterial.new();mat.shader=sh;mat.set_shader_parameter("grayscale",float(fields.get("Grayscale",0)))
+  var g:Array=fields.get("Gamma",[1.0,1.0,1.0]);mat.set_shader_parameter("gamma_value",Vector3(g[0],g[1],g[2]));n.material=mat
+ var color:=_color(fields.get("Color",[255.0,255.0,255.0,255.0]))
+ var a:Dictionary={"node":n,"actor_instance":int(c.actor_instance),"copy":int(c.copy),"number":c.source_number.duplicate(),"asset_key":c.pose_binding.asset_key,"binding":c.pose_binding.duplicate(true),"base":Vector2(fields.Position[0],fields.Position[1]),"color":color,"priority":priority,"native_size":Vector2(geom.native_size[0],geom.native_size[1]),"fade_gain":1.0,"fade":{},"action":{},"move":{},"generation":int(old.get("generation",0))+1,"staged":staged,"raw_fields":fields.duplicate(true)}
+ # Original ordinary default 9 component updates; raw Fade in 60Hz units.
+ # Device update time is projected into target rendering seconds.
+ var dur:=0.0 if staged else float(f.get("Fade",18))/60.0
+ if dur>0.0:a.fade_gain=0.0;a.fade={"from":0.0,"to":1.0,"elapsed":0.0,"duration":dur,"delete":false}
+ table[key]=a;_draw(a);return true
+func _color(v:Array)->Color:return Color(float(v[0])/255.0,float(v[1])/255.0,float(v[2])/255.0,float(v[3])/255.0)
+func _draw(a:Dictionary):
+ var f:Dictionary={}
+ if not a.action.is_empty():f=_model.sample(int(a.action.id),float(a.action.frame)).get("fields",{})
+ var offset:=Vector2(float(f.get("X",0.0)),float(f.get("Y",0.0)))
+ var base:Vector2=a.base+offset
+ var native:Vector2=a.native_size
+ var scalar:=float(f.get("Scale",1.0))
+ var n:Sprite2D=a.node
+ n.scale=Vector2(native.x/n.texture.get_width(),native.y/n.texture.get_height())*scalar
+ # Source actor coordinate y0 is exactly zero (reviewed M09 move).
+ # The default top-centre pivot is an explicit target projection approximation.
+ n.position=Vector2(base.x*0.75,base.y*0.75+native.y*scalar/2.0)
+ n.rotation=float(f.get("Roll",0.0));n.z_index=-int(f.get("Priority",a.priority))
+ var c:Color=a.color
+ if f.has("Alpha"):c.a=clampf(float(f.Alpha)/255.0,0.0,1.0)
+ c.a*=float(a.fade_gain);n.modulate=c
+func _process(delta:float):
+ if _paused:return
+ for table:Dictionary in [_actors,_staged]:
+  for key:String in table.keys():
+   if not table.has(key):continue
+   var a:Dictionary=table[key];var dead:=false
+   if not a.fade.is_empty():
+    a.fade.elapsed=minf(float(a.fade.elapsed)+delta,float(a.fade.duration))
+    var t:=float(a.fade.elapsed)/float(a.fade.duration)
+    a.fade_gain=lerpf(a.fade.from,a.fade.to,t)
+    if t>=1.0:
+     dead=a.fade.delete;a.fade={}
+   if dead:_remove(table,key);continue
+   if not a.move.is_empty():
+    a.move.elapsed=minf(float(a.move.elapsed)+delta,float(a.move.duration));var t:=float(a.move.elapsed)/float(a.move.duration)
+    a.base=(a.move.from as Vector2).lerp(a.move.to,t);a.color=(a.move.from_color as Color).lerp(a.move.to_color,t)
+    if t>=1.0:a.priority=a.move.priority;a.move={}
+   if not a.action.is_empty():
+    a.action.frame+=delta*60.0
+    var sampled:=_model.sample(int(a.action.id),float(a.action.frame))
+    if sampled.get("completed")==true:
+     var f:Dictionary=sampled.fields
+     if sampled.end_set==1:
+      a.base+=Vector2(float(f.get("X",0.0)),float(f.get("Y",0.0)))
+      if f.has("Alpha"):a.color.a=clampf(float(f.Alpha)/255.0,0.0,1.0)
+      if f.has("Priority"):a.priority=int(f.Priority)
+     a.action={}
+   _draw(a)
+func _wait_finite(gen:int,keys:Array=[])->bool:
+ while gen==_epoch:
+  var active:=false
+  for key:String in (_actors.keys() if keys.is_empty() else keys):
+   if not _actors.has(key):continue
+   var a:Dictionary=_actors[key]
+   if not a.fade.is_empty() or not a.move.is_empty():active=true;break
+   if not a.action.is_empty():
+    var d:Dictionary=_model.definitions[str(int(a.action.id))]
+    if d.root_fields.Loop==0:active=true;break
+  if not active:return true
+  await get_tree().process_frame
+ return false
+func _remove(table:Dictionary,key:String):
+ if not table.has(key):return
+ var n:Sprite2D=table[key].node
+ if is_instance_valid(n):
+  if n.get_parent()!=null:n.get_parent().remove_child(n)
+  n.queue_free()
+ table.erase(key)
+func _texture(b:Dictionary,row:Dictionary,scene:String)->Texture2D:
+ var site:Dictionary=row.source_site
+ if site.coordinate=="PSV_BYTE" and site.has("line"):
+  var role:="character_staged_pose" if row.kind=="CharacterOpenBS" else "character_pose"
+  var request:Dictionary={"source":"OTV","scene":scene,"site":"%s:L%d"%[row.task,int(site.line)],
+   "use_id":b.use_id,"asset_key":b.asset_key,"role":role}
+  var pick:Dictionary=_catalog.picture_selection(request,{"original_site_admitted":true,
+   "otv_original_png_sha256":b.get("sha256"),"otv_original_canvas":b.get("geometry",{}).get("native_size")})
+  if not pick.is_empty():
+   var selected:Texture2D=_catalog.picture_selection_texture(pick)
+   if selected==null:return null
+   var parts:Array=pick.rendition.parts
+   saved_texture_fingerprint=parts[0].sha256 if parts.size()==1 else str(pick.rendition.target_id)
+   if pick.get("gate_policy",{}).get("kind")=="otv_shared_native_portrait_view":
+    saved_texture_fingerprint=pick.otv_native_view.original_png_sha256
+   return selected
+ saved_texture_fingerprint=b.sha256
+ return _catalog.verified_picture_texture(b.path,b.sha256,b.bytes,b.geometry.raster_size)
+# Stage captures old/new physical pages separately. Commit staged logical
+# owners at adoption but keep old capture nodes until transition concludes.
+func adopt_staged_logical()->Dictionary:
+ var old:=_actors
+ _actors=_staged;_staged={}
+ for a:Dictionary in _actors.values():a.staged=false
+ return old
+func finish_adoption(old:Dictionary,front:Node2D,spare:Node2D):
+ for k:String in old.keys():_remove(old,k)
+ _front_node=front;_spare_node=spare
+func set_paused(value:bool):_paused=value
+func clear():
+ _epoch+=1;_admission={};_allowed=[];_cursor=0
+ for table:Dictionary in [_actors,_staged]:
+  for k:String in table.keys():_remove(table,k)
+func _dump(t:Dictionary)->Array:
+ var out:Array=[]
+ for a:Dictionary in t.values():
+  var n:Sprite2D=a.node
+  out.append({"actor_instance":a.actor_instance,"copy":a.copy,"number":a.number.duplicate(),"asset_key":a.asset_key,"base_source_position":[a.base.x,a.base.y],"device_anchor":[a.base.x*0.75,a.base.y*0.75],"native_size":[a.native_size.x,a.native_size.y],"base_color":[a.color.r,a.color.g,a.color.b,a.color.a],"actual_draw_color":[n.modulate.r,n.modulate.g,n.modulate.b,n.modulate.a],"priority":a.priority,"generation":a.generation,"action":a.action.duplicate(true),"move_active":not a.move.is_empty(),"fade_active":not a.fade.is_empty(),"staged":a.staged})
+ return out
+func snapshot()->Dictionary:return {"front":_dump(_actors),"staged":_dump(_staged),"cursor":_cursor,"position_grade":AXIS_GRADE,"source_visual_grade":"approximate"}
+func _fail(reason:String)->Dictionary:return {"ok":false,"status":reason}

@@ -1,0 +1,200 @@
+// OTA clock selector table, original PE 92fce023...3d25f5.
+// 0x529BC8 table -> 0x512670 entry vtable -> 0x44DE50..0x44DF7E.
+// Fields are start DWORD, frozen DWORD, signed nested pause depth. They are
+// not string pointers/refcounts. Historical OTAUiStorySelector names remain
+// for the existing dispatcher ABI; no string population contract remains.
+var OTAUiStorySelectorVersion='ota-clock-selector-native/3';
+var OTAUiStorySelectorHandles=[0x41a210,0x41a230,0x41a250,0x41a270,0x41a290,0x41a2b0,0x41a2d0,0x41a2e0];
+var OTAUiStorySelectorCount=0,OTAUiStorySelectorEntries=[];
+var OTAUiStorySelectorCalls=0,OTAUiStorySelectorHandled=0,OTAUiStorySelectorBlocked=0;
+var OTAUiStorySelectorLast=void,OTAUiStorySelectorLastError='',OTAUiStorySelectorRows=[];
+var OTAClockNowProvider=void,OTAClockAllPaused=0,OTAClockTestTick=0;
+var OTAClockAllocationProvider=void,OTAClockLastAllocation=void;
+function OTAUiStorySelectorMissing(v) { var t=typeof v; return v===null || t=='void' || t=='undefined' || t=='Undefined'; }
+function OTAUiStorySelectorIsInteger(v) { return typeof v=='Integer' || typeof v=='integer'; }
+function OTAUiStorySelectorLog(s) { Debug.message('[OTA][CLOCK] '+s); }
+function OTAClockU32(v) { return (0+v)&0xffffffff; }
+function OTAClockSigned(v) { var n=OTAClockU32(v); return n>=0x80000000?n-0x100000000:n; }
+function OTAClockNow() {
+    if(!OTAUiStorySelectorMissing(OTAClockNowProvider)) return OTAClockU32(OTAClockNowProvider());
+    // Both source GetTickCount and timeGetTime branches use DWORD millisecond
+    // clocks. This host uses its monotonic tick source; sub-ms resolution and
+    // differences between the two Win32 sources are not claimed identical.
+    return OTAClockU32(System.getTickCount());
+}
+function OTAClockEntry(index) {
+    var i=OTAClockU32(index)&0xffff;
+    return i<OTAUiStorySelectorCount?OTAUiStorySelectorEntries[i]:void;
+}
+// The allocation seam covers raw slots only. Entry initialization/clock calls
+// run outside it, so their programming errors are never converted into OOM.
+function OTAClockDefaultAllocate(n) {
+    var slots=void;
+    try {
+        slots=[];
+        slots.count=n;
+    } catch(e) {
+        // TJS converts std::exception.what() to Exception.message. Restrict
+        // recovery to known standard allocator signals from this allocation
+        // expression; a custom provider throw is never caught by Resize.
+        var message=''+e.message;
+        if(message=='bad allocation' || message=='std::bad_alloc')
+            return %[schema:'ota-clock-allocation/1',ok:0,code:'allocation_failed',
+                origin:'native-array-standard-allocation-error',message:message];
+        throw e;
+    }
+    return %[schema:'ota-clock-allocation/1',ok:1,slots:slots,origin:'native-array-slots'];
+}
+function OTAUiStorySelectorResize(count) {
+    // Matches the original clear-before-allocate order, including failure.
+    OTAUiStorySelectorEntries=[];OTAUiStorySelectorCount=0;
+    var n=OTAClockU32(count)&0xffff;
+    if(n==0) return 1;
+    var allocation=OTAUiStorySelectorMissing(OTAClockAllocationProvider)
+        ? OTAClockDefaultAllocate(n) : OTAClockAllocationProvider(n);
+    if(OTAUiStorySelectorMissing(allocation) || allocation.schema!='ota-clock-allocation/1')
+        throw new Exception('OTA_CLOCK_ALLOCATION_RESULT_INVALID');
+    if(allocation.ok==0) {
+        if(allocation.code!='allocation_failed')
+            throw new Exception('OTA_CLOCK_ALLOCATION_FAILURE_INVALID');
+        OTAClockLastAllocation=%[count:n,ok:0,code:'allocation_failed'];
+        return 2;
+    }
+    if(allocation.ok!=1 || !(allocation.slots instanceof 'Array') || allocation.slots.count!=n)
+        throw new Exception('OTA_CLOCK_ALLOCATION_SLOTS_INVALID');
+    var rows=allocation.slots;
+    // Frozen is unread/uninitialized until the first pause. Publish the table
+    // only once every entry is initialized, like the original ctor loop.
+    for(var i=0;i<n;i++) rows[i]=%[start:OTAClockNow(),frozen:void,depth:0];
+    OTAUiStorySelectorEntries=rows;OTAUiStorySelectorCount=n;
+    OTAClockLastAllocation=%[count:n,ok:1,code:''];
+    return 0;
+}
+function OTAUiStorySelectorSelect(index) {
+    var e=OTAClockEntry(index);if(OTAUiStorySelectorMissing(e)) return 0;
+    e.start=OTAClockNow();e.depth=0;return 1;
+}
+function OTAUiStorySelectorLength(index) {
+    var e=OTAClockEntry(index);if(OTAUiStorySelectorMissing(e)) return 0;
+    return OTAClockU32((OTAClockSigned(e.depth)>0?e.frozen:OTAClockNow())-e.start);
+}
+function OTAUiStorySelectorTrim(index,value) {
+    var e=OTAClockEntry(index);if(OTAUiStorySelectorMissing(e)) return 0;
+    e.start=OTAClockU32((OTAClockSigned(e.depth)>0?e.frozen:OTAClockNow())-OTAClockU32(value));
+    return 0;
+}
+function OTAUiStorySelectorAddRef(index) {
+    var e=OTAClockEntry(index);if(OTAUiStorySelectorMissing(e)) return 0;
+    var before=OTAClockU32(e.depth);e.depth=OTAClockU32(before+1);
+    if(before==0) e.frozen=OTAClockNow();
+    return 0;
+}
+function OTAUiStorySelectorRelease(index) {
+    var e=OTAClockEntry(index);if(OTAUiStorySelectorMissing(e)) return 0;
+    e.depth=OTAClockU32(e.depth-1);
+    if(e.depth==0) e.start=OTAClockU32(e.start+OTAClockNow()-e.frozen);
+    return 0;
+}
+function OTAUiStorySelectorAddRefAll() {
+    for(var i=0;i<OTAUiStorySelectorCount;i++) OTAUiStorySelectorAddRef(i);
+    if(OTAUiStorySelectorCount>0) OTAClockAllPaused=1;
+    return 0;
+}
+function OTAUiStorySelectorReleaseAll() {
+    for(var i=0;i<OTAUiStorySelectorCount;i++) OTAUiStorySelectorRelease(i);
+    if(OTAUiStorySelectorCount>0) OTAClockAllPaused=0;
+    return 0;
+}
+function OTAUiStorySelectorSetTable(values) { throw new Exception('OTA_CLOCK_STRING_API_SUPERSEDED'); }
+function OTAUiStorySelectorSetString(index,value) { throw new Exception('OTA_CLOCK_STRING_API_SUPERSEDED'); }
+function OTAUiStorySelectorClaims(address) {
+    for(var i=0;i<OTAUiStorySelectorHandles.count;i++) if(address==OTAUiStorySelectorHandles[i]) return 1;
+    return 0;
+}
+function OTAUiStorySelectorFramePointer(p) {
+    if(p instanceof 'Array') return p.count>0?p[0]:-1;
+    return OTAUiStorySelectorIsInteger(p)?p:-1;
+}
+function OTAUiStorySelectorRead32(world,address) { return RSceneMemRead32(world.memory,OTAClockU32(address))&0xffffffff; }
+function OTAUiStorySelectorRead16(world,address) {
+    var q=OTAClockU32(address);
+    return (RSceneMemRead8(world.memory,q)&0xff) | ((RSceneMemRead8(world.memory,q+1)&0xff)<<8);
+}
+function OTAUiStorySelectorInvoke(address,world,paramBase,payload) {
+    OTAUiStorySelectorCalls++;
+    var frame=OTAUiStorySelectorFramePointer(paramBase),selector=-1,extra=0;
+    var a=0+address;
+    // All-entry operations take no argument frame. Single-entry/reset table
+    // read only their actual native arguments; no speculative extra read.
+    if(a!=0x41a2d0 && a!=0x41a2e0) {
+        if(frame<0) throw new Exception('OTA_CLOCK_FRAME_REQUIRED');
+        selector=OTAUiStorySelectorRead16(world,frame);
+        if(a==0x41a270) extra=OTAUiStorySelectorRead32(world,frame+4);
+    }
+    var value=0,source='';
+    if(a==0x41a210) {value=OTAUiStorySelectorResize(selector);source='resize';}
+    else if(a==0x41a230) {value=OTAUiStorySelectorSelect(selector);source='reset';}
+    else if(a==0x41a250) {value=OTAUiStorySelectorLength(selector);source='elapsed';}
+    else if(a==0x41a270) {OTAUiStorySelectorTrim(selector,extra);source='set_elapsed';}
+    else if(a==0x41a290) {OTAUiStorySelectorAddRef(selector);source='pause';}
+    else if(a==0x41a2b0) {OTAUiStorySelectorRelease(selector);source='resume';}
+    else if(a==0x41a2d0) {OTAUiStorySelectorAddRefAll();source='pause_all';}
+    else if(a==0x41a2e0) {OTAUiStorySelectorReleaseAll();source='resume_all';}
+    else return %[handled:0,code:'OTA_CLOCK_HANDLER_NOT_OWNED'];
+    var row=%[schema:'ota-clock-selector-row/2',handled:1,address:a,frame:frame,
+        selector:selector,extra:extra,value:value,source:source,clock_semantics:1];
+    OTAUiStorySelectorHandled++;OTAUiStorySelectorLast=row;
+    // Keep bounded diagnostics; real clock polling is not an unbounded log.
+    if(OTAUiStorySelectorRows.count<256) OTAUiStorySelectorRows.push(row);
+    if(source!='elapsed' || OTAUiStorySelectorCalls%100==0)
+        OTAUiStorySelectorLog('address='+a+' selector='+selector+' operation='+source+' value='+value);
+    return row;
+}
+function OTAUiStorySelectorReset() {
+    OTAUiStorySelectorCount=0;OTAUiStorySelectorEntries=[];OTAClockAllPaused=0;
+    OTAUiStorySelectorCalls=0;OTAUiStorySelectorHandled=0;OTAUiStorySelectorBlocked=0;
+    OTAUiStorySelectorLast=void;OTAUiStorySelectorRows=[];return 1;
+}
+function OTAUiStorySelectorDescribe() {
+    return %[schema:'ota-clock-selector/2',version:OTAUiStorySelectorVersion,
+        handles:OTAUiStorySelectorHandles,count:OTAUiStorySelectorCount,calls:OTAUiStorySelectorCalls,
+        handled:OTAUiStorySelectorHandled,blocked:OTAUiStorySelectorBlocked,last:OTAUiStorySelectorLast,
+        entries:OTAUiStorySelectorEntries,all_paused:OTAClockAllPaused,rows:OTAUiStorySelectorRows,allocation:OTAClockLastAllocation,
+        policy:'DWORD millisecond clock table: reset, elapsed, set elapsed, signed nested pause/resume; historical string interpretation superseded'];
+}
+function OTAClockSelfNow() { return OTAClockTestTick; }
+function OTAUiStorySelectorSelfCheck() {
+    var count=OTAUiStorySelectorCount,entries=OTAUiStorySelectorEntries,provider=OTAClockNowProvider;
+    var checks=[],failed=0;
+    try {
+        OTAClockNowProvider=OTAClockSelfNow;OTAClockTestTick=100;
+        OTAUiStorySelectorResize(1);OTAClockTestTick=130;
+        checks.push(%[name:'elapsed_not_string_length',ok:OTAUiStorySelectorLength(0)==30?1:0]);
+        OTAClockTestTick=200;OTAUiStorySelectorAddRef(0);OTAClockTestTick=500;
+        checks.push(%[name:'pause_freezes',ok:OTAUiStorySelectorLength(0)==100?1:0]);
+        OTAUiStorySelectorAddRef(0);OTAClockTestTick=700;OTAUiStorySelectorRelease(0);
+        checks.push(%[name:'nested_pause_retained',ok:OTAUiStorySelectorLength(0)==100?1:0]);
+        OTAClockTestTick=900;OTAUiStorySelectorRelease(0);OTAClockTestTick=950;
+        checks.push(%[name:'resume_excludes_paused_time',ok:OTAUiStorySelectorLength(0)==150?1:0]);
+        OTAUiStorySelectorTrim(0,1000);OTAClockTestTick=960;
+        checks.push(%[name:'set_elapsed',ok:OTAUiStorySelectorLength(0)==1010?1:0]);
+        checks.push(%[name:'word_index_bounds',ok:OTAUiStorySelectorLength(1)==0?1:0]);
+    } catch(e) { checks.push(%[name:'exception',ok:0,detail:''+e.message]); }
+    OTAUiStorySelectorCount=count;OTAUiStorySelectorEntries=entries;OTAClockNowProvider=provider;
+    for(var i=0;i<checks.count;i++) if(checks[i].ok!=1) failed++;
+    OTAUiStorySelectorLog('selfcheck checks='+checks.count+' failed='+failed+' original_guest_basis=1');
+    return %[ok:failed==0?1:0,failed:failed,checks:checks];
+}
+function OTAUiStorySelectorInstall() {
+    global.OTAUiStorySelectorInvoke=OTAUiStorySelectorInvoke;
+    global.OTAUiStorySelectorClaims=OTAUiStorySelectorClaims;
+    global.OTAUiStorySelectorResize=OTAUiStorySelectorResize;
+    global.OTAUiStorySelectorSetTable=OTAUiStorySelectorSetTable;
+    global.OTAUiStorySelectorSetString=OTAUiStorySelectorSetString;
+    global.OTAUiStorySelectorDescribe=OTAUiStorySelectorDescribe;
+    global.OTAUiStorySelectorSelfCheck=OTAUiStorySelectorSelfCheck;
+    global.OTAUiStorySelectorReset=OTAUiStorySelectorReset;
+    global.OTAUiStorySelectorVersionValue=OTAUiStorySelectorVersion;
+    return 1;
+}
+OTAUiStorySelectorInstall();

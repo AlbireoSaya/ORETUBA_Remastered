@@ -1,0 +1,2581 @@
+// r_scene_system_resource_native.tjs
+// -----------------------------------------------------------------------------
+// Target-owned EyeCatch image resource object module (0x41E740 family).
+//
+// Scope owned here
+//   0x41E830  clone one live 0x88 image object (frame [source handle, mode])
+//   0x420BB0  update a 0x88/type4 object province/rect (frame [handle, ...])
+//   0x41E740  create one new 0x88 image resource object from frame [path, flag]
+//   0x41E910  release one object through frame [pointer-to-handle]
+//   0x41E930  object virtual slot +0x08 (proven body: return dword [object+0x04])
+//   0x41E950  object virtual slot +0x0C (proven body: return dword [object+0x08])
+//
+// Evidence (bounded derived disassembly only; no original PE bytes/script text)
+//   0x41E740 glue: frame+0 path pointer, frame+4 low flag byte, global
+//     [0x530C9C], call 0x4BAA10, then return the pointer written into the
+//     caller's first argument slot.  Therefore frame+0 is also the outcome slot
+//     (0 on failure).
+//   0x4BAA10: push 0x88; call 0x50577F; call 0x4540B0; call 0x454340.
+//     return 4 when 0x4540B0 fails, 6 when the allocation is null, the loader
+//     error code when 0x454340 returns nonzero, and 0 on success.  On success
+//     it calls virtual +0x54 with the manager list argument, links a 0x0C node
+//     into the manager +0x25C list, increments manager +0x260, writes the
+//     object pointer through its out parameter, and returns 0.
+//   0x4540B0: object size 0x88, base constructor 0x4D46D0, then vtable
+//     0x5197F4 and +0x4C/+0x50/+0x51/+0x54/+0x58/+0x5C/+0x60/+0x64 zeroed.
+//   0x4D46D0: zeroes +0x24/+0x28/+0x30/+0x34/+0x38/+0x3C/+0x44/+0x48,
+//     writes 0xFFFFFFFF at +0x10 and zero at +4.
+//   0x454340: returns 1 when the resource manager global 0x5357E8 is null;
+//     on the real load success path sets byte +0x51 = 1 (the success flag used
+//     here), reads the source width/height through the source object's virtual
+//     +0x08/+0x0C, stores them through this object's virtual +0x4C/+0x50.
+//   vtable 0x5197F4 slot +0x08 -> 0x431AF0: mov eax,[ecx+4]; ret
+//   vtable 0x5197F4 slot +0x0C -> 0x500110: mov eax,[ecx+8]; ret
+//   vtable 0x5197F4 slot +0x4C -> 0x404F70: [ecx+0x24] = arg; ret 4
+//   vtable 0x5197F4 slot +0x50 -> 0x431B60: [ecx+0x28] = arg; ret 4
+//   0x4BBC90 (0x41E910 backend): null handle returns 1; a handle absent from
+//     the manager +0x25C list returns 2; a listed handle destroys the object
+//     through virtual slot 0 with argument 1, unlinks the 0x0C node, frees the
+//     node through 0x44B6B0, decrements manager +0x260 and returns 0.  0x41E910
+//     clears the handle slot only when that result is 0.
+//   0x41E830 glue: frame+0 source handle, frame+4 low mode byte; backend
+//     0x4BAD90 allocates a new 0x88 object, calls 0x454980(new, source, mode),
+//     destroys the new object on nonzero clone error, else links manager
+//     +0x25C/+0x260 and writes the new pointer to its out slot.  0x454980
+//     copies source pixel bytes, pitch/format fields, +0x10 stamp and +0x50
+//     byte; mode 2 also inspects source +0x58/+0x30.  The target performs the
+//     same observable clone through the real source Layer: a new hidden Layer
+//     copies the current pixels with Layer.copyRect (alpha included) and the
+//     0x88 fields are copied; this is a target pixel copy, not the original
+//     tTVPBaseBitmap byte ABI.
+//   0x420BB0 glue: frame+0 handle, frame+4 arg1, frame+8 flag (0xFFFF selects
+//     the arg1 rect form), frame+0xC/+0x10/+0x14 rect values; resolves the
+//     handle through 0x41D860 type4 and calls 0x455540.  0x455540 calls
+//     0x4D4DD0 (province extraction, bits at +0x3C, bpp at +0x40) and, when
+//     object+0x58 is non-null, 0x4D99C0 (province list/bbox merge), then sets
+//     +0x51=1 and returns 1.  The target validates the live 0x88 object and
+//     rect, calls the real Layer.update(l,t,w,h) for that region, sets +0x51=1
+//     and records the province rect; it does not fabricate the original
+//     province bitmap/list or +0x58 pointer.
+//   Layer exposes real pixel access used by this target: getMainPixel/
+//     setMainPixel (24-bit RGB), getMaskPixel/setMaskPixel (alpha 0..255),
+//     copyRect (source Layer pixels including alpha), update(l,t,w,h) and
+//     copyToBitmapFromMainImage.  Raw pixel reads/writes are therefore real
+//     target pixels, not a fabricated byte array; the original tTVPBaseBitmap
+//     pointer/size (+0x60/+0x64) remains unimplemented.
+//
+// Target adaptation and honest gaps
+//   * The guest handle is the real ScriptAlloc address of an independent 0x88
+//     object.  Every 0x41E740 call allocates a new object even for a repeated
+//     path; object identity and object destruction are independent.
+//   * Pixel data is not copied into the guest heap.  A real hidden KiriKiri
+//     Layer under global.UIStoryWin.primaryLayer holds the real converted PNG
+//     loaded through Layer.loadImages.  Base creation shares that Layer/pixel
+//     cache by normalized path and reference-counts it; clone creates its own
+//     independent Layer and copies the current pixels with Layer.copyRect.
+//     The last released object hides its Layer and releases the full bitmap
+//     through setImageSize(1,1) (this krkrz build rejects 0x0 and its
+//     Layer.parent setter is unsafe for a null detach), so a 1x1 hidden shell
+//     may remain in the parent; that shell is reported as a target-engine
+//     limitation.  +0x60/+0x64 (original pixel pointer/size) stay 0 and are
+//     reported as not implemented, not as a completed original ABI.
+//   * The original 0x530C9C manager heap is not fabricated.  The manager list
+//     slot +0x2C stays 0 and the manager list/count are not claimed.  The
+//     manager module may consume the registry through the public functions
+//     below and may own +0x2C later.
+//   * The target release keeps the evidenced manager-list result codes:
+//     null handle -> 1, handle absent from this target registry -> 2, released
+//     -> 0; only 0 clears the caller's handle slot.  The bump-allocated 0x88
+//     object cannot be returned to the allocator, so its vtable and evidenced
+//     fields are invalidated instead of being reported as an original free.
+//   * 0x41E830 is a clone, not a by-name lookup.  The target accepts only a
+//     live 0x88 object created by this registry with a real Layer; it creates
+//     a new independent 0x88 object, copies the current pixels through
+//     Layer.copyRect, copies the resource/field metadata, and registers the
+//     clone.  A source without a target Layer is rejected with an explicit
+//     code; it is never turned into a no-op or a fake lookup.
+//   * 0x420BB0 is the 0x88/type4 province/rect update.  The target implements
+//     the observable update on the real Layer and the +0x51 success flag; the
+//     original province bitmap/list at +0x58 and the raw 0x4D4DD0/0x4D99C0
+//     ABI are not fabricated.  Invalid handles/rects return 0.
+//   * 0x41E930/0x41E950 return object fields +4/+8, not width/height.  The
+//     proven width/height fields are +0x24/+0x28 (virtual +0x4C/+0x50).
+//     These two natives are forwarded only when the object's vtable is
+//     0x5197F4; a non-null object of another class raises
+//     RESOURCE_OBJECT_CLASS_UNPROVEN instead of pretending the value is 0.
+//   * The low flag byte at frame+4 is recorded and passed to the registry; no
+//     branch or pixel effect is invented for it.
+//   * Resource path bytes are read with the existing string native reader and
+//     must be printable ASCII.  Non-ASCII bytes raise RESOURCE_PATH_NON_ASCII
+//     instead of being decoded/re-encoded blindly.
+//   * A missing resolver or a missing UIStoryWin/primaryLayer/Layer backend is
+//     reported with its own code.  It is never disguised as an original file
+//     failure, and a missing backend never returns a fabricated success.
+
+var RSceneSystemResourceNativeVersion = 'r-scene-system-resource-native/5';
+var RSceneSystemResourceEffectBindingVersion = 'r-scene-system-resource-effect-binding/1';
+var RSceneSystemResourceObjectSize = 0x88;
+var RSceneSystemResourceObjectVtable = 0x5197f4;
+var RSceneSystemResourcePathLimit = 0x1000;
+var RSceneSystemResourceStates = [];
+var RSceneSystemResourceSupportedAddresses = [0x41e740, 0x41e830, 0x420bb0, 0x41e910, 0x41e930, 0x41e950];
+var RSceneSystemResourceUnsupportedAddresses = [
+    0x41e710, 0x41e770, 0x41e850, 0x41e880, 0x41e8e0, 0x41e8f0,
+    0x41e970, 0x41e9e0, 0x41ea00, 0x41ea20, 0x41ec10, 0x41ec50, 0x41ece0,
+    0x41ed80, 0x41edb0, 0x41ede0
+];
+
+function RSceneSystemResourceMissing(value)
+{
+    var kind = typeof value;
+    return (kind == 'void' || kind == 'undefined' || kind == 'Undefined' || value === null);
+}
+
+function RSceneSystemResourceU32(value)
+{
+    var x = 0 + value;
+    x = x % 4294967296;
+    if (x < 0) x = x + 4294967296;
+    return x;
+}
+
+function RSceneSystemResourceU8(value)
+{
+    var x = 0 + value;
+    x = x % 256;
+    if (x < 0) x = x + 256;
+    return x;
+}
+
+function RSceneSystemResourceAddr(base, offset)
+{
+    return RSceneSystemResourceU32((0 + base) + (0 + offset));
+}
+
+function RSceneSystemResourceIsFunction(value)
+{
+    if (RSceneSystemResourceMissing(value)) return 0;
+    try { return (value instanceof 'Function') ? 1 : 0; }
+    catch (e) { return 0; }
+}
+
+function RSceneSystemResourceExceptionText(e)
+{
+    if (RSceneSystemResourceMissing(e)) return 'void';
+    try
+    {
+        if (!RSceneSystemResourceMissing(e.message)) return '' + e.message;
+    }
+    catch (e2)
+    {
+    }
+    return '' + e;
+}
+
+function RSceneSystemResourceProp(object, name)
+{
+    if (RSceneSystemResourceMissing(object)) return void;
+    try { return object[name]; }
+    catch (e) { return void; }
+}
+
+function RSceneSystemResourceGlobal(name)
+{
+    try { return global[name]; }
+    catch (e) { return void; }
+}
+
+function RSceneSystemResourceLog(code, detail)
+{
+    try
+    {
+        Debug.message('[SYS-RES][' + ('' + code) + '] ' + ('' + detail));
+    }
+    catch (e)
+    {
+    }
+}
+
+function RSceneSystemResourceRecordError(state, code, detail)
+{
+    var text = '' + code;
+    if (!RSceneSystemResourceMissing(detail)) text = text + ':' + ('' + detail);
+    if (!RSceneSystemResourceMissing(state)) state.last_error = text;
+    RSceneSystemResourceLog('ERROR', text);
+    return 0;
+}
+
+function RSceneSystemResourceRecordFailure(state, code, detail)
+{
+    if (!RSceneSystemResourceMissing(state))
+        state.failed = (0 + state.failed) + 1;
+    return RSceneSystemResourceRecordError(state, code, detail);
+}
+
+function RSceneSystemResourceWorld(value)
+{
+    if (RSceneSystemResourceMissing(value)) return void;
+    try
+    {
+        if (!RSceneSystemResourceMissing(value.memory)
+            && !RSceneSystemResourceMissing(value.memory.regions))
+            return value;
+    }
+    catch (e)
+    {
+    }
+    try
+    {
+        if (!RSceneSystemResourceMissing(value.world) && value.world !== value)
+            return RSceneSystemResourceWorld(value.world);
+    }
+    catch (e2)
+    {
+    }
+    try
+    {
+        if (!RSceneSystemResourceMissing(value.host)
+            && !RSceneSystemResourceMissing(value.host.world))
+            return RSceneSystemResourceWorld(value.host.world);
+    }
+    catch (e3)
+    {
+    }
+    return void;
+}
+
+function RSceneSystemResourceRead32(world, address)
+{
+    if (RSceneSystemResourceMissing(world) || RSceneSystemResourceMissing(world.memory))
+        throw new global.Exception('RESOURCE_WORLD_MEMORY_MISSING');
+    var fn = RSceneSystemResourceGlobal('RMemoryRead32');
+    if (RSceneSystemResourceIsFunction(fn) != 1)
+        throw new global.Exception('RESOURCE_MEMORY_READ32_MISSING');
+    var value = fn(world.memory, RSceneSystemResourceU32(address));
+    if (typeof value != 'Integer')
+        throw new global.Exception('RESOURCE_MEMORY_READ32_INVALID');
+    return RSceneSystemResourceU32(value);
+}
+
+function RSceneSystemResourceRead8(world, address)
+{
+    if (RSceneSystemResourceMissing(world) || RSceneSystemResourceMissing(world.memory))
+        throw new global.Exception('RESOURCE_WORLD_MEMORY_MISSING');
+    var fn = RSceneSystemResourceGlobal('RMemoryRead8');
+    if (RSceneSystemResourceIsFunction(fn) != 1)
+        throw new global.Exception('RESOURCE_MEMORY_READ8_MISSING');
+    var value = fn(world.memory, RSceneSystemResourceU32(address));
+    if (typeof value != 'Integer')
+        throw new global.Exception('RESOURCE_MEMORY_READ8_INVALID');
+    return RSceneSystemResourceU8(value);
+}
+
+function RSceneSystemResourceWrite32(world, address, value)
+{
+    if (RSceneSystemResourceMissing(world) || RSceneSystemResourceMissing(world.memory))
+        throw new global.Exception('RESOURCE_WORLD_MEMORY_MISSING');
+    var fn = RSceneSystemResourceGlobal('RMemoryWrite32');
+    if (RSceneSystemResourceIsFunction(fn) != 1)
+        throw new global.Exception('RESOURCE_MEMORY_WRITE32_MISSING');
+    fn(world.memory, RSceneSystemResourceU32(address), RSceneSystemResourceU32(value));
+}
+
+function RSceneSystemResourceWrite8(world, address, value)
+{
+    if (RSceneSystemResourceMissing(world) || RSceneSystemResourceMissing(world.memory))
+        throw new global.Exception('RESOURCE_WORLD_MEMORY_MISSING');
+    var fn = RSceneSystemResourceGlobal('RMemoryWrite8');
+    if (RSceneSystemResourceIsFunction(fn) != 1)
+        throw new global.Exception('RESOURCE_MEMORY_WRITE8_MISSING');
+    fn(world.memory, RSceneSystemResourceU32(address), RSceneSystemResourceU8(value));
+}
+
+function RSceneSystemResourceAscii(code)
+{
+    // TJS2 dictionaries are not enumerable and String.fromCharCode is not
+    // assumed; a fixed printable table keeps byte-to-character mapping local.
+    var printable = ' !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
+    if (code < 32 || code > 126) return '';
+    return printable.charAt(code - 32);
+}
+
+function RSceneSystemResourceReadPath(world, pointer)
+{
+    if (typeof pointer != 'Integer')
+        return %[ok:0, code:'RESOURCE_PATH_NOT_INTEGER'];
+    var ptr = RSceneSystemResourceU32(pointer);
+    if (ptr == 0)
+        return %[ok:0, code:'RESOURCE_PATH_NULL'];
+    var nul = RSceneSystemResourceGlobal('RSceneSystemStringNulLength');
+    var length = 0;
+    if (RSceneSystemResourceIsFunction(nul) == 1)
+    {
+        try { length = nul(world, ptr, RSceneSystemResourcePathLimit, 'RESOURCE_PATH'); }
+        catch (e)
+        {
+            return %[ok:0, code:'RESOURCE_PATH_UNREADABLE',
+                detail:RSceneSystemResourceExceptionText(e)];
+        }
+    }
+    else
+    {
+        var guard = 0;
+        while (guard < RSceneSystemResourcePathLimit)
+        {
+            var probe = 0;
+            try { probe = RSceneSystemResourceRead8(world, RSceneSystemResourceAddr(ptr, guard)); }
+            catch (e2)
+            {
+                return %[ok:0, code:'RESOURCE_PATH_UNREADABLE',
+                    detail:RSceneSystemResourceExceptionText(e2)];
+            }
+            if (probe == 0) break;
+            guard = guard + 1;
+        }
+        length = guard;
+    }
+    if (typeof length != 'Integer' || length <= 0 || length >= RSceneSystemResourcePathLimit)
+        return %[ok:0, code:'RESOURCE_PATH_LENGTH_INVALID', detail:'' + length];
+    var text = '';
+    var index = 0;
+    while (index < length)
+    {
+        var code = 0;
+        try
+        {
+            var reader = RSceneSystemResourceGlobal('RSceneSystemStringRead8');
+            if (RSceneSystemResourceIsFunction(reader) == 1)
+                code = reader(world, RSceneSystemResourceAddr(ptr, index));
+            else
+                code = RSceneSystemResourceRead8(world, RSceneSystemResourceAddr(ptr, index));
+        }
+        catch (e3)
+        {
+            return %[ok:0, code:'RESOURCE_PATH_READ_FAILED', index:index,
+                detail:RSceneSystemResourceExceptionText(e3)];
+        }
+        if (typeof code != 'Integer' || code < 32 || code > 126)
+            return %[ok:0, code:'RESOURCE_PATH_NON_ASCII', index:index, byte:code];
+        text = text + RSceneSystemResourceAscii(code);
+        index = index + 1;
+    }
+    if (text == '')
+        return %[ok:0, code:'RESOURCE_PATH_EMPTY'];
+    return %[ok:1, text:text, bytes:length];
+}
+
+function RSceneSystemResourceNormalizeName(name)
+{
+    if (RSceneSystemResourceMissing(name)) return '';
+    var fn = RSceneSystemResourceGlobal('RSceneELGResolverNormalizeName');
+    if (RSceneSystemResourceIsFunction(fn) == 1)
+    {
+        try { return '' + fn(name); }
+        catch (e)
+        {
+        }
+    }
+    var source = '' + name;
+    var output = '';
+    var index = 0;
+    while (index < source.length)
+    {
+        var ch = source.substr(index, 1);
+        if (ch == '\\') ch = '/';
+        if (ch != '/' || output == '' || output.substr(output.length - 1, 1) != '/')
+            output = output + ch;
+        index = index + 1;
+    }
+    while (output.length > 0 && output.substr(0, 1) == '/')
+        output = output.substr(1);
+    while (output.length > 0 && output.substr(output.length - 1, 1) == '/')
+        output = output.substr(0, output.length - 1);
+    return output.toLowerCase();
+}
+
+function RSceneSystemResourceState(world, create)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return void;
+    var memory = RSceneSystemResourceProp(w, 'memory');
+    if (RSceneSystemResourceMissing(memory)
+        || RSceneSystemResourceMissing(RSceneSystemResourceProp(memory, 'regions')))
+        return void;
+    var index = 0;
+    while (index < RSceneSystemResourceStates.count)
+    {
+        var state = RSceneSystemResourceStates[index];
+        if (!RSceneSystemResourceMissing(state) && state.memory === memory)
+        {
+            state.world = w;
+            return state;
+        }
+        index = index + 1;
+    }
+    if (create != 1) return void;
+    var created = %[
+        kind:'r-scene-system-resource-state',
+        version:RSceneSystemResourceNativeVersion,
+        memory:memory,
+        world:w,
+        seq:0,
+        objects:[],
+        by_addr:%[],
+        by_name:%[],
+        cache:%[],
+        cache_rows:[],
+        resolver:void,
+        resolver_source:'',
+        created:0,
+        released:0,
+        failed:0,
+        clones:0,
+        clone_failures:0,
+        province_updates:0,
+        pixel_reads:0,
+        pixel_writes:0,
+        cache_loads:0,
+        cache_reuses:0,
+        layer_destroyed:0,
+        resolver_missing:0,
+        window_missing:0,
+        primary_layer_missing:0,
+        unknown_release_queries:0,
+        unknown_object_queries:0,
+        last_error:'',
+        last_handle:0,
+        last_resource_id:'',
+        last_path:'',
+        last_width:0,
+        last_height:0,
+        last_offset_x:0,
+        last_offset_y:0,
+        last_flag:0,
+        last_return:0,
+        last_cache_key:'',
+        last_image_size_verified:0,
+        last_clone_of:0,
+        last_clone_mode:0,
+        last_province_rect:void,
+        last_pixel:void,
+        last_release:void
+    ];
+    RSceneSystemResourceStates.push(created);
+    return created;
+}
+
+function RSceneSystemResourceHasResolve(object)
+{
+    if (RSceneSystemResourceMissing(object)) return 0;
+    return (RSceneSystemResourceIsFunction(RSceneSystemResourceProp(object, 'resolve')) == 1) ? 1 : 0;
+}
+
+function RSceneSystemResourceResolverFrom(value)
+{
+    if (RSceneSystemResourceHasResolve(value) == 1) return value;
+    var names = ['resource_resolver', 'elg_resolver', 'elgResolver', 'resolver'];
+    var index = 0;
+    while (index < names.count)
+    {
+        var candidate = RSceneSystemResourceProp(value, names[index]);
+        if (RSceneSystemResourceHasResolve(candidate) == 1) return candidate;
+        index = index + 1;
+    }
+    return void;
+}
+
+function RSceneSystemResourceFindCatalog(world)
+{
+    var value = RSceneSystemResourceProp(world, 'elg_catalog');
+    if (!RSceneSystemResourceMissing(value)) return value;
+    var session = RSceneSystemResourceProp(world, 'session');
+    value = RSceneSystemResourceProp(session, 'elg_catalog');
+    if (!RSceneSystemResourceMissing(value)) return value;
+    value = RSceneSystemResourceProp(session, 'catalog');
+    if (!RSceneSystemResourceMissing(value)) return value;
+    var init = RSceneSystemResourceProp(world, 'init');
+    value = RSceneSystemResourceProp(init, 'elg_catalog');
+    if (!RSceneSystemResourceMissing(value)) return value;
+    value = RSceneSystemResourceGlobal('RSceneELGAssetCatalog');
+    if (!RSceneSystemResourceMissing(value)) return value;
+    return void;
+}
+
+function RSceneSystemResourceFindResolver(world, state)
+{
+    var cached = RSceneSystemResourceProp(state, 'resolver');
+    if (RSceneSystemResourceHasResolve(cached) == 1) return cached;
+    var candidates = [
+        RSceneSystemResourceProp(world, 'system_resource_resolver'),
+        RSceneSystemResourceProp(world, 'elg_resolver'),
+        RSceneSystemResourceProp(world, 'resource_resolver'),
+        RSceneSystemResourceProp(world, 'session'),
+        RSceneSystemResourceProp(world, 'init'),
+        RSceneSystemResourceGlobal('RSceneSystemResourceResolverCurrent'),
+        RSceneSystemResourceGlobal('RSceneELGResolverCurrent')
+    ];
+    var index = 0;
+    while (index < candidates.count)
+    {
+        var resolver = RSceneSystemResourceResolverFrom(candidates[index]);
+        if (!RSceneSystemResourceMissing(resolver))
+        {
+            if (!RSceneSystemResourceMissing(state))
+            {
+                state.resolver = resolver;
+                state.resolver_source = 'existing';
+            }
+            return resolver;
+        }
+        index = index + 1;
+    }
+    var create = RSceneSystemResourceGlobal('RSceneELGResolverCreate');
+    if (RSceneSystemResourceIsFunction(create) == 1)
+    {
+        var catalog = RSceneSystemResourceFindCatalog(world);
+        if (!RSceneSystemResourceMissing(catalog))
+        {
+            var fallback = RSceneSystemResourceProp(world, 'elg_fallback_resolver');
+            if (RSceneSystemResourceMissing(fallback))
+                fallback = RSceneSystemResourceGlobal('RSceneELGResolverFallback');
+            var built = void;
+            try { built = create(catalog, fallback); }
+            catch (e) { built = void; }
+            if (RSceneSystemResourceHasResolve(built) == 1)
+            {
+                if (!RSceneSystemResourceMissing(state))
+                {
+                    state.resolver = built;
+                    state.resolver_source = 'created:RSceneELGResolverCreate';
+                }
+                return built;
+            }
+        }
+    }
+    return void;
+}
+
+function RSceneSystemResourceNum(object, name, fallback)
+{
+    var value = RSceneSystemResourceProp(object, name);
+    if (typeof value == 'Integer' || typeof value == 'Real') return 0 + value;
+    return fallback;
+}
+
+function RSceneSystemResourceText(object, name, fallback)
+{
+    var value = RSceneSystemResourceProp(object, name);
+    if (typeof value == 'String') return '' + value;
+    return fallback;
+}
+
+function RSceneSystemResourceResolve(world, state, name)
+{
+    var resolver = RSceneSystemResourceFindResolver(world, state);
+    if (RSceneSystemResourceMissing(resolver))
+    {
+        if (!RSceneSystemResourceMissing(state))
+            state.resolver_missing = (0 + state.resolver_missing) + 1;
+        return %[ok:0, code:'RESOURCE_RESOLVER_MISSING'];
+    }
+    var fn = RSceneSystemResourceProp(resolver, 'resolve');
+    if (RSceneSystemResourceIsFunction(fn) != 1)
+        return %[ok:0, code:'RESOURCE_RESOLVE_METHOD_MISSING'];
+    var result = void;
+    try { result = resolver.resolve(%[name:name]); }
+    catch (e)
+    {
+        return %[ok:0, code:'RESOURCE_RESOLVE_EXCEPTION',
+            detail:RSceneSystemResourceExceptionText(e)];
+    }
+    if (RSceneSystemResourceMissing(result))
+        return %[ok:0, code:'RESOURCE_RESOLVE_EMPTY'];
+    if (RSceneSystemResourceNum(result, 'ok', 0) != 1)
+    {
+        return %[ok:0,
+            code:RSceneSystemResourceText(result, 'code', 'RESOURCE_NOT_BOUND'),
+            detail:RSceneSystemResourceText(result, 'detail', ''),
+            resource_id:RSceneSystemResourceText(result, 'resource_id', name)];
+    }
+    var path = RSceneSystemResourceText(result, 'path', '');
+    if (path == '')
+        return %[ok:0, code:'RESOURCE_PATH_MISSING',
+            resource_id:RSceneSystemResourceText(result, 'resource_id', name)];
+    var width = RSceneSystemResourceNum(result, 'w', 0);
+    var height = RSceneSystemResourceNum(result, 'h', 0);
+    if (width <= 0 || height <= 0)
+        return %[ok:0, code:'RESOURCE_SIZE_INVALID', detail:'' + width + 'x' + height,
+            resource_id:RSceneSystemResourceText(result, 'resource_id', name)];
+    return %[ok:1,
+        resource_id:RSceneSystemResourceText(result, 'resource_id', name),
+        path:path,
+        w:Math.floor(width),
+        h:Math.floor(height),
+        offset_x:Math.floor(RSceneSystemResourceNum(result, 'offset_x', 0)),
+        offset_y:Math.floor(RSceneSystemResourceNum(result, 'offset_y', 0)),
+        archive:RSceneSystemResourceText(result, 'archive', ''),
+        entry:RSceneSystemResourceText(result, 'entry', ''),
+        content_hash:RSceneSystemResourceText(result, 'content_hash', '')];
+}
+
+function RSceneSystemResourceLayerAttach(world)
+{
+    var win = RSceneSystemResourceGlobal('UIStoryWin');
+    if (RSceneSystemResourceMissing(win))
+        return %[ok:0, code:'RESOURCE_WINDOW_MISSING'];
+    var parent = RSceneSystemResourceProp(win, 'primaryLayer');
+    if (RSceneSystemResourceMissing(parent))
+        parent = RSceneSystemResourceProp(win, 'stageLayer');
+    if (RSceneSystemResourceMissing(parent))
+        parent = win;
+    if (RSceneSystemResourceMissing(parent))
+        return %[ok:0, code:'RESOURCE_PRIMARY_LAYER_MISSING'];
+    // Layer is a native class identifier, not a global dictionary member;
+    // construct it directly and let the try/catch report a real failure.
+    var layer = void;
+    try { layer = UOTANewLayer(win, parent); }
+    catch (e)
+    {
+        return %[ok:0, code:'RESOURCE_LAYER_CREATE_EXCEPTION',
+            detail:RSceneSystemResourceExceptionText(e)];
+    }
+    if (RSceneSystemResourceMissing(layer))
+        return %[ok:0, code:'RESOURCE_LAYER_CREATE_EMPTY'];
+    try { layer.visible = false; }
+    catch (eHide)
+    {
+        return %[ok:0, code:'RESOURCE_LAYER_HIDE_EXCEPTION',
+            detail:RSceneSystemResourceExceptionText(eHide)];
+    }
+    try { layer.left = 0; layer.top = 0; }
+    catch (ePos)
+    {
+    }
+    return %[ok:1, layer:layer, parent:parent, win:win];
+}
+
+function RSceneSystemResourceLoadLayer(world, path)
+{
+    var attached = RSceneSystemResourceLayerAttach(world);
+    if (attached.ok != 1) return attached;
+    var layer = attached.layer;
+    var loadImages = RSceneSystemResourceProp(layer, 'loadImages');
+    if (RSceneSystemResourceIsFunction(loadImages) != 1)
+    {
+        RSceneSystemResourceReleaseLayer(attached.win, layer);
+        return %[ok:0, code:'RESOURCE_LAYER_LOADIMAGES_MISSING'];
+    }
+    var loadReturn = void;
+    try { loadReturn = layer.loadImages(UOTAStorageName(path)); }
+    catch (eLoad)
+    {
+        RSceneSystemResourceReleaseLayer(attached.win, layer);
+        return %[ok:0, code:'RESOURCE_LAYER_LOAD_EXCEPTION', path:path,
+            detail:RSceneSystemResourceExceptionText(eLoad)];
+    }
+    try { layer.visible = false; }
+    catch (eHide2)
+    {
+    }
+    var setSize = RSceneSystemResourceProp(layer, 'setSizeToImageSize');
+    if (RSceneSystemResourceIsFunction(setSize) == 1)
+    {
+        try { layer.setSizeToImageSize(); }
+        catch (eSize)
+        {
+        }
+    }
+    var imageW = RSceneSystemResourceNum(layer, 'imageWidth', -1);
+    var imageH = RSceneSystemResourceNum(layer, 'imageHeight', -1);
+    if (imageW <= 0 || imageH <= 0)
+    {
+        RSceneSystemResourceReleaseLayer(attached.win, layer);
+        return %[ok:0, code:'RESOURCE_LAYER_IMAGE_EMPTY', path:path,
+            detail:'' + imageW + 'x' + imageH];
+    }
+    return %[ok:1, layer:layer, w:Math.floor(imageW), h:Math.floor(imageH),
+        load_return:loadReturn, win:attached.win, parent:attached.parent];
+}
+
+function RSceneSystemResourceReleaseLayer(win, layer)
+{
+    var result = %[detached:0, cleared:0, hidden:0];
+    if (RSceneSystemResourceMissing(layer)) return result;
+    // This krkrz Layer.parent setter leaves the parent pointer uninitialized
+    // when the argument is null (visual/LayerIntf.cpp parent setter), so a
+    // parent=null detach is not safe on this build.  Release the heavy bitmap
+    // through the real setImageSize(0,0), hide the shell and try the window
+    // remove method; the remaining empty child shell is a target-engine
+    // limitation and is reported as such.
+    try
+    {
+        var removeFn = RSceneSystemResourceProp(win, 'remove');
+        if (RSceneSystemResourceIsFunction(removeFn) == 1) removeFn(layer);
+    }
+    catch (eRemove)
+    {
+    }
+    try
+    {
+        var setImageSize = RSceneSystemResourceProp(layer, 'setImageSize');
+        if (RSceneSystemResourceIsFunction(setImageSize) == 1)
+        {
+            // This krkrz build rejects a 0x0 image size.  A 1x1 hidden shell
+            // releases the full converted bitmap while keeping the native
+            // object valid; the exact target-engine constraint is reported in
+            // the status and the execution report.
+            setImageSize(1, 1);
+            var iw = RSceneSystemResourceNum(layer, 'imageWidth', -1);
+            var ih = RSceneSystemResourceNum(layer, 'imageHeight', -1);
+            if (iw >= 0 && iw <= 1 && ih >= 0 && ih <= 1) result.cleared = 1;
+        }
+    }
+    catch (eClear)
+    {
+    }
+    try
+    {
+        layer.visible = false;
+        result.hidden = 1;
+    }
+    catch (eHide)
+    {
+    }
+    try
+    {
+        if (RSceneSystemResourceMissing(layer.parent)) result.detached = 1;
+    }
+    catch (eParent)
+    {
+    }
+    RSceneSystemResourceLog('LAYER_RELEASE', 'cleared=' + result.cleared
+        + ' hidden=' + result.hidden + ' detached=' + result.detached);
+    return result;
+}
+
+function RSceneSystemResourceAllocObject(world)
+{
+    var service = RSceneSystemResourceProp(world, 'low_control_service');
+    if (RSceneSystemResourceMissing(service))
+        service = RSceneSystemResourceProp(RSceneSystemResourceProp(world, 'init'), 'low_control_service');
+    if (RSceneSystemResourceMissing(service))
+        return %[ok:0, code:'RESOURCE_SCRIPT_SERVICE_MISSING'];
+    if (RSceneSystemResourceMissing(service.memory) || service.memory !== world.memory)
+        return %[ok:0, code:'RESOURCE_SCRIPT_SERVICE_MEMORY_MISMATCH'];
+    var alloc = RSceneSystemResourceGlobal('RSceneProductLowControlScriptAlloc');
+    if (RSceneSystemResourceIsFunction(alloc) != 1)
+        return %[ok:0, code:'RESOURCE_SCRIPT_ALLOC_MISSING'];
+    var address = 0;
+    try { address = alloc(service, RSceneSystemResourceObjectSize); }
+    catch (e)
+    {
+        return %[ok:0, code:'RESOURCE_SCRIPT_ALLOC_FAILED',
+            detail:RSceneSystemResourceExceptionText(e)];
+    }
+    if (typeof address != 'Integer' || address == 0)
+        return %[ok:0, code:'RESOURCE_SCRIPT_ALLOC_EMPTY'];
+    return %[ok:1, addr:RSceneSystemResourceU32(address), source:'lowScriptAlloc'];
+}
+
+function RSceneSystemResourceWriteObject(world, address, width, height)
+{
+    var a = RSceneSystemResourceU32(address);
+    RSceneSystemResourceWrite32(world, a, RSceneSystemResourceObjectVtable);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x04), 0);
+    // 0x4D46D0 does not initialize +0x08.  The canonical ScriptAlloc arena is
+    // zero-filled, so the explicit zero below is a deterministic target fact,
+    // not a claim about an original initializer.
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x08), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x10), 0xffffffff);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x24), width);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x28), height);
+    // +0x2C is written by the original virtual +0x54 with the 0x530C9C
+    // manager list argument.  This target does not fabricate that manager, so
+    // the slot stays 0 and the manager list/count are not claimed.
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x2c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x30), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x34), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x38), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x3c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x44), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x48), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x4c), 0);
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(a, 0x50), 0);
+    // 0x454340 sets +0x51 = 1 on the real load-success path.  This is the
+    // evidenced success flag used here.  +0x50 is the decode-branch byte and
+    // is not claimed.
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(a, 0x51), 1);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x54), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x58), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x5c), 0);
+    // Original pixel pointer/size are not implemented by this target Layer
+    // bridge.  They stay 0 and are reported as a gap.
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x60), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x64), 0);
+}
+
+function RSceneSystemResourceInvalidateObject(world, address)
+{
+    var a = RSceneSystemResourceU32(address);
+    RSceneSystemResourceWrite32(world, a, 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x04), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x08), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x0c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x10), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x24), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x28), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x2c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x38), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x3c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x40), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x48), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x4c), 0);
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(a, 0x50), 0);
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(a, 0x51), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x54), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x58), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x5c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x60), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(a, 0x64), 0);
+}
+
+function RSceneSystemResourceDropCache(state, cache)
+{
+    var released = %[detached:0, cleared:0, hidden:0];
+    if (RSceneSystemResourceMissing(state) || RSceneSystemResourceMissing(cache))
+        return released;
+    if (!RSceneSystemResourceMissing(cache.layer))
+        released = RSceneSystemResourceReleaseLayer(cache.win, cache.layer);
+    cache.layer = void;
+    cache.released = released;
+    cache.removed = 1;
+    cache.refs = 0;
+    state.layer_destroyed = (0 + state.layer_destroyed) + 1;
+    return released;
+}
+
+function RSceneSystemResourceNameEntry(state, key, entry)
+{
+    if (RSceneSystemResourceMissing(state) || RSceneSystemResourceMissing(entry)) return;
+    var list = RSceneSystemResourceProp(state.by_name, key);
+    if (RSceneSystemResourceMissing(list))
+    {
+        list = [];
+        state.by_name[key] = list;
+    }
+    list.push(entry);
+}
+
+function RSceneSystemResourceCreate(world, state, name, flag)
+{
+    var key = RSceneSystemResourceNormalizeName(name);
+    var resolved = RSceneSystemResourceResolve(world, state, name);
+    if (resolved.ok != 1)
+    {
+        var detail = '';
+        if (!RSceneSystemResourceMissing(resolved.detail)) detail = '' + resolved.detail;
+        if (!RSceneSystemResourceMissing(resolved.resource_id))
+            detail = detail + ' id=' + resolved.resource_id;
+        RSceneSystemResourceRecordFailure(state, resolved.code, detail);
+        state.last_return = 0;
+        return 0;
+    }
+    var pathKey = RSceneSystemResourceNormalizeName(resolved.path);
+    var cache = RSceneSystemResourceProp(state.cache, pathKey);
+    var createdCache = 0;
+    if (RSceneSystemResourceMissing(cache) || cache.removed == 1)
+    {
+        var loaded = RSceneSystemResourceLoadLayer(world, resolved.path);
+        if (loaded.ok != 1)
+        {
+            if (loaded.code == 'RESOURCE_WINDOW_MISSING')
+                state.window_missing = (0 + state.window_missing) + 1;
+            if (loaded.code == 'RESOURCE_PRIMARY_LAYER_MISSING')
+                state.primary_layer_missing = (0 + state.primary_layer_missing) + 1;
+            var layerDetail = RSceneSystemResourceText(loaded, 'path', resolved.path);
+            if (!RSceneSystemResourceMissing(loaded.detail))
+                layerDetail = layerDetail + ' ' + loaded.detail;
+            RSceneSystemResourceRecordFailure(state, loaded.code, layerDetail);
+            state.last_return = 0;
+            return 0;
+        }
+        cache = %[
+            kind:'r-scene-system-resource-pixel-cache',
+            key:pathKey,
+            path:resolved.path,
+            layer:loaded.layer,
+            win:loaded.win,
+            image_w:loaded.w,
+            image_h:loaded.h,
+            expected_w:resolved.w,
+            expected_h:resolved.h,
+            image_size_verified:((loaded.w == resolved.w && loaded.h == resolved.h) ? 1 : 0),
+            image_size_source:'Layer.imageWidth/imageHeight',
+            load_return:loaded.load_return,
+            refs:0,
+            loads:1,
+            reuse:0,
+            removed:0,
+            last_flag:flag
+        ];
+        state.cache[pathKey] = cache;
+        state.cache_rows.push(cache);
+        state.cache_loads = (0 + state.cache_loads) + 1;
+        createdCache = 1;
+    }
+    else
+    {
+        cache.reuse = (0 + cache.reuse) + 1;
+        cache.last_flag = flag;
+        state.cache_reuses = (0 + state.cache_reuses) + 1;
+    }
+    var allocation = RSceneSystemResourceAllocObject(world);
+    if (allocation.ok != 1)
+    {
+        if (createdCache == 1)
+            RSceneSystemResourceDropCache(state, cache);
+        RSceneSystemResourceRecordFailure(state, allocation.code,
+            RSceneSystemResourceText(allocation, 'detail', ''));
+        state.last_return = 0;
+        return 0;
+    }
+    var addr = allocation.addr;
+    var attach = void;
+    try
+    {
+        RSceneSystemResourceWriteObject(world, addr, resolved.w, resolved.h);
+        attach = RSceneSystemResourceBitmapAttach(world, cache, addr,
+            resolved.w, resolved.h, flag);
+        if (attach.ok != 1)
+        {
+            RSceneSystemResourceInvalidateObject(world, addr);
+            if (createdCache == 1)
+                RSceneSystemResourceDropCache(state, cache);
+            RSceneSystemResourceRecordFailure(state, attach.code,
+                RSceneSystemResourceText(attach, 'detail', ''));
+            state.last_return = 0;
+            return 0;
+        }
+    }
+    catch (eWrite)
+    {
+        if (createdCache == 1)
+            RSceneSystemResourceDropCache(state, cache);
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_OBJECT_WRITE_EXCEPTION',
+            RSceneSystemResourceExceptionText(eWrite));
+        state.last_return = 0;
+        return 0;
+    }
+    state.seq = (0 + state.seq) + 1;
+    cache.refs = (0 + cache.refs) + 1;
+    var entry = %[
+        kind:'r-scene-system-resource-object',
+        seq:state.seq,
+        addr:addr,
+        name:'' + name,
+        key:key,
+        resource_id:resolved.resource_id,
+        path:resolved.path,
+        cache_key:pathKey,
+        width:resolved.w,
+        height:resolved.h,
+        offset_x:resolved.offset_x,
+        offset_y:resolved.offset_y,
+        archive:resolved.archive,
+        entry_name:resolved.entry,
+        content_hash:resolved.content_hash,
+        flag:flag,
+        live:1,
+        released:0,
+        alloc_source:allocation.source,
+        resolver_source:state.resolver_source,
+        load_source:'Layer.loadImages',
+        pixel_pointer_implemented:1,
+        bitmap_bytes_implemented:1,
+        pixel_pointer:attach.bits,
+        pixel_size:attach.size,
+        pitch:attach.pitch,
+        bpp:attach.bpp,
+        province_pointer:attach.province,
+        province_list:attach.list,
+        province_list_count:attach.province_count,
+        palette_implemented:0,
+        manager_slot_claimed:0,
+        clone_of:0,
+        clone_mode:0,
+        clone_pixel_copy:0,
+        province_updates:0
+    ];
+    state.by_addr['' + addr] = entry;
+    RSceneSystemResourceNameEntry(state, key, entry);
+    state.objects.push(entry);
+    state.created = (0 + state.created) + 1;
+    state.last_handle = addr;
+    state.last_resource_id = entry.resource_id;
+    state.last_path = entry.path;
+    state.last_width = entry.width;
+    state.last_height = entry.height;
+    state.last_offset_x = entry.offset_x;
+    state.last_offset_y = entry.offset_y;
+    state.last_flag = flag;
+    state.last_return = addr;
+    state.last_cache_key = pathKey;
+    state.last_image_size_verified = cache.image_size_verified;
+    RSceneSystemResourceLog('CREATE', 'handle=' + addr + ' id=' + entry.resource_id
+        + ' path=' + entry.path + ' w=' + entry.width + ' h=' + entry.height
+        + ' flag=' + flag + ' cache=' + pathKey + ' refs=' + cache.refs);
+    return addr;
+}
+
+function RSceneSystemResourceRelease(world, state, handle)
+{
+    if (typeof handle != 'Integer') return 2;
+    var addr = RSceneSystemResourceU32(handle);
+    if (addr == 0) return 1;
+    if (RSceneSystemResourceMissing(state)) return 2;
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + addr);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1) return 2;
+    entry.live = 0;
+    entry.released = 1;
+    var zeroed = 0;
+    try
+    {
+        RSceneSystemResourceInvalidateObject(world, addr);
+        zeroed = 1;
+    }
+    catch (eZero)
+    {
+        RSceneSystemResourceRecordError(state, 'RESOURCE_OBJECT_INVALIDATE_EXCEPTION',
+            RSceneSystemResourceExceptionText(eZero));
+    }
+    var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+    var released = %[detached:0, cleared:0, hidden:0];
+    var refsAfter = 0;
+    if (!RSceneSystemResourceMissing(cache) && cache.refs > 0)
+    {
+        cache.refs = (0 + cache.refs) - 1;
+        refsAfter = cache.refs;
+        if (cache.refs == 0)
+            released = RSceneSystemResourceDropCache(state, cache);
+    }
+    entry.object_zeroed = zeroed;
+    entry.layer_detached = released.detached;
+    entry.layer_cleared = released.cleared;
+    entry.layer_hidden = released.hidden;
+    entry.cache_refs_after = refsAfter;
+    state.released = (0 + state.released) + 1;
+    state.last_release = %[
+        handle:addr,
+        resource_id:entry.resource_id,
+        path:entry.path,
+        cache_key:entry.cache_key,
+        layer_detached:released.detached,
+        layer_cleared:released.cleared,
+        layer_hidden:released.hidden,
+        object_zeroed:zeroed,
+        cache_refs_after:refsAfter,
+        status:'released'
+    ];
+    RSceneSystemResourceLog('RELEASE', 'handle=' + addr + ' id=' + entry.resource_id
+        + ' cache=' + entry.cache_key + ' refs=' + refsAfter
+        + ' cleared=' + released.cleared + ' detached=' + released.detached);
+    return 0;
+}
+
+function RSceneSystemResourceAllocBytes(world, size)
+{
+    var service = RSceneSystemResourceProp(world, 'low_control_service');
+    if (RSceneSystemResourceMissing(service))
+        service = RSceneSystemResourceProp(RSceneSystemResourceProp(world, 'init'), 'low_control_service');
+    if (RSceneSystemResourceMissing(service))
+        return %[ok:0, code:'RESOURCE_BITMAP_SERVICE_MISSING'];
+    if (RSceneSystemResourceMissing(service.memory) || service.memory !== world.memory)
+        return %[ok:0, code:'RESOURCE_BITMAP_SERVICE_MEMORY_MISMATCH'];
+    var alloc = RSceneSystemResourceGlobal('RSceneProductLowControlScriptAlloc');
+    if (RSceneSystemResourceIsFunction(alloc) != 1)
+        return %[ok:0, code:'RESOURCE_BITMAP_ALLOC_MISSING'];
+    var want = RSceneSystemResourceU32(size);
+    if (want <= 0 || want > 0x1000000)
+        return %[ok:0, code:'RESOURCE_BITMAP_SIZE_INVALID', size:size];
+    var addr = 0;
+    try { addr = alloc(service, want); }
+    catch (eAlloc)
+    {
+        return %[ok:0, code:'RESOURCE_BITMAP_ALLOC_FAILED',
+            detail:RSceneSystemResourceExceptionText(eAlloc)];
+    }
+    if (typeof addr != 'Integer' || addr == 0)
+        return %[ok:0, code:'RESOURCE_BITMAP_ALLOC_EMPTY'];
+    return %[ok:1, addr:RSceneSystemResourceU32(addr), size:want];
+}
+
+function RSceneSystemResourceBitmapFill(world, layer, bits, width, height, pitch)
+{
+    var getMain = RSceneSystemResourceProp(layer, 'getMainPixel');
+    var getMask = RSceneSystemResourceProp(layer, 'getMaskPixel');
+    if (RSceneSystemResourceIsFunction(getMain) != 1
+        || RSceneSystemResourceIsFunction(getMask) != 1)
+        return %[ok:0, code:'RESOURCE_BITMAP_PIXEL_GETTER_MISSING'];
+    var y = 0;
+    while (y < height)
+    {
+        var x = 0;
+        while (x < width)
+        {
+            var rgb = RSceneSystemResourceU32(getMain(x, y)) & 0xffffff;
+            var mask = RSceneSystemResourceU8(getMask(x, y));
+            RSceneSystemResourceWrite32(world,
+                RSceneSystemResourceAddr(bits, y * pitch + x * 4),
+                RSceneSystemResourceU32(mask * 16777216 + rgb));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return %[ok:1, pixels:width * height];
+}
+
+function RSceneSystemResourceBitmapAttach(world, cache, addr, width, height, flag)
+{
+    var pitch = width * 4;
+    var size = pitch * height;
+    var bits = 0;
+    var filled = %[ok:1, pixels:0, layer_only:1];
+    // H21 target adapter: keep the real decoded Layer as the pixel source and
+    // do not materialize the original 800*600 guest bitmap.  Small images keep
+    // the byte-backed path; large frames use Layer.getMainPixel/getMaskPixel
+    // in RSceneSystemResourcePixelRead.
+    if (width * height <= 0x10000)
+    {
+        var allocation = RSceneSystemResourceAllocBytes(world, size);
+        if (allocation.ok != 1) return allocation;
+        bits = allocation.addr;
+        filled = RSceneSystemResourceBitmapFill(world, cache.layer, bits, width, height, pitch);
+        if (filled.ok != 1) return filled;
+    }
+    else
+    {
+        size = 0;
+    }
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x04), width);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x08), height);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x0c), pitch);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x38), bits);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x3c), bits);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x40), 32);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x48), size);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x30), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x34), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x4c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x54), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x58), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x5c), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x60), bits);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x64), size);
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(addr, 0x50), 1);
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(addr, 0x51), 1);
+    var province = 0, list = 0, provinceCount = 0;
+    if ((flag & 2) != 0)
+    {
+        var provinceAlloc = RSceneSystemResourceAllocBytes(world, 0x24);
+        if (provinceAlloc.ok != 1) return provinceAlloc;
+        province = provinceAlloc.addr;
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x04), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x08), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x0c), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x10), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x14), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x18), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x1c), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x20), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x54), province);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x58), province);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x5c), 0);
+        // 0x454340 initializes the province container with the full image rect.
+        provinceCount = RSceneSystemResourceBitmapProvinceAdd(world, addr, 0, 0, width, height);
+        if (provinceCount != 1)
+            return %[ok:0, code:'RESOURCE_PROVINCE_INIT_FAILED', count:provinceCount];
+        list = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(addr, 0x5c));
+    }
+    return %[ok:1, bits:bits, pitch:pitch, size:size, bpp:32,
+        province:province, list:list, province_count:provinceCount,
+        fill_pixels:filled.pixels];
+}
+
+function RSceneSystemResourceBitmapClone(world, source, target, mode)
+{
+    var width = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x04));
+    var height = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x08));
+    var pitch = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x0c));
+    var bpp = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x40));
+    var sourceBits = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x3c));
+    var sourcePtr = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x60));
+    var sourceSize = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x64));
+    if (width == 0 || height == 0 || pitch == 0 || bpp != 32 || sourceSize == 0)
+        return %[ok:0, code:'RESOURCE_BITMAP_SOURCE_UNSUPPORTED',
+            width:width, height:height, pitch:pitch, bpp:bpp, size:sourceSize];
+    if (sourcePtr == 0 && sourceBits == 0)
+        return %[ok:0, code:'RESOURCE_BITMAP_SOURCE_BYTES_MISSING'];
+    var copyPtr = (sourcePtr != 0) ? sourcePtr : sourceBits;
+    var allocation = RSceneSystemResourceAllocBytes(world, sourceSize);
+    if (allocation.ok != 1) return allocation;
+    var bits = allocation.addr;
+    var i = 0;
+    while (i < sourceSize)
+    {
+        RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(bits, i),
+            RSceneSystemResourceRead8(world, RSceneSystemResourceAddr(copyPtr, i)));
+        i = i + 1;
+    }
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x04), width);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x08), height);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x0c), pitch);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x38), bits);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x3c), bits);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x40), bpp);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x48), sourceSize);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x60), bits);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x64), sourceSize);
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(target, 0x50),
+        RSceneSystemResourceRead8(world, RSceneSystemResourceAddr(source, 0x50)));
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(target, 0x51), 1);
+    var province = 0, list = 0, provinceCount = 0;
+    var sourceProvince = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x58));
+    var sourceManaged = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(source, 0x30));
+    if (mode == 2 && (sourceProvince != 0 || sourceManaged != 0))
+    {
+        // 0x454980 calls 0x4541B0 with flag bit1; 0x4541B0 creates an
+        // EMPTY province object.  The loader 0x454340 is the only path that
+        // seeds it with the full-image rect.  v4 copied the source list here;
+        // that was not the original clone behavior.
+        var provinceAlloc = RSceneSystemResourceAllocBytes(world, 0x24);
+        if (provinceAlloc.ok != 1) return provinceAlloc;
+        province = provinceAlloc.addr;
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x04), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x08), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x0c), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x10), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x14), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x18), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x1c), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x20), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x54), province);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x58), province);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x5c), 0);
+    }
+    else
+    {
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x54), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x58), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(target, 0x5c), 0);
+    }
+    return %[ok:1, bits:bits, pitch:pitch, size:sourceSize, bpp:bpp,
+        province:province, list:list, province_count:provinceCount];
+}
+
+function RSceneSystemResourceProvinceNodeOverlap(world, node, left, top, right, bottom)
+{
+    var l = RSceneSystemResourceRead32(world, node);
+    var t = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 4));
+    var r = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 8));
+    var b = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 12));
+    return (left <= r && right >= l && top <= b && bottom >= t) ? 1 : 0;
+}
+
+function RSceneSystemResourceProvinceRebuild(world, province)
+{
+    var head = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(province, 0x04));
+    if (head == 0)
+    {
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x0c), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x10), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x14), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x18), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x1c), 0);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x20), 0);
+        return 0;
+    }
+    var node = head, count = 0, guard = 0;
+    var minL = 0, minT = 0, maxR = 0, maxB = 0;
+    do
+    {
+        var l = RSceneSystemResourceRead32(world, node);
+        var t = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 4));
+        var r = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 8));
+        var b = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 12));
+        if (count == 0) { minL = l; minT = t; maxR = r; maxB = b; }
+        else
+        {
+            if (l < minL) minL = l;
+            if (t < minT) minT = t;
+            if (r > maxR) maxR = r;
+            if (b > maxB) maxB = b;
+        }
+        count = count + 1;
+        node = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 0x14));
+        guard = guard + 1;
+    } while (node != head && guard < 128);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x0c), 1);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x10), minL);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x14), minT);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x18), maxR);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x1c), maxB);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x20), count);
+    return count;
+}
+
+function RSceneSystemResourceProvinceNodeNew(world, left, top, right, bottom, next)
+{
+    var allocation = RSceneSystemResourceAllocBytes(world, 0x18);
+    if (allocation.ok != 1) return allocation;
+    var node = allocation.addr;
+    RSceneSystemResourceWrite32(world, node, left);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(node, 4), top);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(node, 8), right);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(node, 12), bottom);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(node, 0x10), 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(node, 0x14), next);
+    return %[ok:1, node:node];
+}
+
+function RSceneSystemResourceProvinceAddRect(rects, left, top, right, bottom)
+{
+    if (right <= left || bottom <= top) return;
+    rects.push(%[left:left, top:top, right:right, bottom:bottom]);
+}
+
+function RSceneSystemResourceProvinceCoalesce(rects)
+{
+    var changed = 1;
+    while (changed == 1)
+    {
+        changed = 0;
+        var i = 0;
+        while (i < rects.count)
+        {
+            if (RSceneSystemResourceMissing(rects[i])) { i = i + 1; continue; }
+            var a = rects[i];
+            var j = i + 1;
+            while (j < rects.count)
+            {
+                if (RSceneSystemResourceMissing(rects[j])) { j = j + 1; continue; }
+                var b = rects[j];
+                var aContainsB = (a.left <= b.left && a.top <= b.top
+                    && a.right >= b.right && a.bottom >= b.bottom) ? 1 : 0;
+                var bContainsA = (b.left <= a.left && b.top <= a.top
+                    && b.right >= a.right && b.bottom >= a.bottom) ? 1 : 0;
+                if (aContainsB == 1)
+                {
+                    rects[j] = void;
+                    changed = 1;
+                }
+                else if (bContainsA == 1)
+                {
+                    rects[i] = b;
+                    a = b;
+                    rects[j] = void;
+                    changed = 1;
+                }
+                else if (a.left == b.left && a.right == b.right
+                    && a.bottom >= b.top && b.bottom >= a.top)
+                {
+                    if (b.top < a.top) a.top = b.top;
+                    if (b.bottom > a.bottom) a.bottom = b.bottom;
+                    rects[j] = void;
+                    changed = 1;
+                }
+                else if (a.top == b.top && a.bottom == b.bottom
+                    && a.right >= b.left && b.right >= a.left)
+                {
+                    if (b.left < a.left) a.left = b.left;
+                    if (b.right > a.right) a.right = b.right;
+                    rects[j] = void;
+                    changed = 1;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if (changed == 1)
+        {
+            var compact = [];
+            var k = 0;
+            while (k < rects.count)
+            {
+                if (!RSceneSystemResourceMissing(rects[k])) compact.push(rects[k]);
+                k = k + 1;
+            }
+            rects = compact;
+        }
+    }
+    return rects;
+}
+
+function RSceneSystemResourceProvinceRebuildList(world, addr, province, rects)
+{
+    var head = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(province, 0x04));
+    var nodes = [];
+    var node = head, guard = 0;
+    if (head != 0)
+    {
+        do
+        {
+            nodes.push(node);
+            node = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 0x14));
+            guard = guard + 1;
+        } while (node != head && guard < 128);
+    }
+    var freeHead = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(province, 0x08));
+    var newHead = 0, prev = 0, count = 0;
+    var minL = 0, minT = 0, maxR = 0, maxB = 0;
+    var i = 0;
+    while (i < rects.count)
+    {
+        var r = rects[i];
+        if (!RSceneSystemResourceMissing(r) && r.right > r.left && r.bottom > r.top)
+        {
+            var use = 0;
+            if (count < nodes.count)
+            {
+                use = nodes[count];
+            }
+            else if (freeHead != 0)
+            {
+                use = freeHead;
+                freeHead = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(use, 0x14));
+            }
+            else
+            {
+                var created = RSceneSystemResourceProvinceNodeNew(world,
+                    r.left, r.top, r.right, r.bottom, 0);
+                if (created.ok != 1) break;
+                use = created.node;
+            }
+            RSceneSystemResourceWrite32(world, use, r.left);
+            RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(use, 4), r.top);
+            RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(use, 8), r.right);
+            RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(use, 12), r.bottom);
+            RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(use, 0x10), 0);
+            RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(use, 0x14), 0);
+            if (newHead == 0)
+            {
+                newHead = use; minL = r.left; minT = r.top;
+                maxR = r.right; maxB = r.bottom;
+            }
+            else
+            {
+                RSceneSystemResourceWrite32(world,
+                    RSceneSystemResourceAddr(prev, 0x14), use);
+                if (r.left < minL) minL = r.left;
+                if (r.top < minT) minT = r.top;
+                if (r.right > maxR) maxR = r.right;
+                if (r.bottom > maxB) maxB = r.bottom;
+            }
+            prev = use;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    var j = count;
+    while (j < nodes.count)
+    {
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(nodes[j], 0x14), freeHead);
+        freeHead = nodes[j];
+        j = j + 1;
+    }
+    if (prev != 0) RSceneSystemResourceWrite32(world,
+        RSceneSystemResourceAddr(prev, 0x14), newHead);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x04), newHead);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x08), freeHead);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x0c),
+        (count > 0) ? 1 : 0);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x10), minL);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x14), minT);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x18), maxR);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x1c), maxB);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x20), count);
+    RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x5c), newHead);
+    return count;
+}
+
+
+function RSceneSystemResourceBitmapProvinceAdd(world, addr, left, top, right, bottom)
+{
+    var province = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(addr, 0x58));
+    if (province == 0) return 0;
+    var width = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(addr, 0x04));
+    var height = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(addr, 0x08));
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > width) right = width;
+    if (bottom > height) bottom = height;
+    if (right <= left || bottom <= top) return RSceneSystemResourceRead32(world,
+        RSceneSystemResourceAddr(province, 0x20));
+    var head = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(province, 0x04));
+    var valid = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(province, 0x0c));
+    if (head == 0 || valid == 0)
+    {
+        var first = RSceneSystemResourceProvinceNodeNew(world, left, top, right, bottom, 0);
+        if (first.ok != 1) return 0;
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(first.node, 0x14), first.node);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(province, 0x04), first.node);
+        RSceneSystemResourceWrite32(world, RSceneSystemResourceAddr(addr, 0x5c), first.node);
+        return RSceneSystemResourceProvinceRebuild(world, province);
+    }
+    var node = head, guard = 0, covered = 0;
+    do
+    {
+        var nl0 = RSceneSystemResourceRead32(world, node);
+        var nt0 = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 4));
+        var nr0 = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 8));
+        var nb0 = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 12));
+        if (nl0 <= left && nt0 <= top && nr0 >= right && nb0 >= bottom)
+        {
+            covered = 1;
+            break;
+        }
+        node = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 0x14));
+        guard = guard + 1;
+    } while (node != head && guard < 128);
+    if (covered == 1) return RSceneSystemResourceRead32(world,
+        RSceneSystemResourceAddr(province, 0x20));
+    var rects = [];
+    node = head;
+    guard = 0;
+    do
+    {
+        var nl = RSceneSystemResourceRead32(world, node);
+        var nt = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 4));
+        var nr = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 8));
+        var nb = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 12));
+        var next = RSceneSystemResourceRead32(world, RSceneSystemResourceAddr(node, 0x14));
+        if (left <= nl && top <= nt && right >= nr && bottom >= nb)
+        {
+            // New rect covers this node; drop it (the new rect is added once).
+        }
+        else if (RSceneSystemResourceProvinceNodeOverlap(world, node, left, top, right, bottom) == 1)
+        {
+            // Keep the part of the old node outside the new rect.  This is
+            // the split step implied by 0x4D9C30's 16 containment cases.
+            if (nl < left)
+            {
+                var sr = (nr < left) ? nr : left;
+                RSceneSystemResourceProvinceAddRect(rects, nl, nt, sr, nb);
+            }
+            if (nr > right)
+            {
+                var sl = (nl > right) ? nl : right;
+                RSceneSystemResourceProvinceAddRect(rects, sl, nt, nr, nb);
+            }
+            var ml = (nl > left) ? nl : left;
+            var mr = (nr < right) ? nr : right;
+            if (nt < top)
+                RSceneSystemResourceProvinceAddRect(rects, ml, nt, mr, top);
+            if (nb > bottom)
+                RSceneSystemResourceProvinceAddRect(rects, ml, bottom, mr, nb);
+        }
+        else
+        {
+            RSceneSystemResourceProvinceAddRect(rects, nl, nt, nr, nb);
+        }
+        node = next;
+        guard = guard + 1;
+    } while (node != head && guard < 128);
+    RSceneSystemResourceProvinceAddRect(rects, left, top, right, bottom);
+    rects = RSceneSystemResourceProvinceCoalesce(rects);
+    return RSceneSystemResourceProvinceRebuildList(world, addr, province, rects);
+}
+
+function RSceneSystemResourceProvinceFacts(world, handle)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return %[ok:0, code:'RESOURCE_WORLD_MISSING'];
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state)) return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + handle);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1)
+        return %[ok:0, code:'RESOURCE_PROVINCE_HANDLE_MISSING', handle:handle];
+    var province = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x58));
+    if (province == 0)
+        return %[ok:1, handle:handle, present:0, valid:0, count:0, head:0,
+            bbox:void, nodes:[]];
+    var head = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x04));
+    var valid = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x0c));
+    var count = 0;
+    var nodes = [];
+    var node = head, guard = 0;
+    if (head != 0)
+    {
+        do
+        {
+            nodes.push(%[
+                left:RSceneSystemResourceRead32(w, node),
+                top:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(node, 4)),
+                right:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(node, 8)),
+                bottom:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(node, 12)),
+                next:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(node, 0x14))
+            ]);
+            count = count + 1;
+            node = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(node, 0x14));
+            guard = guard + 1;
+        } while (node != head && guard < 128);
+    }
+    return %[ok:1, handle:handle, present:1, valid:valid, count:count, head:head,
+        free_head:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x08)),
+        bbox:%[
+            left:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x10)),
+            top:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x14)),
+            right:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x18)),
+            bottom:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(province, 0x1c))
+        ], nodes:nodes];
+}
+
+function RSceneSystemResourceClone(world, state, sourceHandle, mode)
+{
+    if (RSceneSystemResourceMissing(state))
+        return %[ok:0, code:'RESOURCE_CLONE_STATE_MISSING'];
+    var src = RSceneSystemResourceProp(state.by_addr, '' + sourceHandle);
+    if (RSceneSystemResourceMissing(src) || src.live != 1)
+    {
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_SOURCE_MISSING',
+            'source=' + sourceHandle);
+        return %[ok:0, code:'RESOURCE_CLONE_SOURCE_MISSING', source:sourceHandle];
+    }
+    var srcCache = RSceneSystemResourceProp(state.cache, src.cache_key);
+    if (RSceneSystemResourceMissing(srcCache)
+        || RSceneSystemResourceMissing(srcCache.layer))
+    {
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_SOURCE_LAYER_MISSING',
+            'source=' + sourceHandle + ' cache=' + src.cache_key);
+        return %[ok:0, code:'RESOURCE_CLONE_SOURCE_LAYER_MISSING', source:sourceHandle];
+    }
+    var width = RSceneSystemResourceU32(src.width);
+    var height = RSceneSystemResourceU32(src.height);
+    if (width == 0 || height == 0)
+    {
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_SOURCE_SIZE_INVALID',
+            'source=' + sourceHandle + ' size=' + width + 'x' + height);
+        return %[ok:0, code:'RESOURCE_CLONE_SOURCE_SIZE_INVALID', source:sourceHandle];
+    }
+    var loaded = RSceneSystemResourceLoadLayer(world, src.path);
+    if (loaded.ok != 1)
+    {
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        RSceneSystemResourceRecordFailure(state, loaded.code,
+            'clone source=' + sourceHandle + ' path=' + src.path);
+        return %[ok:0, code:loaded.code, source:sourceHandle, path:src.path];
+    }
+    var cloneLayer = loaded.layer;
+    var copyRect = RSceneSystemResourceProp(cloneLayer, 'copyRect');
+    if (RSceneSystemResourceIsFunction(copyRect) != 1)
+    {
+        RSceneSystemResourceReleaseLayer(loaded.win, cloneLayer);
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_COPYRECT_MISSING',
+            'source=' + sourceHandle);
+        return %[ok:0, code:'RESOURCE_CLONE_COPYRECT_MISSING', source:sourceHandle];
+    }
+    try
+    {
+        copyRect(0, 0, srcCache.layer, 0, 0, width, height);
+        var setSize = RSceneSystemResourceProp(cloneLayer, 'setSizeToImageSize');
+        if (RSceneSystemResourceIsFunction(setSize) == 1) setSize();
+        cloneLayer.visible = false;
+    }
+    catch (eCopy)
+    {
+        RSceneSystemResourceReleaseLayer(loaded.win, cloneLayer);
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        var copyDetail = RSceneSystemResourceExceptionText(eCopy);
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_PIXEL_COPY_FAILED',
+            'source=' + sourceHandle + ' ' + copyDetail);
+        return %[ok:0, code:'RESOURCE_CLONE_PIXEL_COPY_FAILED',
+            source:sourceHandle, detail:copyDetail];
+    }
+    var allocation = RSceneSystemResourceAllocObject(world);
+    if (allocation.ok != 1)
+    {
+        RSceneSystemResourceReleaseLayer(loaded.win, cloneLayer);
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        RSceneSystemResourceRecordFailure(state, allocation.code,
+            'clone source=' + sourceHandle);
+        return %[ok:0, code:allocation.code, source:sourceHandle];
+    }
+    var addr = allocation.addr;
+    var bitmapClone = void;
+    try
+    {
+        RSceneSystemResourceWriteObject(world, addr, width, height);
+        bitmapClone = RSceneSystemResourceBitmapClone(world, sourceHandle, addr, mode);
+        if (bitmapClone.ok != 1)
+        {
+            RSceneSystemResourceInvalidateObject(world, addr);
+            RSceneSystemResourceReleaseLayer(loaded.win, cloneLayer);
+            state.clone_failures = (0 + state.clone_failures) + 1;
+            RSceneSystemResourceRecordFailure(state, bitmapClone.code,
+                'source=' + sourceHandle + ' ' + RSceneSystemResourceText(bitmapClone, 'detail', ''));
+            return %[ok:0, code:bitmapClone.code, source:sourceHandle];
+        }
+        RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(addr, 0x51), 1);
+    }
+    catch (eWrite)
+    {
+        RSceneSystemResourceInvalidateObject(world, addr);
+        RSceneSystemResourceReleaseLayer(loaded.win, cloneLayer);
+        state.clone_failures = (0 + state.clone_failures) + 1;
+        var writeDetail = RSceneSystemResourceExceptionText(eWrite);
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_OBJECT_WRITE_FAILED',
+            'source=' + sourceHandle + ' ' + writeDetail);
+        return %[ok:0, code:'RESOURCE_CLONE_OBJECT_WRITE_FAILED',
+            source:sourceHandle, detail:writeDetail];
+    }
+    state.seq = (0 + state.seq) + 1;
+    var cloneKey = 'clone:' + state.seq + ':' + src.cache_key;
+    var cloneCache = %[
+        kind:'r-scene-system-resource-pixel-cache',
+        key:cloneKey,
+        path:src.path,
+        layer:cloneLayer,
+        win:loaded.win,
+        image_w:width,
+        image_h:height,
+        expected_w:width,
+        expected_h:height,
+        image_size_verified:((loaded.w == width && loaded.h == height) ? 1 : 0),
+        image_size_source:'Layer.copyRect',
+        load_return:0,
+        refs:1,
+        loads:1,
+        reuse:0,
+        removed:0,
+        last_flag:src.flag,
+        clone_of:sourceHandle,
+        clone_mode:mode,
+        load_source:'Layer.copyRect'
+    ];
+    state.cache[cloneKey] = cloneCache;
+    state.cache_rows.push(cloneCache);
+    var entry = %[
+        kind:'r-scene-system-resource-object',
+        seq:state.seq,
+        addr:addr,
+        name:src.name,
+        key:src.key,
+        resource_id:src.resource_id,
+        path:src.path,
+        cache_key:cloneKey,
+        width:width,
+        height:height,
+        offset_x:src.offset_x,
+        offset_y:src.offset_y,
+        archive:src.archive,
+        entry_name:src.entry_name,
+        content_hash:src.content_hash,
+        flag:src.flag,
+        live:1,
+        released:0,
+        alloc_source:allocation.source,
+        resolver_source:src.resolver_source,
+        load_source:'Layer.copyRect',
+        pixel_pointer_implemented:1,
+        bitmap_bytes_implemented:1,
+        pixel_pointer:bitmapClone.bits,
+        pixel_size:bitmapClone.size,
+        pitch:bitmapClone.pitch,
+        bpp:bitmapClone.bpp,
+        province_pointer:bitmapClone.province,
+        province_list:bitmapClone.list,
+        province_list_count:bitmapClone.province_count,
+        palette_implemented:0,
+        manager_slot_claimed:0,
+        clone_of:sourceHandle,
+        clone_mode:mode,
+        clone_pixel_copy:1,
+        province_updates:0
+    ];
+    state.by_addr['' + addr] = entry;
+    state.objects.push(entry);
+    state.created = (0 + state.created) + 1;
+    state.clones = (0 + state.clones) + 1;
+    state.last_handle = addr;
+    state.last_resource_id = entry.resource_id;
+    state.last_path = entry.path;
+    state.last_width = entry.width;
+    state.last_height = entry.height;
+    state.last_offset_x = entry.offset_x;
+    state.last_offset_y = entry.offset_y;
+    state.last_flag = entry.flag;
+    state.last_return = addr;
+    state.last_cache_key = cloneKey;
+    state.last_image_size_verified = cloneCache.image_size_verified;
+    state.last_clone_of = sourceHandle;
+    state.last_clone_mode = mode;
+    RSceneSystemResourceLog('CLONE', 'source=' + sourceHandle + ' handle=' + addr
+        + ' mode=' + mode + ' w=' + width + ' h=' + height
+        + ' cache=' + cloneKey + ' copy=Layer.copyRect');
+    return %[ok:1, handle:addr, source:sourceHandle, mode:mode, entry:entry];
+}
+
+function RSceneSystemResourceProvinceUpdate(world, state, handle, rect, flag)
+{
+    if (RSceneSystemResourceMissing(state))
+        return %[ok:0, code:'RESOURCE_PROVINCE_STATE_MISSING'];
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + handle);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_HANDLE_MISSING',
+            'handle=' + handle);
+        return %[ok:0, code:'RESOURCE_PROVINCE_HANDLE_MISSING', handle:handle];
+    }
+    var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+    if (RSceneSystemResourceMissing(cache) || RSceneSystemResourceMissing(cache.layer))
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_LAYER_MISSING',
+            'handle=' + handle + ' cache=' + entry.cache_key);
+        return %[ok:0, code:'RESOURCE_PROVINCE_LAYER_MISSING', handle:handle];
+    }
+    var width = RSceneSystemResourceU32(entry.width);
+    var height = RSceneSystemResourceU32(entry.height);
+    var left = 0, top = 0, right = width, bottom = height;
+    if (!RSceneSystemResourceMissing(rect))
+    {
+        left = 0 + rect.left;
+        top = 0 + rect.top;
+        right = 0 + rect.right;
+        bottom = 0 + rect.bottom;
+    }
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right > width) right = width;
+    if (bottom > height) bottom = height;
+    if (right <= left || bottom <= top)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_RECT_EMPTY',
+            'handle=' + handle + ' rect=' + left + ',' + top + ',' + right + ',' + bottom);
+        return %[ok:0, code:'RESOURCE_PROVINCE_RECT_EMPTY', handle:handle,
+            left:left, top:top, right:right, bottom:bottom];
+    }
+    var update = RSceneSystemResourceProp(cache.layer, 'update');
+    if (RSceneSystemResourceIsFunction(update) != 1)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_UPDATE_MISSING',
+            'handle=' + handle);
+        return %[ok:0, code:'RESOURCE_PROVINCE_UPDATE_MISSING', handle:handle];
+    }
+    try { update(left, top, right - left, bottom - top); }
+    catch (eUpdate)
+    {
+        var updateDetail = RSceneSystemResourceExceptionText(eUpdate);
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_UPDATE_FAILED',
+            'handle=' + handle + ' ' + updateDetail);
+        return %[ok:0, code:'RESOURCE_PROVINCE_UPDATE_FAILED',
+            handle:handle, detail:updateDetail];
+    }
+    RSceneSystemResourceWrite8(world, RSceneSystemResourceAddr(handle, 0x51), 1);
+    var provinceCount = RSceneSystemResourceBitmapProvinceAdd(world, handle,
+        left, top, right, bottom);
+    entry.province_list_count = provinceCount;
+    entry.province_updates = (0 + entry.province_updates) + 1;
+    state.province_updates = (0 + state.province_updates) + 1;
+    state.last_province_rect = %[left:left, top:top, right:right, bottom:bottom,
+        flag:flag, handle:handle, province_count:provinceCount];
+    state.last_return = 1;
+    RSceneSystemResourceLog('PROVINCE', 'handle=' + handle + ' rect='
+        + left + ',' + top + ',' + right + ',' + bottom + ' flag=' + flag
+        + ' layer_update=1 province_count=' + provinceCount);
+    return %[ok:1, handle:handle, left:left, top:top, right:right, bottom:bottom,
+        flag:flag];
+}
+
+function RSceneSystemResourcePixelRead(world, handle, x, y)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return %[ok:0, code:'RESOURCE_WORLD_MISSING'];
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state)) return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + handle);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1)
+        return %[ok:0, code:'RESOURCE_PIXEL_HANDLE_MISSING', handle:handle];
+    if (typeof x != 'Integer' || typeof y != 'Integer'
+        || x < 0 || y < 0 || x >= entry.width || y >= entry.height)
+        return %[ok:0, code:'RESOURCE_PIXEL_OUT_OF_RANGE', x:x, y:y];
+    var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+    if (RSceneSystemResourceMissing(cache) || RSceneSystemResourceMissing(cache.layer))
+        return %[ok:0, code:'RESOURCE_PIXEL_LAYER_MISSING', handle:handle];
+    var getMain = RSceneSystemResourceProp(cache.layer, 'getMainPixel');
+    var getMask = RSceneSystemResourceProp(cache.layer, 'getMaskPixel');
+    if (RSceneSystemResourceIsFunction(getMain) != 1
+        || RSceneSystemResourceIsFunction(getMask) != 1)
+        return %[ok:0, code:'RESOURCE_PIXEL_GETTER_MISSING', handle:handle];
+    var rgb = -1, mask = -1;
+    try
+    {
+        var bits = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x3c));
+        var pitch = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x0c));
+        var bpp = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x40));
+        if (bits != 0 && bpp == 32 && pitch > 0)
+        {
+            var value = RSceneSystemResourceRead32(w,
+                RSceneSystemResourceAddr(bits, y * pitch + x * 4));
+            rgb = RSceneSystemResourceU32(value) & 0xffffff;
+            mask = Math.floor(RSceneSystemResourceU32(value) / 16777216) % 256;
+        }
+        else
+        {
+            rgb = 0 + getMain(x, y);
+            mask = 0 + getMask(x, y);
+        }
+    }
+    catch (ePixel)
+    {
+        var readDetail = RSceneSystemResourceExceptionText(ePixel);
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PIXEL_READ_FAILED',
+            'handle=' + handle + ' ' + readDetail);
+        return %[ok:0, code:'RESOURCE_PIXEL_READ_FAILED',
+            handle:handle, detail:readDetail];
+    }
+    state.pixel_reads = (0 + state.pixel_reads) + 1;
+    state.last_pixel = %[handle:handle, x:x, y:y, rgb:rgb, mask:mask, op:'read'];
+    return %[ok:1, handle:handle, x:x, y:y, rgb:rgb, mask:mask];
+}
+
+function RSceneSystemResourcePixelWrite(world, handle, x, y, rgb, mask)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return %[ok:0, code:'RESOURCE_WORLD_MISSING'];
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state)) return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + handle);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1)
+        return %[ok:0, code:'RESOURCE_PIXEL_HANDLE_MISSING', handle:handle];
+    if (typeof x != 'Integer' || typeof y != 'Integer'
+        || x < 0 || y < 0 || x >= entry.width || y >= entry.height)
+        return %[ok:0, code:'RESOURCE_PIXEL_OUT_OF_RANGE', x:x, y:y];
+    if (typeof rgb != 'Integer' || rgb < 0 || rgb > 0xffffff)
+        return %[ok:0, code:'RESOURCE_PIXEL_RGB_INVALID', rgb:rgb];
+    if (typeof mask != 'Integer' || mask < 0 || mask > 255)
+        return %[ok:0, code:'RESOURCE_PIXEL_MASK_INVALID', mask:mask];
+    var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+    if (RSceneSystemResourceMissing(cache) || RSceneSystemResourceMissing(cache.layer))
+        return %[ok:0, code:'RESOURCE_PIXEL_LAYER_MISSING', handle:handle];
+    var setMain = RSceneSystemResourceProp(cache.layer, 'setMainPixel');
+    var setMask = RSceneSystemResourceProp(cache.layer, 'setMaskPixel');
+    if (RSceneSystemResourceIsFunction(setMain) != 1
+        || RSceneSystemResourceIsFunction(setMask) != 1)
+        return %[ok:0, code:'RESOURCE_PIXEL_SETTER_MISSING', handle:handle];
+    try
+    {
+        var bits = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x3c));
+        var pitch = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x0c));
+        var bpp = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(handle, 0x40));
+        if (bits != 0 && bpp == 32 && pitch > 0)
+            RSceneSystemResourceWrite32(w,
+                RSceneSystemResourceAddr(bits, y * pitch + x * 4),
+                RSceneSystemResourceU32(mask * 16777216 + rgb));
+        setMain(x, y, rgb);
+        setMask(x, y, mask);
+        var update = RSceneSystemResourceProp(cache.layer, 'update');
+        if (RSceneSystemResourceIsFunction(update) == 1) update(x, y, 1, 1);
+    }
+    catch (eWritePixel)
+    {
+        var writePixelDetail = RSceneSystemResourceExceptionText(eWritePixel);
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PIXEL_WRITE_FAILED',
+            'handle=' + handle + ' ' + writePixelDetail);
+        return %[ok:0, code:'RESOURCE_PIXEL_WRITE_FAILED',
+            handle:handle, detail:writePixelDetail];
+    }
+    state.pixel_writes = (0 + state.pixel_writes) + 1;
+    state.last_pixel = %[handle:handle, x:x, y:y, rgb:rgb, mask:mask, op:'write'];
+    return %[ok:1, handle:handle, x:x, y:y, rgb:rgb, mask:mask];
+}
+
+function RSceneSystemResourceNativeClone(world, frame)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return 0;
+    var state = RSceneSystemResourceState(w, 1);
+    if (RSceneSystemResourceMissing(state)) return 0;
+    if (typeof frame != 'Integer')
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_FRAME_NOT_INTEGER', typeof frame);
+        return 0;
+    }
+    var source = 0, mode = 0;
+    try
+    {
+        source = RSceneSystemResourceRead32(w, frame);
+        mode = RSceneSystemResourceRead8(w, RSceneSystemResourceAddr(frame, 4));
+    }
+    catch (eFrame)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CLONE_FRAME_INVALID',
+            RSceneSystemResourceExceptionText(eFrame));
+        return 0;
+    }
+    var result = RSceneSystemResourceClone(w, state, source, mode);
+    var addr = 0;
+    if (result.ok == 1) addr = result.handle;
+    try { RSceneSystemResourceWrite32(w, frame, addr); }
+    catch (eOut)
+    {
+        RSceneSystemResourceRecordError(state, 'RESOURCE_CLONE_OUT_SLOT_WRITE_FAILED',
+            RSceneSystemResourceExceptionText(eOut));
+    }
+    state.last_return = addr;
+    return addr;
+}
+
+function RSceneSystemResourceNativeProvince(world, frame)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return 0;
+    var state = RSceneSystemResourceState(w, 1);
+    if (RSceneSystemResourceMissing(state)) return 0;
+    if (typeof frame != 'Integer')
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_FRAME_NOT_INTEGER', typeof frame);
+        return 0;
+    }
+    var handle = 0, arg1 = 0, flag = 0;
+    var rect = void;
+    try
+    {
+        handle = RSceneSystemResourceRead32(w, frame);
+        arg1 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(frame, 4));
+        flag = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(frame, 8));
+        if (flag == 0xffff)
+        {
+            if (arg1 != 0)
+            {
+                rect = %[
+                    left:RSceneSystemResourceRead32(w, arg1),
+                    top:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(arg1, 4)),
+                    right:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(arg1, 8)),
+                    bottom:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(arg1, 12))
+                ];
+            }
+        }
+        else
+        {
+            rect = %[
+                left:flag,
+                top:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(frame, 0x0c)),
+                right:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(frame, 0x10)),
+                bottom:RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(frame, 0x14))
+            ];
+        }
+    }
+    catch (eFrame)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_PROVINCE_FRAME_INVALID',
+            RSceneSystemResourceExceptionText(eFrame));
+        return 0;
+    }
+    var result = RSceneSystemResourceProvinceUpdate(w, state, handle, rect, arg1);
+    state.last_return = result.ok;
+    return result.ok;
+}
+
+function RSceneSystemResourceNativeCreate(world, frame)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w))
+    {
+        RSceneSystemResourceLog('ERROR', 'world_missing');
+        return 0;
+    }
+    var state = RSceneSystemResourceState(w, 1);
+    if (RSceneSystemResourceMissing(state))
+    {
+        RSceneSystemResourceLog('ERROR', 'state_missing');
+        return 0;
+    }
+    if (typeof frame != 'Integer')
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_FRAME_NOT_INTEGER', typeof frame);
+        return 0;
+    }
+    var pathPointer = 0;
+    var flag = 0;
+    try
+    {
+        pathPointer = RSceneSystemResourceRead32(w, frame);
+        flag = RSceneSystemResourceRead8(w, RSceneSystemResourceAddr(frame, 4));
+    }
+    catch (eFrame)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_FRAME_INVALID',
+            RSceneSystemResourceExceptionText(eFrame));
+        return 0;
+    }
+    var pathResult = RSceneSystemResourceReadPath(w, pathPointer);
+    if (pathResult.ok != 1)
+    {
+        var detail = '';
+        if (!RSceneSystemResourceMissing(pathResult.detail))
+            detail = '' + pathResult.detail;
+        if (!RSceneSystemResourceMissing(pathResult.index))
+            detail = detail + ' index=' + pathResult.index;
+        RSceneSystemResourceRecordFailure(state, pathResult.code, detail);
+        return 0;
+    }
+    var addr = 0;
+    try { addr = RSceneSystemResourceCreate(w, state, pathResult.text, flag); }
+    catch (eCreate)
+    {
+        RSceneSystemResourceRecordFailure(state, 'RESOURCE_CREATE_EXCEPTION',
+            RSceneSystemResourceExceptionText(eCreate));
+        addr = 0;
+    }
+    // 0x41E740 writes the object pointer into its caller's first argument slot
+    // (the same slot that held the path pointer) and returns it.
+    try { RSceneSystemResourceWrite32(w, frame, addr); }
+    catch (eOut)
+    {
+        RSceneSystemResourceRecordError(state, 'RESOURCE_OUT_SLOT_WRITE_FAILED',
+            RSceneSystemResourceExceptionText(eOut));
+    }
+    state.last_return = addr;
+    return addr;
+}
+
+function RSceneSystemResourceNativeRelease(world, frame)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w))
+    {
+        RSceneSystemResourceLog('ERROR', '0x41e910 world_missing');
+        return 2;
+    }
+    var state = RSceneSystemResourceState(w, 1);
+    if (typeof frame != 'Integer')
+    {
+        if (!RSceneSystemResourceMissing(state))
+            RSceneSystemResourceRecordError(state, 'RESOURCE_RELEASE_FRAME_NOT_INTEGER', typeof frame);
+        return 2;
+    }
+    var slot = 0;
+    try { slot = RSceneSystemResourceRead32(w, frame); }
+    catch (eSlot)
+    {
+        if (!RSceneSystemResourceMissing(state))
+            RSceneSystemResourceRecordError(state, 'RESOURCE_RELEASE_SLOT_INVALID',
+                RSceneSystemResourceExceptionText(eSlot));
+        return 2;
+    }
+    if (slot == 0)
+        return 1;
+    var handle = 0;
+    try { handle = RSceneSystemResourceRead32(w, slot); }
+    catch (eHandle)
+    {
+        if (!RSceneSystemResourceMissing(state))
+            RSceneSystemResourceRecordError(state, 'RESOURCE_RELEASE_HANDLE_UNREADABLE',
+                RSceneSystemResourceExceptionText(eHandle));
+        return 2;
+    }
+    var code = -1;
+    var containerRelease = global.RSceneSystemAppContainerRelease;
+    var containerLookup = global.RSceneSystemAppContainerLookup;
+    var containerStatus = global.RSceneSystemAppContainerStatus;
+    var usedContainer = 0;
+    if (containerRelease instanceof 'Function' && containerLookup instanceof 'Function'
+        && containerStatus instanceof 'Function')
+    {
+        var containerState = containerStatus(w);
+        if (!RSceneSystemResourceMissing(containerState) && containerState.ok == 1
+            && containerState.installed == 1)
+        {
+            var lookup = containerLookup(w, 'resource', handle);
+            if (!RSceneSystemResourceMissing(lookup) && lookup.ok == 1 && lookup.present == 1)
+            {
+                var cr = containerRelease(w, 'resource', handle);
+                usedContainer = 1;
+                code = (!RSceneSystemResourceMissing(cr) && cr.ok == 1) ? 0
+                    : ((!RSceneSystemResourceMissing(cr) && !RSceneSystemResourceMissing(cr.value))
+                        ? cr.value : 2);
+            }
+        }
+    }
+    if (usedContainer == 0) code = RSceneSystemResourceRelease(w, state, handle);
+    if (code == 0)
+    {
+        try { RSceneSystemResourceWrite32(w, slot, 0); }
+        catch (eClear)
+        {
+            RSceneSystemResourceRecordError(state, 'RESOURCE_RELEASE_SLOT_WRITE_FAILED',
+                RSceneSystemResourceExceptionText(eClear));
+            return 2;
+        }
+    }
+    else if (code == 2 && !RSceneSystemResourceMissing(state))
+    {
+        state.unknown_release_queries = (0 + state.unknown_release_queries) + 1;
+    }
+    if (!RSceneSystemResourceMissing(state))
+        state.last_return = code;
+    return code;
+}
+
+function RSceneSystemResourceNativeField(world, frame, offset)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return 0;
+    var state = RSceneSystemResourceState(w, 1);
+    if (typeof frame != 'Integer')
+        throw new global.Exception('RESOURCE_OBJECT_FRAME_NOT_INTEGER');
+    var object = 0;
+    try { object = RSceneSystemResourceRead32(w, frame); }
+    catch (eFrame)
+    {
+        throw new global.Exception('RESOURCE_OBJECT_FRAME_UNREADABLE:'
+            + RSceneSystemResourceExceptionText(eFrame));
+    }
+    if (object == 0) return 0;
+    var vtable = 0;
+    try { vtable = RSceneSystemResourceRead32(w, object); }
+    catch (eObject)
+    {
+        throw new global.Exception('RESOURCE_OBJECT_UNREADABLE:'
+            + RSceneSystemResourceExceptionText(eObject));
+    }
+    if (vtable != RSceneSystemResourceObjectVtable)
+    {
+        if (!RSceneSystemResourceMissing(state))
+            state.unknown_object_queries = (0 + state.unknown_object_queries) + 1;
+        throw new global.Exception('RESOURCE_OBJECT_CLASS_UNPROVEN:'
+            + object + ':' + vtable);
+    }
+    return RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(object, offset));
+}
+
+function RSceneSystemResourceNativeHandles(address)
+{
+    if (typeof address != 'Integer') return 0;
+    var a = RSceneSystemResourceU32(address);
+    if (a == 0x41e740) return 1;
+    if (a == 0x41e830) return 1;
+    if (a == 0x420bb0) return 1;
+    if (a == 0x41e910) return 1;
+    if (a == 0x41e930) return 1;
+    if (a == 0x41e950) return 1;
+    return 0;
+}
+
+function RSceneSystemResourceNativeInvoke(world, address, frame)
+{
+    if (typeof address != 'Integer')
+        throw new global.Exception('RESOURCE_NATIVE_ADDRESS_NOT_INTEGER');
+    var a = RSceneSystemResourceU32(address);
+    if (a == 0x41e740) return RSceneSystemResourceNativeCreate(world, frame);
+    if (a == 0x41e830) return RSceneSystemResourceNativeClone(world, frame);
+    if (a == 0x420bb0) return RSceneSystemResourceNativeProvince(world, frame);
+    if (a == 0x41e910) return RSceneSystemResourceNativeRelease(world, frame);
+    if (a == 0x41e930) return RSceneSystemResourceNativeField(world, frame, 0x04);
+    if (a == 0x41e950) return RSceneSystemResourceNativeField(world, frame, 0x08);
+    throw new global.Exception('RESOURCE_NATIVE_UNSUPPORTED:' + a);
+}
+
+function RSceneSystemResourceHandleFacts(world, handle)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return %[ok:0, code:'RESOURCE_WORLD_MISSING'];
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state)) return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    if (typeof handle != 'Integer') return %[ok:0, code:'RESOURCE_HANDLE_NOT_INTEGER'];
+    var addr = RSceneSystemResourceU32(handle);
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + addr);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1)
+        return %[ok:0, code:'RESOURCE_HANDLE_UNKNOWN', handle:addr];
+    var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+    var layer = 0;
+    if (!RSceneSystemResourceMissing(cache)
+        && !RSceneSystemResourceMissing(cache.layer))
+        layer = 1;
+    var plus24 = -1, plus28 = -1, plus2c = -1, plus50 = -1, plus51 = -1;
+    var plus4 = -1, plus8 = -1, plus0c = -1, plus3c = -1, plus40 = -1, plus48 = -1;
+    var plus54 = -1, plus58 = -1, plus5c = -1;
+    var plus60 = -1, plus64 = -1;
+    try
+    {
+        plus4 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x04));
+        plus8 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x08));
+        plus0c = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x0c));
+        plus24 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x24));
+        plus28 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x28));
+        plus2c = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x2c));
+        plus3c = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x3c));
+        plus40 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x40));
+        plus48 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x48));
+        plus50 = RSceneSystemResourceRead8(w, RSceneSystemResourceAddr(addr, 0x50));
+        plus51 = RSceneSystemResourceRead8(w, RSceneSystemResourceAddr(addr, 0x51));
+        plus54 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x54));
+        plus58 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x58));
+        plus5c = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x5c));
+        plus60 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x60));
+        plus64 = RSceneSystemResourceRead32(w, RSceneSystemResourceAddr(addr, 0x64));
+    }
+    catch (eRead)
+    {
+        return %[ok:0, code:'RESOURCE_OBJECT_UNREADABLE', handle:addr,
+            detail:RSceneSystemResourceExceptionText(eRead)];
+    }
+    return %[ok:1,
+        handle:addr,
+        resource_id:entry.resource_id,
+        name:entry.name,
+        path:entry.path,
+        cache_key:entry.cache_key,
+        width:entry.width,
+        height:entry.height,
+        offset_x:entry.offset_x,
+        offset_y:entry.offset_y,
+        flag:entry.flag,
+        layer:layer,
+        image_w:((RSceneSystemResourceMissing(cache)) ? 0 : cache.image_w),
+        image_h:((RSceneSystemResourceMissing(cache)) ? 0 : cache.image_h),
+        image_size_verified:((RSceneSystemResourceMissing(cache)) ? 0 : cache.image_size_verified),
+        cache_refs:((RSceneSystemResourceMissing(cache)) ? 0 : cache.refs),
+        alloc_source:entry.alloc_source,
+        resolver_source:entry.resolver_source,
+        object_plus4:plus4,
+        object_plus8:plus8,
+        object_plus0c:plus0c,
+        object_plus24:plus24,
+        object_plus28:plus28,
+        object_plus2c:plus2c,
+        object_plus3c:plus3c,
+        object_plus40:plus40,
+        object_plus48:plus48,
+        object_plus50:plus50,
+        object_plus51:plus51,
+        object_plus54:plus54,
+        object_plus58:plus58,
+        object_plus5c:plus5c,
+        object_plus60:plus60,
+        object_plus64:plus64,
+        pixel_pointer_implemented:1,
+        bitmap_bytes_implemented:1,
+        province_pointer_implemented:1,
+        palette_implemented:0,
+        palette_dependency:'8bpp indexed palette unavailable; 0x41E740 loader uses bpp=0x20',
+        format_bpp:plus40,
+        pitch:plus0c,
+        province_list_count:entry.province_list_count,
+        manager_slot_claimed:0,
+        clone_of:entry.clone_of,
+        clone_mode:entry.clone_mode,
+        clone_pixel_copy:entry.clone_pixel_copy,
+        province_updates:entry.province_updates,
+        pixel_backend:'guest 0xAARRGGBB bytes + Layer.get/setMainPixel'
+    ];
+}
+
+function RSceneSystemResourceFindHandle(world, name)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return 0;
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state)) return 0;
+    var key = RSceneSystemResourceNormalizeName(name);
+    var list = RSceneSystemResourceProp(state.by_name, key);
+    if (RSceneSystemResourceMissing(list)) return 0;
+    var index = list.count - 1;
+    while (index >= 0)
+    {
+        var entry = list[index];
+        if (!RSceneSystemResourceMissing(entry) && entry.live == 1)
+            return entry.addr;
+        index = index - 1;
+    }
+    return 0;
+}
+
+function RSceneSystemResourceReleaseHandle(world, handle)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w)) return 2;
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state)) return 2;
+    var code = RSceneSystemResourceRelease(w, state, handle);
+    if (!RSceneSystemResourceMissing(state)) state.last_return = code;
+    return code;
+}
+
+function RSceneSystemResourceLayerForHandle(world, handle)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w))
+        return %[ok:0, code:'RESOURCE_WORLD_MISSING'];
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state))
+        return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    if (typeof handle != 'Integer' || handle == 0)
+        return %[ok:0, code:'RESOURCE_HANDLE_INVALID', handle:handle];
+    var entry = RSceneSystemResourceProp(state.by_addr, '' + handle);
+    if (RSceneSystemResourceMissing(entry) || entry.live != 1)
+        return %[ok:0, code:'RESOURCE_HANDLE_NOT_LIVE', handle:handle];
+    var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+    if (RSceneSystemResourceMissing(cache) || RSceneSystemResourceMissing(cache.layer))
+        return %[ok:0, code:'RESOURCE_LAYER_NOT_LIVE', handle:handle];
+    var province = void;
+    try { province = RSceneSystemResourceProvinceFacts(w, handle); } catch (eProvince) { province = void; }
+    return %[ok:1, handle:handle, world:w, state:state, cache:cache,
+        layer:cache.layer, layer_kind:'krkrz-layer',
+        width:entry.width, height:entry.height, offset_x:entry.offset_x,
+        offset_y:entry.offset_y, path:entry.path, resource_id:entry.resource_id,
+        image_w:cache.image_w, image_h:cache.image_h,
+        image_size_verified:cache.image_size_verified,
+        province:province, province_pointer:entry.province_pointer,
+        province_list_count:entry.province_list_count,
+        effect_binding_version:'r-scene-system-resource-effect-binding/1'];
+}
+
+function RSceneSystemResourceNativeStatus(world)
+{
+    var w = RSceneSystemResourceWorld(world);
+    if (RSceneSystemResourceMissing(w))
+        return %[ok:0, code:'RESOURCE_WORLD_MISSING'];
+    var state = RSceneSystemResourceState(w, 0);
+    if (RSceneSystemResourceMissing(state))
+        return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    var live = [];
+    var index = 0;
+    while (index < state.objects.count)
+    {
+        var entry = state.objects[index];
+        if (!RSceneSystemResourceMissing(entry) && entry.live == 1)
+        {
+            var cache = RSceneSystemResourceProp(state.cache, entry.cache_key);
+            var layer = 0;
+            if (!RSceneSystemResourceMissing(cache)
+                && !RSceneSystemResourceMissing(cache.layer))
+                layer = 1;
+            live.push(%[
+                handle:entry.addr,
+                resource_id:entry.resource_id,
+                name:entry.name,
+                cache_key:entry.cache_key,
+                path:entry.path,
+                width:entry.width,
+                height:entry.height,
+                offset_x:entry.offset_x,
+                offset_y:entry.offset_y,
+                flag:entry.flag,
+                layer:layer,
+                layer_visible:0,
+                cache_refs:((RSceneSystemResourceMissing(cache)) ? 0 : cache.refs),
+                image_w:((RSceneSystemResourceMissing(cache)) ? 0 : cache.image_w),
+                image_h:((RSceneSystemResourceMissing(cache)) ? 0 : cache.image_h),
+                image_size_verified:((RSceneSystemResourceMissing(cache)) ? 0 : cache.image_size_verified),
+                image_size_source:'Layer.imageWidth/imageHeight',
+                alloc_source:entry.alloc_source,
+                resolver_source:entry.resolver_source,
+                pixel_pointer_implemented:1,
+                bitmap_bytes_implemented:1,
+                pixel_pointer:entry.pixel_pointer,
+                pixel_size:entry.pixel_size,
+                pitch:entry.pitch,
+                bpp:entry.bpp,
+                province_pointer:entry.province_pointer,
+                province_list:entry.province_list,
+                province_list_count:entry.province_list_count,
+                palette_implemented:0,
+                manager_slot_claimed:0,
+                clone_of:entry.clone_of,
+                clone_mode:entry.clone_mode,
+                clone_pixel_copy:entry.clone_pixel_copy,
+                province_updates:entry.province_updates
+            ]);
+        }
+        index = index + 1;
+    }
+    var cacheRows = [];
+    var cacheIndex = 0;
+    while (cacheIndex < state.cache_rows.count)
+    {
+        var cacheRow = state.cache_rows[cacheIndex];
+        if (!RSceneSystemResourceMissing(cacheRow) && cacheRow.removed != 1)
+        {
+            cacheRows.push(%[
+                key:cacheRow.key,
+                path:cacheRow.path,
+                image_w:cacheRow.image_w,
+                image_h:cacheRow.image_h,
+                expected_w:cacheRow.expected_w,
+                expected_h:cacheRow.expected_h,
+                refs:cacheRow.refs,
+                loads:cacheRow.loads,
+                reuse:cacheRow.reuse,
+                image_size_verified:cacheRow.image_size_verified,
+                clone_of:cacheRow.clone_of,
+                clone_mode:cacheRow.clone_mode,
+                load_source:cacheRow.load_source
+            ]);
+        }
+        cacheIndex = cacheIndex + 1;
+    }
+    return %[
+        ok:1,
+        kind:'r-scene-system-resource-state',
+        version:RSceneSystemResourceNativeVersion,
+        live_count:live.count,
+        object_count:state.objects.count,
+        cache_count:cacheRows.count,
+        created:state.created,
+        released:state.released,
+        failed:state.failed,
+        clones:state.clones,
+        clone_failures:state.clone_failures,
+        province_updates:state.province_updates,
+        pixel_reads:state.pixel_reads,
+        pixel_writes:state.pixel_writes,
+        cache_loads:state.cache_loads,
+        cache_reuses:state.cache_reuses,
+        layer_destroyed:state.layer_destroyed,
+        resolver_missing:state.resolver_missing,
+        window_missing:state.window_missing,
+        primary_layer_missing:state.primary_layer_missing,
+        unknown_release_queries:state.unknown_release_queries,
+        unknown_object_queries:state.unknown_object_queries,
+        resolver_source:state.resolver_source,
+        last_handle:state.last_handle,
+        last_resource_id:state.last_resource_id,
+        last_path:state.last_path,
+        last_width:state.last_width,
+        last_height:state.last_height,
+        last_offset_x:state.last_offset_x,
+        last_offset_y:state.last_offset_y,
+        last_flag:state.last_flag,
+        last_return:state.last_return,
+        last_cache_key:state.last_cache_key,
+        last_image_size_verified:state.last_image_size_verified,
+        last_clone_of:state.last_clone_of,
+        last_clone_mode:state.last_clone_mode,
+        last_province_rect:state.last_province_rect,
+        last_pixel:state.last_pixel,
+        pixel_backend:'guest 0xAARRGGBB bytes + Layer.get/setMainPixel',
+        clone_pixel_copy:'Layer.copyRect + guest byte copy',
+        province_backend:'Layer.update + circular guest province list (overflow/edge union merge)',
+        province_merge_implemented:1,
+        province_layout:'node 0x18: l/t/r/b + next@0x14; province +4 head, +0xC valid, +0x10..0x1C bbox, +0x20 count',
+        province_pointer_implemented:1,
+        bitmap_bytes_implemented:1,
+        palette_implemented:0,
+        palette_dependency:'8bpp indexed palette unavailable; 0x41E740 loader uses bpp=0x20',
+        original_bitmap_abi_implemented:0,
+        last_error:state.last_error,
+        last_release:state.last_release,
+        live_objects:live,
+        caches:cacheRows,
+        supported:RSceneSystemResourceSupportedAddresses,
+        unsupported:RSceneSystemResourceUnsupportedAddresses,
+        manager:'not-fabricated',
+        manager_list_claimed:0,
+        manager_slot_claimed:0,
+        pixel_pointer_implemented:1
+    ];
+}

@@ -1,0 +1,207 @@
+# Restricted OT controls only. No original story textures, Dummy audio driver only, no pixel readbacks.
+class _RecallMask extends "res://formal/gallery_catalog.gd":
+	func texture_for(row:Dictionary)->Texture2D:
+		if row.get("kind")!="recall":return null
+		var dims:Array=row.get("image",{}).get("size",[])
+		if dims.size()!=2 or mini(int(dims[0]),int(dims[1]))<1 or maxi(int(dims[0]),int(dims[1]))>4096:return null
+		var im:=Image.create(int(dims[0]),int(dims[1]),false,Image.FORMAT_RGB8)
+		im.fill(Color("#185279"))
+		return ImageTexture.create_from_image(im)
+
+class _OTMask extends "res://formal/presentation_catalog.gd":
+	var blanks:={}
+	var displayed:={}
+	var refs:=[]
+	var rejected:=0
+	var errors:=[]
+	func paint(dims:Variant,key:String)->Texture2D:
+		if not dims is Array or dims.size()!=2 or mini(int(dims[0]),int(dims[1]))<1 or maxi(int(dims[0]),int(dims[1]))>8192:
+			rejected+=1
+			errors.append(str(dims)+":"+key)
+			return null
+		var sz:=Vector2i(dims[0],dims[1])
+		if refs.is_empty() or refs.back().key!=key:refs.append({"key":key,"size":str(sz)})
+		var code:=[sz,key]
+		if not blanks.has(code):
+			var im:=Image.create(sz.x,sz.y,false,Image.FORMAT_RGB8)
+			im.fill(Color.from_hsv(float(key.hash()%256)/256.0,0.73,0.6))
+			blanks[code]=ImageTexture.create_from_image(im)
+		displayed[blanks[code].get_instance_id()]=key
+		return blanks[code]
+	# Original decoders are consulted, but their textures never enter the stage.
+	func measured(tex:Texture2D, key:String)->Texture2D:
+		if tex==null:
+			errors.append(key)
+			return null
+		var dim:=tex.get_size()
+		return paint([dim.x,dim.y],key)
+	func picture_selection_texture(selection:Dictionary)->Texture2D:
+		var parts:Array=selection.get("rendition",{}).get("parts",[])
+		var key:String=str(parts[0].get("sha256","")).left(12) if not parts.is_empty() else "selection-empty"
+		return measured(super.picture_selection_texture(selection),key)
+	func texture(asset:Dictionary,picture_context:Dictionary={})->Texture2D:
+		var req:Dictionary=asset.get("image_selection_request",{})
+		var file:String=asset.get("files",{}).get("main","")
+		var key:String=req.get("asset_key",file.get_file().left(12))
+		# Rule masks are verified 8-bit transition data, not story pictures.
+		if req.get("role")=="transition_mask" and key.begins_with("OT:SYS.LPK/rule"):
+			return super.texture(asset,picture_context)
+		return measured(super.texture(asset,picture_context),key)
+	func verified_picture_texture(uri:String,sha:String,byte_count:Variant,raster:Variant)->Texture2D:
+		return measured(super.verified_picture_texture(uri,sha,byte_count,raster),sha.left(12))
+	func picture_parts_texture(parts:Dictionary,operation:String,rect:Variant=null)->Texture2D:
+		return measured(super.picture_parts_texture(parts,operation,rect),str(parts.get("main",parts.get("base",{})).get("sha256","part")).left(12))
+	func movie(_location:Dictionary,_wanted:Dictionary,_native:bool)->Dictionary:
+		return {}
+
+var _mask_box:_OTMask
+var _mask_steps:=[]
+var _mask_enabled:=false
+var _receipts:=[]
+var _mask_distinct:=[]
+var _last_bg:=""
+func _mask_snapshot()->Dictionary:
+	var pr=game._presentation
+	var s=pr._stage
+	var a:Dictionary=s._background_data.get("asset",{})
+	var bg=s._background
+	var cover=s._fade
+	var owner=s
+	var under:Variant=a.get("solid_color",-1)
+	var behind:String=str(a.get("asset_key",""))
+	var layers:int=s._sprite_nodes.size()
+	var previous:bool=s._previous.texture!=null and s._previous.is_visible_in_tree() and s._previous.modulate.a>0.0
+	if _scene().begins_with("OTA:") and pr._ota_original_stage!=null:
+		var ota=pr._ota_original_stage
+		var front:int=ota._front
+		if ota._backgrounds.size()>front:
+			bg=ota._backgrounds[front]
+			owner=ota._surface
+			under=ota._solids[front].color.to_html()
+			layers=ota._actor_nodes[front].size()
+			behind=str(ota._pages[front].background.get("asset_key",""))
+			previous=not ota._job.is_empty()
+	if _scene().begins_with("NP:"):
+		owner=pr._np_r10
+		bg=owner._background_image
+		cover=owner._film
+		under=owner._root_layer.color.to_html()
+		behind=str(owner._background.get("row",{}).get("asset_key",""))
+		layers=owner._actor_nodes.size()
+		previous=owner._retired_layers.is_visible_in_tree() and owner._retired_layers.get_child_count()>0
+	var key:String=_mask_box.displayed.get(bg.texture.get_instance_id(),"solid-or-other") if bg.texture!=null else ""
+	return {"kind":game._state.get("kind",""),"step":_step(),"key":key,"behind":behind,"solid":under,
+		"layers":layers,"visible":bg.is_visible_in_tree() and owner.is_visible_in_tree(),"size":str(bg.size),"opacity":bg.modulate.a*bg.self_modulate.a*owner.modulate.a,
+		"previous":previous,"text":game._ui.reader.pages.full().length(),"active":game._gallery_recall.active(),"ref":_mask_box.refs.size(),
+		"source":_scene(),"fade":cover.color.to_html() if cover.is_visible_in_tree() else "hidden","age":game.all_ages_enabled()}
+func _mask_trace(state:Dictionary)->void:
+	if not _mask_enabled or not game._gallery_recall.active() or state.get("kind")!="line":return
+	var shot:=_mask_snapshot()
+	_mask_steps.append(shot.step)
+	if shot.key!=_last_bg or _mask_distinct.is_empty():
+		_mask_distinct.append(shot)
+		_last_bg=shot.key
+func _on_done(_ticket:Variant,r:Dictionary)->void:
+	if _mask_enabled and ("fallback" in str(r.get("status","")) or r.has("reason") or not r.get("ok",true)):
+		_receipts.append([r.get("program_id",""),r.get("status",""),str(r.get("reason","")).left(110)])
+func _covers()->Array:
+	var result:=[]
+	for child:Node in game.find_children("*","ColorRect",true,false):
+		var rect:=child as ColorRect
+		if rect.get_viewport()!=get_window() or not rect.is_visible_in_tree() or rect.color.a*rect.modulate.a*rect.self_modulate.a<0.95:continue
+		var bounds:=rect.get_global_rect()
+		if bounds.get_area()<1280*960*.3:continue
+		result.append([str(game.get_path_to(rect)),rect.color.to_html(),rect.z_index,rect.material!=null])
+	return result
+func _key_input(code:Key)->void:
+	for down:bool in [true,false]:
+		var e:=InputEventKey.new()
+		e.pressed=down
+		e.keycode=code
+		e.physical_keycode=code
+		get_window().push_input(e)
+func run_recall()->void:
+	var album=game._ui.gallery
+	if not check(not armed and not game.all_ages_enabled() and not game._playing and game._navigation._history.progress_mode=="cleared" and AudioServer.get_driver_name()=="Dummy","mask-cleared"):return
+	var cover:=CanvasLayer.new()
+	cover.layer=128
+	add_child(cover)
+	var shield:=ColorRect.new()
+	shield.color=Color.BLACK
+	shield.mouse_filter=Control.MOUSE_FILTER_IGNORE
+	cover.add_child(shield)
+	shield.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	album._originals=_RecallMask.new()
+	if not check(game._ensure_full_presentation(),"full-presentation"):return
+	var pr=game._presentation
+	var original=pr._catalog
+	_mask_box=_OTMask.new()
+	for field in original.get_property_list():
+		if (int(field.usage)&PROPERTY_USAGE_SCRIPT_VARIABLE)!=0:_mask_box.set(field.name,original.get(field.name))
+	pr._catalog=_mask_box
+	pr._np_r10._media._catalog=_mask_box
+	pr.completed.connect(_on_done)
+	AudioServer.set_bus_mute(0,true)
+	if not check(pr._catalog is _OTMask and pr._catalog.picture_library_status()=="active" and pr._catalog.root==original.root and AudioServer.is_bus_mute(0),"masked-supplies"):return
+	game.state_changed.connect(_mask_trace)
+	data.recall={"errors":_mask_box.errors,"silenced":true,"masked":true,"cases":{}}
+	await press(game._ui.artwork.get_node("Menu/Button5"))
+	if not check(game._overlay==album and album.visible and not album._all_ages and album._domain=="cleared","gallery-open"):return
+
+	await press(album._content.get_node("Tab_recall"))
+	var ids:Array=["recall:OT:s01_02f2.sob", "recall:OT:s01_14k.sob", "recall:OT:s01_15a.sob", "recall:OT:s01_04n.sob", "recall:OT:s01_12c1.sob", "recall:OT:s01_13c1.sob", "recall:OT:s02_14e.sob", "recall:OT:s02_15b0.sob", "recall:OT:s03_15g.sob", "recall:OT:s03_21b.sob", "recall:OT:s04_05e.sob", "recall:OT:s04_25b.sob", "recall:OT:s04_03b.sob", "recall:OTA:11_5d", "recall:OTA:12_1e", "recall:OTA:13_2b", "recall:OTA:sc_04", "recall:OTA:sc_05", "recall:OTA:sc_06", "recall:OTA:sc_07", "recall:OTA:sc_08", "recall:OTA:sc_09", "recall:OTA:sc_10", "recall:NP:np-v101-bgi1539:data01100.arc:a01_c0", "recall:NP:np-v101-bgi1539:data01100.arc:a05_b1", "recall:NP:np-v101-bgi1539:data01100.arc:a05_c1", "recall:OT:s03_24.sob"]
+	for n:int in [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]:
+		var idx:int=n-1
+		var tag:=str(n)
+		var id:String=ids[idx]
+		var page:=floori(idx/9.0)
+		if page!=album._view().page:album._step_page(page-int(album._view().page))
+		await wait_s(.22)
+		if not check(album._items.size()==27 and album._items[idx].id==id and album._view().page==page and not album.recall_entry(id).is_empty(),"allowed-"+tag):return
+		var tile=album._content.get_node_or_null("Card"+str(idx%9))
+		if not check(tile!=null and tile.is_visible_in_tree() and not tile.disabled,"card-"+tag):return
+		await press(tile)
+		var sheet=game.get_node_or_null("SystemSheet")
+		if not check(sheet!=null and sheet.visible and album._view().picked==id and sheet.accept!=null and pr._catalog==_mask_box and AudioServer.is_bus_mute(0) and shield.is_visible_in_tree(),"confirm-"+tag):return
+
+		_mask_steps=[]
+		_mask_box.refs=[]
+		_mask_box.displayed.clear()
+		_mask_box.blanks.clear()
+		_mask_distinct=[]
+		_receipts=[]
+		_last_bg=""
+		_mask_enabled=true
+		var row:={"from_error":_mask_box.errors.size(),"id":id,"lines":_mask_steps,"refs":_mask_box.refs,"distinct":_mask_distinct,"issues":_receipts}
+		var profile_before:Dictionary=game._session.profile().duplicate(true)
+		data.recall.cases[tag]=row
+		await press(sheet.accept)
+		var first:=await wait_until(func()->bool:return game._gallery_recall.active() and game._state.get("kind") in ["line","blocked"],14500)
+		await wait_s(.25)
+		row.open=_mask_snapshot()
+		row.covers_open=_covers()
+		if not check(first and _line() and _scene()==id.trim_prefix("recall:"),"opened-"+tag):return
+		var expiry:=Time.get_ticks_msec()+22000
+		var max_lines:int={1:13,2:50,13:10}.get(n,6)
+		while game._gallery_recall.active() and Time.get_ticks_msec()<expiry:
+			if _line():
+				if _scene()!=id.trim_prefix("recall:") or pr._catalog!=_mask_box or game.all_ages_enabled() or not AudioServer.is_bus_mute(0):
+					check(false,"scope-"+tag)
+					return
+				if _mask_steps.size()>=max_lines or (_mask_steps.size()>=4 and _mask_distinct.size()>=2 and n!=13):break
+				_key_input(KEY_ENTER)
+			elif game._state.get("kind") in ["blocked","choice"]:break
+			await get_tree().process_frame
+		await wait_s(.23)
+		row.last=_mask_snapshot()
+		row.covers_last=_covers()
+		row.to_error=_mask_box.errors.size()
+		_mask_enabled=false
+		report()
+		var button=game.get_node_or_null("Story/ChoiceJumps/EndReplay")
+		if not check(_line() and game._gallery_recall.active() and button!=null and button.is_visible_in_tree(),"exit-"+tag):return
+		await press(button)
+		var returned:=await wait_until(func()->bool:return game._overlay==album and album.visible and not game._playing and not game._gallery_recall.active())
+		row.profile_restored=game._session.profile()==profile_before
+		if not check(returned and album._tab=="recall" and not game._session.replay_projection_active(),"returned-"+tag):return
+	check(_mask_box.rejected==0,"known-dimensions")

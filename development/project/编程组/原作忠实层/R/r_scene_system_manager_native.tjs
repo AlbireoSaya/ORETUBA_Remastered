@@ -1,0 +1,1424 @@
+// r_scene_system_manager_native.tjs
+// -----------------------------------------------------------------------------
+// R EyeCatch / system-performance manager (0x530C98) and object lifecycle.
+//
+// Proven contract implemented here
+//   manager = [0x530C98], vtable 0x518850
+//   +0x04 registration: insert a managed object; call contract observed from
+//         0x00469260 (obj, manager, source) -> 0 on success, non-zero rejects.
+//   +0x08 0x485DB0: cancel one object by key = [object+4]; only the first
+//         matching object whose byte [object+0x14] is 0 is cancelled.  The
+//         object's ext pointer [object+0x20] is cleared first, then
+//         [object+0x14] = 1, then object vtable +0x0C is called.  List nodes are
+//         kept (a cancelled object remains a member).
+//   +0x0C 0x485E10: cancel every object whose virtual type (object vtable +4)
+//         equals the stack argument; same clear/active/callback sequence.  The
+//         node is kept and the method returns nothing.
+//   +0x14 0x485E70: membership by [object+4]; returns bool and keeps the high
+//         bits of the last node pointer in EAX.  The cancelled flag is not
+//         consulted.
+//
+// Proven wrapper contract
+//   0x41E3A0: frame -> dword key -> manager +0x14 -> AL.
+//   0x41E3E0: frame -> dword key -> manager +0x0C -> 0.
+//
+// Object creation contract (0x424D20 / 0x424E90, constructor 0x468930,
+// path parser 0x468BB0, point-array parser 0x468D70, register 0x469260):
+//   0x68-byte object, vtable 0x519B3C, key at +4, active byte at +0x14,
+//   ext/backref at +0x20, registered byte at +0x2E, arg fields at +0x30/+0x34,
+//   point count at +0x40, flags at +0x4C..+0x4F, +0x50 prepared, +0x55 flag.
+//   The visual point arrays (+0x44/+0x48) are NOT materialised in guest memory
+//   because the exact 16-byte double layout is not needed by the manager
+//   contract; points stay in the TJS descriptor for the effects backend.
+//
+// Host adaptation
+//   * The manager list is mirrored in target-owned guest memory at
+//     0x53500000 (not the original heap).  head.next at +0, head.prev at +4,
+//     node.object at +8.  +4 is written by this module; 0x485E10/0x485E70
+//     only read +0 and +8.
+//   * Object virtual type is supplied by the caller/effects backend.  It is
+//     never guessed.  Descriptors created without a resolved type carry
+//     0xFFFFFFFF and status records the gap.
+//   * Object vtable +0x0C is a TJS callback bound at registration time.  A
+//     missing callback is recorded, not replaced by a no-op success.
+//   * The other 60 entries of the 64-slot snapshot are not implemented; a
+//     call to one of them raises MANAGER_VIRTUAL_UNHANDLED instead of silently
+//     returning zero.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemManagerVersion = 'r-scene-system-manager-native/3';
+var RSceneSystemManagerManagerSlot = 0x530c98;
+var RSceneSystemManagerVtable = 0x518850;
+var RSceneSystemManagerObjectVtable = 0x519b3c;
+var RSceneSystemManagerBase = 0x53500000;
+var RSceneSystemManagerSize = 0x4000;
+var RSceneSystemManagerHeaderSize = 0x40;
+var RSceneSystemManagerNodeSize = 0x0c;
+var RSceneSystemManagerObjectSize = 0x68;
+var RSceneSystemManagerHeadOffset = 0x08;
+var RSceneSystemManagerObjectIdOffset = 0x04;
+var RSceneSystemManagerObjectActiveOffset = 0x14;
+var RSceneSystemManagerObjectBackrefOffset = 0x20;
+var RSceneSystemManagerObjectRegisteredOffset = 0x2e;
+var RSceneSystemManagerObjectSourceFlagsOffset = 0x2f;
+var RSceneSystemManagerObjectArg30Offset = 0x30;
+var RSceneSystemManagerObjectArg34Offset = 0x34;
+var RSceneSystemManagerObjectCountOffset = 0x40;
+var RSceneSystemManagerObjectFlag43Offset = 0x43;
+var RSceneSystemManagerObjectFlag4COffset = 0x4c;
+var RSceneSystemManagerObjectMode4DOffset = 0x4d;
+var RSceneSystemManagerObjectFlag4EOffset = 0x4e;
+var RSceneSystemManagerObjectFlag4FOffset = 0x4f;
+var RSceneSystemManagerObjectPreparedOffset = 0x50;
+var RSceneSystemManagerObjectFlag55Offset = 0x55;
+var RSceneSystemManagerUnresolvedType = 0xffffffff;
+var RSceneSystemManagerNoIndex = 0xffffffff;
+var RSceneSystemManagerLastFailCode = '';
+var RSceneSystemManagerServices = [];
+
+function RSceneSystemManagerGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function RSceneSystemManagerMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneSystemManagerIsFunction(v)
+{
+    if (RSceneSystemManagerMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e) { }
+    var t = typeof v;
+    return (t == 'Function' || t == 'function') ? 1 : 0;
+}
+
+function RSceneSystemManagerIsObject(v)
+{
+    if (RSceneSystemManagerMissing(v)) return 0;
+    var t = typeof v;
+    return (t == 'Object' || t == 'Class' || t == 'Instance' || t == 'Dictionary') ? 1 : 0;
+}
+
+function RSceneSystemManagerIsInteger(v)
+{
+    return (typeof v == 'Integer') ? 1 : 0;
+}
+
+function RSceneSystemManagerU32(v, what)
+{
+    if (!RSceneSystemManagerIsInteger(v))
+        RSceneSystemManagerFail('MANAGER_INTEGER_REQUIRED', '' + what);
+    return v & 0xffffffff;
+}
+
+function RSceneSystemManagerOptionalU32(v, fallback)
+{
+    if (!RSceneSystemManagerIsInteger(v)) return fallback;
+    return v & 0xffffffff;
+}
+
+function RSceneSystemManagerAdd(a, b)
+{
+    return ((0 + a) + (0 + b)) & 0xffffffff;
+}
+
+function RSceneSystemManagerExceptionText(e)
+{
+    if (RSceneSystemManagerMissing(e)) return 'void';
+    try { if (!RSceneSystemManagerMissing(e.message)) return '' + e.message; } catch (e2) { }
+    return '' + e;
+}
+
+function RSceneSystemManagerFail(code, detail)
+{
+    RSceneSystemManagerLastFailCode = '' + code;
+    throw new global.Exception('' + code + ':' + ('' + detail));
+}
+
+function RSceneSystemManagerLog(code, detail)
+{
+    try { Debug.message('[R][SYSTEM-MANAGER] ' + ('' + code) + ' ' + ('' + detail)); } catch (e) { }
+}
+
+function RSceneSystemManagerMemory(world)
+{
+    if (RSceneSystemManagerMissing(world) || !RSceneSystemManagerIsObject(world))
+        RSceneSystemManagerFail('MANAGER_WORLD_REQUIRED', 'world');
+    if (RSceneSystemManagerMissing(world.memory) || !RSceneSystemManagerIsObject(world.memory))
+        RSceneSystemManagerFail('MANAGER_MEMORY_REQUIRED', 'world.memory');
+    return world.memory;
+}
+
+function RSceneSystemManagerRequireMemory()
+{
+    if (!RSceneSystemManagerIsFunction(RSceneSystemManagerGlobal('RMemoryRead32'))
+        || !RSceneSystemManagerIsFunction(RSceneSystemManagerGlobal('RMemoryWrite32'))
+        || !RSceneSystemManagerIsFunction(RSceneSystemManagerGlobal('RMemoryRead8'))
+        || !RSceneSystemManagerIsFunction(RSceneSystemManagerGlobal('RMemoryWrite8')))
+        RSceneSystemManagerFail('MANAGER_MEMORY_API_MISSING', 'RMemoryRead/Write');
+}
+
+function RSceneSystemManagerZeroByte(offset)
+{
+    return 0;
+}
+
+function RSceneSystemManagerEnsureWritableRegion(world, base, size, label)
+{
+    var memory = RSceneSystemManagerMemory(world);
+    try
+    {
+        RMemoryFind(memory, base, 1, true);
+        return %[ok:1, appended:0, base:base, size:size, label:'' + label];
+    }
+    catch (eMapped)
+    {
+        // The range is either unmapped or mapped read-only.  A read-only
+        // canonical region is a real interface gap; do not overlap it.
+    }
+    var mappedReadOnly = 0;
+    try
+    {
+        RMemoryFind(memory, base, 1, false);
+        mappedReadOnly = 1;
+    }
+    catch (eUnmapped)
+    {
+        mappedReadOnly = 0;
+    }
+    if (mappedReadOnly == 1)
+        RSceneSystemManagerFail('MANAGER_REGION_READONLY', '' + label + ':' + base);
+    if (!RSceneSystemManagerIsFunction(RSceneSystemManagerGlobal('RMemoryRegionCopy')))
+        RSceneSystemManagerFail('MANAGER_REGION_API_MISSING', 'RMemoryRegionCopy');
+    var region = %[
+        base: base,
+        size: size,
+        writable: 1,
+        read_byte: RSceneSystemManagerZeroByte
+    ];
+    memory.regions.push(RMemoryRegionCopy(region));
+    return %[ok:1, appended:1, base:base, size:size, label:'' + label];
+}
+
+function RSceneSystemManagerAppendGlobalSlot(world, address, label)
+{
+    return RSceneSystemManagerEnsureWritableRegion(world, address, 4, label);
+}
+
+function RSceneSystemManagerRead32(memory, address, label)
+{
+    try { return RMemoryRead32(memory, address); }
+    catch (e)
+    {
+        RSceneSystemManagerFail('MANAGER_READ32_FAILED', '' + label + ':' + address + ':' + RSceneSystemManagerExceptionText(e));
+    }
+}
+
+function RSceneSystemManagerRead8(memory, address, label)
+{
+    try { return RMemoryRead8(memory, address); }
+    catch (e)
+    {
+        RSceneSystemManagerFail('MANAGER_READ8_FAILED', '' + label + ':' + address + ':' + RSceneSystemManagerExceptionText(e));
+    }
+}
+
+function RSceneSystemManagerWrite32(memory, address, value, label)
+{
+    try { RMemoryWrite32(memory, address, value & 0xffffffff); }
+    catch (e)
+    {
+        RSceneSystemManagerFail('MANAGER_WRITE32_FAILED', '' + label + ':' + address + ':' + RSceneSystemManagerExceptionText(e));
+    }
+}
+
+function RSceneSystemManagerWrite8(memory, address, value, label)
+{
+    try { RMemoryWrite8(memory, address, value & 0xff); }
+    catch (e)
+    {
+        RSceneSystemManagerFail('MANAGER_WRITE8_FAILED', '' + label + ':' + address + ':' + RSceneSystemManagerExceptionText(e));
+    }
+}
+
+function RSceneSystemManagerRegisterService(service)
+{
+    if (RSceneSystemManagerMissing(service)) return 0;
+    var i = 0;
+    while (i < RSceneSystemManagerServices.count)
+    {
+        if (RSceneSystemManagerServices[i] === service) return 1;
+        i = i + 1;
+    }
+    RSceneSystemManagerServices.push(service);
+    return 1;
+}
+
+function RSceneSystemManagerFindService(world, manager)
+{
+    var i = RSceneSystemManagerServices.count - 1;
+    while (i >= 0)
+    {
+        var s = RSceneSystemManagerServices[i];
+        if (!RSceneSystemManagerMissing(s))
+        {
+            if (!RSceneSystemManagerMissing(manager) && s.manager === manager) return s;
+            if (!RSceneSystemManagerMissing(world) && s.world === world) return s;
+        }
+        i = i - 1;
+    }
+    return void;
+}
+
+function RSceneSystemManagerNewDescriptor()
+{
+    return %[
+        object: 0,
+        node: 0,
+        id: 0,
+        type: RSceneSystemManagerUnresolvedType,
+        source: 0,
+        source_type: RSceneSystemManagerUnresolvedType,
+        source_layer: 0,
+        source_bitmap: 0,
+        source_kind: '',
+        source_vtable: 0,
+        source_rect: [],
+        source_unresolved: 0,
+        source_special: 0,
+        x: 0,
+        y: 0,
+        mode: 0,
+        arg30: 0,
+        arg34: 0,
+        flag4c: 0,
+        flag4e: 0,
+        flag4f: 0,
+        flag2f: 0,
+        flag55: 0,
+        point_count: 0,
+        points: [],
+        backref: void,
+        onCancel: void,
+        active: 0,
+        registered: 0,
+        removed: 0,
+        cancel_count: 0,
+        tag: ''
+    ];
+}
+
+class RSceneSystemManagerService
+{
+    var version;
+    var world;
+    var memory;
+    var manager;
+    var head;
+    var base;
+    var size;
+    var next_alloc;
+    var end_alloc;
+    var installed;
+    var objects;
+    var by_id;
+    var by_addr;
+    var source_type_resolver;
+    var source_position_resolver;
+    var source_layer_resolver;
+    var source_meta_resolver;
+    var source_special_resolver;
+    var effects;
+    var default_effect_type;
+    var require_source_resolution;
+    var register_count;
+    var cancel_id_count;
+    var cancel_type_count;
+    var removed_count;
+    var native_calls;
+    var virtual_calls;
+    var callback_missing;
+    var last_error;
+    var last_native;
+    var last_virtual;
+    var last_cancel;
+    var last_register;
+    var last_source_unresolved;
+    var region_info;
+    var slot_info;
+
+    function RSceneSystemManagerService(world, options)
+    {
+        RSceneSystemManagerRequireMemory();
+        this.version = RSceneSystemManagerVersion;
+        this.world = world;
+        this.memory = RSceneSystemManagerMemory(world);
+        this.manager = 0;
+        this.head = 0;
+        this.base = RSceneSystemManagerBase;
+        this.size = RSceneSystemManagerSize;
+        this.next_alloc = 0;
+        this.end_alloc = 0;
+        this.installed = 0;
+        this.objects = [];
+        this.by_id = %[];
+        this.by_addr = %[];
+        this.source_type_resolver = void;
+        this.source_position_resolver = void;
+        this.source_layer_resolver = void;
+        this.source_meta_resolver = void;
+        this.source_special_resolver = void;
+        this.effects = void;
+        this.default_effect_type = RSceneSystemManagerUnresolvedType;
+        this.require_source_resolution = 1;
+        this.register_count = 0;
+        this.cancel_id_count = 0;
+        this.cancel_type_count = 0;
+        this.removed_count = 0;
+        this.native_calls = 0;
+        this.virtual_calls = 0;
+        this.callback_missing = 0;
+        this.last_error = '';
+        this.last_native = void;
+        this.last_virtual = void;
+        this.last_cancel = void;
+        this.last_register = void;
+        this.last_source_unresolved = 0;
+        this.region_info = void;
+        this.slot_info = void;
+        if (!RSceneSystemManagerMissing(options) && RSceneSystemManagerIsObject(options))
+        {
+            if (RSceneSystemManagerIsInteger(options.base)) this.base = options.base & 0xffffffff;
+            if (RSceneSystemManagerIsInteger(options.size)) this.size = options.size & 0xffffffff;
+            if (RSceneSystemManagerIsFunction(options.source_type_resolver))
+                this.source_type_resolver = options.source_type_resolver;
+            if (RSceneSystemManagerIsFunction(options.source_position_resolver))
+                this.source_position_resolver = options.source_position_resolver;
+            if (RSceneSystemManagerIsFunction(options.source_layer_resolver))
+                this.source_layer_resolver = options.source_layer_resolver;
+            if (RSceneSystemManagerIsFunction(options.source_meta_resolver))
+                this.source_meta_resolver = options.source_meta_resolver;
+            if (RSceneSystemManagerIsFunction(options.source_special_resolver))
+                this.source_special_resolver = options.source_special_resolver;
+            if (RSceneSystemManagerIsObject(options.effects)) this.effects = options.effects;
+            if (RSceneSystemManagerIsInteger(options.default_effect_type))
+                this.default_effect_type = options.default_effect_type & 0xffffffff;
+            if (RSceneSystemManagerIsInteger(options.require_source_resolution))
+                this.require_source_resolution = options.require_source_resolution ? 1 : 0;
+        }
+    }
+
+    function recordError(code, detail)
+    {
+        this.last_error = '' + code + ':' + ('' + detail);
+        RSceneSystemManagerLog('ERROR', this.last_error);
+    }
+
+    function alloc(n, label)
+    {
+        var size = (0 + n + 3) & 0xfffffffc;
+        if (this.next_alloc == 0 || this.next_alloc + size > this.end_alloc)
+            RSceneSystemManagerFail('MANAGER_ARENA_FULL', '' + label + ':' + size);
+        var address = this.next_alloc;
+        this.next_alloc = this.next_alloc + size;
+        var i = 0;
+        while (i < size)
+        {
+            RSceneSystemManagerWrite8(this.memory, address + i, 0, 'alloc-zero');
+            i = i + 1;
+        }
+        return address;
+    }
+
+    function zeroObject(address)
+    {
+        var i = 0;
+        while (i < RSceneSystemManagerObjectSize)
+        {
+            RSceneSystemManagerWrite8(this.memory, address + i, 0, 'object-zero');
+            i = i + 1;
+        }
+    }
+
+    function install()
+    {
+        if (this.installed == 1) return this.status();
+        var region = RSceneSystemManagerEnsureWritableRegion(this.world, this.base, this.size, 'system_manager_arena');
+        this.region_info = region;
+        var slot = RSceneSystemManagerAppendGlobalSlot(this.world, RSceneSystemManagerManagerSlot, 'system_manager_slot');
+        this.slot_info = slot;
+        this.manager = this.base;
+        this.head = this.base + RSceneSystemManagerHeaderSize;
+        this.next_alloc = this.head + RSceneSystemManagerNodeSize;
+        this.end_alloc = this.base + this.size;
+        RSceneSystemManagerWrite32(this.memory, this.manager, RSceneSystemManagerVtable, 'manager-vtable');
+        RSceneSystemManagerWrite32(this.memory, this.manager + RSceneSystemManagerHeadOffset, this.head, 'manager-head');
+        RSceneSystemManagerWrite32(this.memory, this.head, this.head, 'head-next');
+        RSceneSystemManagerWrite32(this.memory, this.head + 4, this.head, 'head-prev');
+        RSceneSystemManagerWrite32(this.memory, RSceneSystemManagerManagerSlot, this.manager, 'manager-global');
+        this.installed = 1;
+        RSceneSystemManagerRegisterService(this);
+        RSceneSystemManagerLog('INSTALL', 'manager=' + this.manager + ' head=' + this.head
+            + ' vtable=' + RSceneSystemManagerVtable + ' slot=' + RSceneSystemManagerManagerSlot);
+        return this.status();
+    }
+
+    function nodeNext(node) { return RSceneSystemManagerRead32(this.memory, node, 'node-next'); }
+    function nodePrev(node) { return RSceneSystemManagerRead32(this.memory, node + 4, 'node-prev'); }
+    function nodeObject(node) { return RSceneSystemManagerRead32(this.memory, node + 8, 'node-object'); }
+
+    function listAppend(objectAddress)
+    {
+        var node = this.alloc(RSceneSystemManagerNodeSize, 'node');
+        var tail = RSceneSystemManagerRead32(this.memory, this.head + 4, 'head-tail');
+        RSceneSystemManagerWrite32(this.memory, node, this.head, 'node-next');
+        RSceneSystemManagerWrite32(this.memory, node + 4, tail, 'node-prev');
+        RSceneSystemManagerWrite32(this.memory, node + 8, objectAddress, 'node-object');
+        RSceneSystemManagerWrite32(this.memory, tail, node, 'tail-next');
+        RSceneSystemManagerWrite32(this.memory, this.head + 4, node, 'head-tail-set');
+        return node;
+    }
+
+    function listUnlink(node)
+    {
+        if (node == 0 || node == this.head) return 0;
+        var prev = this.nodePrev(node);
+        var next = this.nodeNext(node);
+        RSceneSystemManagerWrite32(this.memory, prev, next, 'unlink-prev');
+        RSceneSystemManagerWrite32(this.memory, next + 4, prev, 'unlink-next');
+        RSceneSystemManagerWrite32(this.memory, node, 0, 'unlink-node-next');
+        RSceneSystemManagerWrite32(this.memory, node + 4, 0, 'unlink-node-prev');
+        RSceneSystemManagerWrite32(this.memory, node + 8, 0, 'unlink-node-object');
+        return 1;
+    }
+
+    function resolveSource(desc)
+    {
+        var source = desc.source & 0xffffffff;
+        var type = desc.source_type & 0xffffffff;
+        var x = desc.x;
+        var y = desc.y;
+        var special = desc.source_special;
+        var resolved = 0;
+        if (source != 0 && RSceneSystemManagerIsFunction(this.source_type_resolver))
+        {
+            var t = this.source_type_resolver(source);
+            if (RSceneSystemManagerIsInteger(t) && (t & 0xffffffff) != RSceneSystemManagerUnresolvedType)
+            {
+                type = t & 0xffffffff;
+                resolved = 1;
+            }
+        }
+        if (source != 0 && RSceneSystemManagerIsFunction(this.source_position_resolver))
+        {
+            var p = this.source_position_resolver(source);
+            if (RSceneSystemManagerIsObject(p) && RSceneSystemManagerIsInteger(p.x) && RSceneSystemManagerIsInteger(p.y))
+            {
+                x = 0 + p.x;
+                y = 0 + p.y;
+            }
+        }
+        if (source != 0 && RSceneSystemManagerIsFunction(this.source_special_resolver))
+        {
+            var s = this.source_special_resolver(source);
+            if (RSceneSystemManagerIsInteger(s)) special = s ? 1 : 0;
+        }
+        var layer = desc.source_layer;
+        if (source != 0 && RSceneSystemManagerIsFunction(this.source_meta_resolver))
+        {
+            var meta = this.source_meta_resolver(source);
+            if (RSceneSystemManagerIsObject(meta) && meta.ok == 1)
+            {
+                if (RSceneSystemManagerIsInteger(meta.layer)) layer = 0 + meta.layer;
+                if (RSceneSystemManagerIsInteger(meta.bitmap))
+                    desc.source_bitmap = meta.bitmap & 0xffffffff;
+                if (RSceneSystemManagerIsInteger(meta.vtable))
+                    desc.source_vtable = meta.vtable & 0xffffffff;
+                if (RSceneSystemManagerIsInteger(meta.bitmap_vtable))
+                    desc.source_vtable = meta.bitmap_vtable & 0xffffffff;
+                if (!RSceneSystemManagerMissing(meta.kind))
+                    desc.source_kind = '' + meta.kind;
+                if (RSceneSystemManagerIsObject(meta.source_rect))
+                    desc.source_rect = meta.source_rect;
+            }
+        }
+        if (source != 0 && RSceneSystemManagerIsFunction(this.source_layer_resolver))
+        {
+            var l = this.source_layer_resolver(source);
+            if (RSceneSystemManagerIsInteger(l)) layer = 0 + l;
+        }
+        if (source == 0) resolved = 1;
+        if (type != RSceneSystemManagerUnresolvedType) resolved = 1;
+        desc.source_type = type;
+        desc.source_layer = layer;
+        desc.x = x;
+        desc.y = y;
+        desc.source_special = special;
+        desc.source_unresolved = resolved ? 0 : 1;
+        RSceneSystemManagerLog('SOURCE', 'source=' + source + ' type=' + type
+            + ' layer=' + layer + ' kind=' + desc.source_kind
+            + ' bitmap=' + desc.source_bitmap + ' x=' + x + ' y=' + y
+            + ' resolved=' + resolved);
+        if (desc.source_unresolved == 1)
+        {
+            this.last_source_unresolved = 1;
+            this.recordError('MANAGER_SOURCE_UNRESOLVED', 'source=' + source);
+        }
+        return %[ok:1, resolved:resolved, type:type, x:x, y:y, special:special,
+            layer:layer, kind:desc.source_kind, bitmap:desc.source_bitmap];
+    }
+
+    function writeObject(desc)
+    {
+        var a = desc.object;
+        RSceneSystemManagerWrite32(this.memory, a, RSceneSystemManagerObjectVtable, 'object-vtable');
+        RSceneSystemManagerWrite32(this.memory, a + RSceneSystemManagerObjectIdOffset, desc.id, 'object-id');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectActiveOffset, 0, 'object-active');
+        RSceneSystemManagerWrite32(this.memory, a + RSceneSystemManagerObjectBackrefOffset, 0, 'object-backref');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectRegisteredOffset, 0, 'object-registered');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectSourceFlagsOffset, desc.flag2f ? 1 : 0, 'object-2f');
+        RSceneSystemManagerWrite32(this.memory, a + RSceneSystemManagerObjectArg30Offset, desc.arg30, 'object-arg30');
+        RSceneSystemManagerWrite32(this.memory, a + RSceneSystemManagerObjectArg34Offset, desc.arg34, 'object-arg34');
+        RSceneSystemManagerWrite32(this.memory, a + RSceneSystemManagerObjectCountOffset, desc.point_count, 'object-count');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectFlag43Offset, 0, 'object-43');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectFlag4COffset, desc.flag4c ? 1 : 0, 'object-4c');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectMode4DOffset, desc.mode & 0xff, 'object-4d');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectFlag4EOffset, desc.flag4e ? 1 : 0, 'object-4e');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectFlag4FOffset, desc.flag4f ? 1 : 0, 'object-4f');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectPreparedOffset, 1, 'object-50');
+        RSceneSystemManagerWrite8(this.memory, a + RSceneSystemManagerObjectFlag55Offset, desc.flag55 ? 1 : 0, 'object-55');
+    }
+
+    function register(desc)
+    {
+        if (RSceneSystemManagerMissing(desc) || !RSceneSystemManagerIsObject(desc))
+            RSceneSystemManagerFail('MANAGER_DESCRIPTOR_REQUIRED', 'register');
+        var objectAddress = 0;
+        if (RSceneSystemManagerIsInteger(desc.object)) objectAddress = desc.object & 0xffffffff;
+        else if (RSceneSystemManagerIsInteger(desc.handle)) objectAddress = desc.handle & 0xffffffff;
+        if (objectAddress == 0)
+        {
+            var fresh = RSceneSystemManagerNewDescriptor();
+            fresh.id = RSceneSystemManagerOptionalU32(desc.id, 0);
+            fresh.type = RSceneSystemManagerOptionalU32(desc.type, RSceneSystemManagerUnresolvedType);
+            fresh.source = RSceneSystemManagerOptionalU32(desc.source, 0);
+            fresh.source_type = RSceneSystemManagerOptionalU32(desc.source_type, RSceneSystemManagerUnresolvedType);
+            fresh.x = RSceneSystemManagerOptionalU32(desc.x, 0);
+            fresh.y = RSceneSystemManagerOptionalU32(desc.y, 0);
+            fresh.mode = RSceneSystemManagerOptionalU32(desc.mode, 0);
+            fresh.arg30 = RSceneSystemManagerOptionalU32(desc.arg30, 0);
+            fresh.arg34 = RSceneSystemManagerOptionalU32(desc.arg34, 0);
+            fresh.flag4c = desc.flag4c ? 1 : 0;
+            fresh.flag4e = desc.flag4e ? 1 : 0;
+            fresh.flag4f = desc.flag4f ? 1 : 0;
+            fresh.flag2f = desc.flag2f ? 1 : 0;
+            fresh.flag55 = desc.flag55 ? 1 : 0;
+            fresh.point_count = RSceneSystemManagerOptionalU32(desc.point_count, 0);
+            fresh.points = desc.points;
+            fresh.backref = desc.backref;
+            fresh.onCancel = desc.onCancel;
+            fresh.tag = RSceneSystemManagerMissing(desc.tag) ? '' : ('' + desc.tag);
+            desc = fresh;
+            objectAddress = this.alloc(RSceneSystemManagerObjectSize, 'object');
+            desc.object = objectAddress;
+        }
+        var key = '' + objectAddress;
+        if (!RSceneSystemManagerMissing(this.by_addr[key]))
+            return %[ok:0, code:'MANAGER_DUPLICATE_OBJECT', object:objectAddress, id:objectAddress];
+        var id = RSceneSystemManagerOptionalU32(desc.id, objectAddress);
+        if (id == 0) id = objectAddress;
+        if (!RSceneSystemManagerMissing(this.by_id['' + id]))
+            return %[ok:0, code:'MANAGER_DUPLICATE_ID', object:objectAddress, id:id];
+        desc.id = id;
+        desc.object = objectAddress;
+        desc.active = 0;
+        desc.registered = 0;
+        desc.removed = 0;
+        desc.cancel_count = 0;
+        if (RSceneSystemManagerMissing(desc.points)) desc.points = [];
+        if (!RSceneSystemManagerIsInteger(desc.point_count) || desc.point_count < 0)
+            desc.point_count = desc.points.count;
+        var src = this.resolveSource(desc);
+        if (this.require_source_resolution == 1 && desc.source != 0 && src.resolved != 1)
+        {
+            this.recordError('MANAGER_SOURCE_REQUIRED', 'source=' + desc.source);
+            return %[ok:0, code:'MANAGER_SOURCE_REQUIRED', object:objectAddress, id:id];
+        }
+        this.writeObject(desc);
+        var node = this.listAppend(objectAddress);
+        desc.node = node;
+        desc.registered = 1;
+        RSceneSystemManagerWrite8(this.memory, objectAddress + RSceneSystemManagerObjectRegisteredOffset, 1, 'object-registered-set');
+        this.by_addr[key] = desc;
+        this.by_id['' + id] = desc;
+        this.objects.push(desc);
+        this.register_count = this.register_count + 1;
+        this.last_register = %[id:id, object:objectAddress, node:node, type:desc.type,
+            source:desc.source, source_type:desc.source_type, source_unresolved:desc.source_unresolved,
+            source_layer:desc.source_layer, source_kind:desc.source_kind,
+            source_bitmap:desc.source_bitmap, source_vtable:desc.source_vtable,
+            x:desc.x, y:desc.y, points:desc.point_count];
+        RSceneSystemManagerLog('REGISTER', 'id=' + id + ' object=' + objectAddress + ' node=' + node
+            + ' type=' + desc.type + ' source=' + desc.source + ' layer=' + desc.source_layer
+            + ' kind=' + desc.source_kind + ' bitmap=' + desc.source_bitmap
+            + ' points=' + desc.point_count + ' tag=' + desc.tag);
+        return %[ok:1, id:id, object:objectAddress, node:node, type:desc.type,
+            source:desc.source, source_type:desc.source_type, source_unresolved:desc.source_unresolved];
+    }
+
+    function createObject(spec)
+    {
+        if (RSceneSystemManagerMissing(spec) || !RSceneSystemManagerIsObject(spec))
+            RSceneSystemManagerFail('MANAGER_SPEC_REQUIRED', 'createObject');
+        var desc = RSceneSystemManagerNewDescriptor();
+        desc.type = RSceneSystemManagerOptionalU32(spec.type, this.default_effect_type);
+        desc.source = RSceneSystemManagerOptionalU32(spec.source, 0);
+        desc.source_type = RSceneSystemManagerOptionalU32(spec.source_type, RSceneSystemManagerUnresolvedType);
+        desc.source_special = RSceneSystemManagerOptionalU32(spec.source_special, 0) ? 1 : 0;
+        desc.x = RSceneSystemManagerOptionalU32(spec.x, 0);
+        desc.y = RSceneSystemManagerOptionalU32(spec.y, 0);
+        desc.mode = RSceneSystemManagerOptionalU32(spec.mode, 0);
+        desc.arg30 = RSceneSystemManagerOptionalU32(spec.arg30, 0);
+        desc.arg34 = RSceneSystemManagerOptionalU32(spec.arg34, 0);
+        desc.flag4c = spec.flag4c ? 1 : 0;
+        desc.flag4e = spec.flag4e ? 1 : 0;
+        desc.flag4f = spec.flag4f ? 1 : 0;
+        desc.flag2f = spec.flag2f ? 1 : 0;
+        desc.flag55 = spec.flag55 ? 1 : 0;
+        desc.backref = spec.backref;
+        desc.onCancel = spec.onCancel;
+        desc.tag = RSceneSystemManagerMissing(spec.tag) ? '' : ('' + spec.tag);
+        desc.points = RSceneSystemManagerMissing(spec.points) ? [] : spec.points;
+        // Original point array includes the source point at index 0; the
+        // descriptor stores only the parsed path points after it.
+        desc.point_count = desc.points.count + 1;
+        var result = this.register(desc);
+        if (result.ok != 1) return result;
+        desc.object = result.object;
+        return result;
+    }
+
+    function clearBackref(desc)
+    {
+        var b = desc.backref;
+        if (RSceneSystemManagerMissing(b)) return 1;
+        if (RSceneSystemManagerIsInteger(b))
+        {
+            RSceneSystemManagerWrite32(this.memory, b & 0xffffffff, 0, 'cancel-backref');
+            desc.backref = void;
+            return 1;
+        }
+        if (RSceneSystemManagerIsObject(b) && RSceneSystemManagerIsFunction(b.clear))
+        {
+            b.clear();
+            desc.backref = void;
+            return 1;
+        }
+        if (RSceneSystemManagerIsFunction(b))
+        {
+            b(desc);
+            desc.backref = void;
+            return 1;
+        }
+        this.recordError('MANAGER_BACKREF_UNSUPPORTED', 'id=' + desc.id);
+        return 0;
+    }
+
+    function cancelDescriptor(desc, reason)
+    {
+        if (RSceneSystemManagerMissing(desc) || desc.active == 1) return 0;
+        this.clearBackref(desc);
+        RSceneSystemManagerWrite8(this.memory, desc.object + RSceneSystemManagerObjectActiveOffset, 1, 'object-active-set');
+        desc.active = 1;
+        desc.cancel_count = desc.cancel_count + 1;
+        var callbackResult = void;
+        if (RSceneSystemManagerIsFunction(desc.onCancel))
+        {
+            try { callbackResult = desc.onCancel(desc); }
+            catch (eCallback)
+            {
+                this.recordError('MANAGER_CANCEL_CALLBACK_FAILED', 'id=' + desc.id + ':' + RSceneSystemManagerExceptionText(eCallback));
+            }
+        }
+        else
+        {
+            this.callback_missing = this.callback_missing + 1;
+            this.recordError('MANAGER_CANCEL_CALLBACK_MISSING', 'id=' + desc.id);
+        }
+        this.last_cancel = %[id:desc.id, object:desc.object, type:desc.type, reason:'' + reason,
+            callback:(RSceneSystemManagerIsFunction(desc.onCancel) ? 1 : 0), result:callbackResult];
+        RSceneSystemManagerLog('CANCEL', 'id=' + desc.id + ' type=' + desc.type + ' reason=' + reason);
+        return 1;
+    }
+
+    function cancelById(id)
+    {
+        var key = '' + (id & 0xffffffff);
+        var desc = this.by_id[key];
+        if (RSceneSystemManagerMissing(desc)) return 0;
+        var result = this.cancelDescriptor(desc, 'by_id');
+        if (result == 1) this.cancel_id_count = this.cancel_id_count + 1;
+        return result;
+    }
+
+    function cancelByType(type)
+    {
+        var want = type & 0xffffffff;
+        var snapshot = [];
+        var i = 0;
+        while (i < this.objects.count)
+        {
+            snapshot.push(this.objects[i]);
+            i = i + 1;
+        }
+        var count = 0;
+        i = 0;
+        while (i < snapshot.count)
+        {
+            var desc = snapshot[i];
+            if (!RSceneSystemManagerMissing(desc) && desc.removed != 1 && desc.active != 1 && (desc.type & 0xffffffff) == want)
+            {
+                if (this.cancelDescriptor(desc, 'by_type') == 1) count = count + 1;
+            }
+            i = i + 1;
+        }
+        if (count > 0) this.cancel_type_count = this.cancel_type_count + 1;
+        return count;
+    }
+
+    function contains(id)
+    {
+        var key = '' + (id & 0xffffffff);
+        var desc = this.by_id[key];
+        if (RSceneSystemManagerMissing(desc) || desc.removed == 1) return 0;
+        return 1;
+    }
+
+    function find(id)
+    {
+        var key = '' + (id & 0xffffffff);
+        var desc = this.by_id[key];
+        if (RSceneSystemManagerMissing(desc) || desc.removed == 1) return void;
+        return desc;
+    }
+
+    function findByObject(address)
+    {
+        var desc = this.by_addr['' + (address & 0xffffffff)];
+        if (RSceneSystemManagerMissing(desc) || desc.removed == 1) return void;
+        return desc;
+    }
+
+    function setFlagByHandle(id, flag)
+    {
+        var desc = this.find(id);
+        if (RSceneSystemManagerMissing(desc)) return 0;
+        desc.flag55 = flag ? 1 : 0;
+        RSceneSystemManagerWrite8(this.memory, desc.object + RSceneSystemManagerObjectFlag55Offset, desc.flag55, 'object-55-set');
+        return 1;
+    }
+
+    function releaseSource(source)
+    {
+        var want = source & 0xffffffff;
+        var snapshot = [];
+        var i = 0;
+        while (i < this.objects.count)
+        {
+            snapshot.push(this.objects[i]);
+            i = i + 1;
+        }
+        var count = 0;
+        i = 0;
+        while (i < snapshot.count)
+        {
+            var desc = snapshot[i];
+            if (!RSceneSystemManagerMissing(desc) && desc.removed != 1
+                && desc.active != 1 && (desc.source & 0xffffffff) == want)
+            {
+                if (this.cancelDescriptor(desc, 'source_release') == 1) count = count + 1;
+            }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    function setSourceAdapter(adapter)
+    {
+        if (RSceneSystemManagerMissing(adapter) || !RSceneSystemManagerIsObject(adapter))
+            RSceneSystemManagerFail('MANAGER_SOURCE_ADAPTER_REQUIRED', 'adapter');
+        if (RSceneSystemManagerIsFunction(adapter.type))
+            this.source_type_resolver = adapter.type;
+        if (RSceneSystemManagerIsFunction(adapter.position))
+            this.source_position_resolver = adapter.position;
+        if (RSceneSystemManagerIsFunction(adapter.layer))
+            this.source_layer_resolver = adapter.layer;
+        if (RSceneSystemManagerIsFunction(adapter.meta))
+            this.source_meta_resolver = adapter.meta;
+        if (RSceneSystemManagerIsFunction(adapter.special))
+            this.source_special_resolver = adapter.special;
+        if (RSceneSystemManagerIsInteger(adapter.require_source_resolution))
+            this.require_source_resolution = adapter.require_source_resolution ? 1 : 0;
+        return this.status();
+    }
+
+    function removeSource(source)
+    {
+        var want = source & 0xffffffff;
+        var snapshot = [];
+        var i = 0;
+        while (i < this.objects.count)
+        {
+            snapshot.push(this.objects[i]);
+            i = i + 1;
+        }
+        var count = 0;
+        i = 0;
+        while (i < snapshot.count)
+        {
+            var desc = snapshot[i];
+            if (!RSceneSystemManagerMissing(desc) && desc.removed != 1
+                && (desc.source & 0xffffffff) == want)
+            {
+                if (this.remove(desc.id) == 1) count = count + 1;
+            }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    function remove(id)
+    {
+        var desc = this.find(id);
+        if (RSceneSystemManagerMissing(desc)) return 0;
+        this.listUnlink(desc.node);
+        desc.removed = 1;
+        desc.registered = 0;
+        this.by_id['' + desc.id] = void;
+        this.by_addr['' + desc.object] = void;
+        this.removed_count = this.removed_count + 1;
+        return 1;
+    }
+
+    function reset(mode)
+    {
+        var m = RSceneSystemManagerMissing(mode) ? 'cancel' : ('' + mode);
+        var cancelled = 0;
+        if (m == 'cancel' || m == 'cancel_and_clear')
+        {
+            var snapshot = [];
+            var i = 0;
+            while (i < this.objects.count)
+            {
+                snapshot.push(this.objects[i]);
+                i = i + 1;
+            }
+            i = 0;
+            while (i < snapshot.count)
+            {
+                var desc = snapshot[i];
+                if (!RSceneSystemManagerMissing(desc) && desc.removed != 1 && desc.active != 1)
+                {
+                    if (this.cancelDescriptor(desc, 'reset') == 1) cancelled = cancelled + 1;
+                }
+                i = i + 1;
+            }
+        }
+        if (m == 'clear' || m == 'cancel_and_clear')
+        {
+            var node = this.nodeNext(this.head);
+            while (node != this.head)
+            {
+                var next = this.nodeNext(node);
+                var obj = this.nodeObject(node);
+                var d = this.by_addr['' + obj];
+                if (!RSceneSystemManagerMissing(d))
+                {
+                    d.removed = 1;
+                    d.registered = 0;
+                    this.by_id['' + d.id] = void;
+                    this.by_addr['' + d.object] = void;
+                }
+                this.listUnlink(node);
+                node = next;
+            }
+            this.objects = [];
+            this.next_alloc = this.head + RSceneSystemManagerNodeSize;
+        }
+        return %[ok:1, mode:m, cancelled:cancelled, remaining:this.objects.count];
+    }
+
+    function nativeInvoke(address, frame)
+    {
+        var a = address & 0xffffffff;
+        var f = frame & 0xffffffff;
+        this.native_calls = this.native_calls + 1;
+        this.last_native = %[address:a, frame:f];
+        if (a == 0x41e3a0)
+        {
+            var key = RSceneSystemManagerRead32(this.memory, f, '41e3a0-key');
+            this.last_native.key = key;
+            RSceneSystemManagerLog('POLL', 'key=' + key + ' present='
+                + (this.contains(key) ? 1 : 0));
+            // The target poll may consume the same source update flag that the
+            // original 0x41EDB0 draw-owner query reads.  It never fabricates a
+            // zero: without a supported consumer it returns handled=0 and this
+            // method keeps the original membership result.
+            var runtimePoll = RSceneSystemManagerGlobal('RSceneSystemManagerRuntimePoll');
+            if (RSceneSystemManagerIsFunction(runtimePoll) == 1)
+            {
+                var runtimeResult = runtimePoll(this.world, key);
+                this.last_native.runtime_poll = runtimeResult;
+                if (!RSceneSystemManagerMissing(runtimeResult)
+                    && runtimeResult.handled == 1)
+                    return runtimeResult.value & 0xff;
+            }
+            return this.contains(key) ? 1 : 0;
+        }
+        if (a == 0x41e3e0)
+        {
+            var type = RSceneSystemManagerRead32(this.memory, f, '41e3e0-type');
+            this.last_native.type = type;
+            this.cancelByType(type);
+            return 0;
+        }
+        if (a == 0x424a80)
+        {
+            var handle = RSceneSystemManagerRead32(this.memory, f, '424a80-handle');
+            var flagValue = RSceneSystemManagerRead32(this.memory, f + 4, '424a80-flag');
+            this.last_native.handle = handle;
+            this.last_native.flag = flagValue;
+            if (this.setFlagByHandle(handle, flagValue) != 1) return 0xffffffff;
+            return 0;
+        }
+        if (a == 0x424d20 || a == 0x424e90)
+        {
+            // Original 0x424D20/0x424E90 return the created manager object
+            // pointer (0x424E7C/0x424FF4: mov eax, edi), not the TJS descriptor.
+            // The source stores this integer and later uses it as the 0x41E3A0
+            // poll key; returning the descriptor makes that key non-integer.
+            var created = this.createFromFrame(f,
+                (a == 0x424d20) ? 'string' : 'array');
+            this.last_native.create_result = created;
+            var createdHandle = 0;
+            if (RSceneSystemManagerIsInteger(created))
+                createdHandle = created & 0xffffffff;
+            else if (!RSceneSystemManagerMissing(created)
+                && created.ok == 1
+                && RSceneSystemManagerIsInteger(created.object))
+                createdHandle = created.object & 0xffffffff;
+            this.last_native.handle = createdHandle;
+            this.last_native.return_kind = 'object_handle';
+            if (createdHandle != 0)
+            {
+                // Real task creation/registration activates the source owner
+                // producer.  This is the production entry; the source itself
+                // does not call 0x41ECE0 in the fresh30 path.
+                var activate = RSceneSystemManagerGlobal('RSceneSystemManagerTaskActivate');
+                if (RSceneSystemManagerIsFunction(activate) == 1)
+                {
+                    try
+                    {
+                        this.last_native.activation = activate(this.world, createdHandle);
+                    }
+                    catch (eActivate)
+                    {
+                        this.last_native.activation_error = RSceneSystemManagerExceptionText(eActivate);
+                        RSceneSystemManagerLog('TASK-ACTIVATE',
+                            'handle=' + createdHandle + ' error=' + this.last_native.activation_error);
+                    }
+                }
+            }
+            return createdHandle;
+        }
+        RSceneSystemManagerFail('MANAGER_NATIVE_UNHANDLED', '0x' + a);
+    }
+
+    function parsePointsFromString(address)
+    {
+        var bytes = [];
+        var i = 0;
+        while (i < 0x1000)
+        {
+            var b = RSceneSystemManagerRead8(this.memory, address + i, 'path-byte');
+            if (b == 0) break;
+            bytes.push(b);
+            i = i + 1;
+        }
+        if (i == 0 || i >= 0x1000) return %[ok:0, code:'MANAGER_PATH_EMPTY'];
+        var count = 0;
+        i = 0;
+        while (i < bytes.count)
+        {
+            var ch = bytes[i];
+            if (ch == 0x28) count = count + 1;
+            if ((ch >= 0x81 && ch <= 0x9f) || (ch >= 0xe0 && ch <= 0xfc)) i = i + 1;
+            i = i + 1;
+        }
+        if (count == 0) return %[ok:0, code:'MANAGER_PATH_NO_OPEN_PAREN'];
+        var points = [];
+        i = 0;
+        var parsed = 0;
+        while (i < bytes.count && parsed < count)
+        {
+            var c = bytes[i];
+            if (c != 0x28) { i = i + 1; continue; }
+            i = i + 1;
+            var x = 0;
+            var y = 0;
+            var t = 0;
+            var sign = 1;
+            while (i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09)) i = i + 1;
+            if (i < bytes.count && bytes[i] == 0x2d) { sign = -1; i = i + 1; }
+            var digits = 0;
+            while (i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39)
+            {
+                x = x * 10 + (bytes[i] - 0x30);
+                i = i + 1;
+                digits = digits + 1;
+            }
+            if (digits == 0) return %[ok:0, code:'MANAGER_PATH_X_INVALID'];
+            x = x * sign;
+            while (i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09)) i = i + 1;
+            if (i >= bytes.count || bytes[i] != 0x2c) return %[ok:0, code:'MANAGER_PATH_COMMA_INVALID'];
+            i = i + 1;
+            while (i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09)) i = i + 1;
+            sign = 1;
+            if (i < bytes.count && bytes[i] == 0x2d) { sign = -1; i = i + 1; }
+            digits = 0;
+            while (i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39)
+            {
+                y = y * 10 + (bytes[i] - 0x30);
+                i = i + 1;
+                digits = digits + 1;
+            }
+            if (digits == 0) return %[ok:0, code:'MANAGER_PATH_Y_INVALID'];
+            y = y * sign;
+            while (i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09)) i = i + 1;
+            if (i >= bytes.count || bytes[i] != 0x2c) return %[ok:0, code:'MANAGER_PATH_TYPE_COMMA_INVALID'];
+            i = i + 1;
+            while (i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09)) i = i + 1;
+            digits = 0;
+            while (i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39)
+            {
+                t = t * 10 + (bytes[i] - 0x30);
+                i = i + 1;
+                digits = digits + 1;
+            }
+            if (digits == 0) return %[ok:0, code:'MANAGER_PATH_TYPE_INVALID'];
+            while (i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09)) i = i + 1;
+            if (i >= bytes.count || bytes[i] != 0x29) return %[ok:0, code:'MANAGER_PATH_CLOSE_INVALID'];
+            i = i + 1;
+            points.push(%[x:x, y:y, type:t & 0xff]);
+            parsed = parsed + 1;
+        }
+        if (parsed != count) return %[ok:0, code:'MANAGER_PATH_COUNT_MISMATCH'];
+        return %[ok:1, points:points];
+    }
+
+    function readPointArray(address, count)
+    {
+        if (count < 0 || count > 0x1000) return %[ok:0, code:'MANAGER_ARRAY_COUNT_INVALID'];
+        var points = [];
+        var i = 0;
+        while (i < count)
+        {
+            var base = address + i * 12;
+            var x = RSceneSystemManagerRead32(this.memory, base, 'array-x');
+            var y = RSceneSystemManagerRead32(this.memory, base + 4, 'array-y');
+            var t = RSceneSystemManagerRead8(this.memory, base + 8, 'array-type');
+            points.push(%[x:x, y:y, type:t & 0xff]);
+            i = i + 1;
+        }
+        return %[ok:1, points:points];
+    }
+
+    function createFromFrame(frame, kind)
+    {
+        var source = RSceneSystemManagerRead32(this.memory, frame, 'frame-source');
+        var arg30 = RSceneSystemManagerRead32(this.memory, frame + 4, 'frame-arg30');
+        var arg34 = RSceneSystemManagerRead32(this.memory, frame + 0xc, 'frame-arg34');
+        var flag4c = RSceneSystemManagerRead32(this.memory, frame + 0x10, 'frame-flag4c') ? 1 : 0;
+        var spec = %[
+            type: this.default_effect_type,
+            source: source,
+            arg30: arg30,
+            arg34: arg34,
+            flag4c: flag4c,
+            flag2f: 1,
+            points: [],
+            tag: (kind == 'string') ? '424d20' : '424e90'
+        ];
+        var mode = 0;
+        if (kind == 'string')
+        {
+            mode = RSceneSystemManagerRead32(this.memory, frame + 0x14, 'frame-4d');
+            spec.mode = (mode == 0xffff) ? 0 : (mode & 0xff);
+            if (mode == 0xffff)
+            {
+                spec.flag4e = 0; spec.flag4f = 0;
+            }
+            else
+            {
+                spec.flag4e = RSceneSystemManagerRead32(this.memory, frame + 0x20, 'frame-4e') ? 1 : 0;
+                spec.flag4f = RSceneSystemManagerRead32(this.memory, frame + 0x24, 'frame-4f') ? 1 : 0;
+            }
+            var path = RSceneSystemManagerRead32(this.memory, frame + 8, 'frame-path');
+            if (path != 0)
+            {
+                var parsed = this.parsePointsFromString(path);
+                if (parsed.ok != 1)
+                {
+                    this.recordError('MANAGER_CREATE_PATH_FAILED', parsed.code + ':' + path);
+                    return 0;
+                }
+                spec.points = parsed.points;
+            }
+        }
+        else
+        {
+            mode = RSceneSystemManagerRead32(this.memory, frame + 0x18, 'frame-4d');
+            spec.mode = (mode == 0xffff) ? 0 : (mode & 0xff);
+            if (mode == 0xffff)
+            {
+                spec.flag4e = 0; spec.flag4f = 0;
+            }
+            else
+            {
+                spec.flag4e = RSceneSystemManagerRead32(this.memory, frame + 0x24, 'frame-4e') ? 1 : 0;
+                spec.flag4f = RSceneSystemManagerRead32(this.memory, frame + 0x28, 'frame-4f') ? 1 : 0;
+                var count = RSceneSystemManagerRead32(this.memory, frame + 8, 'frame-count');
+                var array = RSceneSystemManagerRead32(this.memory, frame + 0xc, 'frame-array');
+                if (array != 0 && count != 0)
+                {
+                    var pts = this.readPointArray(array, count);
+                    if (pts.ok != 1)
+                    {
+                        this.recordError('MANAGER_CREATE_ARRAY_FAILED', pts.code + ':' + array + ':' + count);
+                        return 0;
+                    }
+                    spec.points = pts.points;
+                }
+            }
+        }
+        var result = this.createObject(spec);
+        if (result.ok != 1)
+        {
+            this.recordError('MANAGER_CREATE_FAILED', result.code);
+            return 0;
+        }
+        return result.object;
+    }
+
+    function virtualInvoke(target, receiver, args)
+    {
+        var t = target & 0xffffffff;
+        this.virtual_calls = this.virtual_calls + 1;
+        this.last_virtual = %[target:t, receiver:receiver & 0xffffffff];
+        var arg0 = (RSceneSystemManagerMissing(args) || args.count < 1) ? 0 : args[0];
+        if (t == 0x485d00)
+        {
+            if (RSceneSystemManagerIsObject(arg0))
+            {
+                var r = this.register(arg0);
+                return r.ok == 1 ? 0 : 2;
+            }
+            var address = RSceneSystemManagerOptionalU32(arg0, 0);
+            var known = this.findByObject(address);
+            if (RSceneSystemManagerMissing(known)) return 2;
+            return 0;
+        }
+        if (t == 0x485db0) return this.cancelById(RSceneSystemManagerOptionalU32(arg0, 0));
+        if (t == 0x485e10)
+        {
+            this.cancelByType(RSceneSystemManagerOptionalU32(arg0, 0));
+            return 0;
+        }
+        if (t == 0x485e70) return this.contains(RSceneSystemManagerOptionalU32(arg0, 0));
+        RSceneSystemManagerFail('MANAGER_VIRTUAL_UNHANDLED', '0x' + t);
+    }
+
+    function status()
+    {
+        var live = 0;
+        var cancelled = 0;
+        var i = 0;
+        while (i < this.objects.count)
+        {
+            var d = this.objects[i];
+            if (!RSceneSystemManagerMissing(d) && d.removed != 1)
+            {
+                live = live + 1;
+                if (d.active == 1) cancelled = cancelled + 1;
+            }
+            i = i + 1;
+        }
+        return %[
+            ok: 1,
+            version: this.version,
+            installed: this.installed,
+            world: this.world,
+            memory: this.memory,
+            manager: this.manager,
+            head: this.head,
+            base: this.base,
+            size: this.size,
+            next_alloc: this.next_alloc,
+            end_alloc: this.end_alloc,
+            vtable: RSceneSystemManagerVtable,
+            object_vtable: RSceneSystemManagerObjectVtable,
+            manager_slot: RSceneSystemManagerManagerSlot,
+            region: this.region_info,
+            slot: this.slot_info,
+            live: live,
+            cancelled: cancelled,
+            register_count: this.register_count,
+            cancel_id_count: this.cancel_id_count,
+            cancel_type_count: this.cancel_type_count,
+            removed_count: this.removed_count,
+            native_calls: this.native_calls,
+            virtual_calls: this.virtual_calls,
+            callback_missing: this.callback_missing,
+            source_unresolved: this.last_source_unresolved,
+            require_source_resolution: this.require_source_resolution,
+            last_register: this.last_register,
+            last_cancel: this.last_cancel,
+            last_native: this.last_native,
+            last_virtual: this.last_virtual,
+            last_error: this.last_error
+        ];
+    }
+}
+
+function RSceneSystemManagerInstall(world, options)
+{
+    var existing = RSceneSystemManagerFindService(world);
+    if (!RSceneSystemManagerMissing(existing))
+    {
+        if (existing.installed == 1) return %[ok:1, already:1, service:existing, status:existing.status()];
+    }
+    var service = new RSceneSystemManagerService(world, options);
+    var status = service.install();
+    return %[ok:1, already:0, service:service, status:status];
+}
+
+function RSceneSystemManagerCreate(options)
+{
+    if (RSceneSystemManagerMissing(options) || !RSceneSystemManagerIsObject(options))
+        RSceneSystemManagerFail('MANAGER_OPTIONS_REQUIRED', 'create');
+    if (RSceneSystemManagerMissing(options.world) || !RSceneSystemManagerIsObject(options.world))
+        RSceneSystemManagerFail('MANAGER_WORLD_REQUIRED', 'create');
+    return RSceneSystemManagerInstall(options.world, options);
+}
+
+function RSceneSystemManagerFindDescriptor(world, id)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return void;
+    if (!RSceneSystemManagerIsInteger(id)) return void;
+    return service.find(id & 0xffffffff);
+}
+
+function RSceneSystemManagerStatus(world)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return %[ok:0, code:'MANAGER_NOT_INSTALLED'];
+    return service.status();
+}
+
+function RSceneSystemManagerNativeHandles(address)
+{
+    if (!RSceneSystemManagerIsInteger(address)) return 0;
+    var a = address & 0xffffffff;
+    if (a == 0x41e3a0) return 1;
+    if (a == 0x41e3e0) return 1;
+    if (a == 0x424a80) return 1;
+    if (a == 0x424d20) return 1;
+    if (a == 0x424e90) return 1;
+    return 0;
+}
+
+function RSceneSystemManagerNativeInvoke(world, address, frame)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service) || service.installed != 1)
+        RSceneSystemManagerFail('MANAGER_NOT_INSTALLED', 'native');
+    if (!RSceneSystemManagerIsInteger(address) || !RSceneSystemManagerIsInteger(frame))
+        RSceneSystemManagerFail('MANAGER_NATIVE_ARGUMENT', 'native');
+    return service.nativeInvoke(address, frame);
+}
+
+function RSceneSystemManagerVirtualHandles(target)
+{
+    if (!RSceneSystemManagerIsInteger(target)) return 0;
+    var t = target & 0xffffffff;
+    if (t == 0x485d00) return 1;
+    if (t == 0x485db0) return 1;
+    if (t == 0x485e10) return 1;
+    if (t == 0x485e70) return 1;
+    return 0;
+}
+
+function RSceneSystemManagerVirtualInvoke(world, target, receiver, args)
+{
+    var service = RSceneSystemManagerFindService(world, receiver);
+    if (RSceneSystemManagerMissing(service) || service.installed != 1)
+        RSceneSystemManagerFail('MANAGER_NOT_INSTALLED', 'virtual');
+    if (!RSceneSystemManagerIsInteger(target) || !RSceneSystemManagerIsInteger(receiver))
+        RSceneSystemManagerFail('MANAGER_VIRTUAL_ARGUMENT', 'virtual');
+    return service.virtualInvoke(target, receiver, args);
+}
+
+function RSceneSystemManagerCancelById(world, id)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return 0;
+    return service.cancelById(id);
+}
+
+function RSceneSystemManagerCancelByType(world, type)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return 0;
+    return service.cancelByType(type);
+}
+
+function RSceneSystemManagerContains(world, id)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return 0;
+    return service.contains(id);
+}
+
+function RSceneSystemManagerReset(world, mode)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return %[ok:0, code:'MANAGER_NOT_INSTALLED'];
+    return service.reset(mode);
+}
+
+function RSceneSystemManagerReleaseSource(world, source)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return 0;
+    if (!RSceneSystemManagerIsInteger(source)) return 0;
+    return service.releaseSource(source);
+}
+
+function RSceneSystemManagerRemoveSource(world, source)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return 0;
+    if (!RSceneSystemManagerIsInteger(source)) return 0;
+    return service.removeSource(source);
+}
+
+function RSceneSystemManagerSetSourceAdapter(world, adapter)
+{
+    var service = RSceneSystemManagerFindService(world);
+    if (RSceneSystemManagerMissing(service)) return %[ok:0, code:'MANAGER_NOT_INSTALLED'];
+    return service.setSourceAdapter(adapter);
+}

@@ -1,0 +1,182 @@
+// S2920 r01: native-observed action gates over explicit manager snapshots.
+// This does not replace the renderer, catalog loader or action interpolation.
+// Mandatory snapshot fields: owner,state,actionPresent,actionLoop,moveState.
+// Never translate legacy actionLeft/fadeLeft into these fields without evidence.
+var OTV_C2920_SERIAL = 0;
+function otvC2920Check(objects)
+{
+    for(var i=0;i<objects.count;i++)
+    {
+        var o=objects[i];
+        if(o.owner===void || o.state===void || o.actionPresent===void
+            || o.actionLoop===void || o.moveState===void)
+            throw "S2920 manager snapshot incomplete";
+    }
+}
+function otvC2920AnyAction(objects, owner, includeLoop)
+{
+    otvC2920Check(objects);
+    for(var i=0;i<objects.count;i++)
+    {
+        var o=objects[i];
+        if(o.actionPresent && (includeLoop || !o.actionLoop)
+            && (owner<0 || o.owner==owner)) return true;
+    }
+    return false;
+}
+function otvC2920AnyMove(objects, owner)
+{
+    otvC2920Check(objects);
+    for(var i=0;i<objects.count;i++)
+    {
+        var o=objects[i];
+        if((owner<0 || o.owner==owner) && o.moveState>=1 && o.moveState<=4) return true;
+    }
+    return false;
+}
+function otvC2920Ready(objects)
+{
+    otvC2920Check(objects);
+    for(var i=0;i<objects.count;i++)
+        if(objects[i].state>=3 && objects[i].state<=7) return false;
+    return true;
+}
+// Lookup is only the native owner scan after the source catalog resolves owner.
+// Caller supplies resolvedOwner, including Copy. No table:individual guessing.
+function otvC2920SelectOwner(objects, resolvedOwner)
+{
+    otvC2920Check(objects);
+    for(var i=0;i<objects.count;i++)
+    {
+        var o=objects[i], s=o.state;
+        if(o.owner==resolvedOwner && s!=4 && s!=7 && s!=8 && s!=9 && s!=10) return i;
+    }
+    return -1;
+}
+function otvC2920Begin(kind, owner, endWait)
+{
+    if(kind!="CharacterAction" && kind!="CharacterActionEnd"
+        && kind!="CharacterWait" && kind!="CharacterStop")
+        throw "S2920 unsupported Task kind";
+    if(owner===void || endWait===void) throw "S2920 explicit native fields required";
+    OTV_C2920_SERIAL++;
+    return %[ serial:OTV_C2920_SERIAL, kind:kind, owner:owner,
+        endWait:(endWait!=0), status:"waiting", ports:[] ];
+}
+function otvC2920Raw(t, key)
+{
+    if(t.props===void) throw "S2920 Task props required";
+    for(var i=0;i<t.props.count;i++) if(t.props[i].k==key) return t.props[i].v;
+    return null;
+}
+function otvC2920FirstInteger(raw)
+{
+    var s=""+raw, n=0, sign=1, any=false, ended=false;
+    for(var i=0;i<s.length;i++)
+    {
+        var c=s.charAt(i);
+        if(c==",") break;
+        if(c==" " || c=="\t") { if(any) ended=true; continue; }
+        if(c=="-" && !any && !ended) { sign=-1; continue; }
+        if(c<"0" || c>"9" || ended) throw "S2920 noninteger source field";
+        any=true; n=n*10+int(c);
+    }
+    if(!any) throw "S2920 integer source field empty";
+    return sign*n;
+}
+// Factory-compatible consumption of the actual source Task root props.
+// Child Number is used by start-action construction, not by its wait gate.
+function otvC2920BeginTask(t)
+{
+    var kind=t.task_type, owner=-1, wait=1;
+    if(kind=="CharacterAction" || kind=="CharacterActionEnd")
+    {
+        var raw=otvC2920Raw(t,"EndWait");
+        if(raw!==null) wait=otvC2920FirstInteger(raw);
+    }
+    if(kind=="CharacterActionEnd")
+    {
+        var raw=otvC2920Raw(t,"Number");
+        if(raw===null) raw=otvC2920Raw(t,"Character");
+        if(raw!==null)
+        {
+            owner=otvC2920FirstInteger(raw);
+            var copy=otvC2920Raw(t,"Copy");
+            if(copy!==null) owner+=1000*otvC2920FirstInteger(copy);
+        }
+        // Original r01 ELF looks up NumberDirect on the absent-Number branch
+        // but does not read it. Scope is pinned factory behavior, not intent.
+    }
+    return otvC2920Begin(kind,owner,wait);
+}
+function otvC2920Port(ports, op, owner, includeLoop)
+{
+    ports.push(%[ op:op, owner:owner, includeLoop:includeLoop ]);
+}
+function otvC2920Poll(g, objects, fastE3, fastE4)
+{
+    if(g.status!="waiting") return g;
+    otvC2920Check(objects);
+    var fast=(fastE3 || fastE4), ports=[], finish=false;
+    if(g.kind=="CharacterAction")
+    {
+        if(!g.endWait || !otvC2920AnyAction(objects,-1,false)) finish=true;
+        else if(fast) { otvC2920Port(ports,"end_action",-1,false); finish=true; }
+    }
+    else if(g.kind=="CharacterActionEnd")
+    {
+        if(!g.endWait || !otvC2920AnyAction(objects,g.owner,false) || fast)
+        { otvC2920Port(ports,"end_action",g.owner,true); finish=true; }
+    }
+    else
+    {
+        if(g.kind=="CharacterStop" || fast ||
+            (!otvC2920AnyAction(objects,-1,false)
+                && !otvC2920AnyMove(objects,-1) && otvC2920Ready(objects)))
+        {
+            otvC2920Port(ports,"end_action",-1,g.kind=="CharacterStop");
+            otvC2920Port(ports,"finish_move",-1,false);
+            otvC2920Port(ports,"finish_transition",-1,false);
+            finish=true;
+        }
+    }
+    g.ports=ports;
+    if(finish) g.status=(ports.count>0) ? "ports_required" : "ready";
+    return g;
+}
+// Invoke once after the existing manager component update, then consume ports
+// in order. This entry neither increments a legacy timer nor clears a resource.
+function otvC2920Tick(g, objects, fastE3, fastE4)
+{ return otvC2920Poll(g,objects,fastE3,fastE4); }
+// Scalar action-clock consumer. Proven over source Frame/Loop/EndSet headers
+// with empty interpolation vectors and native state 0. Renderer must consume
+// sampleAt and commitFinal; this function never fabricates those transforms.
+function otvC2920ActionStep(o)
+{
+    if(o.state!==0 || o.actionPresent===void || o.actionLoop===void
+        || o.duration===void || o.elapsed===void || o.endSet===void)
+        throw "S2920 action clock domain incomplete";
+    if(!o.actionPresent) return %[ active:false, sampleAt:-1, commitFinal:false ];
+    if(o.duration<2 || o.duration>65535 || Math.floor(o.duration)!=o.duration
+        || o.elapsed<0 || o.elapsed>65537 || Math.floor(o.elapsed)!=o.elapsed)
+        throw "S2920 action clock outside bounded integer domain";
+    var t=o.elapsed+2;
+    if(t>=o.duration)
+    {
+        if(o.actionLoop) { t-=o.duration; o.elapsed=t;
+            return %[ active:true, sampleAt:t, commitFinal:false ]; }
+        o.actionPresent=false; o.elapsed=0;
+        return %[ active:false, sampleAt:o.duration-1, commitFinal:(o.endSet!=0) ];
+    }
+    o.elapsed=t;
+    return %[ active:true, sampleAt:t, commitFinal:false ];
+}
+function otvC2920Confirm(g, serial)
+{
+    if(g.serial!=serial || g.status!="ports_required") return false;
+    g.status="ready"; return true;
+}
+// Target API cancellation only; original global cleanup is a separate port.
+// Late confirms are rejected. It makes no claim about native late callbacks.
+function otvC2920Cancel(g)
+{ g.status="cancelled"; g.ports=[]; }

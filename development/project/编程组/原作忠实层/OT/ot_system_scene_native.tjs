@@ -1,0 +1,900 @@
+// ot_system_scene_native.tjs
+// -----------------------------------------------------------------------------
+// OT system-scene consumer: real state=2 "EyeCatch" request.
+//
+// Ownership: node 46 provider.  The host (node 40) owns core install, the real
+// RET -> load -> original-state seam, and the caller VM.  This module only
+// consumes the real state=2 request at the H0 boundary, presents the real
+// EyeCatch card from the source-derived catalog, and returns the original
+// caller control.  It does not switch story entry, clear the bank, run a new
+// VM/IR, build a menu, or reuse an R/OTA address layout.
+//
+// Source basis (this version, read-only):
+//   * eyecatch.sob 15,897 B, sha256 1c332e2c...c4331a; request hash 9548934.
+//   * H0 request string "EyeCatch"; variant selector var[862], logo var[863]
+//     (real s01_02a sets 1/0 at code offsets 56/68).
+//   * 963 decoded instructions; op7 table at 768 selects EC1..EC6.
+//   * H65/H228 frames and SYS.LPK ELG headers give the real layer names,
+//     sizes and placement offsets.
+//
+// The card is a persistent overlay.  It does not auto-advance and does not
+// invent a delay.  The host calls OTSystemSceneDismiss(reason) when the
+// original caller leaves its wait / a new source scene starts.
+//
+// Unknown variant, unknown dynamic logo, missing required asset and
+// non-EyeCatch state=2 requests are explicit blocks; no fake 0, fixed delay,
+// empty UI or skipPC completion.
+// -----------------------------------------------------------------------------
+
+var OTSystemSceneVersion = "ot-system-scene-native/1";
+var OTSystemSceneInstalled = 0;
+var OTSystemSceneCatalogReady = 0;
+var OTSystemSceneH0Wrapped = 0;
+var OTSystemSceneH0Original = void;
+var OTSystemSceneH0Wrapper = void;
+var OTSystemSceneH1Wrapped = 0;
+var OTSystemSceneH1Original = void;
+var OTSystemSceneH1Wrapper = void;
+var OTSystemSceneState = "idle";       // idle/presented/presented_with_gaps/blocked/dismissed/unsupported
+var OTSystemSceneVariant = 0;
+var OTSystemSceneLogo = 0;
+var OTSystemSceneRequestHash = 0;
+var OTSystemSceneBlockReason = "";
+var OTSystemSceneMissing = [];
+var OTSystemSceneConsumedHash = 0;
+var OTSystemSceneConsumedVariant = 0;
+var OTSystemSceneConsumedLogo = 0;
+var OTSystemSceneLayers = [];
+var OTSystemSceneRoot = void;
+var OTSystemSceneStatusHidden = 0;
+var OTSystemSceneDevRoot = "";
+var OTSystemSceneLastLog = "";
+var OTSystemSceneLastLogCode = "";
+var OTSystemScenePresentStage = "";
+var OTSystemScenePresentFailure = "";
+var OTSystemSceneAscii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+var OTSystemSceneWrapH0 = 0;   // seam owner (40) calls OnSystemRequest; no auto-wrap by default
+
+
+function OTSystemSceneMissingValue(v)
+{
+    var t = typeof v;
+    return (t == "void" || t == "undefined" || t == "Undefined" || v === null);
+}
+
+function OTSystemSceneIsFunction(v)
+{
+    if (OTSystemSceneMissingValue(v)) return 0;
+    try { return (v instanceof "Function") ? 1 : 0; } catch (e0) { }
+    try { return (typeof v == "Function") ? 1 : 0; } catch (e1) { }
+    return 0;
+}
+
+function OTSystemSceneErrorText(e)
+{
+    if (OTSystemSceneMissingValue(e)) return "void";
+    try { if (!OTSystemSceneMissingValue(e.message)) return "" + e.message; } catch (e1) { }
+    return "" + e;
+}
+
+function OTSystemSceneLog(code, detail)
+{
+    OTSystemSceneLastLogCode = "" + code;
+    OTSystemSceneLastLog = "" + code + " " + detail;
+    try { if (OTSystemSceneIsFunction(OTK10Log)) OTK10Log(code, detail); }
+    catch (e0) { }
+    try { Debug.message("[OT-SYSTEM-SCENE] " + code + " " + detail); } catch (e1) { }
+}
+
+// Read the catalog through its explicit global export; unqualified lookup in this storage context throws when absent.
+function OTSystemSceneGetCatalog()
+{
+    var catalog = void;
+    try { catalog = global.OTSystemSceneCatalog; } catch (e0) { catalog = void; }
+    return catalog;
+}
+
+function OTSystemSceneEnsureCatalog()
+{
+    if (OTSystemSceneCatalogReady == 1) return 1;
+    var catalog = OTSystemSceneGetCatalog();
+    if (typeof catalog == "void")
+    {
+        try { Scripts.execStorage("ot_system_scene_catalog.tjs"); }
+        catch (eLoad)
+        {
+            OTSystemSceneLog("CATALOG_LOAD_FAILED", OTSystemSceneErrorText(eLoad));
+            return 0;
+        }
+        catalog = OTSystemSceneGetCatalog();
+    }
+    if (typeof catalog == "void")
+    {
+        OTSystemSceneLog("CATALOG_MISSING", "global=void");
+        return 0;
+    }
+    try
+    {
+        if (catalog.request.hash != 9548934)
+        {
+            OTSystemSceneLog("CATALOG_HASH_MISMATCH", "" + catalog.request.hash);
+            return 0;
+        }
+        if (catalog.variants.count < 7)
+        {
+            OTSystemSceneLog("CATALOG_VARIANTS_MISSING", "" + catalog.variants.count);
+            return 0;
+        }
+    }
+    catch (eCheck)
+    {
+        OTSystemSceneLog("CATALOG_SHAPE_FAILED", OTSystemSceneErrorText(eCheck));
+        return 0;
+    }
+    OTSystemSceneCatalogReady = 1;
+    return 1;
+}
+
+// The same guest variable slots installed by the existing OT bridge.
+function OTSystemSceneVarSlot(index)
+{
+    var slot = 0;
+    try
+    {
+        if (typeof OTK10VarRecords != "void" && OTK10VarRecords.count > index)
+            slot = 0 + OTK10VarRecords[index].slot;
+    }
+    catch (e0) { slot = 0; }
+    return slot;
+}
+
+function OTSystemSceneReadVar(index)
+{
+    var slot = OTSystemSceneVarSlot(index);
+    if (slot == 0)
+        return %[ok:0, value:0, slot:0, reason:"var_slot_missing"];
+    try { return %[ok:1, value:0 + OTK10Read32(slot), slot:slot, reason:""]; }
+    catch (e0)
+    {
+        return %[ok:0, value:0, slot:slot,
+                 reason:"var_read_failed:" + OTSystemSceneErrorText(e0)];
+    }
+}
+
+function OTSystemSceneReadCString(ptr, limit)
+{
+    var out = "";
+    var i = 0;
+    while (i < limit)
+    {
+        var b = OTK10Read8(ptr + i);
+        if (b == 0) break;
+        if (b < 32 || b > 126) return "";
+        out = out + OTSystemSceneAscii.substr(b - 32, 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+function OTSystemSceneNameHash(text)
+{
+    var h = 0;
+    for (var i = 0; i < text.length; i++)
+    {
+        // The source seam only accepts printable ASCII names.  TJS2 exposes
+        // charAt/indexOf, but does not implement JavaScript's charCodeAt.
+        var code = OTSystemSceneAscii.indexOf(text.charAt(i));
+        if (code < 0) return 0;
+        h = ((h * 33) + code + 32) & 0xffffffff;
+    }
+    return h;
+}
+
+function OTSystemSceneAsset(name)
+{
+    var a = void;
+    try { a = global.OTSystemSceneCatalog.assets[name]; } catch (e0) { a = void; }
+    return a;
+}
+
+function OTSystemSceneBaseName(path)
+{
+    var p = "" + path;
+    var i = -1;
+    for (var n = p.length - 1; n >= 0; n--)
+    {
+        var ch = p.charAt(n);
+        if (ch == "/" || ch == "\\")
+        {
+            i = n;
+            break;
+        }
+    }
+    if (i >= 0) return p.substring(i + 1);
+    return p;
+}
+
+function OTSystemSceneStorageExists(path)
+{
+    if (path == "") return 0;
+    try { return Storages.isExistentStorage(path) ? 1 : 0; }
+    catch (e0) { return 0; }
+}
+
+// Deployed target first; a dev root may be supplied by the host for a local
+// candidate only.  Missing stays missing; no empty/placeholder image.
+function OTSystemSceneResolvePath(asset, name)
+{
+    var target = "";
+    try { target = "" + asset.target; } catch (e0) { target = ""; }
+    var base = OTSystemSceneBaseName(target);
+    var candidates = [];
+    if (target != "") candidates.push(target);
+    if (base != "")
+    {
+        candidates.push("assets/ot/sys/" + base);
+        candidates.push("assets/eyecatch/" + base);
+        candidates.push("ot/sys/" + base);
+        candidates.push(base);
+        if (OTSystemSceneDevRoot != "")
+            candidates.push(OTSystemSceneDevRoot + "/" + base);
+    }
+    // Optional demand resolver contract already present in the OT layer.
+    try
+    {
+        if (OTSystemSceneIsFunction(OTK10DemandAssetLookup) && base != "")
+        {
+            var hash = OTSystemSceneNameHash(name);
+            var demand = OTK10DemandAssetLookup("image", hash);
+            if (!OTSystemSceneMissingValue(demand) &&
+                !OTSystemSceneMissingValue(demand.resolver_usable) &&
+                (0 + demand.resolver_usable) == 1 &&
+                !OTSystemSceneMissingValue(demand.path) && ("" + demand.path) != "")
+                candidates.push("" + demand.path);
+        }
+    }
+    catch (eDemand) { }
+    for (var i = 0; i < candidates.count; i++)
+    {
+        if (OTSystemSceneStorageExists(candidates[i]))
+            return candidates[i];
+    }
+    return "";
+}
+
+function OTSystemSceneLayerPlan(variant, logo)
+{
+    var v = void;
+    try { v = global.OTSystemSceneCatalog.variants[variant]; } catch (e0) { v = void; }
+    if (OTSystemSceneMissingValue(v))
+        return %[ok:0, reason:"variant_missing:" + variant, layers:[], missing:[]];
+    var raw = v.layers;
+    if (logo != 0)
+    {
+        try { if (v.layers_logo.count > 0) raw = v.layers_logo; }
+        catch (eLogo) { raw = v.layers; }
+    }
+    var plan = [];
+    var missing = [];
+    for (var i = 0; i < raw.count; i++)
+    {
+        var row = raw[i];
+        var name = "" + row.name;
+        var asset = void;
+        var x = 0;
+        var y = 0;
+        var placement = "elg";
+        if (!OTSystemSceneMissingValue(row.dynamic) && ("" + row.dynamic) == "logo")
+        {
+            name = "EC_" + logo;
+            asset = OTSystemSceneAsset(name);
+            if (OTSystemSceneMissingValue(asset))
+            {
+                missing.push(name);
+                continue;
+            }
+            try
+            {
+                x = Math.floor((800 - (0 + asset.w)) / 2);
+                y = 0 + global.OTSystemSceneCatalog.dynamic_logo.y;
+                placement = "source_center";
+            }
+            catch (e0) { x = 0; y = 71; }
+        }
+        else
+        {
+            asset = OTSystemSceneAsset(name);
+            if (OTSystemSceneMissingValue(asset))
+            {
+                missing.push(name);
+                continue;
+            }
+            try { x = 0 + asset.x; y = 0 + asset.y; }
+            catch (e1) { x = 0; y = 0; }
+            try
+            {
+                if (!OTSystemSceneMissingValue(row.y_override))
+                    y = 0 + row.y_override;
+            }
+            catch (e2) { }
+        }
+        var path = OTSystemSceneResolvePath(asset, name);
+        if (path == "")
+        {
+            missing.push(name);
+            continue;
+        }
+        plan.push(%[name:name, asset:asset, path:path, x:x, y:y,
+                   w:0 + asset.w, h:0 + asset.h,
+                   order:0 + row.order, z:0 + row.z, placement:placement]);
+    }
+    if (missing.count > 0)
+        return %[ok:0, reason:"asset_missing:" + missing[0],
+                 layers:plan, missing:missing];
+    // z ascending, then load order descending (earlier source load = front).
+    for (var a = 1; a < plan.count; a++)
+    {
+        var key = plan[a];
+        var b = a - 1;
+        while (b >= 0 &&
+               (plan[b].z > key.z ||
+                (plan[b].z == key.z && plan[b].order < key.order)))
+        {
+            plan[b + 1] = plan[b];
+            b = b - 1;
+        }
+        plan[b + 1] = key;
+    }
+    return %[ok:1, reason:"", layers:plan, missing:[]];
+}
+
+function OTSystemSceneDismiss(reason)
+{
+    if (!OTSystemSceneMissingValue(OTSystemSceneRoot))
+    {
+        try { OTSystemSceneRoot.visible = false; } catch (e0) { }
+        try
+        {
+            for (var i = 0; i < OTSystemSceneLayers.count; i++)
+                try { OTSystemSceneLayers[i].visible = false; } catch (e1) { }
+        }
+        catch (e2) { }
+    }
+    OTSystemSceneRoot = void;
+    OTSystemSceneLayers = [];
+    if (OTSystemSceneStatusHidden == 1)
+    {
+        try { if (!OTSystemSceneMissingValue(OTK10WinStatus)) OTK10WinStatus.visible = true; }
+        catch (e3) { }
+        OTSystemSceneStatusHidden = 0;
+    }
+    if (OTSystemSceneState == "presented" || OTSystemSceneState == "presented_with_gaps")
+        OTSystemSceneState = "dismissed";
+    OTSystemSceneConsumedHash = 0;
+    OTSystemSceneConsumedVariant = 0;
+    OTSystemSceneConsumedLogo = 0;
+    if (reason != "")
+        OTSystemSceneLog("DISMISS", "reason=" + reason);
+    return 1;
+}
+
+function OTSystemScenePresent(plan)
+{
+    OTSystemScenePresentStage = "ensure_window";
+    OTSystemScenePresentFailure = "";
+    OTSystemSceneLog("PRESENT_ENTER", "begin=1");
+    OTK10EnsureWindow();
+    OTSystemScenePresentStage = "window_probe";
+    OTSystemSceneLog("PRESENT_WINDOW", "missing=" +
+                     OTSystemSceneMissingValue(OTK10Win));
+    if (OTSystemSceneMissingValue(OTK10Win))
+    {
+        OTSystemScenePresentFailure = "window_missing";
+        OTSystemSceneLog("PRESENT_BLOCKED", "window_missing");
+        return 0;
+    }
+    var root = void;
+    var parent = OTK10WinLayer;
+    var added = 0;
+    var parentFallback = 0;
+    try
+    {
+        OTSystemScenePresentStage = "root_initial_new";
+        // A top-level layer is required so the card covers the existing text
+        // and status layers.  Window.add() is the existing TJS Window
+        // contract; the fallback keeps the background parent if unavailable.
+        try { root = new Layer(OTK10Win, null); }
+        catch (eTopRoot)
+        {
+            OTSystemScenePresentStage = "root_parent_fallback_new";
+            root = new Layer(OTK10Win, parent);
+            parentFallback = 1;
+        }
+        if (parentFallback == 0)
+        {
+            try { OTK10Win.add(root); added = 1; }
+            catch (eAdd)
+            {
+                OTSystemScenePresentStage = "root_fallback_hide";
+                try { root.visible = false; } catch (eHide0) { }
+                OTSystemScenePresentStage = "root_fallback_new";
+                root = new Layer(OTK10Win, parent);
+            }
+        }
+    }
+    catch (eRoot)
+    {
+        OTSystemScenePresentFailure = "root_create_exception";
+        OTSystemSceneLog("PRESENT_BLOCKED", "root_create:" + OTSystemSceneErrorText(eRoot));
+        return 0;
+    }
+    OTSystemScenePresentStage = "root_attached";
+    OTSystemSceneLog("PRESENT_ROOT_ATTACHED", "top_level=" + added);
+    try
+    {
+        OTSystemScenePresentStage = "root_set_image_size";
+        root.setImageSize(800, 600);
+        OTSystemScenePresentStage = "root_set_size_to_image";
+        root.setSizeToImageSize();
+        OTSystemScenePresentStage = "root_set_properties";
+        root.type = ltAlpha;
+        root.left = 0;
+        root.top = 0;
+        root.visible = false;
+        if (!OTSystemSceneMissingValue(OTK10WinStatus))
+        {
+            OTSystemScenePresentStage = "status_hide";
+            try { OTK10WinStatus.visible = false; OTSystemSceneStatusHidden = 1; }
+            catch (eStatus) { }
+        }
+        var layers = [];
+        for (var i = 0; i < plan.layers.count; i++)
+        {
+            var item = plan.layers[i];
+            OTSystemScenePresentStage = "layer_new";
+            var l = new Layer(OTK10Win, root);
+            OTSystemScenePresentStage = "layer_set_image_size";
+            l.setImageSize(item.w, item.h);
+            OTSystemScenePresentStage = "layer_set_size_to_image";
+            l.setSizeToImageSize();
+            OTSystemScenePresentStage = "layer_load_images";
+            try { l.loadImages(item.path); }
+            catch (eLoad)
+            {
+                OTSystemScenePresentFailure = "layer_load_exception";
+                OTSystemSceneLog("LAYER_LOAD_FAILED",
+                                 "name=" + item.name + " error=" + OTSystemSceneErrorText(eLoad));
+                for (var k = 0; k < layers.count; k++)
+                    try { layers[k].visible = false; } catch (eHide) { }
+                try { root.visible = false; } catch (eHideRoot) { }
+                OTSystemSceneDismiss("load-failed");
+                return 0;
+            }
+            try { l.setSizeToImageSize(); } catch (eSize) { }
+            OTSystemScenePresentStage = "layer_set_geometry";
+            l.left = item.x;
+            l.top = item.y;
+            l.type = ltAlpha;
+            OTSystemScenePresentStage = "layer_visible";
+            l.visible = true;
+            layers.push(l);
+        }
+        OTSystemScenePresentStage = "layers_ready";
+        OTSystemSceneLog("PRESENT_LAYERS_READY", "count=" + layers.count);
+        OTSystemScenePresentStage = "root_visible";
+        root.visible = true;
+        OTSystemSceneRoot = root;
+        OTSystemSceneLayers = layers;
+        OTSystemScenePresentStage = "presented";
+        OTSystemSceneLog("PRESENTED", "layers=" + layers.count +
+                         " variant=" + OTSystemSceneVariant +
+                         " logo=" + OTSystemSceneLogo +
+                         " top_level=" + added);
+        return 1;
+    }
+    catch (ePresent)
+    {
+        OTSystemScenePresentFailure = "presentation_exception";
+        OTSystemSceneLog("PRESENT_BLOCKED", OTSystemSceneErrorText(ePresent));
+        try { root.visible = false; } catch (e0) { }
+        OTSystemSceneDismiss("present-failed");
+        return 0;
+    }
+}
+
+function OTSystemSceneBlock(reason, missing)
+{
+    OTSystemSceneDismiss("blocked");
+    OTSystemSceneState = "blocked";
+    OTSystemSceneBlockReason = "" + reason;
+    OTSystemSceneMissing = missing;
+    if (OTSystemSceneRequestHash != 0)
+        OTSystemSceneConsumedHash = OTSystemSceneRequestHash;
+    OTSystemSceneLog("BLOCKED", OTSystemSceneBlockReason);
+    return -1;
+}
+
+// Core consumer after the caller seam has captured the original request.
+// Return: 1 consumed/presented, 0 not mine, -1 blocked.
+function OTSystemSceneConsumeRequest(hash, state, source, count)
+{
+    if (OTSystemSceneEnsureCatalog() != 1)
+        return OTSystemSceneBlock("catalog_missing", []);
+    if (state != 2)
+    {
+        OTSystemSceneState = "unsupported";
+        OTSystemSceneLog("NOT_MINE", "state=" + state);
+        return 0;
+    }
+    var name = "";
+    try { name = OTSystemSceneReadCString(source, 128); }
+    catch (eName) { return OTSystemSceneBlock("request_name_unreadable", []); }
+    if (name != "EyeCatch")
+    {
+        OTSystemSceneState = "unsupported";
+        OTSystemSceneLog("NOT_MINE", "state=2 name=" + name);
+        return 0;
+    }
+    var computed = OTSystemSceneNameHash(name);
+    OTSystemSceneRequestHash = computed;
+    if (computed != 9548934)
+        return OTSystemSceneBlock("request_hash_mismatch:" + computed, []);
+    if (hash != 0 && hash != computed)
+        return OTSystemSceneBlock("request_hash_source_mismatch:" + hash +
+                                  ":" + computed, []);
+    if (count > 0 && count != name.length + 1)
+        return OTSystemSceneBlock("request_count_mismatch:" + count +
+                                  ":" + (name.length + 1), []);
+    var vsel = OTSystemSceneReadVar(862);
+    var lsel = OTSystemSceneReadVar(863);
+    if (vsel.ok != 1) return OTSystemSceneBlock("variant_" + vsel.reason, []);
+    if (lsel.ok != 1) return OTSystemSceneBlock("logo_" + lsel.reason, []);
+    var variant = 0 + vsel.value;
+    var logo = 0 + lsel.value;
+    if (variant < 1 || variant > 6)
+        return OTSystemSceneBlock("unknown_variant:" + variant, []);
+    if (logo < 0)
+        return OTSystemSceneBlock("unknown_logo:" + logo, []);
+    OTSystemSceneVariant = variant;
+    OTSystemSceneLogo = logo;
+    // The seam and the optional H0 wrapper may both call this entry.  A block
+    // stays a block; an already-presented identical request is idempotent.
+    if (OTSystemSceneConsumedHash == computed)
+    {
+        if (OTSystemSceneState == "blocked")
+        {
+            OTSystemSceneLog("IDEMPOTENT_BLOCK", OTSystemSceneBlockReason);
+            return -1;
+        }
+        if ((OTSystemSceneState == "presented" ||
+             OTSystemSceneState == "presented_with_gaps") &&
+            OTSystemSceneConsumedVariant == variant &&
+            OTSystemSceneConsumedLogo == logo)
+        {
+            OTSystemSceneLog("IDEMPOTENT_PRESENTED", "hash=" + computed +
+                             " variant=" + variant + " logo=" + logo);
+            return 1;
+        }
+    }
+    if (logo != 0 && variant <= 4)
+    {
+        var dynName = "EC_" + logo;
+        if (OTSystemSceneMissingValue(OTSystemSceneAsset(dynName)))
+            return OTSystemSceneBlock("dynamic_logo_missing:" + dynName, [dynName]);
+    }
+    var plan = OTSystemSceneLayerPlan(variant, logo);
+    if (plan.ok != 1)
+    {
+        OTSystemSceneMissing = plan.missing;
+        return OTSystemSceneBlock(plan.reason, plan.missing);
+    }
+    OTSystemSceneDismiss("new-request");
+    var presentResult = OTSystemScenePresent(plan);
+    OTSystemSceneLog("PRESENT_RESULT", "result=" + presentResult +
+                     " last_log=" + OTSystemSceneLastLogCode +
+                     " stage=" + OTSystemScenePresentStage +
+                     " failure=" + OTSystemScenePresentFailure);
+    if (presentResult != 1)
+        return OTSystemSceneBlock("present_failed", []);
+    OTSystemSceneState = "presented";
+    OTSystemSceneMissing = [];
+    try
+    {
+        if (global.OTSystemSceneCatalog.presentation.effect != "implemented")
+            OTSystemSceneMissing.push("effect:" +
+                global.OTSystemSceneCatalog.presentation.effect);
+    }
+    catch (eEffect)
+    {
+        OTSystemSceneMissing.push("effect:source_pending");
+    }
+    try
+    {
+        if (global.OTSystemSceneCatalog.rule.status != "resolved")
+            OTSystemSceneMissing.push("rule:" + global.OTSystemSceneCatalog.rule.pattern +
+                                      " arg=" + global.OTSystemSceneCatalog.rule.source_arg);
+    }
+    catch (eRule) { }
+    if (OTSystemSceneMissing.count > 0)
+        OTSystemSceneState = "presented_with_gaps";
+    OTSystemSceneConsumedHash = computed;
+    OTSystemSceneConsumedVariant = variant;
+    OTSystemSceneConsumedLogo = logo;
+    OTSystemSceneLog("CONSUMED", "variant=" + variant + " logo=" + logo +
+                     " state=" + OTSystemSceneState +
+                     " layers=" + OTSystemSceneLayers.count);
+    return 1;
+}
+
+// Seam-facing API: node40's OTK10SeamOnSystemRequest(hash, state, source,
+// count, ...) calls this after its caller capture.  source is the real request
+// C-string pointer (1375813293 in the recorded s01_02a call); count is the real
+// 9-byte length.  The provider never mutates the guest bank or request fields.
+function OTSystemSceneOnSystemRequest(hash, state, source, count)
+{
+    if (state != 2) return 0;
+    if (source <= 0)
+        return OTSystemSceneBlock("request_source_missing", []);
+    return OTSystemSceneConsumeRequest(hash, state, source, count);
+}
+
+// Compatibility entry for a host that does not use node40's seam.  It derives
+// the request source from the H0 operand frame.  The seam owner should use
+// OTSystemSceneOnSystemRequest instead.
+function OTSystemSceneOnRequest(framePtr, state)
+{
+    var source = 0;
+    try { source = 0 + OTK10Read32(framePtr); }
+    catch (eSource)
+    {
+        return OTSystemSceneBlock("request_pointer_missing:" +
+                                  OTSystemSceneErrorText(eSource), []);
+    }
+    var name = "";
+    try { name = OTSystemSceneReadCString(source, 128); }
+    catch (eName) { return OTSystemSceneBlock("request_name_unreadable", []); }
+    if (name != "EyeCatch")
+    {
+        OTSystemSceneState = "unsupported";
+        OTSystemSceneLog("NOT_MINE", "state=2 name=" + name);
+        return 0;
+    }
+    return OTSystemSceneConsumeRequest(OTSystemSceneNameHash(name), state,
+                                       source, name.length + 1);
+}
+
+// The seam captures OTK10SeamCallerPc while the H0 native is running.  The
+// existing VM op5 keeps ctx+8 at the result operand during the native and then
+// advances it by 4; therefore the instruction after H0 is callerPc + 4
+// (976 -> 980 for the recorded s01_02a h0 at 964).  Do not use callerPc itself:
+// that would re-enter the system request.
+function OTSystemSceneResumePc()
+{
+    var pc = 0;
+    try { if (typeof OTK10SeamCallerPc != "void") pc = 0 + OTK10SeamCallerPc; }
+    catch (e0) { pc = 0; }
+    if (pc <= 0) return 0;
+    return pc + 4;
+}
+
+// The op0 at s01_02a offset 988 is the caller's original wait, not a
+// provider-owned completion.  The provider must not consume it.
+function OTSystemSceneConsumeWait()
+{
+    return 0;
+}
+
+
+// Optional per-frame hook.  The card is persistent; this only dismisses when
+// the caller has already left the source scene.  It never auto-advances.
+function OTSystemScenePump()
+{
+    if (OTSystemSceneState != "presented" &&
+        OTSystemSceneState != "presented_with_gaps")
+        return 0;
+    var ended = 0;
+    try { if (OTK10Status == "ended" || OTK10Status == "terminal") ended = 1; } catch (e0) { }
+    try { if (OTK10SourceScenePhase == "ended" || OTK10SourceScenePhase == "terminal") ended = 1; } catch (e1) { }
+    if (ended == 1)
+    {
+        OTSystemSceneDismiss("scene-ended");
+        return 1;
+    }
+    return 0;
+}
+
+function OTSystemSceneStatus()
+{
+    return %[
+        version: OTSystemSceneVersion,
+        installed: OTSystemSceneInstalled,
+        catalog_ready: OTSystemSceneCatalogReady,
+        state: OTSystemSceneState,
+        variant: OTSystemSceneVariant,
+        logo: OTSystemSceneLogo,
+        request_hash: OTSystemSceneRequestHash,
+        block_reason: OTSystemSceneBlockReason,
+        missing: OTSystemSceneMissing,
+        layer_count: OTSystemSceneLayers.count,
+        root_active: OTSystemSceneMissingValue(OTSystemSceneRoot) ? 0 : 1,
+        wait: 0,
+        consume_wait: 0,
+        resume_pc: OTSystemSceneResumePc(),
+        complete: (OTSystemSceneState == "dismissed") ? 1 : 0,
+        last_log: OTSystemSceneLastLog
+    ];
+}
+
+function OTSystemSceneH0Handler(framePtr)
+{
+    var original = 0;
+    if (OTSystemSceneIsFunction(OTSystemSceneH0Original))
+        original = OTSystemSceneH0Original(framePtr);
+    else if (OTSystemSceneIsFunction(OTK10SceneRequest))
+        original = OTK10SceneRequest(framePtr, 2);
+    var result = 0;
+    try { result = OTSystemSceneOnRequest(framePtr, 2); }
+    catch (eOn)
+    {
+        OTSystemSceneBlock("provider_exception:" + OTSystemSceneErrorText(eOn), []);
+        result = -1;
+    }
+    if (result == -1)
+        throw new Exception("OT_SYSTEM_SCENE_BLOCKED:" + OTSystemSceneBlockReason);
+    if (result == 1)
+    {
+        // Report-only seam flag: the provider is no longer pending.  No caller
+        // PC/SP/bank/request field is written here; the VM's own post-native
+        // advance (callerPc + 4 = 980) is the caller resume.
+        try
+        {
+            if (typeof OTK10SeamProviderMissing != "void")
+                OTK10SeamProviderMissing = 0;
+        }
+        catch (eSeamFlag) { }
+        OTSystemSceneLog("SEAM_PROVIDER", "consumed resume_pc=" +
+                         OTSystemSceneResumePc() + " consume_wait=0");
+    }
+    return original;
+}
+
+function OTSystemSceneH1Handler(framePtr)
+{
+    if (OTSystemSceneState == "presented" ||
+        OTSystemSceneState == "presented_with_gaps")
+        OTSystemSceneDismiss("next-source-request");
+    if (OTSystemSceneIsFunction(OTSystemSceneH1Original))
+        return OTSystemSceneH1Original(framePtr);
+    if (OTSystemSceneIsFunction(OTK10SceneRequest))
+        return OTK10SceneRequest(framePtr, 1);
+    return 0;
+}
+
+function OTSystemSceneSelfCheck()
+{
+    var checks = %[];
+    var ok = 1;
+    // TJS2 compatibility regression for the consumer's ASCII string helpers.
+    // These inputs are synthetic path/name tokens; no story text is involved.
+    var stringCompat = 1;
+    if (OTSystemSceneNameHash("A") != 65) stringCompat = 0;
+    if (OTSystemSceneBaseName("D:/ot/name.png") != "name.png") stringCompat = 0;
+    if (OTSystemSceneBaseName("D:\\ot\\name.png") != "name.png") stringCompat = 0;
+    if (OTSystemSceneBaseName("name.png") != "name.png") stringCompat = 0;
+    checks["string_compat"] = stringCompat;
+    if (stringCompat != 1) ok = 0;
+    var catalog = OTSystemSceneEnsureCatalog();
+    checks["catalog"] = catalog;
+    if (catalog != 1) ok = 0;
+    var variants = 0;
+    var assets = 0;
+    var selectors = 0;
+    try { variants = global.OTSystemSceneCatalog.variants.count - 1; } catch (e0) { variants = 0; }
+    try { assets = global.OTSystemSceneCatalog.assets.count; } catch (e1) { assets = 0; }
+    try
+    {
+        selectors = (OTSystemSceneVarSlot(862) != 0 &&
+                     OTSystemSceneVarSlot(863) != 0) ? 1 : 0;
+    }
+    catch (e2) { selectors = 0; }
+    checks["variants"] = variants;
+    checks["assets"] = assets;
+    checks["selectors"] = selectors;
+    if (variants != 6) { ok = 0; checks["variants_ok"] = 0; }
+    else checks["variants_ok"] = 1;
+    if (selectors != 1) { ok = 0; checks["selectors_ok"] = 0; }
+    else checks["selectors_ok"] = 1;
+    var layerTotal = 0;
+    for (var v = 1; v <= 6; v++)
+    {
+        var row = void;
+        try { row = global.OTSystemSceneCatalog.variants[v]; } catch (e3) { row = void; }
+        if (OTSystemSceneMissingValue(row) || row.layers.count < 4)
+        {
+            ok = 0;
+            checks["variant_" + v] = "short";
+        }
+        else
+        {
+            layerTotal = layerTotal + row.layers.count;
+            checks["variant_" + v] = row.layers.count;
+        }
+    }
+    checks["layers"] = layerTotal;
+    checks["h0_wrapper"] = OTSystemSceneH0Wrapped;
+    checks["h1_wrapper"] = OTSystemSceneH1Wrapped;
+    checks["on_system_request"] = OTSystemSceneIsFunction(OTSystemSceneOnSystemRequest);
+    checks["ok"] = ok;
+    return checks;
+}
+
+// One call from the host after the OT bridge is installed.  By default this
+// only loads/checks the catalog: node40's seam owns the caller and invokes
+// OTSystemSceneOnSystemRequest at SEAM_PROVIDER.  The optional H0 wrapper is
+// for a host without that seam and must be enabled explicitly.
+function OTSystemSceneInstall()
+{
+    if (OTSystemSceneInstalled == 1) return 1;
+    if (OTSystemSceneEnsureCatalog() != 1)
+    {
+        OTSystemSceneLog("INSTALL_FAILED", "catalog");
+        return 0;
+    }
+    if (OTSystemSceneWrapH0 == 1 && OTSystemSceneH0Wrapped == 0)
+    {
+        var previous = void;
+        try { previous = OTK10NativeHandlers["" + 4334032]; } catch (e0) { previous = void; }
+        if (OTSystemSceneIsFunction(previous))
+        {
+            OTSystemSceneH0Original = previous;
+            OTSystemSceneH0Wrapper = OTSystemSceneH0Handler;
+            try { OTK10NativeHandlers["" + 4334032] = OTSystemSceneH0Wrapper; }
+            catch (e1)
+            {
+                OTSystemSceneLog("INSTALL_FAILED", "h0_wrap:" + OTSystemSceneErrorText(e1));
+                return 0;
+            }
+            OTSystemSceneH0Wrapped = 1;
+        }
+        else
+        {
+            OTSystemSceneLog("INSTALL_WARNING", "h0_handler_not_found");
+        }
+        if (OTSystemSceneH1Wrapped == 0)
+        {
+            var prevH1 = void;
+            try { prevH1 = OTK10NativeHandlers["" + 4334000]; } catch (eH1) { prevH1 = void; }
+            if (OTSystemSceneIsFunction(prevH1))
+            {
+                OTSystemSceneH1Original = prevH1;
+                OTSystemSceneH1Wrapper = OTSystemSceneH1Handler;
+                try { OTK10NativeHandlers["" + 4334000] = OTSystemSceneH1Wrapper; }
+                catch (eH1Set)
+                {
+                    OTSystemSceneLog("INSTALL_WARNING", "h1_wrap:" +
+                                     OTSystemSceneErrorText(eH1Set));
+                }
+                OTSystemSceneH1Wrapped = 1;
+            }
+        }
+    }
+    OTSystemSceneInstalled = 1;
+    var check = OTSystemSceneSelfCheck();
+    OTSystemSceneLog("INSTALLED", "variants=" + check.variants +
+                     " assets=" + check.assets +
+                     " selectors=" + check.selectors +
+                     " h0_wrapper=" + OTSystemSceneH0Wrapped +
+                     " string_compat=" + check.string_compat +
+                     " ok=" + check.ok);
+    return (check.ok == 1) ? 1 : 0;
+}
+
+global.OTSystemSceneInstall = OTSystemSceneInstall;
+global.OTSystemSceneOnRequest = OTSystemSceneOnRequest;
+global.OTSystemSceneOnSystemRequest = OTSystemSceneOnSystemRequest;
+global.OTSystemSceneResumePc = OTSystemSceneResumePc;
+global.OTSystemSceneConsumeWait = OTSystemSceneConsumeWait;
+global.OTSystemScenePump = OTSystemScenePump;
+global.OTSystemSceneDismiss = OTSystemSceneDismiss;
+global.OTSystemSceneStatus = OTSystemSceneStatus;
+global.OTSystemSceneSelfCheck = OTSystemSceneSelfCheck;

@@ -1,0 +1,214 @@
+shader_type canvas_item;
+render_mode unshaded;
+uniform vec4 cg_sheet;
+uniform sampler2D cg_lookup : filter_nearest, repeat_disable;
+uniform int cg_cast_size;
+
+
+
+uniform vec4 cg_gesture[10];
+uniform vec4 cg_pulse[10];
+
+
+uniform int cg_eye_count;
+uniform int cg_steps = 5;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+uniform bool cg_wire;
+const bool cg_has_lid = false;
+uniform sampler2D cg_original_lid : source_color, filter_linear, repeat_disable;
+uniform bool cg_holds_paper;
+varying float cg_affected;
+float field_at(vec2 p, int j) {
+	vec2 q = p - texelFetch(cg_lookup,ivec2(j,3),0).xy;
+	vec2 u = texelFetch(cg_lookup,ivec2(j,4),0).xy;
+	vec2 d = vec2(dot(q,u),dot(q,vec2(-u.y,u.x))) * texelFetch(cg_lookup,ivec2(j,3),0).zw;
+	return texelFetch(cg_lookup,ivec2(j,4),0).z * (1.0 - smoothstep(texelFetch(cg_lookup,ivec2(j,4),0).w,1.0,length(d)));
+}
+vec2 actor_at(vec2 p, int i) {
+	ivec4 a = ivec4(texelFetch(cg_lookup,ivec2(i,1),0));
+	ivec3 b = ivec3(texelFetch(cg_lookup,ivec2(i,2),0).xyz);
+	vec4 weights = vec4(0.0);
+	vec2 hair = vec2(0.0);
+	float loose = 0.0;
+	for(int j=a.x; j<b.x; j++) {
+		float f = field_at(p,j);
+		if(j<a.y) {
+			weights.x = max(weights.x,f);
+		} else if(j<a.z) {
+			weights.y = max(weights.y,f);
+		} else if(j<a.w) {
+			weights.z = max(weights.z,f);
+		} else if(f>loose) {
+			vec2 n = vec2(texelFetch(cg_lookup,ivec2(j,4),0).y,-texelFetch(cg_lookup,ivec2(j,4),0).x);
+			if(n.x < -0.0001) { n *= -1.0; }
+			float delay = clamp(dot(p-texelFetch(cg_lookup,ivec2(j,3),0).xy,texelFetch(cg_lookup,ivec2(j,4),0).xy)*texelFetch(cg_lookup,ivec2(j,3),0).z,-1.0,1.0);
+			hair = n*f*(1.65*cg_gesture[i].y*(1.0+delay*0.28)-0.34*cg_pulse[i].z);
+			loose = f;
+		}
+	}
+	if(weights.x+weights.y+weights.z+loose<=0.00001) { return vec2(0.0); }
+	for(int j=b.x; j<b.y; j++) {
+		weights.w = max(weights.w,field_at(p,j));
+	}
+	float free_weight = 1.0-weights.w;
+	for(int j=b.y; j<b.z; j++) {
+		free_weight *= smoothstep(texelFetch(cg_lookup,ivec2(j,3),0).z,texelFetch(cg_lookup,ivec2(j,3),0).z+texelFetch(cg_lookup,ivec2(j,3),0).w,dot(p,texelFetch(cg_lookup,ivec2(j,3),0).xy));
+	}
+	float h = weights.x;
+	float sleeve = weights.z*(1.0-h);
+	float coat = weights.y*(1.0-h)*(1.0-weights.z);
+	vec2 arm = p-texelFetch(cg_lookup,ivec2(i,0),0).xy;
+	vec2 up = texelFetch(cg_lookup,ivec2(i,0),0).zw;
+	vec2 side = vec2(-up.y,up.x);
+	float bias = texelFetch(cg_lookup,ivec2(i,2),0).w;
+	float roll = cg_gesture[i].x;
+	float spread = clamp(dot(arm,side)/133.0,-1.,1.);
+	vec4 breath = cg_pulse[i];
+	vec2 lift = (up*(3.52+bias*spread)+side*(spread*1.02))*breath.x;
+	vec2 neck = (up*2.65+side*.78*bias)*breath.y;
+	neck += sin(roll)*vec2(-arm.y,arm.x)+(cos(roll)-1.)*arm;
+	vec2 hand = (up*1.86+side*.27*bias)*breath.z;
+	vec2 swing = (-side*1.7-up*1.10)*breath.w;
+	vec2 body = lift*coat+neck*h+hand*sleeve+swing*(h+.73*coat+.52*sleeve);
+	return free_weight*cg_gesture[i].z*(body+hair);
+}
+void vertex() {
+	vec2 p = cg_sheet.xy + UV*cg_sheet.zw;
+	vec2 motion = vec2(0.);
+	for(int i=0; i<cg_cast_size; i++) {
+		motion += actor_at(p,i);
+	}
+	vec2 edge = min(UV,1.-UV)*cg_sheet.zw;
+	motion *= smoothstep(vec2(0.),vec2(63.,65.),edge);
+	motion *= 0.15;
+	VERTEX += motion / cg_sheet.zw;
+	cg_affected = min(1.,length(motion)*.82);
+}
+
+// Uniform Catmull-Rom interpolation of the original outline, in source pixels.
+// The destination lash below is analytic, independent of the sampled eye outline.
+vec4 local_outline(float u, int i) {
+	float index_at = 16.0 * clamp(u, 0.0, 1.0);
+	int j = min(15, int(index_at));
+	float f = index_at - float(j);
+	vec4 a = texelFetch(cg_lookup, ivec2(17*i+max(0,j-1),12), 0);
+	vec4 b = texelFetch(cg_lookup, ivec2(17*i+j,12), 0);
+	vec4 c = texelFetch(cg_lookup, ivec2(17*i+j+1,12), 0);
+	vec4 d = texelFetch(cg_lookup, ivec2(17*i+min(16,j+2),12), 0);
+	return b + 0.5*f*((c-a)+f*(2.0*a-5.0*b+4.0*c-d+f*(3.0*(b-c)+d-a)));
+}
+vec3 source_tone(sampler2D plate, vec4 chart, vec2 unit, vec2 local_point) {
+	vec2 dir = chart.zw;
+	vec2 world = (dir*local_point.x+vec2(-dir.y,dir.x)*local_point.y)/max(0.0001,dot(dir,dir));
+	vec2 uv = (chart.xy+world/unit-cg_sheet.xy)/cg_sheet.zw;
+	return textureLod(plate, uv, 0.0).rgb;
+}
+vec3 finish_eye(sampler2D plate, vec3 source, vec2 p, int i, float shut) {
+	vec4 b = texelFetch(cg_lookup,ivec2(i,6),0);
+	vec4 chart = texelFetch(cg_lookup,ivec2(i,5),0);
+	vec2 unit = texelFetch(cg_lookup,ivec2(i,7),0).xy;
+	vec2 diff = (p-chart.xy)*unit;
+	float x = dot(diff, chart.zw);
+	float y = dot(diff, vec2(-chart.w,chart.z));
+	float weight = b.z;
+	float width = b.y-b.x;
+	if (x<b.x-0.55*weight || x>b.y+0.55*weight || abs(y)>1.1*width) { return source; }
+	float u = (x-b.x)/width;
+	vec4 contour = local_outline(u,i);
+	vec4 arc = texelFetch(cg_lookup,ivec2(2*i,20),0);
+	vec4 flow = texelFetch(cg_lookup,ivec2(2*i+1,20),0);
+	float s = clamp(2.0*u-1.0,-1.0,1.0);
+	float top = contour.x;
+	float low = contour.z;
+	float meet = arc.x + s*(arc.y-arc.z*s);
+	float level = y-top;
+	if (level < -0.66*weight || y > max(low,meet)+weight) { return source; }
+	float outer = arc.w*s;
+	float aa = clamp(weight*0.12,0.59,1.6);
+	float pct = smoothstep(0.0,0.19,shut);
+	float side = smoothstep(b.x-0.46*weight,b.x+0.055*weight,x)
+		*(1.0-smoothstep(b.y-0.055*weight,b.y+0.46*weight,x));
+	float above = smoothstep(-0.45*weight,-0.10*weight,level);
+	float below = 1.0-smoothstep(0.19*weight,0.81*weight,y-low);
+	float mask = pct*side*above*below;
+	if (mask < 0.00001) { return source; }
+
+	// The colour changes down the cheek and across the face. The lower edge uses
+	// three measured skin colours instead of one opaque colour for the whole eye.
+	vec3 temple = texelFetch(cg_lookup,ivec2(3*i,19),0).rgb;
+	vec3 cheek = texelFetch(cg_lookup,ivec2(3*i+1,19),0).rgb;
+	vec3 nose = texelFetch(cg_lookup,ivec2(3*i+2,19),0).rgb;
+	vec3 lower = mix(mix(temple,cheek,smoothstep(-0.66,0.0,s)),nose,smoothstep(0.0,0.66,s));
+	vec3 base = texelFetch(cg_lookup,ivec2(i,11),0).rgb;
+	float vertical = smoothstep(-0.60,0.92,(y-meet)/max(0.38*width,1.0));
+	vec3 skin = mix(base,lower,vertical);
+	skin -= vec3(0.0,0.067,0.066)*(1.0-smoothstep(-0.08,0.68,level/max(1.0,low-top)));
+	// Continue the actual fringe at its local angle. The ray is projected back
+	// to the hair side of the upper rim; never sample pupil or lower lash here.
+	if (level < flow.z) {
+		float drift = mix(flow.x,flow.y,clamp(u,0.0,1.0));
+		float ray = clamp(x-drift*max(0.0,level+0.4*weight),b.x,b.y);
+		float y0 = local_outline((ray-b.x)/width,i).x;
+		vec3 fringe = source_tone(plate,chart,unit,vec2(ray,y0-0.41*weight));
+		float dark = 1.0-smoothstep(0.72,0.97,fringe.r);
+		float tip = flow.z*(0.24+0.65*dark);
+		float tint = 1.0-smoothstep(tip*0.50-aa,tip+aa,level);
+		tint *= mix(0.29,1.0,smoothstep(1.35,1.90,flow.z/weight));
+		skin = mix(skin,fringe,tint);
+	}
+
+	// The iris stays registered. The top lid travels, the lower line recedes
+	// into the cheek. A moving aperture closes the last slit progressively.
+	float center = mix(0.5*(contour.x+contour.y),meet,shut);
+	float bottom = mix(low-0.60*weight,center,smoothstep(0.56,1.0,shut));
+	float reveal = smoothstep(-aa,aa,y-center)*(1.0-smoothstep(-aa,aa,y-bottom));
+	reveal *= 1.0-smoothstep(0.84,0.98,shut);
+	float lower_rim = smoothstep(-1.60*weight,-0.92*weight,y-low)*(1.0-smoothstep(0.36,0.79,shut));
+	float eye = max(reveal,lower_rim);
+	eye *= 1.0-smoothstep(0.88,1.0,abs(s));
+	float taper = sqrt(max(0.0,1.0-s*s));
+	float power = mix(0.50,0.35,shut);
+	float rad = weight*power*taper*(1.0+0.23*outer);
+	float crease = 1.0-smoothstep(0.0,0.23*weight+0.18,abs(y-center+1.22*weight));
+	skin *= vec3(1.0)-vec3(0.014,0.076,0.065)*crease*taper;
+	// Preserve low-contrast skin at the edges where it is already exposed.
+	float skin_match = (1.0-smoothstep(0.048,0.138,distance(source,skin)))
+		*smoothstep(0.016,0.060,source.g-source.b);
+	float border = max(smoothstep(0.44,0.95,abs(s)),smoothstep(-weight,0.22*weight,y-low));
+	skin = mix(skin,source,skin_match*border);
+	vec3 surface = mix(skin,source,eye);
+	float dist = abs(y-center);
+	float ink = 1.0-smoothstep(-aa,aa,dist-rad);
+	ink *= 1.0-smoothstep(0.91,flow.w,abs(s));
+	vec3 pigment = mix(vec3(0.057,0.026,0.029),vec3(0.34,0.156,0.131),smoothstep(0.20,1.0,abs(s)));
+	float shadow = (1.0-smoothstep(0.0,0.52*weight,dist-rad))*taper;
+	surface = mix(surface,pigment,0.13*shadow);
+	surface = mix(surface,pigment,ink);
+	return mix(source,surface,mask);
+}
+void fragment() {
+	vec4 texel = textureLod(TEXTURE,UV,0.);
+	vec2 p = cg_sheet.xy+UV*cg_sheet.zw;
+	for(int i=0; i<cg_eye_count; i++) {
+		float shut = cg_gesture[int(texelFetch(cg_lookup,ivec2(i,6),0).w)].w;
+		if(shut>.0001) {
+            texel.rgb = finish_eye(TEXTURE,texel.rgb,p,i,shut);
+        }
+	}
+	COLOR = texel;
+}

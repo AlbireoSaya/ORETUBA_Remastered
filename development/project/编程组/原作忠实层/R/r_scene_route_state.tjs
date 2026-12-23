@@ -1,0 +1,195 @@
+// Portable route history for R cross-source execution.
+// This stores source identities and relative offsets only; runtime objects and
+// target addresses stay in the active RScenePlayer/transition instance.
+
+var RSceneRouteStateVersion = 'r-scene-route-state/2';
+var RSceneRouteStateLegacyVersion = 'r-scene-route-state/1';
+
+function RSceneRouteStateVersionValid(value)
+{
+    var v = '' + value;
+    return (v == RSceneRouteStateVersion || v == RSceneRouteStateLegacyVersion) ? 1 : 0;
+}
+
+function RSceneRouteStateSourceSha(session, sourceKey)
+{
+    var row = RSBTFindSourceRow(session, sourceKey);
+    if(RSceneRouteStateMissing(row) || RSceneRouteStateMissing(row.sha256)) return '';
+    return '' + row.sha256;
+}
+
+function RSceneRouteStateSummary(snapshot)
+{
+    if(RSceneRouteStateMissing(snapshot)) return 'route:void';
+    var events = RSceneRouteStateMissing(snapshot.events) ? 0 : (0 + snapshot.events.count);
+    return 'route v' + ('' + snapshot.version)
+        + ' root=' + ('' + snapshot.root_view_key)
+        + ' active=' + ('' + snapshot.active_view_key)
+        + ' events=' + events
+        + ' switches=' + (0 + snapshot.switches)
+        + ' retargets=' + (0 + snapshot.retargets)
+        + ' calls=' + (0 + snapshot.calls)
+        + ' returns=' + (0 + snapshot.returns)
+        + ' jumps=' + (0 + snapshot.jumps);
+}
+
+function RSceneRouteStateMissing(v)
+{
+    var t = typeof v;
+    return t == 'void' || t == 'undefined' || t == 'Undefined' || v === null;
+}
+
+function RSceneRouteStateInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function RSceneRouteStateEventCopy(row)
+{
+    if(RSceneRouteStateMissing(row)) return void;
+    if(RSceneRouteStateMissing(row.sequence) || !RSceneRouteStateInteger(row.sequence)
+       || row.sequence <= 0) return void;
+    if(RSceneRouteStateMissing(row.from_source_key) || ('' + row.from_source_key) == ''
+       || RSceneRouteStateMissing(row.to_source_key) || ('' + row.to_source_key) == '') return void;
+    if(!RSceneRouteStateInteger(row.from_offset) || row.from_offset < 0
+       || !RSceneRouteStateInteger(row.to_offset) || row.to_offset < 0) return void;
+    var kind = '' + row.kind;
+    if(kind != 'call' && kind != 'jump' && kind != 'load' && kind != 'return') return void;
+    return %[sequence:0 + row.sequence,
+        from_source_key:'' + row.from_source_key, from_offset:0 + row.from_offset,
+        to_source_key:'' + row.to_source_key, to_offset:0 + row.to_offset, kind:kind];
+}
+
+function RSceneRouteStateOffsetValid(session, sourceKey, offset)
+{
+    if(!RSceneRouteStateInteger(offset) || offset < 0) return 0;
+    var row = RSBTFindSourceRow(session, sourceKey);
+    if(RSceneRouteStateMissing(row) || !RSceneRouteStateInteger(row.size)
+       || row.size <= 0 || offset > row.size) return 0;
+    return 1;
+}
+
+function RSceneRouteStateEventValid(session, event)
+{
+    if(RSceneRouteStateMissing(event)) return 0;
+    return RSceneRouteStateOffsetValid(session, event.from_source_key, event.from_offset)
+        && RSceneRouteStateOffsetValid(session, event.to_source_key, event.to_offset);
+}
+
+function RSceneRouteStateSnapshot(state)
+{
+    if(RSceneRouteStateMissing(state) || RSceneRouteStateMissing(state.cross_source))
+        return %[ok:0, code:'R_ROUTE_STATE_NOT_ATTACHED'];
+    var session = state.cross_source;
+    if(RSceneRouteStateMissing(session.root_bundle_id)
+       || RSceneRouteStateMissing(session.root_view_key)
+       || RSceneRouteStateMissing(session.active_view_key)
+       || !RSceneRouteStateOffsetValid(session, session.root_view_key, 0)
+       || !RSceneRouteStateOffsetValid(session, session.active_view_key, 0))
+        return %[ok:0, code:'R_ROUTE_STATE_IDENTITY_INVALID'];
+    var events = [];
+    var src = RSceneRouteStateMissing(session.route_events) ? [] : session.route_events;
+    for(var i = 0; i < src.count; i++)
+    {
+        var copied = RSceneRouteStateEventCopy(src[i]);
+        if(RSceneRouteStateMissing(copied) || !RSceneRouteStateEventValid(session, copied))
+            return %[ok:0, code:'R_ROUTE_EVENT_INVALID', index:i];
+        events.push(copied);
+    }
+    return %[ok:1, version:RSceneRouteStateVersion,
+        root_bundle_id:'' + session.root_bundle_id,
+        root_view_key:'' + session.root_view_key,
+        active_view_key:'' + session.active_view_key,
+        root_source_sha256:RSceneRouteStateSourceSha(session, session.root_view_key),
+        active_source_sha256:RSceneRouteStateSourceSha(session, session.active_view_key),
+        switches:0 + session.switches, retargets:0 + session.retargets,
+        calls:0 + session.calls, returns:0 + session.returns,
+        jumps:0 + session.jumps, load_switches:0 + session.load_switches,
+        load_requests:0 + session.load_requests, events:events];
+}
+
+function RSceneRouteStateRestore(session, snapshot)
+{
+    if(RSceneRouteStateMissing(session) || RSceneRouteStateMissing(snapshot))
+        return %[ok:0, code:'R_ROUTE_STATE_SNAPSHOT_REQUIRED'];
+    if(RSceneRouteStateVersionValid(snapshot.version) != 1)
+        return %[ok:0, code:'R_ROUTE_STATE_VERSION_MISMATCH'];
+    if(RSceneRouteStateMissing(snapshot.events) || RSceneRouteStateMissing(snapshot.events.count))
+        return %[ok:0, code:'R_ROUTE_STATE_EVENTS_REQUIRED'];
+    if(RSceneRouteStateMissing(snapshot.root_bundle_id)
+       || ('' + snapshot.root_bundle_id) != ('' + session.root_bundle_id)
+       || RSceneRouteStateMissing(snapshot.root_view_key)
+       || ('' + snapshot.root_view_key) != ('' + session.root_view_key)
+       || RSceneRouteStateMissing(snapshot.active_view_key)
+       || !RSceneRouteStateOffsetValid(session, snapshot.active_view_key, 0))
+        return %[ok:0, code:'R_ROUTE_STATE_IDENTITY_MISMATCH'];
+    if(('' + snapshot.version) == RSceneRouteStateVersion)
+    {
+        if(!RSceneRouteStateMissing(snapshot.root_source_sha256)
+           && ('' + snapshot.root_source_sha256).toLowerCase()
+              != ('' + RSceneRouteStateSourceSha(session, snapshot.root_view_key)).toLowerCase())
+            return %[ok:0, code:'R_ROUTE_STATE_ROOT_SOURCE_MISMATCH'];
+        if(!RSceneRouteStateMissing(snapshot.active_source_sha256)
+           && ('' + snapshot.active_source_sha256).toLowerCase()
+              != ('' + RSceneRouteStateSourceSha(session, snapshot.active_view_key)).toLowerCase())
+            return %[ok:0, code:'R_ROUTE_STATE_ACTIVE_SOURCE_MISMATCH'];
+    }
+    var counters = ['switches', 'retargets', 'calls', 'returns', 'jumps', 'load_switches', 'load_requests'];
+    for(var c = 0; c < counters.count; c++)
+    {
+        var counter = counters[c];
+        if(!RSceneRouteStateInteger(snapshot[counter]) || snapshot[counter] < 0)
+            return %[ok:0, code:'R_ROUTE_STATE_COUNTER_INVALID', field:counter];
+    }
+    var events = [];
+    for(var i = 0; i < snapshot.events.count; i++)
+    {
+        var copied = RSceneRouteStateEventCopy(snapshot.events[i]);
+        if(RSceneRouteStateMissing(copied) || copied.sequence != i + 1
+           || !RSceneRouteStateEventValid(session, copied))
+            return %[ok:0, code:'R_ROUTE_EVENT_INVALID', index:i];
+        events.push(copied);
+    }
+    session.root_bundle_id = '' + snapshot.root_bundle_id;
+    session.root_view_key = '' + snapshot.root_view_key;
+    session.active_view_key = '' + snapshot.active_view_key;
+    session.switches = 0 + snapshot.switches;
+    session.retargets = 0 + snapshot.retargets;
+    session.calls = 0 + snapshot.calls;
+    session.returns = 0 + snapshot.returns;
+    session.jumps = 0 + snapshot.jumps;
+    session.load_switches = 0 + snapshot.load_switches;
+    session.load_requests = 0 + snapshot.load_requests;
+    session.route_events = events;
+    return %[ok:1, event_count:events.count];
+}
+
+function RSceneRouteStateEquivalent(a, b)
+{
+    if(RSceneRouteStateMissing(a) || RSceneRouteStateMissing(b)
+       || RSceneRouteStateVersionValid(a.version) != 1
+       || RSceneRouteStateVersionValid(b.version) != 1) return 0;
+    if(('' + a.root_bundle_id) != ('' + b.root_bundle_id)
+       || ('' + a.root_view_key) != ('' + b.root_view_key)
+       || ('' + a.active_view_key) != ('' + b.active_view_key)
+       || a.events.count != b.events.count) return 0;
+    if(('' + a.version) == RSceneRouteStateVersion
+       && ('' + b.version) == RSceneRouteStateVersion)
+    {
+        if(('' + a.root_source_sha256).toLowerCase() != ('' + b.root_source_sha256).toLowerCase()
+           || ('' + a.active_source_sha256).toLowerCase() != ('' + b.active_source_sha256).toLowerCase())
+            return 0;
+    }
+    var counters = ['switches', 'retargets', 'calls', 'returns', 'jumps', 'load_switches', 'load_requests'];
+    for(var c = 0; c < counters.count; c++)
+        if(a[counters[c]] != b[counters[c]]) return 0;
+    for(var i = 0; i < a.events.count; i++)
+    {
+        var x = a.events[i];
+        var y = b.events[i];
+        if(x.sequence != y.sequence || x.from_source_key != y.from_source_key
+           || x.from_offset != y.from_offset || x.to_source_key != y.to_source_key
+           || x.to_offset != y.to_offset || x.kind != y.kind) return 0;
+    }
+    return 1;
+}

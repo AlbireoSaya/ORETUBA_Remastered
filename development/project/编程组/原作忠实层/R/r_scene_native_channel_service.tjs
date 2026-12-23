@@ -1,0 +1,1078 @@
+// r_scene_native_channel_service.tjs
+// -----------------------------------------------------------------------------
+// Target channel lifecycle service for handlers 0x426420 (create) and
+// 0x426520 (stop).
+//
+// Proven static facts (native-channel-stop-static-facts01.json):
+//   * 0x426520 loads frame[0] into ecx and calls the manager stop 0x464BD0 with
+//     manager = [0x531098].  No sign-conversion instruction exists; the loaded
+//     value is used as the channel index.
+//   * 0x464BD0 compares the index against manager count +0x1F4, reads the table
+//     at +0x1F8, takes channel = table[index], returns 1 from the out-of-range
+//     path (0x464C2B) and 0 from the handled path (0x464C23).  A single compare
+//     feeds both the negative and the >=count exits, so both produce 1.
+//   * Handled order: read channel.command (+0x144); when present, call the
+//     foreign manager vtable+8 cancel ([manager+0x210] dispatch) and then clear
+//     +0x144; then call device vtable+0x24 stop through channel[0]; then clear
+//     byte +0x140; return 0.  The device field itself is never cleared, so a
+//     stopped channel keeps its device attached.
+//   * 0x426420 passes frame[0] to creator 0x4644D0, which stores the count at
+//     +0x1F4 and the table at +0x1F8, returning 1 on its early path (0x464522)
+//     and 0 on the configured path (0x464708).  The count store value origin is
+//     unresolved_register/blocked_by_control_flow, so the configured count is
+//     treated as the runtime frame[0] argument and recorded as observed_partial
+//     provenance; no literal 16/32 (or any other fixed count) exists here.
+//     A negative runtime count maps to the observed early failure return 1 and
+//     leaves the previous count state untouched.
+//   * 0x4635BC (manager constructor) writes 0 to +0x1F4 and +0x1F8.  The
+//     'native_constructor_only' creation mode models exactly that zeroed state.
+//     The default K09 mode stays observed_partial with an unknown count; the
+//     constructor-only mode is available but is not applied implicitly.
+//
+// Unknown count policy (observed_partial): a negative index is decided by the
+// original comparison alone and returns 1 without consulting the count.  A
+// non-negative index cannot be range-checked while the count is unknown, so the
+// call is blocked with the actual frame and index recorded (count_unknown) and
+// remains unconnected.  It is never guessed as 0 and never answered silently.
+// A create call converts unknown to known using the runtime frame[0] value.
+//
+// No BGM-wide stop is used to imitate a single channel.  Only the attached
+// device's own stop method is called, and only when a device is attached; the
+// original performs no stop call for a channel without a device.
+// -----------------------------------------------------------------------------
+
+var RSceneNativeChannelServiceKind = 'r-scene-native-channel-service/1';
+var RSceneNativeChannelServiceVersion = 'r-scene-native-channel-service/1';
+var RSceneNativeChannelHandlerCreate = 0x426420;
+var RSceneNativeChannelHandlerStop = 0x426520;
+var RSceneNativeChannelCreatorAddress = 0x4644D0;
+var RSceneNativeChannelStopManagerAddress = 0x464BD0;
+var RSceneNativeChannelCountModeObservedPartial = 'observed_partial';
+var RSceneNativeChannelCountModeNativeConstructorOnly = 'native_constructor_only';
+
+function RSceneNativeChannelMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneNativeChannelIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function RSceneNativeChannelIsFunction(fn)
+{
+    if (RSceneNativeChannelMissing(fn)) return 0;
+    try { return (fn instanceof 'Function') ? 1 : 0; } catch(e) { return 0; }
+}
+
+// Primitive values are not safe schema-probe targets.
+function RSceneNativeChannelCanProbe(v)
+{
+    if (RSceneNativeChannelMissing(v)) return 0;
+    var t = typeof v;
+    if (t == 'Integer' || t == 'Real' || t == 'String' || t == 'Octet' || t == 'Boolean') return 0;
+    if (t == 'void' || t == 'undefined' || t == 'Undefined') return 0;
+    return 1;
+}
+
+function RSceneNativeChannelGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RSceneNativeChannelOneLine(v)
+{
+    if (RSceneNativeChannelMissing(v)) return '';
+    var t = '' + v;
+    var n = t.indexOf('\n');
+    if (n >= 0) t = t.substring(0, n);
+    n = t.indexOf('\r');
+    if (n >= 0) t = t.substring(0, n);
+    if (t.length > 240) t = t.substring(0, 240);
+    return t;
+}
+
+function RSceneNativeChannelExceptionText(e)
+{
+    if (RSceneNativeChannelMissing(e)) return 'void';
+    try
+    {
+        if (!RSceneNativeChannelMissing(e.message)) return '' + e.message;
+    }
+    catch(e2) {}
+    return '' + e;
+}
+
+function RSceneNativeChannelRaise(message)
+{
+    throw new global.Exception('' + message);
+}
+
+// Existing diagnostic surface only: Debug.message + the service ledger.
+function RSceneNativeChannelLog(code, message)
+{
+    try { Debug.message('[K09][CHANNEL][' + code + '] ' + RSceneNativeChannelOneLine(message)); } catch(e) { }
+}
+
+function RSceneNativeChannelIsService(v)
+{
+    if (!RSceneNativeChannelCanProbe(v)) return 0;
+    try
+    {
+        if (RSceneNativeChannelMissing(v.kind)) return 0;
+        if (v.kind != RSceneNativeChannelServiceKind) return 0;
+        return 1;
+    }
+    catch(e) { return 0; }
+}
+
+function RSceneNativeChannelRequireService(service)
+{
+    if (!RSceneNativeChannelIsService(service))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:SERVICE_REQUIRED');
+}
+
+function RSceneNativeChannelHandlerName(addr)
+{
+    if (addr == RSceneNativeChannelHandlerCreate) return 'channel_create_426420';
+    if (addr == RSceneNativeChannelHandlerStop) return 'channel_stop_426520';
+    return 'foreign_handler';
+}
+
+function RSceneNativeChannelAppendLedger(service, entry)
+{
+    if (RSceneNativeChannelMissing(service.ledger)) service.ledger = [];
+    service.ledger.push(entry);
+    var max = 1024;
+    if (!RSceneNativeChannelMissing(service.ledger_max) && RSceneNativeChannelIsInteger(service.ledger_max))
+        max = 0 + service.ledger_max;
+    if (max < 1) max = 1;
+    if (service.ledger.count > max)
+    {
+        var keep = [];
+        var start = service.ledger.count - max;
+        var i = start;
+        while (i < service.ledger.count)
+        {
+            keep.push(service.ledger[i]);
+            i = i + 1;
+        }
+        service.ledger = keep;
+    }
+}
+
+// Same world memory adapter contract as the flags service: the canonical
+// RMemoryRead32 is used when present, the explicit rnfs_* adapter is used for
+// synthetic hosts, and the adapter owner is passed explicitly so no call-site
+// `this` binding is required.
+function RSceneNativeChannelMemoryRead32(mem, q)
+{
+    if (RSceneNativeChannelMissing(mem)) RSceneNativeChannelRaise('NATIVE_CHANNEL_MEMORY_MISSING');
+    if (!RSceneNativeChannelMissing(mem.rnfs_read32))
+    {
+        var v = void;
+        if (!RSceneNativeChannelMissing(mem.rnfs_read32_owner))
+            v = mem.rnfs_read32(mem.rnfs_read32_owner, q);
+        else
+            v = mem.rnfs_read32(q);
+        if (!RSceneNativeChannelIsInteger(v)) RSceneNativeChannelRaise('NATIVE_CHANNEL_MEMORY_NON_INTEGER');
+        return v & 0xffffffff;
+    }
+    var fn = RSceneNativeChannelGlobal('RMemoryRead32');
+    if (!RSceneNativeChannelMissing(fn))
+    {
+        var v2 = fn(mem, q);
+        if (!RSceneNativeChannelIsInteger(v2)) RSceneNativeChannelRaise('NATIVE_CHANNEL_MEMORY_NON_INTEGER');
+        return v2 & 0xffffffff;
+    }
+    RSceneNativeChannelRaise('NATIVE_CHANNEL_MEMORY_UNMAPPED:' + q);
+}
+
+function RSceneNativeChannelSigned32(v)
+{
+    var u = v & 0xffffffff;
+    if (u >= 0x80000000) return u - 0x100000000;
+    return u;
+}
+
+function RSceneNativeChannelFrameFailure(code, detail)
+{
+    return %[ok:0, frame:void, code:('' + code), detail:('' + detail), origin:'none'];
+}
+
+function RSceneNativeChannelFrameSuccess(frame, origin)
+{
+    return %[ok:1, frame:(0 + frame), code:'', detail:'', origin:('' + origin)];
+}
+
+function RSceneNativeChannelFrameAccepted(info)
+{
+    if (RSceneNativeChannelMissing(info)) return 0;
+    if (RSceneNativeChannelMissing(info.ok) || !RSceneNativeChannelIsInteger(info.ok)) return 0;
+    if ((0 + info.ok) != 1) return 0;
+    if (RSceneNativeChannelMissing(info.frame) || !RSceneNativeChannelIsInteger(info.frame)) return 0;
+    return 1;
+}
+
+// Canonical RSceneCbInvoke caller shape: args[0] is the native argument-frame
+// address.  Explicit payload frame fields are still accepted; multiple
+// candidates must agree or the call is blocked rather than guessed.
+function RSceneNativeChannelResolveFrame(args, payload)
+{
+    var explicitFrame = void;
+    var explicitOrigin = '';
+    if (RSceneNativeChannelCanProbe(payload))
+    {
+        var names = ['frame', 'frame_addr', 'argument_frame'];
+        var i = 0;
+        while (i < names.count)
+        {
+            var name = names[i];
+            var raw = void;
+            try { raw = payload[name]; } catch(e) { raw = void; }
+            if (!RSceneNativeChannelMissing(raw))
+            {
+                if (!RSceneNativeChannelIsInteger(raw))
+                    return RSceneNativeChannelFrameFailure('FRAME_INVALID',
+                        'payload.' + name + ' must be an Integer frame address');
+                var value = 0 + raw;
+                if (RSceneNativeChannelMissing(explicitFrame))
+                {
+                    explicitFrame = value;
+                    explicitOrigin = 'payload.' + name;
+                }
+                else if ((0 + explicitFrame) != value)
+                {
+                    return RSceneNativeChannelFrameFailure('FRAME_CONFLICT',
+                        'payload.' + name + ' disagrees with ' + explicitOrigin);
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    var argsFrame = void;
+    var argsFrameSeen = 0;
+    if (!RSceneNativeChannelMissing(args))
+    {
+        if (!RSceneNativeChannelCanProbe(args))
+            return RSceneNativeChannelFrameFailure('FRAME_ARGS_INVALID',
+                'args must be an array/object with Integer count');
+        var count = void;
+        try { count = args.count; } catch(e2) { count = void; }
+        if (!RSceneNativeChannelIsInteger(count) || (0 + count) < 0)
+            return RSceneNativeChannelFrameFailure('FRAME_ARGS_INVALID',
+                'args.count must be a non-negative Integer');
+        if ((0 + count) > 0)
+        {
+            var a0 = void;
+            try { a0 = args[0]; } catch(e3) { a0 = void; }
+            if (!RSceneNativeChannelMissing(a0))
+            {
+                if (!RSceneNativeChannelIsInteger(a0))
+                    return RSceneNativeChannelFrameFailure('FRAME_NON_INTEGER',
+                        'args[0] must be an Integer frame address');
+                argsFrame = 0 + a0;
+                argsFrameSeen = 1;
+            }
+        }
+    }
+
+    if (argsFrameSeen)
+    {
+        if (RSceneNativeChannelMissing(explicitFrame))
+            return RSceneNativeChannelFrameSuccess(argsFrame, 'args[0]');
+        if ((0 + explicitFrame) != argsFrame)
+            return RSceneNativeChannelFrameFailure('FRAME_CONFLICT',
+                'payload explicit frame disagrees with args[0]');
+        return RSceneNativeChannelFrameSuccess(explicitFrame, explicitOrigin + '+args[0]');
+    }
+    if (!RSceneNativeChannelMissing(explicitFrame))
+        return RSceneNativeChannelFrameSuccess(explicitFrame, explicitOrigin);
+    return RSceneNativeChannelFrameFailure('FRAME_MISSING',
+        'Integer args[0] or explicit payload frame is required');
+}
+
+function RSceneNativeChannelCreateChannels(count, generation)
+{
+    var chans = [];
+    var i = 0;
+    while (i < count)
+    {
+        chans.push(%[
+            index:i,
+            generation:generation,
+            device:void,
+            command:void,
+            flag_140:0,
+            stop_calls:0,
+            cancel_calls:0,
+            attach_seq:0
+        ]);
+        i = i + 1;
+    }
+    return chans;
+}
+
+function RSceneNativeChannelBlock(service, code, detail, addr, ctx, frame, index)
+{
+    service.blocked = (0 + service.blocked) + 1;
+    service.last_error = '' + code;
+    var entry = %[
+        seq:service.calls,
+        state:'blocked',
+        handler:addr,
+        handler_name:RSceneNativeChannelHandlerName(addr),
+        code:('' + code),
+        detail:RSceneNativeChannelOneLine(detail),
+        frame:(RSceneNativeChannelMissing(frame) ? void : frame),
+        index:(RSceneNativeChannelMissing(index) ? void : index),
+        count_known:(0 + service.count_known),
+        count:(RSceneNativeChannelMissing(service.count) ? void : service.count),
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    RSceneNativeChannelAppendLedger(service, entry);
+    RSceneNativeChannelLog('BLOCK', '' + code + ' ' + detail);
+    throw new global.Exception('NATIVE_CHANNEL_SERVICE_BLOCKED:' + code + ':' + RSceneNativeChannelOneLine(detail));
+}
+
+function RSceneNativeChannelHandleCreate(service, world, addr, ctx, args, payload, frame)
+{
+    var raw = void;
+    try { raw = RSceneNativeChannelMemoryRead32(world.memory, frame); }
+    catch(e0)
+    {
+        RSceneNativeChannelBlock(service, 'FRAME_UNREADABLE',
+            'frame:' + RSceneNativeChannelExceptionText(e0), addr, ctx, frame, void);
+    }
+    var count = RSceneNativeChannelSigned32(raw);
+
+    // Observed early failure return of 0x4644D0 is 1 (0x464522); a negative
+    // runtime count cannot describe a channel table and maps to that return
+    // without touching the previous count/table state.
+    if (count < 0)
+    {
+        service.rejected = (0 + service.rejected) + 1;
+        service.last_error = 'CREATE_COUNT_NEGATIVE';
+        var rej = %[
+            seq:service.calls,
+            state:'rejected',
+            code:'CREATE_COUNT_NEGATIVE',
+            handler:addr,
+            handler_name:RSceneNativeChannelHandlerName(addr),
+            frame:frame,
+            count_value:count,
+            count_known:(0 + service.count_known),
+            result:1,
+            return_width:'integer',
+            observed_partial:1,
+            newgame_validated:0,
+            real_audio_visual:0
+        ];
+        RSceneNativeChannelAppendLedger(service, rej);
+        RSceneNativeChannelLog('CREATE', 'negative runtime count ' + count + ' -> 1 (state unchanged)');
+        return 1;
+    }
+
+    // Rebuild: the creator writes a new count and a new table.  Attachments of
+    // the previous generation are preserved in the orphan list so a real audio
+    // buffer or command is never silently dropped by a rebuild.
+    var previous = service.channels;
+    var orphans = 0;
+    var i = 0;
+    while (i < previous.count)
+    {
+        var old = previous[i];
+        if (!RSceneNativeChannelMissing(old) &&
+            (!RSceneNativeChannelMissing(old.device) || !RSceneNativeChannelMissing(old.command)))
+        {
+            service.orphans.push(%[
+                generation:old.generation,
+                index:old.index,
+                device:old.device,
+                command:old.command,
+                flag_140:old.flag_140
+            ]);
+            orphans = orphans + 1;
+        }
+        i = i + 1;
+    }
+
+    var generation = (0 + service.generation) + 1;
+    service.generation = generation;
+    service.channels = RSceneNativeChannelCreateChannels(count, generation);
+    service.count_seq = (0 + service.count_seq) + 1;
+    service.count_known = 1;
+    service.count = count;
+    service.count_origin = RSceneNativeChannelCountModeObservedPartial;
+    service.count_source = %[
+        origin:RSceneNativeChannelCountModeObservedPartial,
+        basis:'runtime_frame0_arg0',
+        handler:addr,
+        creator:RSceneNativeChannelCreatorAddress,
+        frame:frame,
+        creator_count_store_origin:'unresolved_register:blocked_by_control_flow',
+        orphaned_attachments:orphans
+    ];
+    service.last_error = void;
+    service.handled_create = (0 + service.handled_create) + 1;
+    service.last_create = %[
+        count:count,
+        generation:generation,
+        frame:frame,
+        orphans:orphans,
+        seq:service.count_seq
+    ];
+    var entry = %[
+        seq:service.calls,
+        state:'created',
+        handler:addr,
+        handler_name:RSceneNativeChannelHandlerName(addr),
+        frame:frame,
+        count:count,
+        count_known:1,
+        generation:generation,
+        channels:service.channels.count,
+        orphans:orphans,
+        result:0,
+        return_width:'integer',
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    RSceneNativeChannelAppendLedger(service, entry);
+    RSceneNativeChannelLog('CREATE', 'count=' + count + ' generation=' + generation +
+        ' channels=' + service.channels.count + ' -> 0');
+    return 0;
+}
+
+function RSceneNativeChannelHandleStop(service, world, addr, ctx, args, payload, frame)
+{
+    var raw = void;
+    try { raw = RSceneNativeChannelMemoryRead32(world.memory, frame); }
+    catch(e0)
+    {
+        RSceneNativeChannelBlock(service, 'FRAME_UNREADABLE',
+            'frame:' + RSceneNativeChannelExceptionText(e0), addr, ctx, frame, void);
+    }
+    var index = RSceneNativeChannelSigned32(raw);
+
+    // Negative index: the original single compare exits with 1 before touching
+    // the table, independent of whether the count is known.
+    if (index < 0)
+    {
+        service.handled_stop = (0 + service.handled_stop) + 1;
+        service.last_error = void;
+        var neg = %[
+            seq:service.calls,
+            state:'handled',
+            handler:addr,
+            handler_name:RSceneNativeChannelHandlerName(addr),
+            frame:frame,
+            index:index,
+            range:'negative',
+            count_known:(0 + service.count_known),
+            count:(RSceneNativeChannelMissing(service.count) ? void : service.count),
+            result:1,
+            return_width:'integer',
+            observed_partial:1,
+            newgame_validated:0,
+            real_audio_visual:0
+        ];
+        RSceneNativeChannelAppendLedger(service, neg);
+        RSceneNativeChannelLog('STOP', 'index=' + index + ' negative -> 1 (count not consulted)');
+        return 1;
+    }
+
+    // observed_partial with no count: a non-negative index cannot be decided.
+    if ((0 + service.count_known) != 1)
+    {
+        RSceneNativeChannelBlock(service, 'CHANNEL_COUNT_UNKNOWN',
+            'index=' + index + ' frame=' + frame +
+            ' count_unknown; observed_partial cannot range-check a non-negative index',
+            addr, ctx, frame, index);
+    }
+
+    if (index >= (0 + service.count))
+    {
+        service.handled_stop = (0 + service.handled_stop) + 1;
+        service.last_error = void;
+        var upper = %[
+            seq:service.calls,
+            state:'handled',
+            handler:addr,
+            handler_name:RSceneNativeChannelHandlerName(addr),
+            frame:frame,
+            index:index,
+            range:'upper',
+            count_known:1,
+            count:service.count,
+            result:1,
+            return_width:'integer',
+            observed_partial:1,
+            newgame_validated:0,
+            real_audio_visual:0
+        ];
+        RSceneNativeChannelAppendLedger(service, upper);
+        RSceneNativeChannelLog('STOP', 'index=' + index + ' >= count ' + service.count + ' -> 1');
+        return 1;
+    }
+
+    var channel = service.channels[index];
+    if (RSceneNativeChannelMissing(channel))
+        RSceneNativeChannelBlock(service, 'CHANNEL_STATE_MISSING',
+            'index=' + index + ' has no channel state', addr, ctx, frame, index);
+
+    var commandPresent = RSceneNativeChannelMissing(channel.command) ? 0 : 1;
+    var cancelPresent = RSceneNativeChannelMissing(service.cancel) ? 0 : 1;
+    var commandCancelled = 0;
+    var commandRetained = 0;
+    var devicePresent = RSceneNativeChannelMissing(channel.device) ? 0 : 1;
+    var deviceStopped = 0;
+
+    // Facts order 1: cancel the attached command only when an external
+    // manager/cancel is attached, then clear command (+0x144).  Without a
+    // cancel source the command stays attached and is recorded, never dropped
+    // silently.
+    if (commandPresent == 1)
+    {
+        if (cancelPresent != 1)
+        {
+            commandRetained = 1;
+            service.retained_commands = (0 + service.retained_commands) + 1;
+        }
+        else
+        {
+            var cancelFn = service.cancel;
+            try
+            {
+                cancelFn(channel.command, channel);
+            }
+            catch(eCancel)
+            {
+                var ce = %[
+                    seq:service.calls,
+                    state:'cancel_exception',
+                    handler:addr,
+                    handler_name:RSceneNativeChannelHandlerName(addr),
+                    frame:frame,
+                    index:index,
+                    error:RSceneNativeChannelOneLine(RSceneNativeChannelExceptionText(eCancel)),
+                    observed_partial:1,
+                    newgame_validated:0,
+                    real_audio_visual:0
+                ];
+                RSceneNativeChannelAppendLedger(service, ce);
+                throw eCancel;
+            }
+            channel.command = void;
+            channel.cancel_calls = (0 + channel.cancel_calls) + 1;
+            commandCancelled = 1;
+        }
+    }
+
+    // Facts order 2: device stop (+0x24 vtable slot) before byte +0x140 is
+    // cleared.  With no device attached the original performs no stop call.
+    if (devicePresent == 1)
+    {
+        var device = channel.device;
+        try
+        {
+            device.stop();
+        }
+        catch(eStop)
+        {
+            var se = %[
+                seq:service.calls,
+                state:'device_stop_exception',
+                handler:addr,
+                handler_name:RSceneNativeChannelHandlerName(addr),
+                frame:frame,
+                index:index,
+                command_cancelled:commandCancelled,
+                error:RSceneNativeChannelOneLine(RSceneNativeChannelExceptionText(eStop)),
+                observed_partial:1,
+                newgame_validated:0,
+                real_audio_visual:0
+            ];
+            RSceneNativeChannelAppendLedger(service, se);
+            throw eStop;
+        }
+        channel.stop_calls = (0 + channel.stop_calls) + 1;
+        deviceStopped = 1;
+    }
+
+    // Facts order 3: clear byte +0x140 and return 0.  The device field stays.
+    channel.flag_140 = 0;
+
+    service.handled_stop = (0 + service.handled_stop) + 1;
+    service.last_error = void;
+    var entry = %[
+        seq:service.calls,
+        state:'stopped',
+        handler:addr,
+        handler_name:RSceneNativeChannelHandlerName(addr),
+        frame:frame,
+        index:index,
+        generation:channel.generation,
+        count_known:1,
+        count:service.count,
+        command_present:commandPresent,
+        cancel_present:cancelPresent,
+        command_cancelled:commandCancelled,
+        command_retained:commandRetained,
+        device_present:devicePresent,
+        device_stopped:deviceStopped,
+        flag_140_cleared:1,
+        result:0,
+        return_width:'integer',
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    if (commandRetained == 1)
+        entry.cancel_skipped = 'EXTERNAL_MANAGER_CANCEL_NOT_ATTACHED';
+    RSceneNativeChannelAppendLedger(service, entry);
+    service.last_stop = entry;
+    RSceneNativeChannelLog('STOP', 'index=' + index +
+        ' command_cancelled=' + commandCancelled +
+        ' device_stopped=' + deviceStopped + ' -> 0');
+    return 0;
+}
+
+function RSceneNativeChannelDelegate(service, addr, ctx, args, payload)
+{
+    service.delegated = (0 + service.delegated) + 1;
+    var entry = %[
+        seq:service.calls,
+        state:'delegated',
+        handler:addr,
+        handler_name:RSceneNativeChannelHandlerName(addr),
+        ctx:ctx,
+        fallback_present:RSceneNativeChannelMissing(service.fallback) ? 0 : 1,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    // Foreign handlers may pass an opaque integer address in args.  This
+    // optional ledger field must not probe that ABI value or block forwarding.
+    if (RSceneNativeChannelCanProbe(args))
+    {
+        var argCount = void;
+        try { argCount = args.count; } catch(eCount) { argCount = void; }
+        if (RSceneNativeChannelIsInteger(argCount))
+            entry.arg_count = 0 + argCount;
+    }
+    RSceneNativeChannelAppendLedger(service, entry);
+    if (RSceneNativeChannelMissing(service.fallback))
+    {
+        service.blocked = (0 + service.blocked) + 1;
+        service.last_error = 'UNSUPPORTED_HANDLER';
+        entry.state = 'blocked';
+        entry.code = 'UNSUPPORTED_HANDLER';
+        throw new global.Exception('NATIVE_CHANNEL_SERVICE_BLOCKED:UNSUPPORTED_HANDLER:' + addr);
+    }
+    try
+    {
+        var fb = service.fallback;
+        if (addr == 0x441040)
+        {
+            var op105Fallback = void;
+            var op105SelfCheck = void;
+            try { op105Fallback = global.RSceneThread208Op105Fallback; } catch(eFallbackLookup) { op105Fallback = void; }
+            try { op105SelfCheck = global.RSceneThread208Op105SelfCheck; } catch(eSelfCheckLookup) { op105SelfCheck = void; }
+            if (RSceneNativeChannelIsFunction(op105Fallback) != 1)
+                throw new global.Exception('OP105_ACTION_FALLBACK_MISSING:0x441040');
+            if (RSceneNativeChannelIsFunction(op105SelfCheck) != 1)
+                throw new global.Exception('OP105_ACTION_SELFCHECK_MISSING:0x441040');
+            var op105Check = op105SelfCheck();
+            entry.op105_selfcheck = op105Check;
+            if (RSceneNativeChannelMissing(op105Check) || RSceneNativeChannelMissing(op105Check.ok)
+                || (0 + op105Check.ok) != 1)
+                throw new global.Exception('OP105_ACTION_SELFCHECK_FAILED:0x441040');
+            RSceneNativeChannelLog('OP105_ACTION_SELFCHECK', 'ok=1 backend_context_bound=' +
+                op105Check.checks.backend_context_bound + ' offset=' +
+                (RSceneNativeChannelMissing(payload) || RSceneNativeChannelMissing(payload.offset)
+                    ? -1 : payload.offset));
+            fb = op105Fallback;
+        }
+        var r = fb(addr, ctx, args, payload);
+        entry.state = 'delegated_returned';
+        entry.result_type = typeof r;
+        return r;
+    }
+    catch(e)
+    {
+        entry.state = 'delegated_exception';
+        entry.error = RSceneNativeChannelOneLine(RSceneNativeChannelExceptionText(e));
+        throw e;
+    }
+}
+
+function RSceneNativeChannelInvokeCore(service, addr, ctx, args, payload)
+{
+    if (!RSceneNativeChannelIsService(service))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:SERVICE_REQUIRED');
+    service.calls = (0 + service.calls) + 1;
+
+    if (addr == RSceneNativeChannelHandlerCreate || addr == RSceneNativeChannelHandlerStop)
+    {
+        var world = void;
+        if (!RSceneNativeChannelMissing(payload) && !RSceneNativeChannelMissing(payload.world))
+            world = payload.world;
+        if (RSceneNativeChannelMissing(world) || RSceneNativeChannelMissing(world.memory))
+            RSceneNativeChannelBlock(service, 'WORLD_MEMORY_MISSING',
+                'payload.world.memory required for handler ' + addr, addr, ctx, void, void);
+
+        var frameInfo = RSceneNativeChannelResolveFrame(args, payload);
+        if (!RSceneNativeChannelFrameAccepted(frameInfo))
+        {
+            var code = 'FRAME_MISSING';
+            var detail = 'Integer args[0] or explicit payload frame is required';
+            if (!RSceneNativeChannelMissing(frameInfo) && !RSceneNativeChannelMissing(frameInfo.code))
+                code = '' + frameInfo.code;
+            if (!RSceneNativeChannelMissing(frameInfo) && !RSceneNativeChannelMissing(frameInfo.detail))
+                detail = '' + frameInfo.detail;
+            RSceneNativeChannelBlock(service, code, detail, addr, ctx, void, void);
+        }
+
+        if (addr == RSceneNativeChannelHandlerCreate)
+            return RSceneNativeChannelHandleCreate(service, world, addr, ctx, args, payload, frameInfo.frame);
+        return RSceneNativeChannelHandleStop(service, world, addr, ctx, args, payload, frameInfo.frame);
+    }
+
+    return RSceneNativeChannelDelegate(service, addr, ctx, args, payload);
+}
+
+class RSceneNativeChannelHost
+{
+    var service;
+
+    function RSceneNativeChannelHost(svc)
+    {
+        service = svc;
+    }
+
+    function invoke(addr, ctx, args, payload)
+    {
+        var svc = service;
+        if (RSceneNativeChannelMissing(svc))
+            RSceneNativeChannelRaise('NATIVE_CHANNEL_API:SERVICE_CONTEXT_LOST');
+        return RSceneNativeChannelInvokeCore(svc, addr, ctx, args, payload);
+    }
+}
+
+function RSceneNativeChannelServicesCreate(options)
+{
+    var opt = RSceneNativeChannelMissing(options) ? %[] : options;
+    var mode = RSceneNativeChannelCountModeObservedPartial;
+    if (!RSceneNativeChannelMissing(opt.count_mode))
+    {
+        mode = '' + opt.count_mode;
+        if (mode != RSceneNativeChannelCountModeObservedPartial &&
+            mode != RSceneNativeChannelCountModeNativeConstructorOnly)
+            RSceneNativeChannelRaise('NATIVE_CHANNEL_API:COUNT_MODE_INVALID:' + mode);
+    }
+    var ledgerMax = 1024;
+    if (!RSceneNativeChannelMissing(opt.ledger_max) && RSceneNativeChannelIsInteger(opt.ledger_max))
+        ledgerMax = 0 + opt.ledger_max;
+    if (ledgerMax < 1) ledgerMax = 1;
+
+    var svc = %[
+        kind:RSceneNativeChannelServiceKind,
+        version:RSceneNativeChannelServiceVersion,
+        label:RSceneNativeChannelMissing(opt.label) ? 'native-channel-service' : ('' + opt.label),
+        fallback:RSceneNativeChannelMissing(opt.fallback) ? void : opt.fallback,
+        count_mode:mode,
+        count_known:0,
+        count:void,
+        count_origin:RSceneNativeChannelCountModeObservedPartial,
+        count_source:void,
+        count_seq:0,
+        channels:[],
+        generation:0,
+        manager:void,
+        cancel:void,
+        cancel_seq:0,
+        api_seq:0,
+        calls:0,
+        handled_create:0,
+        handled_stop:0,
+        rejected:0,
+        delegated:0,
+        blocked:0,
+        retained_commands:0,
+        orphans:[],
+        last_create:void,
+        last_stop:void,
+        ledger:[],
+        ledger_max:ledgerMax,
+        last_error:void,
+        provider:void,
+        provider_host:void,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+
+    // Explicit model of 0x4635BC: count and table both zero.  This mode is not
+    // applied by default; the current K09 observation mode stays
+    // observed_partial with an unknown count.
+    if (mode == RSceneNativeChannelCountModeNativeConstructorOnly)
+    {
+        svc.count_known = 1;
+        svc.count = 0;
+        svc.count_origin = RSceneNativeChannelCountModeNativeConstructorOnly;
+        svc.count_source = %[
+            origin:RSceneNativeChannelCountModeNativeConstructorOnly,
+            basis:'manager_constructor_0x4635BC',
+            count_field:'+0x1f4',
+            table_field:'+0x1f8',
+            created_channels:0
+        ];
+    }
+
+    var host = new RSceneNativeChannelHost(svc);
+    svc.provider_host = host;
+    svc.provider = host.invoke;
+    return svc;
+}
+
+function RSceneNativeChannelServiceInstall(service, init)
+{
+    RSceneNativeChannelRequireService(service);
+    if (RSceneNativeChannelMissing(init))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:INIT_REQUIRED');
+
+    var providerRef = service.provider;
+    if (RSceneNativeChannelIsFunction(providerRef) != 1)
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:PROVIDER_MISSING');
+
+    // Fallback is the currently installed invocation chain (keyboard -> flags
+    // -> original guard).  A repeated install (native_invoke already this
+    // provider) keeps the create-time opt.fallback untouched.  The bottom
+    // guard in init.native_invoke_original is never read or rewritten here.
+    var current = init.native_invoke;
+    if (!RSceneNativeChannelMissing(current) && current !== providerRef)
+        service.fallback = current;
+
+    init.native_invoke = providerRef;
+    init.native_channel_service = service;
+    init.native_channel_owner = service;
+    return %[
+        ok:1,
+        installed:1,
+        fallback_present:RSceneNativeChannelMissing(service.fallback) ? 0 : 1,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+}
+
+// -----------------------------------------------------------------------------
+// Lightweight media integration surface.  A channel is resolved only after a
+// create call has configured a known count; an attach on an unknown count is an
+// explicit API error, not a guessed index.
+// -----------------------------------------------------------------------------
+
+function RSceneNativeChannelRequireChannel(service, index)
+{
+    RSceneNativeChannelRequireService(service);
+    if (!RSceneNativeChannelIsInteger(index) || index < 0)
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:INDEX_INVALID');
+    if ((0 + service.count_known) != 1)
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:COUNT_UNKNOWN:create must configure the count first');
+    if (index >= (0 + service.count))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:INDEX_OUT_OF_RANGE:' + index + '/' + service.count);
+    var channel = service.channels[index];
+    if (RSceneNativeChannelMissing(channel))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:CHANNEL_STATE_MISSING:' + index);
+    return channel;
+}
+
+function RSceneNativeChannelAttachDevice(service, index, device)
+{
+    var channel = RSceneNativeChannelRequireChannel(service, index);
+    if (RSceneNativeChannelMissing(device))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:DEVICE_MISSING:' + index);
+    var stopFn = void;
+    try { stopFn = device.stop; } catch(e) { stopFn = void; }
+    if (RSceneNativeChannelIsFunction(stopFn) != 1)
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:DEVICE_STOP_MISSING:' + index);
+    // The original never clears the device field, so a channel owns one device
+    // per generation.  A replacement without a new create would silently drop
+    // the old buffer; it is rejected instead.
+    if (!RSceneNativeChannelMissing(channel.device) && channel.device !== device)
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:DEVICE_BUSY:' + index);
+
+    channel.device = device;
+    channel.attach_seq = (0 + channel.attach_seq) + 1;
+    service.api_seq = (0 + service.api_seq) + 1;
+    var entry = %[
+        api_seq:service.api_seq,
+        state:'attach_device',
+        index:channel.index,
+        generation:channel.generation,
+        command_present:RSceneNativeChannelMissing(channel.command) ? 0 : 1,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    RSceneNativeChannelAppendLedger(service, entry);
+    return %[ok:1, index:channel.index, generation:channel.generation, attach_seq:channel.attach_seq];
+}
+
+function RSceneNativeChannelAttachCommand(service, index, command)
+{
+    var channel = RSceneNativeChannelRequireChannel(service, index);
+    if (RSceneNativeChannelMissing(command))
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:COMMAND_MISSING:' + index);
+    if (!RSceneNativeChannelMissing(channel.command))
+    {
+        if (channel.command === command)
+            return %[ok:1, index:channel.index, generation:channel.generation, state:'already_attached'];
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:COMMAND_BUSY:' + index);
+    }
+    channel.command = command;
+    channel.attach_seq = (0 + channel.attach_seq) + 1;
+    service.api_seq = (0 + service.api_seq) + 1;
+    var entry = %[
+        api_seq:service.api_seq,
+        state:'attach_command',
+        index:channel.index,
+        generation:channel.generation,
+        device_present:RSceneNativeChannelMissing(channel.device) ? 0 : 1,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    RSceneNativeChannelAppendLedger(service, entry);
+    return %[ok:1, index:channel.index, generation:channel.generation, attach_seq:channel.attach_seq];
+}
+
+// The cancel callback stands in for the foreign manager vtable+8 dispatch of
+// 0x464C01 and is called as cancel(command, channel).  A cancel source is what
+// allows the stop handler to cancel and clear an attached command.
+function RSceneNativeChannelSetCancel(service, manager, cancel)
+{
+    RSceneNativeChannelRequireService(service);
+    if (RSceneNativeChannelIsFunction(cancel) != 1)
+        RSceneNativeChannelRaise('NATIVE_CHANNEL_API:CANCEL_NOT_FUNCTION');
+    service.manager = manager;
+    service.cancel = cancel;
+    service.cancel_seq = (0 + service.cancel_seq) + 1;
+    service.api_seq = (0 + service.api_seq) + 1;
+    RSceneNativeChannelAppendLedger(service, %[
+        api_seq:service.api_seq,
+        state:'set_cancel',
+        manager_present:RSceneNativeChannelMissing(manager) ? 0 : 1,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ]);
+    return %[ok:1, manager_present:RSceneNativeChannelMissing(manager) ? 0 : 1, cancel_seq:service.cancel_seq];
+}
+
+function RSceneNativeChannelClearCancel(service)
+{
+    RSceneNativeChannelRequireService(service);
+    service.manager = void;
+    service.cancel = void;
+    service.cancel_seq = (0 + service.cancel_seq) + 1;
+    service.api_seq = (0 + service.api_seq) + 1;
+    RSceneNativeChannelAppendLedger(service, %[
+        api_seq:service.api_seq,
+        state:'clear_cancel',
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ]);
+    return %[ok:1, cancel_seq:service.cancel_seq];
+}
+
+function RSceneNativeChannelServiceState(service)
+{
+    RSceneNativeChannelRequireService(service);
+    var channels = [];
+    var i = 0;
+    while (i < service.channels.count)
+    {
+        var ch = service.channels[i];
+        if (!RSceneNativeChannelMissing(ch))
+        {
+            channels.push(%[
+                index:ch.index,
+                generation:ch.generation,
+                device_present:RSceneNativeChannelMissing(ch.device) ? 0 : 1,
+                command_present:RSceneNativeChannelMissing(ch.command) ? 0 : 1,
+                flag_140:ch.flag_140,
+                stop_calls:ch.stop_calls,
+                cancel_calls:ch.cancel_calls,
+                attach_seq:ch.attach_seq
+            ]);
+        }
+        i = i + 1;
+    }
+    return %[
+        ok:1,
+        kind:service.kind,
+        version:service.version,
+        label:service.label,
+        count_mode:service.count_mode,
+        count_known:(0 + service.count_known),
+        count:(RSceneNativeChannelMissing(service.count) ? void : service.count),
+        count_origin:service.count_origin,
+        count_source:service.count_source,
+        count_seq:service.count_seq,
+        generation:service.generation,
+        channels:channels,
+        channel_count:channels.count,
+        manager_present:RSceneNativeChannelMissing(service.manager) ? 0 : 1,
+        cancel_present:RSceneNativeChannelMissing(service.cancel) ? 0 : 1,
+        calls:service.calls,
+        handled_create:service.handled_create,
+        handled_stop:service.handled_stop,
+        rejected:service.rejected,
+        delegated:service.delegated,
+        blocked:service.blocked,
+        retained_commands:service.retained_commands,
+        orphans:service.orphans.count,
+        last_create:service.last_create,
+        last_stop:service.last_stop,
+        last_error:service.last_error,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+}
+
+function RSceneNativeChannelServiceLedger(service)
+{
+    RSceneNativeChannelRequireService(service);
+    var entries = [];
+    var i = 0;
+    while (i < service.ledger.count)
+    {
+        entries.push(service.ledger[i]);
+        i = i + 1;
+    }
+    return %[
+        ok:1,
+        count:entries.count,
+        entries:entries,
+        calls:service.calls,
+        blocked:service.blocked,
+        handled_create:service.handled_create,
+        handled_stop:service.handled_stop,
+        rejected:service.rejected,
+        delegated:service.delegated,
+        last_error:service.last_error,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+}

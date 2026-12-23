@@ -1,0 +1,995 @@
+// r_scene_standalone_expression.tjs
+// K03 standalone-expression runtime bridge for the u32-wide [s header.
+//
+// The real source [s layout in scope is:
+//   start+0  : byte 0x5b, byte 0x73
+//   start+2  : u32 code_size
+//   start+6  : code bytes
+//   code+n   : u8 compiled_flag
+//   code+n+1 : u32 relocation_table_size
+//              for each group 0..4: u32 count, then that group's rows
+//              each row = u32 slot_offset, u32 index
+//
+// code_size is the exact byte length of the code payload.  It is not rounded
+// to a 4-byte boundary: the VM and each relocation slot are 4-byte values, but
+// the code region itself is byte-addressed and may end at any byte offset.
+// The flag byte and the u32 relocation-table words therefore start at
+// code_start+code_size and code_start+code_size+1 for every non-negative
+// code_size that leaves room for them in the source.  No padding, truncation,
+// or source rewrite is applied.
+//
+// Canonical relocation and VM logic is reused:
+//   RLiveRelocations(..., compact=0, RSceneCbResolveExpr)
+//   RVMRun(..., resumeFlag)
+// Guest access and native calls remain the existing RSceneCb* owner-bound
+// callbacks.  Business native handlers still receive world.ctx while VM state
+// uses the target VM context selected by RScenePlayerVmContextFor.
+//
+// Metadata is validated against the immutable bundle source bytes.  A COW
+// runtime flag of 1 after a flag-0 cold bind is accepted only with this-world
+// binding evidence.  No unknown bank is zero-filled and no global bank/SOB1
+// mapping is guessed.  user_var.sob declarations/initializers are supplied by
+// the separate cold declaration module and are not assumed present here.
+//
+// A yield (return_code 1) never advances the player source cursor.  The first
+// VM call uses resume=0; an explicit resume path uses resume=1 and verifies the
+// retained PC/SP before continuing.  No native control is skipped automatically.
+
+var RSceneStandaloneExpressionVersion = 'r-scene-standalone-expression/1';
+var RSceneStandaloneExpressionContract = 'standalone-expression-wide-u32/1';
+
+function RSEIsMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSEIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function RSEMsg(e)
+{
+    if(RSEIsMissing(e)) return 'void';
+    try { if(!RSEIsMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function RSERaise(msg)
+{
+    throw new global.Exception('' + msg);
+}
+
+function RSEU32(v)
+{
+    return (0 + v) & 0xffffffff;
+}
+
+function RSEGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RSEStartsWith(s, prefix)
+{
+    return (('' + s).indexOf('' + prefix) == 0);
+}
+
+function RSEHexNibble(c)
+{
+    if(c == '0') return 0; if(c == '1') return 1; if(c == '2') return 2; if(c == '3') return 3;
+    if(c == '4') return 4; if(c == '5') return 5; if(c == '6') return 6; if(c == '7') return 7;
+    if(c == '8') return 8; if(c == '9') return 9;
+    if(c == 'a' || c == 'A') return 10; if(c == 'b' || c == 'B') return 11;
+    if(c == 'c' || c == 'C') return 12; if(c == 'd' || c == 'D') return 13;
+    if(c == 'e' || c == 'E') return 14; if(c == 'f' || c == 'F') return 15;
+    return -1;
+}
+
+function RSEBytesFromHex(hex)
+{
+    if(RSEIsMissing(hex) || typeof hex != 'String' || (hex.length % 2) != 0)
+        RSERaise('STANDALONE_INVALID_HEX');
+    var out = [];
+    var i = 0;
+    while(i < hex.length)
+    {
+        var a = RSEHexNibble(hex.charAt(i));
+        var b = RSEHexNibble(hex.charAt(i + 1));
+        if(a < 0 || b < 0) RSERaise('STANDALONE_INVALID_HEX_DIGIT');
+        out.push((a << 4) | b);
+        i = i + 2;
+    }
+    return out;
+}
+
+function RSEHexRead8(off)
+{
+    var o = this;
+    if(RSEIsMissing(o) || RSEIsMissing(o.bytes) || RSEIsMissing(o.size))
+        RSERaise('STANDALONE_HEX_READER_INVALID');
+    if((0 + o.size) != (0 + o.bytes.count))
+        RSERaise('STANDALONE_HEX_READER_SIZE_MISMATCH');
+    if(typeof off != 'Integer' || off < 0 || off >= (0 + o.size))
+        RSERaise('STANDALONE_HEX_READ_RANGE:' + off);
+    var v = o.bytes[off];
+    if(typeof v != 'Integer') RSERaise('STANDALONE_HEX_BYTE_INVALID:' + off);
+    return v & 255;
+}
+
+function RSEHexRead32(off)
+{
+    var o = this;
+    if(RSEIsMissing(o) || RSEIsMissing(o.bytes) || RSEIsMissing(o.size))
+        RSERaise('STANDALONE_HEX_READER_INVALID');
+    if(typeof off != 'Integer' || off < 0 || off > (0 + o.size) - 4)
+        RSERaise('STANDALONE_HEX_READ_RANGE:' + off);
+    var b0 = o.bytes[off] & 255;
+    var b1 = o.bytes[off + 1] & 255;
+    var b2 = o.bytes[off + 2] & 255;
+    var b3 = o.bytes[off + 3] & 255;
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & 0xffffffff;
+}
+
+function RSEHexReader(source)
+{
+    if(RSEIsMissing(source) || RSEIsMissing(source.hex) || RSEIsMissing(source.size))
+        RSERaise('STANDALONE_SOURCE_INVALID');
+    if(typeof source.size != 'Integer' || source.size < 0)
+        RSERaise('STANDALONE_SOURCE_SIZE_INVALID');
+    var bytes = RSEBytesFromHex(source.hex);
+    if((0 + bytes.count) != (0 + source.size))
+        RSERaise('STANDALONE_SOURCE_HEX_SIZE_MISMATCH');
+    var r = %[kind:'standalone_hex_reader', bytes:bytes, size:(0 + source.size)];
+    r.rb = RSEHexRead8 incontextof r;
+    r.rd = RSEHexRead32 incontextof r;
+    return r;
+}
+
+function RSEMemRead8(off)
+{
+    var o = this;
+    if(RSEIsMissing(o) || RSEIsMissing(o.base))
+        RSERaise('STANDALONE_MEMORY_READER_INVALID');
+    if(typeof off != 'Integer' || off < 0)
+        RSERaise('STANDALONE_MEMORY_READ_RANGE:' + off);
+    return RSceneCbRb(RSEU32(o.base + off));
+}
+
+function RSEMemRead32(off)
+{
+    var o = this;
+    if(RSEIsMissing(o) || RSEIsMissing(o.base))
+        RSERaise('STANDALONE_MEMORY_READER_INVALID');
+    if(typeof off != 'Integer' || off < 0)
+        RSERaise('STANDALONE_MEMORY_READ_RANGE:' + off);
+    return RSceneCbRd(RSEU32(o.base + off));
+}
+
+function RSEMemReader(base)
+{
+    if(typeof base != 'Integer')
+        RSERaise('STANDALONE_MEMORY_BASE_INVALID');
+    var r = %[kind:'standalone_memory_reader', base:RSEU32(base)];
+    r.rb = RSEMemRead8 incontextof r;
+    r.rd = RSEMemRead32 incontextof r;
+    return r;
+}
+
+function RSEStandaloneCoverageAt(bundle, start)
+{
+    if(RSEIsMissing(bundle) || RSEIsMissing(bundle.coverage)) return void;
+    var rows = bundle.coverage;
+    if(RSEIsMissing(rows.count)) return void;
+    var i = 0;
+    while(i < (0 + rows.count))
+    {
+        var s = rows[i];
+        if(!RSEIsMissing(s) && !RSEIsMissing(s.start) && !RSEIsMissing(s.end))
+        {
+            if((0 + start) >= (0 + s.start) && (0 + start) < (0 + s.end)) return s;
+        }
+        i = i + 1;
+    }
+    return void;
+}
+
+function RSceneStandaloneExpressionMetadataAt(bundle, start)
+{
+    if(RSEIsMissing(bundle) || RSEIsMissing(bundle.standalone_expressions)) return void;
+    var rows = bundle.standalone_expressions;
+    if(RSEIsMissing(rows.count) || typeof rows.count != 'Integer' || (0 + rows.count) < 0)
+        RSERaise('STANDALONE_METADATA_LIST_INVALID');
+    if(typeof start != 'Integer' || start < 0)
+        RSERaise('STANDALONE_START_INVALID');
+    var found = void;
+    var i = 0;
+    while(i < (0 + rows.count))
+    {
+        var row = rows[i];
+        if(!RSEIsMissing(row) && !RSEIsMissing(row.start) && typeof row.start == 'Integer' && (0 + row.start) == (0 + start))
+        {
+            if(!RSEIsMissing(found)) RSERaise('STANDALONE_METADATA_DUPLICATE_START:' + start);
+            found = row;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+function RSceneStandaloneExpressionMagicAt(rb, sourceBase, start, sourceSize)
+{
+    if(RSEIsMissing(rb) || typeof sourceBase != 'Integer' || typeof start != 'Integer' || typeof sourceSize != 'Integer')
+        RSERaise('STANDALONE_MAGIC_ARGUMENT_INVALID');
+    if(start < 0 || start > sourceSize - 2) return 0;
+    var a = rb(RSEU32(sourceBase + start));
+    var b = rb(RSEU32(sourceBase + start + 1));
+    if(typeof a != 'Integer' || typeof b != 'Integer')
+        RSERaise('STANDALONE_MAGIC_READ_INVALID');
+    return ((a & 255) == 0x5b && (b & 255) == 0x73) ? 1 : 0;
+}
+
+function RSEMetaInteger(meta, key, label)
+{
+    var v = meta[key];
+    if(RSEIsMissing(v) || typeof v != 'Integer')
+        RSERaise('STANDALONE_METADATA_FIELD_MISSING:' + label);
+    return 0 + v;
+}
+
+function RSECheckMetaInteger(meta, key, actual, label)
+{
+    var v = RSEMetaInteger(meta, key, label);
+    if((0 + v) != (0 + actual))
+        RSERaise('STANDALONE_METADATA_MISMATCH:' + label + ':' + v + ':' + (0 + actual));
+}
+
+function RSceneStandaloneExpressionApplyMetadata(desc, meta)
+{
+    // desc MUST come only from immutable bundle.source bytes.  The COW runtime
+    // compiled_flag is deliberately not a parameter of this validator.
+    if(RSEIsMissing(desc) || RSEIsMissing(meta)) RSERaise('STANDALONE_METADATA_MISSING');
+    if(desc.static_origin != 1) RSERaise('STANDALONE_STATIC_DESCRIPTOR_REQUIRED');
+    RSECheckMetaInteger(meta, 'start', desc.start, 'start');
+    RSECheckMetaInteger(meta, 'end', desc.end, 'end');
+    RSECheckMetaInteger(meta, 'code_start', desc.code_start, 'code_start');
+    RSECheckMetaInteger(meta, 'code_size', desc.code_size, 'code_size');
+    RSECheckMetaInteger(meta, 'flag_offset', desc.flag_offset, 'flag_offset');
+    RSECheckMetaInteger(meta, 'compiled_flag', desc.compiled_flag, 'compiled_flag');
+    RSECheckMetaInteger(meta, 'reloc_start', desc.reloc_start, 'reloc_start');
+    RSECheckMetaInteger(meta, 'reloc_size', desc.reloc_size, 'reloc_size');
+    if(!RSEIsMissing(meta.kind) && ('' + meta.kind) != 'standalone_expression')
+        RSERaise('STANDALONE_METADATA_MISMATCH:kind:' + meta.kind);
+    var rows = meta.relocations;
+    if(RSEIsMissing(rows) || RSEIsMissing(rows.count) || typeof rows.count != 'Integer')
+        RSERaise('STANDALONE_METADATA_FIELD_MISSING:relocations');
+    if((0 + rows.count) != (0 + desc.relocations.count))
+        RSERaise('STANDALONE_METADATA_MISMATCH:relocation_count:' + rows.count + ':' + desc.relocations.count);
+    var i = 0;
+    while(i < (0 + desc.relocations.count))
+    {
+        var r = rows[i];
+        var d = desc.relocations[i];
+        if(RSEIsMissing(r)) RSERaise('STANDALONE_METADATA_RELOCATION_INVALID:' + i);
+        RSECheckMetaInteger(r, 'group', d.group, 'relocations.group:' + i);
+        RSECheckMetaInteger(r, 'slot_offset', d.slot_offset, 'relocations.slot_offset:' + i);
+        RSECheckMetaInteger(r, 'index', d.index, 'relocations.index:' + i);
+        i = i + 1;
+    }
+    desc.metadata_validated = 1;
+    return desc;
+}
+
+function RSceneStandaloneExpressionParseReader(reader, sourceSize, start, metadata)
+{
+    if(RSEIsMissing(reader) || RSEIsMissing(reader.rb) || RSEIsMissing(reader.rd))
+        RSERaise('STANDALONE_READER_INVALID');
+    if(typeof sourceSize != 'Integer' || sourceSize < 0)
+        RSERaise('STANDALONE_SOURCE_SIZE_INVALID');
+    if(typeof start != 'Integer' || start < 0 || start > sourceSize - 2)
+        RSERaise('STANDALONE_START_OUT_OF_RANGE:' + start);
+
+    var b0 = reader.rb(start);
+    var b1 = reader.rb(start + 1);
+    if(typeof b0 != 'Integer' || typeof b1 != 'Integer')
+        RSERaise('STANDALONE_MAGIC_READ_INVALID');
+    if((b0 & 255) != 0x5b || (b1 & 255) != 0x73)
+        RSERaise('STANDALONE_MAGIC_MISMATCH:' + start);
+    if(start > sourceSize - 6)
+        RSERaise('STANDALONE_HEADER_TRUNCATED:' + start);
+
+    // code_size is a byte count, not a count of 4-byte words.  The previous
+    // minimum-four / multiple-of-four gate was an invalid alignment inference
+    // from the 4-byte relocation slots; it rejected valid real exports.  Keep
+    // only the actual format bounds: non-negative, and the flag byte must fit.
+    var codeSize = reader.rd(start + 2);
+    if(typeof codeSize != 'Integer' || codeSize < 0)
+        RSERaise('STANDALONE_CODE_SIZE_INVALID:' + codeSize);
+    var codeStart = start + 6;
+    if(codeSize > sourceSize - codeStart - 1)
+        RSERaise('STANDALONE_CODE_TRUNCATED:' + start);
+
+    var flagOffset = codeStart + codeSize;
+    var compiledFlag = reader.rb(flagOffset);
+    if(typeof compiledFlag != 'Integer' || (compiledFlag != 0 && compiledFlag != 1))
+        RSERaise('STANDALONE_COMPILED_FLAG_INVALID:' + compiledFlag);
+
+    var relocStart = flagOffset + 1;
+    if(sourceSize - relocStart < 4)
+        RSERaise('STANDALONE_RELOCATION_HEADER_TRUNCATED:' + start);
+    var relocSize = reader.rd(relocStart);
+    if(typeof relocSize != 'Integer' || relocSize < 24)
+        RSERaise('STANDALONE_RELOCATION_SIZE_INVALID:' + relocSize);
+    if(relocSize > sourceSize - relocStart)
+        RSERaise('STANDALONE_RELOCATION_TRUNCATED:' + start);
+    var end = relocStart + relocSize;
+
+    var q = relocStart + 4;
+    var consumed = 4;
+    var relocations = [];
+    var group = 0;
+    while(group < 5)
+    {
+        if(end - q < 4)
+            RSERaise('STANDALONE_RELOCATION_COUNT_TRUNCATED:' + group);
+        var count = reader.rd(q);
+        q = q + 4;
+        consumed = consumed + 4;
+        if(typeof count != 'Integer' || count < 0)
+            RSERaise('STANDALONE_RELOCATION_COUNT_INVALID:' + group + ':' + count);
+        if(count > (end - q) / 8)
+            RSERaise('STANDALONE_RELOCATION_ROWS_TRUNCATED:' + group);
+        var i = 0;
+        while(i < count)
+        {
+            var slot = reader.rd(q);
+            var index = reader.rd(q + 4);
+            q = q + 8;
+            consumed = consumed + 8;
+            if(typeof slot != 'Integer' || typeof index != 'Integer')
+                RSERaise('STANDALONE_RELOCATION_ROW_INVALID:' + group + ':' + i);
+            if(slot < 0 || slot > codeSize - 4)
+                RSERaise('STANDALONE_RELOCATION_SLOT_BEYOND_CODE:' + group + ':' + slot);
+            relocations.push(%[group:group, slot_offset:slot, index:index]);
+            i = i + 1;
+        }
+        group = group + 1;
+    }
+    if(consumed != relocSize || q != end)
+        RSERaise('STANDALONE_RELOCATION_SIZE_MISMATCH:' + consumed + ':' + relocSize);
+
+    var desc = %[version:RSceneStandaloneExpressionVersion,
+                 start:start, end:end,
+                 code_start:codeStart, code_size:codeSize,
+                 flag_offset:flagOffset, compiled_flag:compiledFlag,
+                 reloc_start:relocStart, reloc_size:relocSize,
+                 relocations:relocations, static_origin:0, metadata_validated:0];
+    if(!RSEIsMissing(metadata))
+    {
+        desc.static_origin = 1;
+        desc = RSceneStandaloneExpressionApplyMetadata(desc, metadata);
+    }
+    return desc;
+}
+
+function RSceneStandaloneExpressionDeriveMetadata(sourceOrBundle, start)
+{
+    var source = sourceOrBundle;
+    if(!RSEIsMissing(source) && !RSEIsMissing(source.source)) source = source.source;
+    var reader = RSEHexReader(source);
+    var d = RSceneStandaloneExpressionParseReader(reader, 0 + source.size, start, void);
+    d.static_origin = 1;
+    return d;
+}
+
+function RSceneStandaloneExpressionStructureMatches(staticDesc, runtimeDesc)
+{
+    if(RSEIsMissing(staticDesc) || RSEIsMissing(runtimeDesc))
+        RSERaise('STANDALONE_RUNTIME_STRUCTURE_MISSING');
+    var fields = ['start', 'end', 'code_start', 'code_size', 'flag_offset', 'reloc_start', 'reloc_size'];
+    var i = 0;
+    while(i < fields.count)
+    {
+        var k = fields[i];
+        if(RSEIsMissing(staticDesc[k]) || RSEIsMissing(runtimeDesc[k])
+           || typeof staticDesc[k] != 'Integer' || typeof runtimeDesc[k] != 'Integer'
+           || (0 + staticDesc[k]) != (0 + runtimeDesc[k]))
+            RSERaise('STANDALONE_RUNTIME_STRUCTURE_MISMATCH:' + k);
+        i = i + 1;
+    }
+    if(RSEIsMissing(staticDesc.relocations) || RSEIsMissing(runtimeDesc.relocations)
+       || RSEIsMissing(staticDesc.relocations.count) || RSEIsMissing(runtimeDesc.relocations.count))
+        RSERaise('STANDALONE_RUNTIME_STRUCTURE_MISMATCH:relocations');
+    if((0 + staticDesc.relocations.count) != (0 + runtimeDesc.relocations.count))
+        RSERaise('STANDALONE_RUNTIME_STRUCTURE_MISMATCH:relocation_count');
+    i = 0;
+    while(i < (0 + staticDesc.relocations.count))
+    {
+        var a = staticDesc.relocations[i];
+        var b = runtimeDesc.relocations[i];
+        if(RSEIsMissing(a) || RSEIsMissing(b)
+           || (0 + a.group) != (0 + b.group)
+           || (0 + a.slot_offset) != (0 + b.slot_offset)
+           || (0 + a.index) != (0 + b.index))
+            RSERaise('STANDALONE_RUNTIME_STRUCTURE_MISMATCH:relocation_row:' + i);
+        i = i + 1;
+    }
+    return 1;
+}
+
+function RSceneStandaloneExpressionCompareCodeBytes(staticReader, runtimeReader, desc)
+{
+    if(RSEIsMissing(staticReader) || RSEIsMissing(runtimeReader) || RSEIsMissing(desc))
+        RSERaise('STANDALONE_RUNTIME_CODE_COMPARE_INVALID');
+    // Byte-wise because code_size is a byte length, not a word count.
+    var i = 0;
+    while(i < (0 + desc.code_size))
+    {
+        var a = staticReader.rb(desc.code_start + i);
+        var b = runtimeReader.rb(desc.code_start + i);
+        if((0 + a) != (0 + b))
+            RSERaise('STANDALONE_RUNTIME_CODE_MISMATCH:' + i);
+        i = i + 1;
+    }
+    return 1;
+}
+
+function RSceneStandaloneExpressionRestoreCode(staticReader, w, desc, flagAbs)
+{
+    if(RSEIsMissing(staticReader) || RSEIsMissing(w) || RSEIsMissing(desc)) return 0;
+    // Byte-wise restore of the exact code_size bytes; no alignment padding.
+    var i = 0;
+    while(i < (0 + desc.code_size))
+    {
+        var b = staticReader.rb(desc.code_start + i);
+        RSceneCbWb(RSEU32(0 + w.source_base + desc.code_start + i), b);
+        i = i + 1;
+    }
+    try { RSceneCbWb(flagAbs, 0); } catch(eFlag) { }
+    return 1;
+}
+
+function RSceneStandaloneExpressionMetadataSignature(desc)
+{
+    if(RSEIsMissing(desc) || RSEIsMissing(desc.relocations))
+        RSERaise('STANDALONE_METADATA_SIGNATURE_INVALID');
+    var s = '' + desc.start + '|' + desc.end + '|' + desc.code_start + '|' + desc.code_size
+          + '|' + desc.flag_offset + '|' + desc.compiled_flag + '|' + desc.reloc_start + '|' + desc.reloc_size;
+    var i = 0;
+    while(i < (0 + desc.relocations.count))
+    {
+        var r = desc.relocations[i];
+        s = s + '|' + r.group + ':' + r.slot_offset + ':' + r.index;
+        i = i + 1;
+    }
+    return s;
+}
+
+function RSceneStandaloneExpressionFindBinding(w, start, signature)
+{
+    if(RSEIsMissing(w) || RSEIsMissing(w.bundle) || RSEIsMissing(w.bundle.source)) return void;
+    if(RSEIsMissing(w.standalone_bindings)) return void;
+    var rows = w.standalone_bindings;
+    if(RSEIsMissing(rows.count)) return void;
+    var i = 0;
+    while(i < (0 + rows.count))
+    {
+        var b = rows[i];
+        if(!RSEIsMissing(b) && !RSEIsMissing(b.start) && !RSEIsMissing(b.signature)
+           && ('' + b.start) == ('' + start)
+           && ('' + b.signature) == ('' + signature)
+           && ('' + b.source_sha256) == ('' + w.bundle.source.sha256))
+            return b;
+        i = i + 1;
+    }
+    return void;
+}
+
+function RSceneStandaloneExpressionRecordBinding(w, desc, flagAbs)
+{
+    if(RSEIsMissing(w) || RSEIsMissing(desc)) RSERaise('STANDALONE_BINDING_STATE_INVALID');
+    if(RSEIsMissing(w.standalone_bindings)) w.standalone_bindings = [];
+    var sig = RSceneStandaloneExpressionMetadataSignature(desc);
+    var old = RSceneStandaloneExpressionFindBinding(w, desc.start, sig);
+    if(!RSEIsMissing(old))
+    {
+        old.flag_abs = flagAbs;
+        old.bound_tick = 0;
+        try { old.bound_tick = 0 + System.getTickCount(); } catch(eOld) { old.bound_tick = 0; }
+        return old;
+    }
+    var b = %[start:desc.start, signature:sig,
+              source_sha256:w.bundle.source.sha256,
+              static_compiled_flag:desc.compiled_flag,
+              relocation_count:desc.relocations.count,
+              flag_abs:flagAbs, bound_tick:0];
+    try { b.bound_tick = 0 + System.getTickCount(); } catch(e) { b.bound_tick = 0; }
+    w.standalone_bindings.push(b);
+    return b;
+}
+
+function RSEParseClass(msg)
+{
+    var s = '' + msg;
+    if(RSEStartsWith(s, 'STANDALONE_'))
+    {
+        var k = s.indexOf(':');
+        if(k < 0) return s;
+        return s.substring(0, k);
+    }
+    return 'STANDALONE_EXPRESSION_PARSE_BLOCKED';
+}
+
+function RSEExecClassify(msg)
+{
+    var s = '' + msg;
+    if(RSEStartsWith(s, 'STANDALONE_')) return RSEParseClass(s);
+    if(s.indexOf('UNSUPPORTED_NATIVE_HANDLER') >= 0 || s.indexOf('MISSING_NATIVE_BACKEND') >= 0)
+        return 'STANDALONE_VM_UNKNOWN_NATIVE_HANDLER';
+    if(s.indexOf('UNMAPPED_MEMORY') >= 0 || s.indexOf('UNKNOWN_INITIAL_MEMORY') >= 0
+       || s.indexOf('MISSING_LIVE_ARRAY') >= 0 || s.indexOf('MISSING_LIVE_BANK') >= 0)
+        return 'STANDALONE_VM_UNKNOWN_VARIABLE';
+    if(s.indexOf('VM_STEP_BUDGET') >= 0)
+        return 'STANDALONE_VM_STEP_BUDGET';
+    if(s.indexOf('UNSUPPORTED_VM_CONTEXT') >= 0)
+        return 'STANDALONE_VM_CONTEXT_UNSUPPORTED';
+    if(s.indexOf('UNSUPPORTED_VM_OPCODE') >= 0)
+        return 'STANDALONE_VM_UNSUPPORTED_OPCODE';
+    if(s.indexOf('NO_ACTIVE_OWNER') >= 0)
+        return 'STANDALONE_OWNER_REQUIRED';
+    if(s.indexOf('MISSING_LIVE_RELOCATION') >= 0 || s.indexOf('MISSING_CANONICAL_RELOCATION_COMPONENT') >= 0)
+        return 'STANDALONE_RELOCATION_BLOCKED';
+    return 'STANDALONE_EXPRESSION_BLOCKED';
+}
+
+function RSEBindClassify(msg)
+{
+    var s = '' + msg;
+    if(s.indexOf('MISSING_LIVE_RELOCATION') >= 0 || s.indexOf('MISSING_CANONICAL_RELOCATION_COMPONENT') >= 0
+       || s.indexOf('UNKNOWN_INITIAL_MEMORY') >= 0 || s.indexOf('UNMAPPED_MEMORY') >= 0
+       || s.indexOf('MISSING_LIVE_BANK') >= 0 || s.indexOf('MISSING_LIVE_ARRAY') >= 0)
+        return 'STANDALONE_RELOCATION_BLOCKED';
+    if(RSEStartsWith(s, 'STANDALONE_')) return RSEParseClass(s);
+    return RSEExecClassify(s);
+}
+
+function RSERequireComponent(name)
+{
+    var v = RSEGlobal(name);
+    if(RSEIsMissing(v)) return 'MISSING_STANDALONE_COMPONENT:' + name;
+    return '';
+}
+
+function RSceneStandaloneExpressionRequireComponents()
+{
+    var need = ['RSceneCbRb', 'RSceneCbRd', 'RSceneCbWb', 'RSceneCbWr',
+                'RSceneCbResolveExpr', 'RSceneCbVmNative',
+                'RScenePlayerVmContextFor', 'RScenePlayerValidateVmWorkspace',
+                'RScenePlayerRequireWritableRange', 'RLiveRelocations', 'RVMRun'];
+    var i = 0;
+    while(i < need.count)
+    {
+        var missing = RSERequireComponent(need[i]);
+        if(missing != '') return missing;
+        i = i + 1;
+    }
+    return '';
+}
+
+function RSceneStandaloneExpressionVmState(w, vmCtx)
+{
+    if(RSEIsMissing(w) || RSEIsMissing(w.memory) || RSEIsMissing(vmCtx))
+        RSERaise('STANDALONE_VM_STATE_INVALID');
+    var pc = RSceneCbRd(RSEU32(vmCtx + 8));
+    var sp = RSceneCbRd(RSEU32(vmCtx + 12));
+    if(typeof pc != 'Integer' || typeof sp != 'Integer')
+        RSERaise('STANDALONE_VM_STATE_INVALID');
+    return %[pc:RSEU32(pc), sp:RSEU32(sp)];
+}
+
+function RSceneStandaloneExpressionMakePending(w, desc, signature, vmCtx, flagAbs, runtimeFlag)
+{
+    if(RSEIsMissing(w.standalone_seq)) w.standalone_seq = 0;
+    w.standalone_seq = (0 + w.standalone_seq) + 1;
+    var token = '' + w.id + ':standalone:' + w.standalone_seq;
+    var p = %[token:token, world_id:w.id, start:desc.start, end:desc.end,
+              code_abs:RSEU32(0 + w.source_base + desc.code_start),
+              flag_abs:flagAbs, vm_ctx:vmCtx,
+              static_compiled_flag:desc.compiled_flag,
+              runtime_compiled_flag:runtimeFlag,
+              signature:signature, stage:'created', control:'none', control_code:-1,
+              resumable:0, return_code:-1, pc:void, sp:void, vm_steps:0, resume_count:0,
+              bound_this_call:0, flag_written:0, cursor_start:-1, cursor_final:-1,
+              relocation_count:desc.relocations.count, created_tick:0, last_error:''];
+    try { p.created_tick = 0 + System.getTickCount(); } catch(e) { p.created_tick = 0; }
+    w.pending_standalone = p;
+    return p;
+}
+
+function RSceneStandaloneExpressionPendingResult(pending, code, msg, stage, isYield)
+{
+    var r = %[ok:0, blocked:1, code:code, message:msg, stage:stage,
+              start:pending.start, end:pending.end, pending:pending,
+              return_code:pending.return_code, resumable:pending.resumable,
+              vm_pc:pending.pc, vm_sp:pending.sp, pc:pending.pc, sp:pending.sp,
+              vm_steps:pending.vm_steps,
+              compiled_flag:pending.static_compiled_flag,
+              runtime_compiled_flag:pending.runtime_compiled_flag,
+              bound:pending.bound_this_call, flag_written:pending.flag_written,
+              relocation_count:pending.relocation_count,
+              source_cursor_unchanged:1];
+    if(isYield == 1)
+    {
+        r.vm_yield = 1;
+        r['yield'] = 1;
+    }
+    return r;
+}
+
+function RSceneStandaloneExpressionRunVm(state, w, pending, resumeFlag)
+{
+    if(RSEIsMissing(pending) || RSEIsMissing(w) || RSEIsMissing(w.init))
+        return %[ok:0, blocked:1, code:'STANDALONE_VM_STATE_INVALID', message:'pending/world required', stage:'vm'];
+    if(typeof resumeFlag != 'Integer' || (resumeFlag != 0 && resumeFlag != 1))
+        return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_RESUME_FLAG_INVALID', 'resume flag must be Integer 0 or 1', 'vm', 0);
+    var before = void;
+    try { before = RSceneStandaloneExpressionVmState(w, pending.vm_ctx); }
+    catch(eBefore)
+    {
+        var bm = RSEMsg(eBefore);
+        pending.stage = 'vm_state_before_failed';
+        pending.last_error = bm;
+        pending.resumable = 0;
+        return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_VM_STATE_INVALID', bm, 'vm', 0);
+    }
+    if(resumeFlag == 1)
+    {
+        if(RSEIsMissing(pending.pc) || RSEIsMissing(pending.sp)
+           || typeof pending.pc != 'Integer' || typeof pending.sp != 'Integer')
+        {
+            pending.stage = 'resume_state_missing';
+            pending.resumable = 0;
+            return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_RESUME_STATE_MISSING', 'pending PC/SP are required', 'resume', 0);
+        }
+        if((0 + before.pc) != (0 + pending.pc) || (0 + before.sp) != (0 + pending.sp))
+        {
+            pending.stage = 'resume_state_mismatch';
+            pending.resumable = 0;
+            return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_RESUME_STATE_MISMATCH', 'VM PC/SP changed while pending', 'resume', 0);
+        }
+    }
+    pending.resume_count = (0 + pending.resume_count) + 1;
+    pending.stage = 'vm_running';
+    var result = void;
+    try
+    {
+        result = RVMRun(RSceneCbRd, RSceneCbWr, RSceneCbRb, pending.vm_ctx,
+                        pending.code_abs, RSceneCbVmNative,
+                        0 + w.init.vm_max_steps, resumeFlag);
+    }
+    catch(eVm)
+    {
+        var em = RSEMsg(eVm);
+        pending.stage = 'vm_exception';
+        pending.control = 'exception';
+        pending.resumable = 0;
+        pending.last_error = em;
+        try
+        {
+            var afterEx = RSceneStandaloneExpressionVmState(w, pending.vm_ctx);
+            pending.pc = afterEx.pc;
+            pending.sp = afterEx.sp;
+        }
+        catch(eAfterEx)
+        {
+            pending.pc = void;
+            pending.sp = void;
+        }
+        return RSceneStandaloneExpressionPendingResult(pending, RSEExecClassify(em), em, 'vm', 0);
+    }
+    var after = void;
+    try { after = RSceneStandaloneExpressionVmState(w, pending.vm_ctx); }
+    catch(eAfter) { after = void; }
+    if(RSEIsMissing(after))
+    {
+        pending.stage = 'vm_state_after_failed';
+        pending.resumable = 0;
+        return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_VM_STATE_AFTER_FAILED', 'could not read VM PC/SP after run', 'vm', 0);
+    }
+    pending.pc = after.pc;
+    pending.sp = after.sp;
+    if(RSEIsMissing(result) || RSEIsMissing(result.return_code) || typeof result.return_code != 'Integer')
+    {
+        pending.stage = 'vm_result_invalid';
+        pending.resumable = 0;
+        return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_VM_RESULT_INVALID', 'RVMRun returned no Integer return_code', 'vm', 0);
+    }
+    var rc = 0 + result.return_code;
+    pending.return_code = rc;
+    pending.vm_steps = RSEIsMissing(result.steps) ? -1 : (0 + result.steps);
+    if(rc == 0)
+    {
+        pending.stage = 'complete';
+        pending.control = 'return0';
+        pending.control_code = 0;
+        pending.resumable = 0;
+        pending.next_rel = pending.end;
+        w.pending_standalone = void;
+        return %[ok:1, blocked:0, complete:1, code:'STANDALONE_VM_RETURN0',
+                  message:'normal VM return 0', start:pending.start, end:pending.end,
+                  next_rel:pending.end, stage:'complete', return_code:0, resumable:0,
+                  vm_pc:pending.pc, vm_sp:pending.sp, pc:pending.pc, sp:pending.sp,
+                  vm_steps:pending.vm_steps,
+                  compiled_flag:pending.static_compiled_flag,
+                  runtime_compiled_flag:pending.runtime_compiled_flag,
+                  bound:pending.bound_this_call, flag_written:pending.flag_written,
+                  cursor_start:pending.cursor_start, cursor_final:pending.cursor_final,
+                  relocation_count:pending.relocation_count,
+                  source_cursor_unchanged:0];
+    }
+    if(rc == 1)
+    {
+        pending.stage = 'vm_yield';
+        pending.control = 'yield';
+        pending.control_code = 1;
+        pending.resumable = 1;
+        w.pending_standalone = pending;
+        return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_VM_YIELD_PENDING', 'VM returned 1; PC/SP retained and source cursor not advanced', 'vm_yield', 1);
+    }
+    pending.stage = 'vm_control_unsupported';
+    pending.control = 'return';
+    pending.control_code = rc;
+    pending.resumable = 0;
+    w.pending_standalone = pending;
+    return RSceneStandaloneExpressionPendingResult(pending, 'STANDALONE_VM_RETURN_BLOCKED', 'VM returned unsupported control code ' + rc, 'vm', 0);
+}
+
+function RSceneStandaloneExpressionExecute(state, w, start, metadata)
+{
+    if(RSEIsMissing(state) || RSEIsMissing(w) || RSEIsMissing(w.bundle) || RSEIsMissing(w.init))
+        return %[ok:0, blocked:1, code:'STANDALONE_WORLD_INVALID', message:'state/world/init required', start:start, end:-1, stage:'arguments'];
+    if(typeof start != 'Integer' || start < 0)
+        return %[ok:0, blocked:1, code:'STANDALONE_START_INVALID', message:'start must be Integer', start:start, end:-1, stage:'arguments'];
+    if(!RSEIsMissing(w.pending_standalone))
+    {
+        var p0 = w.pending_standalone;
+        var y0 = 0;
+        if(!RSEIsMissing(p0.resumable) && (0 + p0.resumable) == 1) y0 = 1;
+        return RSceneStandaloneExpressionPendingResult(p0, 'STANDALONE_PENDING_REQUIRES_RESUME', 'a pending standalone expression must be resumed or remain blocked', 'pending', y0);
+    }
+    var coverage = RSEStandaloneCoverageAt(w.bundle, start);
+    if(RSEIsMissing(coverage) || RSEIsMissing(coverage.start) || RSEIsMissing(coverage.kind)
+       || ('' + coverage.kind) != 'standalone_expression'
+       || (0 + coverage.start) != (0 + start))
+        return %[ok:0, blocked:1, code:'STANDALONE_COVERAGE_MISMATCH', message:'coverage.kind must be standalone_expression at the same start', start:start, end:-1, stage:'coverage'];
+    var declared = void;
+    try { declared = RSceneStandaloneExpressionMetadataAt(w.bundle, start); }
+    catch(eMeta)
+    {
+        var mm = RSEMsg(eMeta);
+        return %[ok:0, blocked:1, code:RSEParseClass(mm), message:mm, start:start, end:-1, stage:'metadata'];
+    }
+    if(RSEIsMissing(declared))
+        return %[ok:0, blocked:1, code:'STANDALONE_METADATA_MISSING', message:'bundle.standalone_expressions has no row for this start', start:start, end:-1, stage:'metadata'];
+    metadata = declared;
+    if(RSEIsMissing(RSEGlobal('RSceneActiveOwner')))
+        return %[ok:0, blocked:1, code:'STANDALONE_OWNER_REQUIRED', message:'RSceneActiveOwner is required before canonical callbacks', start:start, end:-1, stage:'owner'];
+    var missing = RSceneStandaloneExpressionRequireComponents();
+    if(missing != '')
+        return %[ok:0, blocked:1, code:'MISSING_STANDALONE_COMPONENT', message:missing, start:start, end:-1, stage:'components'];
+    if(RSEIsMissing(w.source_base) || typeof w.source_base != 'Integer')
+        return %[ok:0, blocked:1, code:'STANDALONE_SOURCE_BASE_INVALID', message:'world source_base is required', start:start, end:-1, stage:'memory'];
+
+    var staticReader = void;
+    var staticDesc = void;
+    try
+    {
+        staticReader = RSEHexReader(w.bundle.source);
+        staticDesc = RSceneStandaloneExpressionParseReader(staticReader, 0 + w.bundle.source.size, start, metadata);
+    }
+    catch(eStatic)
+    {
+        var sm = RSEMsg(eStatic);
+        return %[ok:0, blocked:1, code:RSEParseClass(sm), message:sm, start:start, end:-1, stage:'metadata', guessed_end:0];
+    }
+
+    var runtimeReader = void;
+    var runtimeDesc = void;
+    try
+    {
+        runtimeReader = RSEMemReader(w.source_base);
+        runtimeDesc = RSceneStandaloneExpressionParseReader(runtimeReader, 0 + w.bundle.source.size, start, void);
+    }
+    catch(eRuntime)
+    {
+        var rm = RSEMsg(eRuntime);
+        return %[ok:0, blocked:1, code:RSEParseClass(rm), message:rm, start:start, end:staticDesc.end, stage:'runtime_header'];
+    }
+
+    try { RSceneStandaloneExpressionStructureMatches(staticDesc, runtimeDesc); }
+    catch(eStruct)
+    {
+        var stm = RSEMsg(eStruct);
+        return %[ok:0, blocked:1, code:RSEParseClass(stm), message:stm, start:start, end:staticDesc.end, stage:'runtime_header'];
+    }
+
+    var staticFlag = 0 + staticDesc.compiled_flag;
+    var runtimeFlag = 0 + runtimeDesc.compiled_flag;
+    var flagAbs = RSEU32(0 + w.source_base + staticDesc.flag_offset);
+    var codeAbs = RSEU32(0 + w.source_base + staticDesc.code_start);
+    var signature = RSceneStandaloneExpressionMetadataSignature(staticDesc);
+    var evidence = RSceneStandaloneExpressionFindBinding(w, start, signature);
+
+    if(staticFlag == 0)
+    {
+        if(runtimeFlag == 1)
+        {
+            if(RSEIsMissing(evidence))
+                return %[ok:0, blocked:1, code:'STANDALONE_FLAG_WITHOUT_BINDING_EVIDENCE', message:'COW compiled_flag is 1 but this world has no matching binding evidence', start:start, end:staticDesc.end, stage:'flag', compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag, flag_abs:flagAbs];
+            if(RSEIsMissing(evidence.flag_abs) || (0 + evidence.flag_abs) != (0 + flagAbs))
+                return %[ok:0, blocked:1, code:'STANDALONE_BINDING_EVIDENCE_FLAG_MISMATCH', message:'binding evidence points at another flag address', start:start, end:staticDesc.end, stage:'flag', compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag, flag_abs:flagAbs];
+        }
+        else if(runtimeFlag == 0)
+        {
+            if(!RSEIsMissing(evidence))
+                return %[ok:0, blocked:1, code:'STANDALONE_BINDING_EVIDENCE_FLAG_MISMATCH', message:'binding evidence exists but COW compiled_flag is 0', start:start, end:staticDesc.end, stage:'flag', compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag, flag_abs:flagAbs];
+        }
+        else
+        {
+            return %[ok:0, blocked:1, code:'STANDALONE_COMPILED_FLAG_INVALID', message:'runtime compiled_flag is not 0 or 1', start:start, end:staticDesc.end, stage:'flag', compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag];
+        }
+    }
+    else if(staticFlag == 1)
+    {
+        if(runtimeFlag != 1)
+            return %[ok:0, blocked:1, code:'STANDALONE_STATIC_FLAG_RUNTIME_MISMATCH', message:'static compiled_flag is 1 but COW compiled_flag is not 1', start:start, end:staticDesc.end, stage:'flag', compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag, flag_abs:flagAbs];
+    }
+    else
+    {
+        return %[ok:0, blocked:1, code:'STANDALONE_METADATA_COMPILED_FLAG_INVALID', message:'static compiled_flag is not 0 or 1', start:start, end:staticDesc.end, stage:'flag'];
+    }
+
+    if(runtimeFlag == 0)
+    {
+        try { RSceneStandaloneExpressionCompareCodeBytes(staticReader, runtimeReader, staticDesc); }
+        catch(eCode)
+        {
+            var cm = RSEMsg(eCode);
+            return %[ok:0, blocked:1, code:RSEParseClass(cm), message:cm, start:start, end:staticDesc.end, stage:'runtime_code'];
+        }
+    }
+
+    var vmCtx = void;
+    var workspace = void;
+    try
+    {
+        vmCtx = RScenePlayerVmContextFor(w);
+        if(RSEIsMissing(vmCtx) || typeof vmCtx != 'Integer') RSERaise('INVALID_VM_CTX');
+        workspace = RScenePlayerValidateVmWorkspace(w);
+    }
+    catch(eCtx)
+    {
+        var ctm = RSEMsg(eCtx);
+        return %[ok:0, blocked:1, code:'STANDALONE_VM_CONTEXT_BLOCKED', message:ctm, start:start, end:staticDesc.end, stage:'vm_context', compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag];
+    }
+    if(RSEIsMissing(workspace.used) || (0 + workspace.used) != 1)
+        return %[ok:0, blocked:1, code:'STANDALONE_VM_CONTEXT_REQUIRED', message:'an explicit target VM context is required for standalone execution', start:start, end:staticDesc.end, stage:'vm_context'];
+    if(RSEIsMissing(w.init.vm_max_steps) || typeof w.init.vm_max_steps != 'Integer' || w.init.vm_max_steps <= 0)
+        return %[ok:0, blocked:1, code:'STANDALONE_VM_STEP_BUDGET_INVALID', message:'vm_max_steps must be a positive Integer', start:start, end:staticDesc.end, stage:'vm_context'];
+
+    var bound = 0;
+    var flagWritten = 0;
+    var cursorStart = -1;
+    var cursorFinal = -1;
+    if(staticFlag == 0 && runtimeFlag == 0)
+    {
+        if(RSEIsMissing(w.init.expr_cursor_addr) || typeof w.init.expr_cursor_addr != 'Integer')
+            return %[ok:0, blocked:1, code:'STANDALONE_CURSOR_ADDRESS_REQUIRED', message:'cold standalone expression requires init.expr_cursor_addr', start:start, end:staticDesc.end, stage:'bind'];
+        var cursorAddr = 0 + w.init.expr_cursor_addr;
+        try
+        {
+            RScenePlayerRequireWritableRange(w, cursorAddr, 4, 'STANDALONE_CURSOR_UNWRITABLE');
+            RScenePlayerRequireWritableRange(w, flagAbs, 1, 'STANDALONE_FLAG_UNWRITABLE');
+            RScenePlayerRequireWritableRange(w, codeAbs, staticDesc.code_size, 'STANDALONE_CODE_UNWRITABLE');
+            cursorStart = RSEU32(0 + w.source_base + staticDesc.reloc_start + 4);
+            RSceneCbWr(cursorAddr, cursorStart);
+            RLiveRelocations(RSceneCbRd, RSceneCbWr, RSceneCbRb,
+                             cursorAddr, codeAbs, 0, RSceneCbResolveExpr);
+            bound = 1;
+            RSceneCbWb(flagAbs, 1);
+            flagWritten = 1;
+            var flagAfter = RSceneCbRb(flagAbs);
+            if(typeof flagAfter != 'Integer' || (0 + flagAfter) != 1)
+                RSERaise('STANDALONE_FLAG_WRITE_NOT_VISIBLE');
+            RSceneStandaloneExpressionRecordBinding(w, staticDesc, flagAbs);
+            try { cursorFinal = RSceneCbRd(cursorAddr); } catch(eFinal) { cursorFinal = -1; }
+        }
+        catch(eBind)
+        {
+            var bm = RSEMsg(eBind);
+            try { RSceneStandaloneExpressionRestoreCode(staticReader, w, staticDesc, flagAbs); } catch(eRollback) { }
+            return %[ok:0, blocked:1, code:RSEBindClassify(bm), message:bm, start:start, end:staticDesc.end,
+                     stage:'relocations', flag_written:flagWritten, bound:bound,
+                     cursor_start:cursorStart, cursor_final:cursorFinal,
+                     relocation_count:staticDesc.relocations.count,
+                     compiled_flag:staticFlag, runtime_compiled_flag:runtimeFlag];
+        }
+        runtimeFlag = 1;
+    }
+
+    var pending = RSceneStandaloneExpressionMakePending(w, staticDesc, signature, vmCtx, flagAbs, runtimeFlag);
+    pending.bound_this_call = bound;
+    pending.flag_written = flagWritten;
+    pending.cursor_start = cursorStart;
+    pending.cursor_final = cursorFinal;
+    pending.relocation_count = staticDesc.relocations.count;
+    var firstResume = 0;
+    return RSceneStandaloneExpressionRunVm(state, w, pending, firstResume);
+}
+
+function RSceneStandaloneExpressionResume(state, w, pending, controlOk)
+{
+    if(RSEIsMissing(state) || RSEIsMissing(w) || RSEIsMissing(w.init))
+        return %[ok:0, blocked:1, code:'STANDALONE_WORLD_INVALID', message:'state/world/init required', start:-1, end:-1, stage:'resume'];
+    if(RSEIsMissing(w.pending_standalone))
+        return %[ok:0, blocked:1, code:'STANDALONE_PENDING_MISSING', message:'world has no pending standalone expression', start:-1, end:-1, stage:'resume'];
+    var current = w.pending_standalone;
+    if(!RSEIsMissing(pending) && !RSEIsMissing(pending.token)
+       && ('' + pending.token) != ('' + current.token))
+        return %[ok:0, blocked:1, code:'STANDALONE_TOKEN_MISMATCH', message:'pending token does not match', token:pending.token, expected:current.token, start:current.start, end:current.end, stage:'resume'];
+    if(RSEIsMissing(RSEGlobal('RSceneActiveOwner')))
+        return %[ok:0, blocked:1, code:'STANDALONE_OWNER_REQUIRED', message:'RSceneActiveOwner is required before canonical callbacks', start:current.start, end:current.end, stage:'owner', pending:current];
+    var missing = RSceneStandaloneExpressionRequireComponents();
+    if(missing != '')
+        return %[ok:0, blocked:1, code:'MISSING_STANDALONE_COMPONENT', message:missing, start:current.start, end:current.end, stage:'components', pending:current];
+    if(RSEIsMissing(controlOk) || typeof controlOk != 'Integer' || (0 + controlOk) == 0)
+    {
+        current.stage = 'resume_control_pending';
+        current.control = 'yield';
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_CONTROL_PENDING', 'explicit control resolution required before resume', 'resume', 1);
+    }
+    if(RSEIsMissing(current.resumable) || (0 + current.resumable) != 1)
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_NOT_AVAILABLE', 'pending standalone is not resumable', 'resume', 0);
+    if(RSEIsMissing(current.return_code) || (0 + current.return_code) != 1)
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_NOT_YIELD', 'pending standalone is not a yield', 'resume', 0);
+    var runtimeFlag = void;
+    try { runtimeFlag = RSceneCbRb(current.flag_abs); }
+    catch(eFlag)
+    {
+        var fm = RSEMsg(eFlag);
+        current.resumable = 0;
+        current.stage = 'resume_flag_unreadable';
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_FLAG_UNREADABLE', fm, 'resume', 0);
+    }
+    if(typeof runtimeFlag != 'Integer' || (0 + runtimeFlag) != 1)
+    {
+        current.resumable = 0;
+        current.stage = 'resume_flag_not_bound';
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_FLAG_NOT_BOUND', 'COW compiled_flag is not 1 at resume', 'resume', 0);
+    }
+    var before = void;
+    try { before = RSceneStandaloneExpressionVmState(w, current.vm_ctx); }
+    catch(eBefore)
+    {
+        var bm = RSEMsg(eBefore);
+        current.resumable = 0;
+        current.stage = 'resume_state_unreadable';
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_STATE_INVALID', bm, 'resume', 0);
+    }
+    if(RSEIsMissing(current.pc) || RSEIsMissing(current.sp)
+       || typeof current.pc != 'Integer' || typeof current.sp != 'Integer')
+    {
+        current.resumable = 0;
+        current.stage = 'resume_state_missing';
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_STATE_MISSING', 'pending PC/SP are required', 'resume', 0);
+    }
+    if((0 + before.pc) != (0 + current.pc) || (0 + before.sp) != (0 + current.sp))
+    {
+        current.resumable = 0;
+        current.stage = 'resume_state_mismatch';
+        return RSceneStandaloneExpressionPendingResult(current, 'STANDALONE_RESUME_STATE_MISMATCH', 'VM PC/SP changed while pending', 'resume', 0);
+    }
+    var resumeFlag = 1;
+    return RSceneStandaloneExpressionRunVm(state, w, current, resumeFlag);
+}

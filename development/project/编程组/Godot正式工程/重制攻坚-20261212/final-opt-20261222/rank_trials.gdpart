@@ -1,0 +1,131 @@
+func _bytes_at(path:String,bytes:PackedByteArray)->void:
+	var f:=FileAccess.open(path,FileAccess.WRITE)
+	if _check(f!=null,"fixture path"):
+		f.store_buffer(bytes)
+		f.close()
+
+
+func _fixture(header:Dictionary,payload:PackedByteArray)->PackedByteArray:
+	var meta:=var_to_bytes(header)
+	var out:=PackedByteArray()
+	out.resize(12)
+	out.encode_u32(0,_store.FORMAT)
+	out.encode_u32(4,meta.size())
+	out.encode_u32(8,payload.size())
+	return out+meta+payload
+
+
+func _rank_tests(original:PackedByteArray)->void:
+	if not _check(FileAccess.get_sha256(setup.legacy)==setup.legacy_sha,"stock sha"):return
+	var stock:=GDScript.new()
+	stock.source_code=FileAccess.get_file_as_string(setup.legacy)
+	if not _check(stock.reload()==OK,"stock"):return
+	var rank=load("res://fast/ranking.gd")
+	var table=load("res://formal/title_opening_progress.gd")
+	var n:=original.decode_u32(4)
+	var meta:Dictionary=bytes_to_var(original.slice(12,12+n))
+	var body:=original.slice(12+n)
+	# Twelve equal newest timestamps, interrupted headers, an unreadable
+	# newer payload with a valid A fallback, ambiguous peers and tombstones.
+	meta.sequence=5
+	meta.saved_msec=9000000
+	var tie:=_fixture(meta,body)
+	for i in range(6,18):
+		_bytes_at(_folder.path_join(_rows[i]+".a.save"),tie)
+	meta.saved_msec=9010000
+	_bytes_at(_folder.path_join(_rows[18]+".b.save"),PackedByteArray([2,0,3]))
+	meta.sequence=6
+	var bad:=_fixture(meta,body)
+	bad[bad.size()-1]^=32
+	_bytes_at(_folder.path_join(_rows[19]+".b.save"),bad)
+	meta.sequence=5
+	var other:PackedByteArray=meta.hash.duplicate()
+	other[0]^=128
+	var different:=meta.duplicate()
+	different.hash=other
+	_bytes_at(_folder.path_join(_rows[20]+".b.save"),_fixture(different,body))
+	_bytes_at(_folder.path_join(_rows[21]+".marks.cfg"),"[slot]\nmarks=23\n".to_utf8_buffer())
+	_check(_store.annotate(_rows[22],"remove",true,5,"personal"),"watermark")
+	_check(_store.annotate(_rows[23],"starred",true,5,"personal"),"starred")
+	_check(_store.annotate(_rows[24],"protected",true,5,"personal"),"protected")
+	for i in range(25,30):
+		var ark:=_folder.path_join("before-row-history-v4").path_join(_rows[i])
+		_check(DirAccess.make_dir_recursive_absolute(ark)==OK,"archive")
+		if i!=26:
+			_bytes_at(ark.path_join("complete"),var_to_bytes({"placeholder":true}))
+		_bytes_at(ark.path_join(_rows[i]+".a.save"),tie)
+		if i>=28:
+			var existing:=_folder.path_join(_rows[i]+".a.save")
+			_check(DirAccess.rename_absolute(existing,existing+".parked")==OK,"archive only")
+		if i==29:_bytes_at(ark.path_join(_rows[i]+".b.save"),bad)
+	var roster:={}
+	var keys:Dictionary=table.ranking_keys("",roster)
+	var eligible:=PackedStringArray()
+	var expected:Array[Dictionary]=[]
+	var visible:=0
+	var disputed:=0
+	var hidden:=PackedStringArray()
+	for key in _rows:
+		if not keys.has(key):continue
+		eligible.append(key)
+		var cap:=-1
+		for h in stock.ranking_headers(key):
+			cap=maxi(cap,_hub._stamp(h))
+		if cap>=0:expected.append({"key":key,"cap":cap})
+		var old:Dictionary=stock.metadata(key,"",false)
+		var now:Dictionary=_store.metadata(key,"",false)
+		_check(old==now and stock.has_revision(key)==_store.has_revision(key),"body "+key)
+		if not now.is_empty():visible+=1
+		else:hidden.append(key)
+		if now.get("backup_recovered",false) or now.get("damaged_peer",false):disputed+=1
+	# The collision, malformed marks and explicit removal are three
+	# separate invisible slots. None may be mistaken for the others.
+	_check(hidden==PackedStringArray([_rows[20],_rows[21],_rows[22]]) and disputed==6,"adverse identities")
+	_check(eligible.size()==138 and visible==135 and expected.size()==135,"adverse counts")
+	for lanes in [1,2,3,4,5,6]:
+		_us("threads"+str(lanes),func()->void:
+			var item=rank.new()
+			var output_rows:Array=item.ranked(eligible,roster,lanes)
+			_check(output_rows==expected,"order"+str(lanes)),3)
+	_check(rank.new().ranked(eligible,{},3)==expected,"full fallback")
+	expected.sort_custom(func(a:Dictionary,b:Dictionary)->bool:return a.cap>b.cap)
+	var winner:=""
+	var stamp:=0
+	for item in expected:
+		if not winner.is_empty() and item.cap<=stamp:break
+		var actual:Dictionary=stock.metadata(item.key,"",false)
+		if not actual.is_empty() and (winner.is_empty() or _hub._stamp(actual)>stamp):
+			winner=item.key
+			stamp=_hub._stamp(actual)
+	for i in 4:_check(_hub.latest_slot()==winner,"winner")
+	_check(stamp==9000000,"reject newer")
+	_counts["grade"]={"visible":visible,"disputed":disputed,"caps":expected.size(),"key":winner,"ties":12,"old":setup.legacy_sha,"checked":eligible.size()}
+	_raster_trials()
+
+
+func _raster_trials()->void:
+	var scale=load("res://fast/scale.gd")
+	var total:=0
+	var samples:=0
+	var times:=[0,0]
+	var rng:=RandomNumberGenerator.new()
+	rng.seed=202612230
+	for size:Vector2i in [Vector2i(640,480),Vector2i(801,773),Vector2i(1080,720),Vector2i(1920,1080),Vector2i(2559,1439),Vector2i(1024,768),Vector2i(2560,1920)]:
+		var image:=Image.create_empty(size.x,size.y,false,Image.FORMAT_RGBA8)
+		for i in 128:
+			image.fill_rect(Rect2i(rng.randi_range(0,size.x-1),rng.randi_range(0,size.y-1),rng.randi_range(1,size.x/2),rng.randi_range(1,size.y/2)),Color.hex(rng.randi()))
+		for framed in [false,true]:
+			var region:Rect2i=_hub.thumbnail_region(size,framed)
+			var tick:=Time.get_ticks_usec()
+			var reference:=image.get_region(region)
+			var extent:=Vector2i(480,clampi(roundi(480.0*reference.get_height()/reference.get_width()),1,640))
+			reference.resize(extent.x,extent.y,Image.INTERPOLATE_BILINEAR)
+			times[0]+=Time.get_ticks_usec()-tick
+			tick=Time.get_ticks_usec()
+			var scaled:Image=scale.sample(image,region,extent)
+			times[1]+=Time.get_ticks_usec()-tick
+			if _check(scaled!=null and reference.get_data()==scaled.get_data(),"scaled "+str(size)):
+				_check(reference.save_jpg_to_buffer(.82)==scaled.save_jpg_to_buffer(.82),"jpeg")
+			total+=extent.x*extent.y
+			samples+=1
+	_counts["thumbnails"]={"count":samples,"pixels":total,"us":times}

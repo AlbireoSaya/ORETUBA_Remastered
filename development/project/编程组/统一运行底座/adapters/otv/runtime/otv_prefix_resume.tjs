@@ -1,0 +1,1177 @@
+// ============================================================
+// otv_prefix_resume.tjs - thread 160 verified-prefix capture/resume
+//
+// Scope:
+//   * capture the existing otv-story-route-checkpoint/1 at a natural
+//     scene-entry boundary, plus the engine-owned otv-normal-entry-state/2;
+//   * restore both state domains in a fresh process through the existing
+//     story adapter and normal-entry engine functions;
+//   * load the saved scene through the existing legal entry loader;
+//   * keep ordinary entry untouched: this module runs only for an explicit
+//     prefix_capture_scene, prefix_capture_scenes, or resume test drive.
+//
+// The checkpoint retains the story adapter domain (33 save flags, global and
+// story flags, achievements, backlog metadata, choice deduplication, route
+// provenance and title), session CG flags, and the exact live engine-owned
+// scene-entry payload (layers, characters, message visibility, audio identity,
+// status, position and volume). Pending Wait/movie/transition/eye/dialog/
+// message/choice states are rejected. Renderer pixels, physical Time and
+// original-game save bytes are not serialized. A normal entry restore is not
+// a human audio/visual acceptance.
+//
+// No story text is written into logs.  The checkpoint itself stays on the
+// local private candidate and is copied by the runner under its output root.
+// ============================================================
+
+var OTV_PREFIX_RESUME_LAST_ERROR = "";
+var OTV_PREFIX_RESUME_STATE_FILE = "otv_resume_state.tjs";
+var OTV_PREFIX_RESUME_CAPTURE_FILE = "otv_prefix_checkpoint.tjs";
+var OTV_PREFIX_RESUME_CAPTURE_MULTI_INDEX = 0;
+var OTV_PREFIX_RESUME_ACTIVE = 0;
+var OTV_PREFIX_RESUME_CURSOR_RESTORED = 0;
+var OTV_PREFIX_RESUME_NORMAL_SCHEMA = "otv-normal-entry-state/2";
+var OTV_PREFIX_RESUME_NORMAL_PRESENT = 0;
+var OTV_PREFIX_RESUME_NORMAL_RESTORED = 0;
+
+function OtvPrefixResumeError(code)
+{
+	OTV_PREFIX_RESUME_LAST_ERROR = "" + code;
+	try { otvLog("ERROR code=" + code); } catch(e) { }
+	return -1;
+}
+
+function OtvPrefixResumeInt(v, d)
+{
+	var n = d;
+	try { n = Math.floor(0 + v); } catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+
+function OtvPrefixResumeQuote(s)
+{
+	var t = "" + s;
+	var out = "\"";
+	for(var i = 0; i < t.length; i++)
+	{
+		var c = t.charAt(i);
+		if(c == "\\") out += "\\\\";
+		else if(c == "\"") out += "\\\"";
+		else if(c == "\n") out += "\\n";
+		else if(c == "\r") out += "\\r";
+		else if(c == "\t") out += "\\t";
+		else out += c;
+	}
+	return out + "\"";
+}
+
+function OtvPrefixResumeJoin(a, sep)
+{
+	var s = "";
+	for(var i = 0; i < a.count; i++)
+	{
+		if(i > 0) s += sep;
+		s += "" + a[i];
+	}
+	return s;
+}
+
+function OtvPrefixResumeHashString(h, s)
+{
+	var t = "" + s;
+	for(var i = 0; i < t.length; i++)
+		h = (h * 131 + (#t.charAt(i))) % 4294967296;
+	return h;
+}
+
+function OtvPrefixResumeHashInt(h, n)
+{
+	var v = Math.floor(0 + n);
+	if(v < 0) v = -v;
+	return OtvPrefixResumeHashString(h, "" + v);
+}
+
+function OtvPrefixResumeSelectionPlanSha()
+{
+	var sha = "";
+	try { sha = "" + OTV_TEST_DRIVE.selection_plan_sha256; } catch(e) { sha = ""; }
+	return sha;
+}
+
+function OtvPrefixResumeSelectionShaValid(sha)
+{
+	var s = "";
+	try { s = "" + sha; } catch(e) { return false; }
+	if(s.length != 64) return false;
+	var digits = "0123456789abcdefABCDEF";
+	for(var i = 0; i < s.length; i++)
+	{
+		if(digits.indexOf(s.charAt(i)) < 0) return false;
+	}
+	return true;
+}
+
+// Read the cursor from the same live map otvDriveTick consults. It is not
+// reconstructed from observer/monitor counters.
+function OtvPrefixResumeSelectionCursorCapture()
+{
+	if(OTV_DRIVE_SELECT_MAP_ACTIVE != true
+		|| OTV_DRIVE_SELECTS === null || OTV_DRIVE_SELECTS === void
+		|| OTV_DRIVE_SELECT_USED === null || OTV_DRIVE_SELECT_USED === void)
+		return null;
+	var rows = [];
+	for(var i = 0; i < OTV_DRIVE_SELECTS.count; i++)
+	{
+		var row = OTV_DRIVE_SELECTS[i];
+		var scene = "";
+		var task = -1;
+		var choice = -1;
+		try { scene = "" + row.scene; task = OtvPrefixResumeInt(row.task, -1); choice = OtvPrefixResumeInt(row.choice, -1); }
+		catch(eRow) { return null; }
+		if(scene == "" || task < 0 || choice < 0) return null;
+		var key = scene + ":" + task;
+		if(OTV_DRIVE_SELECT_USED[key] == 1)
+			rows.push(%[ key: key, scene: scene, task: task, choice: choice ]);
+	}
+	return rows;
+}
+
+// Return 0 for a pre-cursor checkpoint, 1 for a validated cursor, and -1 for
+// malformed or plan-mismatched cursor data. Legacy input remains explicitly
+// unavailable; it is never backfilled from log or monitor statistics.
+function OtvPrefixResumeSelectionCursorValidate(snap)
+{
+	var schemaType = "";
+	try { schemaType = typeof snap.selection_cursor_schema; } catch(eT) { schemaType = "undefined"; }
+	if(schemaType == "void" || schemaType == "undefined")
+	{
+		var extraType = "";
+		try { extraType = typeof snap.selection_plan_sha256; } catch(eE) { extraType = "undefined"; }
+		if(extraType != "void" && extraType != "undefined")
+			return OtvPrefixResumeError("selection_cursor_partial_legacy_checkpoint");
+		return 0;
+	}
+	var schema = "";
+	var savedPlan = "";
+	var currentPlan = "";
+	var cursorScope = "";
+	var source = "";
+	var inputSha = "";
+	var rows = null;
+	try { schema = "" + snap.selection_cursor_schema; } catch(eS) { schema = ""; }
+	try { savedPlan = "" + snap.selection_plan_sha256; } catch(eP) { savedPlan = ""; }
+	try { currentPlan = OtvPrefixResumeSelectionPlanSha(); } catch(eCP) { currentPlan = ""; }
+	try { cursorScope = "" + snap.selection_cursor_scope; } catch(eCS) { cursorScope = ""; }
+	try { source = "" + snap.selection_cursor_source; } catch(eSrc) { source = ""; }
+	try { inputSha = "" + snap.selection_cursor_input_sha256; } catch(eI) { inputSha = ""; }
+	try { rows = snap.selection_cursor; } catch(eR) { rows = null; }
+	if(schema != "otv-selection-cursor/1") return OtvPrefixResumeError("selection_cursor_schema");
+	if(cursorScope != "harness_input_progress") return OtvPrefixResumeError("selection_cursor_scope");
+	if(!OtvPrefixResumeSelectionShaValid(savedPlan) || savedPlan != currentPlan)
+		return OtvPrefixResumeError("selection_cursor_plan_mismatch");
+	if(source != "restored_input" && source != "input_without_cursor" && source != "fresh_route")
+		return OtvPrefixResumeError("selection_cursor_source");
+	if((source == "restored_input" || source == "input_without_cursor")
+		&& !OtvPrefixResumeSelectionShaValid(inputSha))
+		return OtvPrefixResumeError("selection_cursor_input_sha");
+	if(source == "fresh_route" && inputSha != "")
+		return OtvPrefixResumeError("selection_cursor_fresh_input_sha");
+	if(rows === null || rows === void || OTV_DRIVE_SELECT_MAP_ACTIVE != true
+		|| OTV_DRIVE_SELECTS === null || OTV_DRIVE_SELECTS === void)
+		return OtvPrefixResumeError("selection_cursor_map_missing");
+	var seen = [];
+	for(var j = 0; j < rows.count; j++)
+	{
+		var saved = rows[j];
+		var key = "";
+		var scene = "";
+		var task = -1;
+		var choice = -1;
+		try { key = "" + saved.key; scene = "" + saved.scene; task = OtvPrefixResumeInt(saved.task, -1); choice = OtvPrefixResumeInt(saved.choice, -1); }
+		catch(eSaved) { return OtvPrefixResumeError("selection_cursor_row"); }
+		if(scene == "" || task < 0 || choice < 0 || key != scene + ":" + task)
+			return OtvPrefixResumeError("selection_cursor_key");
+		for(var k = 0; k < seen.count; k++)
+			if(seen[k] == key) return OtvPrefixResumeError("selection_cursor_duplicate");
+		seen.push(key);
+		var matches = 0;
+		for(var m = 0; m < OTV_DRIVE_SELECTS.count; m++)
+		{
+			var planned = OTV_DRIVE_SELECTS[m];
+			try
+			{
+				if(("" + planned.scene) == scene
+					&& OtvPrefixResumeInt(planned.task, -1) == task
+					&& OtvPrefixResumeInt(planned.choice, -1) == choice) matches++;
+			}
+			catch(ePlan) { }
+		}
+		if(matches != 1) return OtvPrefixResumeError("selection_cursor_not_in_plan");
+	}
+	return 1;
+}
+
+function OtvPrefixResumeSelectionCursorRestore(snap)
+{
+	var valid = OtvPrefixResumeSelectionCursorValidate(snap);
+	OTV_DRIVE_SELECT_USED = %[];
+	OTV_PREFIX_RESUME_CURSOR_RESTORED = 0;
+	if(valid == 0)
+	{
+		var legacySha = "";
+		try { legacySha = "" + OTV_TEST_DRIVE.prefix_resume_sha256; } catch(eL) { legacySha = ""; }
+		otvLog("SELECTION_CURSOR_RESTORED ok=0 reason=checkpoint_without_cursor input_sha256="
+			+ legacySha + " plan_sha256=" + OtvPrefixResumeSelectionPlanSha());
+		return 0;
+	}
+	if(valid < 0) return -1;
+	for(var i = 0; i < snap.selection_cursor.count; i++)
+	{
+		var row = snap.selection_cursor[i];
+		OTV_DRIVE_SELECT_USED["" + row.key] = 1;
+	}
+	OTV_PREFIX_RESUME_CURSOR_RESTORED = 1;
+	otvLog("SELECTION_CURSOR_RESTORED ok=1 schema=otv-selection-cursor/1 plan_sha256="
+		+ snap.selection_plan_sha256 + " scope=harness_input_progress used=" + snap.selection_cursor.count
+		+ " source=" + snap.selection_cursor_source
+		+ " input_sha256=" + snap.selection_cursor_input_sha256);
+	return 1;
+}
+
+function OtvPrefixResumeSelectionCursorAttach(snap)
+{
+	if(OTV_DRIVE_SELECT_MAP_ACTIVE != true) return OtvPrefixResumeError("selection_cursor_capture_map_missing");
+	var planSha = "";
+	try { planSha = OtvPrefixResumeSelectionPlanSha(); } catch(eP) { planSha = ""; }
+	if(!OtvPrefixResumeSelectionShaValid(planSha))
+		return OtvPrefixResumeError("selection_cursor_capture_plan_sha");
+	var rows = OtvPrefixResumeSelectionCursorCapture();
+	if(rows === null || rows === void) return OtvPrefixResumeError("selection_cursor_capture_failed");
+	var source = "fresh_route";
+	var inputSha = "";
+	if(OTV_PREFIX_RESUME_CURSOR_RESTORED == 1) source = "restored_input";
+	else if(OTV_DRIVE_MODE == "resume") source = "input_without_cursor";
+	if(OTV_DRIVE_MODE == "resume")
+	{
+		try { inputSha = "" + OTV_TEST_DRIVE.prefix_resume_sha256; } catch(eI) { inputSha = ""; }
+		if(!OtvPrefixResumeSelectionShaValid(inputSha))
+			return OtvPrefixResumeError("selection_cursor_capture_input_sha");
+	}
+	snap.selection_cursor_schema = "otv-selection-cursor/1";
+	snap.selection_cursor_scope = "harness_input_progress";
+	snap.selection_plan_sha256 = planSha;
+	snap.selection_cursor_source = source;
+	snap.selection_cursor_input_sha256 = inputSha;
+	snap.selection_cursor = rows;
+	return 1;
+}
+
+// Digest of the persisted story-control state only.  Route mode/proof/from
+// fields are intentionally excluded so capture (alternate) and resume
+// (resume proof) compare the same state.
+function OtvPrefixResumeDigest(snap)
+{
+	var h = 5381;
+	h = OtvPrefixResumeHashString(h, "" + snap.scene);
+	h = OtvPrefixResumeHashInt(h, snap.component);
+	if(snap.save !== null && snap.save !== void)
+		for(var i = 0; i < snap.save.count; i++)
+			h = OtvPrefixResumeHashInt(h, snap.save[i]);
+	if(snap.story !== null && snap.story !== void)
+	{
+		var flags = snap.story.flags;
+		if(flags !== null && flags !== void)
+			for(var j = 0; j < flags.count; j++)
+			{
+				h = OtvPrefixResumeHashString(h, "" + flags[j].name);
+				h = OtvPrefixResumeHashInt(h, flags[j].value);
+			}
+		var ach = snap.story.achievements;
+		if(ach !== null && ach !== void)
+			for(var k = 0; k < ach.count; k++)
+				h = OtvPrefixResumeHashInt(h, ach[k]);
+	}
+	if(snap.backlog !== null && snap.backlog !== void)
+	{
+		var bl = snap.backlog.entries;
+		if(bl !== null && bl !== void)
+			for(var l = 0; l < bl.count; l++)
+			{
+				h = OtvPrefixResumeHashInt(h, bl[l].task);
+				h = OtvPrefixResumeHashInt(h, bl[l].line);
+				h = OtvPrefixResumeHashInt(h, bl[l].len);
+			}
+	}
+	if(snap.message_done !== null && snap.message_done !== void)
+		for(var m = 0; m < snap.message_done.count; m++)
+		{
+			h = OtvPrefixResumeHashString(h, "" + snap.message_done[m].key);
+			h = OtvPrefixResumeHashString(h, "" + snap.message_done[m].target);
+		}
+	if(snap.cg_list !== null && snap.cg_list !== void)
+		for(var n = 0; n < snap.cg_list.count; n++)
+			h = OtvPrefixResumeHashInt(h, snap.cg_list[n]);
+	// This digest covers canonical target state only. The selection cursor is
+	// harness input-progress metadata, validated and restored independently.
+	h = OtvPrefixResumeHashString(h, "" + snap.scene_title);
+	h = OtvPrefixResumeHashString(h, "" + snap.scene_title_source);
+	h = OtvPrefixResumeHashInt(h, snap.scene_title_task);
+	return h;
+}
+
+function OtvPrefixResumeCgList()
+{
+	var a = [];
+	for(var i = 0; i < OTV_CG_LIST.count; i++) a.push(OTV_CG_LIST[i]);
+	return a;
+}
+
+function OtvPrefixResumeNormalLastError()
+{
+	var s = "";
+	if(typeof OtvNormalEntryStateLastError != "void")
+	{
+		try { s = "" + OtvNormalEntryStateLastError(); } catch(e) { s = ""; }
+	}
+	return s;
+}
+
+function OtvPrefixResumeNormalScalar(v)
+{
+	if(v === null || v === void) return "null";
+	var t = typeof v;
+	if(t == "String") return OtvPrefixResumeQuote(v);
+	if(t == "Integer") return "" + v;
+	if(t == "Real")
+	{
+		var n = 0 + v;
+		if(n != n) return "null";
+		return "" + n;
+	}
+	if(t == "Boolean") return (v ? "1" : "0");
+	return "null";
+}
+
+function OtvPrefixResumeNormalArray(v)
+{
+	if(v === null || v === void) return "null";
+	var a = [];
+	for(var i = 0; i < v.count; i++)
+		a.push(OtvPrefixResumeNormalScalar(v[i]));
+	return "[" + OtvPrefixResumeJoin(a, ", ") + "]";
+}
+
+function OtvPrefixResumeNormalFrame(v)
+{
+	if(v === null || v === void) return "null";
+	return "%[ f: " + OtvPrefixResumeNormalScalar(v.f)
+		+ ", x: " + OtvPrefixResumeNormalScalar(v.x)
+		+ ", y: " + OtvPrefixResumeNormalScalar(v.y) + " ]";
+}
+
+function OtvPrefixResumeNormalFrameArray(v)
+{
+	if(v === null || v === void) return "[]";
+	var a = [];
+	for(var i = 0; i < v.count; i++)
+		a.push(OtvPrefixResumeNormalFrame(v[i]));
+	return "[" + OtvPrefixResumeJoin(a, ", ") + "]";
+}
+
+function OtvPrefixResumeNormalMove(v)
+{
+	if(v === null || v === void) return "null";
+	return "%[ fromX: " + OtvPrefixResumeNormalScalar(v.fromX)
+		+ ", toX: " + OtvPrefixResumeNormalScalar(v.toX)
+		+ ", fromY: " + OtvPrefixResumeNormalScalar(v.fromY)
+		+ ", toY: " + OtvPrefixResumeNormalScalar(v.toY)
+		+ ", fromScale: " + OtvPrefixResumeNormalScalar(v.fromScale)
+		+ ", toScale: " + OtvPrefixResumeNormalScalar(v.toScale)
+		+ ", frames: " + OtvPrefixResumeNormalScalar(v.frames)
+		+ ", left: " + OtvPrefixResumeNormalScalar(v.left) + " ]";
+}
+
+function OtvPrefixResumeNormalRow(row)
+{
+	if(row === null || row === void) return "null";
+	var keys = ["kind", "priority", "tex_id", "tex_name", "res", "x", "y",
+		"w", "h", "src_w", "src_h", "scale", "opacity", "target",
+		"fade_frames", "fade_left", "fade_out", "dead",
+		"live_secondary_selector", "live_secondary_selector_known",
+		"qx", "qy", "quake_left", "quake_phase", "quake_amp_x",
+		"quake_amp_y", "quake_fade", "quake_frames"];
+	var parts = [];
+	for(var i = 0; i < keys.count; i++)
+		parts.push(keys[i] + ": " + OtvPrefixResumeNormalScalar(row[keys[i]]));
+	parts.push("move: " + OtvPrefixResumeNormalMove(row.move));
+	return "%[ " + OtvPrefixResumeJoin(parts, ", ") + " ]";
+}
+
+function OtvPrefixResumeNormalChar(row)
+{
+	if(row === null || row === void) return "null";
+	var keys = ["key", "table", "individual", "number", "sprite", "res",
+		"w", "h", "x", "y", "offsetY", "opacity", "target", "fadeFrom",
+		"fadeFrames", "fadeLeft", "fadeOut", "priority", "z", "bs",
+		"sourcePosition", "sourceCenter", "sourceScale", "sourcePriority",
+		"sourceColor", "sourceGrayscale", "actionFrames", "actionLeft",
+		"actionTotal", "actionLoop", "actionX", "actionY", "moveFromX",
+		"moveToX", "moveFromY", "moveToY", "moveFrames", "moveLeft",
+		"occluded"];
+	var parts = [];
+	for(var i = 0; i < keys.count; i++)
+	{
+		var key = keys[i];
+		var val = (key == "actionFrames")
+			? OtvPrefixResumeNormalFrameArray(row[key])
+			: OtvPrefixResumeNormalScalar(row[key]);
+		parts.push(key + ": " + val);
+	}
+	return "%[ " + OtvPrefixResumeJoin(parts, ", ") + " ]";
+}
+
+function OtvPrefixResumeNormalWaitFlag(nes)
+{
+	if(nes === null || nes === void || nes.waits === null || nes.waits === void) return 1;
+	var w = nes.waits;
+	if(OtvPrefixResumeInt(w.pending, -1) != 0) return 1;
+	if(OtvPrefixResumeInt(w.movie, -1) != 0) return 1;
+	if(OtvPrefixResumeInt(w.transition, -1) != 0) return 1;
+	if(OtvPrefixResumeInt(w.eye, -1) != 0) return 1;
+	if(OtvPrefixResumeInt(w.dialog, -1) != 0) return 1;
+	if(OtvPrefixResumeInt(w.message, -1) != 0) return 1;
+	if(OtvPrefixResumeInt(w.choice, -1) != 0) return 1;
+	return 0;
+}
+
+function OtvPrefixResumeNormalLines(nes)
+{
+	var L = [];
+	L.push("%[");
+	L.push("\t\tschema: " + OtvPrefixResumeQuote(nes.schema) + ",");
+	L.push("\t\tscene: " + OtvPrefixResumeQuote(nes.scene) + ",");
+	L.push("\t\ttask_index: " + OtvPrefixResumeInt(nes.task_index, -1) + ",");
+	L.push("\t\tstage: %[");
+	L.push("\t\t\tsprite_priority_used: " + OtvPrefixResumeNormalScalar(nes.stage.sprite_priority_used) + ",");
+	L.push("\t\t\tmsg_visible: " + OtvPrefixResumeNormalScalar(nes.stage.msg_visible) + ",");
+	L.push("\t\t\tslots: [");
+	for(var i = 0; i < 11; i++)
+	{
+		var srow = null;
+		if(nes.stage.slots !== null && nes.stage.slots !== void && i < nes.stage.slots.count)
+			srow = nes.stage.slots[i];
+		L.push("\t\t\t\t" + OtvPrefixResumeNormalRow(srow) + (i < 10 ? "," : ""));
+	}
+	L.push("\t\t\t],");
+	L.push("\t\t\tbs: " + OtvPrefixResumeNormalRow(nes.stage.bs) + ",");
+	L.push("\t\t\tfg: " + OtvPrefixResumeNormalRow(nes.stage.fg));
+	L.push("\t\t],");
+	L.push("\t\tchars: [");
+	var chars = nes.chars;
+	for(var j = 0; j < chars.count; j++)
+		L.push("\t\t\t" + OtvPrefixResumeNormalChar(chars[j]) + (j + 1 < chars.count ? "," : ""));
+	L.push("\t\t],");
+	L.push("\t\taudio: %[");
+	L.push("\t\t\tbgm: " + OtvPrefixResumeNormalScalar(nes.audio.bgm) + ",");
+	L.push("\t\t\tbgm_status: " + OtvPrefixResumeNormalScalar(nes.audio.bgm_status) + ",");
+	L.push("\t\t\tbgm_paused: " + OtvPrefixResumeNormalScalar(nes.audio.bgm_paused) + ",");
+	L.push("\t\t\tbgm_position_ms: " + OtvPrefixResumeNormalScalar(nes.audio.bgm_position_ms) + ",");
+	L.push("\t\t\tbgm_volume: " + OtvPrefixResumeNormalScalar(nes.audio.bgm_volume) + ",");
+	L.push("\t\t\tse: " + OtvPrefixResumeNormalArray(nes.audio.se) + ",");
+	L.push("\t\t\tse_status: " + OtvPrefixResumeNormalArray(nes.audio.se_status) + ",");
+	L.push("\t\t\tse_paused: " + OtvPrefixResumeNormalArray(nes.audio.se_paused) + ",");
+	L.push("\t\t\tse_position_ms: " + OtvPrefixResumeNormalArray(nes.audio.se_position_ms) + ",");
+	L.push("\t\t\tse_volume: " + OtvPrefixResumeNormalArray(nes.audio.se_volume) + ",");
+	L.push("\t\t\tvoice: " + OtvPrefixResumeNormalScalar(nes.audio.voice) + ",");
+	L.push("\t\t\tvoice_status: " + OtvPrefixResumeNormalScalar(nes.audio.voice_status) + ",");
+	L.push("\t\t\tvoice_paused: " + OtvPrefixResumeNormalScalar(nes.audio.voice_paused) + ",");
+	L.push("\t\t\tvoice_position_ms: " + OtvPrefixResumeNormalScalar(nes.audio.voice_position_ms) + ",");
+	L.push("\t\t\tvoice_volume: " + OtvPrefixResumeNormalScalar(nes.audio.voice_volume) + ",");
+	L.push("\t\t\tactive: " + OtvPrefixResumeNormalScalar(nes.audio.active));
+	L.push("\t\t],");
+	L.push("\t\twaits: %[");
+	L.push("\t\t\tpending: " + OtvPrefixResumeNormalScalar(nes.waits.pending) + ",");
+	L.push("\t\t\tmovie: " + OtvPrefixResumeNormalScalar(nes.waits.movie) + ",");
+	L.push("\t\t\ttransition: " + OtvPrefixResumeNormalScalar(nes.waits.transition) + ",");
+	L.push("\t\t\teye: " + OtvPrefixResumeNormalScalar(nes.waits.eye) + ",");
+	L.push("\t\t\tdialog: " + OtvPrefixResumeNormalScalar(nes.waits.dialog) + ",");
+	L.push("\t\t\tmessage: " + OtvPrefixResumeNormalScalar(nes.waits.message) + ",");
+	L.push("\t\t\tchoice: " + OtvPrefixResumeNormalScalar(nes.waits.choice));
+	L.push("\t\t]");
+	L.push("\t],");
+	return L;
+}
+
+function OtvPrefixResumeNormalFieldLines(nes)
+{
+	var N = OtvPrefixResumeNormalLines(nes);
+	var F = ["\tnormal_entry: " + N[0]];
+	for(var i = 1; i < N.count; i++) F.push(N[i]);
+	return F;
+}
+
+function OtvPrefixResumeNormalDigest(lines)
+{
+	var h = 5381;
+	for(var i = 0; i < lines.count; i++)
+		h = OtvPrefixResumeHashString(h, lines[i]);
+	return h;
+}
+
+function OtvPrefixResumeNormalDigestValid(snap)
+{
+	try
+	{
+		if(OtvPrefixResumeInt(snap.normal_entry_present, 0) != 1
+			|| snap.normal_entry === null || snap.normal_entry === void
+			|| ("" + snap.normal_entry.schema) != OTV_PREFIX_RESUME_NORMAL_SCHEMA)
+			return 0;
+		var saved = OtvPrefixResumeInt(snap.normal_entry_digest, -1);
+		if(saved < 0) return 0;
+		var fields = OtvPrefixResumeNormalFieldLines(snap.normal_entry);
+		return (OtvPrefixResumeNormalDigest(fields) == saved) ? 1 : 0;
+	}
+	catch(e) { return 0; }
+}
+
+function OtvPrefixResumeNormalCount(nes)
+{
+	var c = %[
+		slots: 0, chars: 0, se: 0, se_active: 0, se_paused: 0, waits: 1,
+		bgm: 0, bgm_status: "unknown", bgm_paused: -1, bgm_position_ms: -1, bgm_volume: -1,
+		voice: 0, voice_status: "unknown", voice_position_ms: -1,
+		voice_paused: -1, voice_volume: -1, audio_active: -1
+	];
+	if(nes === null || nes === void) return c;
+	if(nes.stage !== null && nes.stage !== void
+		&& nes.stage.slots !== null && nes.stage.slots !== void)
+		c.slots = nes.stage.slots.count;
+	if(nes.chars !== null && nes.chars !== void) c.chars = nes.chars.count;
+	if(nes.audio !== null && nes.audio !== void)
+	{
+		var audio = nes.audio;
+		if(audio.se !== null && audio.se !== void) c.se = audio.se.count;
+		if(audio.se_status !== null && audio.se_status !== void)
+			for(var i = 0; i < audio.se_status.count; i++)
+				if("" + audio.se_status[i] == "play")
+					c.se_active++;
+		if(audio.se_paused !== null && audio.se_paused !== void)
+			for(var j = 0; j < audio.se_paused.count; j++)
+				if(OtvPrefixResumeInt(audio.se_paused[j], -1) == 1) c.se_paused++;
+		if(audio.bgm !== null && audio.bgm !== void && ("" + audio.bgm) != "") c.bgm = 1;
+		if(audio.bgm_status !== null && audio.bgm_status !== void) c.bgm_status = "" + audio.bgm_status;
+		c.bgm_paused = OtvPrefixResumeInt(audio.bgm_paused, -1);
+		c.bgm_position_ms = OtvPrefixResumeInt(audio.bgm_position_ms, -1);
+		c.bgm_volume = OtvPrefixResumeInt(audio.bgm_volume, -1);
+		if(audio.voice !== null && audio.voice !== void && ("" + audio.voice) != "") c.voice = 1;
+		if(audio.voice_status !== null && audio.voice_status !== void) c.voice_status = "" + audio.voice_status;
+		c.voice_paused = OtvPrefixResumeInt(audio.voice_paused, -1);
+		c.voice_position_ms = OtvPrefixResumeInt(audio.voice_position_ms, -1);
+		c.voice_volume = OtvPrefixResumeInt(audio.voice_volume, -1);
+		c.audio_active = OtvPrefixResumeInt(audio.active, -1);
+	}
+	c.waits = OtvPrefixResumeNormalWaitFlag(nes);
+	return c;
+}
+
+function OtvPrefixResumeLines(snap)
+{
+	var L = [];
+	var save = [];
+	for(var i = 0; i < snap.save.count; i++)
+		save.push("" + OtvPrefixResumeInt(snap.save[i], 0));
+	var flags = snap.story.flags;
+	var ach = snap.story.achievements;
+	var bl = snap.backlog.entries;
+	var md = snap.message_done;
+	var cg = (snap.cg_list === null || snap.cg_list === void) ? [] : snap.cg_list;
+	var cgText = [];
+	for(var ci = 0; ci < cg.count; ci++) cgText.push("" + OtvPrefixResumeInt(cg[ci], -1));
+
+	var normalPresent = (OtvPrefixResumeInt(snap.normal_entry_present, 0) == 1
+		&& snap.normal_entry !== null && snap.normal_entry !== void) ? 1 : 0;
+	var normalFieldLines = null;
+	var normalDigest = -1;
+	var normalCounts = OtvPrefixResumeNormalCount(snap.normal_entry);
+	if(normalPresent == 1)
+	{
+		normalFieldLines = OtvPrefixResumeNormalFieldLines(snap.normal_entry);
+		normalDigest = OtvPrefixResumeNormalDigest(normalFieldLines);
+	}
+	snap.normal_entry_digest = normalDigest;
+	var scope = "diagnostic";
+	try { scope = "" + snap.checkpoint_scope; } catch(eScope) { scope = "diagnostic"; }
+	if(scope == "") scope = "diagnostic";
+	var normalWaits = (normalPresent == 1) ? OtvPrefixResumeInt(normalCounts.waits, 1) : 0;
+	var cursorSchema = "";
+	var cursorScope = "";
+	var cursorPlan = "";
+	var cursorSource = "";
+	var cursorInputSha = "";
+	var cursorCount = 0;
+	try { cursorSchema = "" + snap.selection_cursor_schema; } catch(eCS) { cursorSchema = ""; }
+	if(cursorSchema != "")
+	{
+		try { cursorScope = "" + snap.selection_cursor_scope; } catch(eCScope) { cursorScope = ""; }
+		try { cursorPlan = "" + snap.selection_plan_sha256; } catch(eCP) { cursorPlan = ""; }
+		try { cursorSource = "" + snap.selection_cursor_source; } catch(eSrc) { cursorSource = ""; }
+		try { cursorInputSha = "" + snap.selection_cursor_input_sha256; } catch(eIS) { cursorInputSha = ""; }
+		try { cursorCount = snap.selection_cursor.count; } catch(eCC) { cursorCount = -1; }
+	}
+
+	L.push("// OTV_PREFIX_CHECKPOINT_META schema=" + snap.schema
+		+ " boundary=" + snap.boundary + " scene=" + snap.scene
+		+ " component=" + OtvPrefixResumeInt(snap.component, -1)
+		+ " mode=" + snap.mode + " task_index=" + OtvPrefixResumeInt(snap.task_index, -1)
+		+ " save=" + snap.save.count + " story_flags=" + flags.count
+		+ " achievements=" + ach.count + " backlog=" + bl.count
+		+ " message_done=" + md.count + " cg=" + cg.count
+		+ " title_len=" + snap.scene_title.length
+		+ " executed=" + OtvPrefixResumeInt(snap.executed_before_entry, -1)
+		+ " tick=" + OtvPrefixResumeInt(snap.tick, -1)
+		+ " digest=" + OtvPrefixResumeInt(snap.state_digest, -1)
+		+ " normal=" + normalPresent
+		+ " normal_engine=" + OtvPrefixResumeInt(snap.normal_engine, 0)
+		+ " normal_slots=" + OtvPrefixResumeInt(normalCounts.slots, 0)
+		+ " normal_chars=" + OtvPrefixResumeInt(normalCounts.chars, 0)
+		+ " normal_schema=" + ((normalPresent == 1) ? ("" + snap.normal_entry.schema) : "")
+		+ " normal_se=" + OtvPrefixResumeInt(normalCounts.se, -1)
+		+ " normal_se_active=" + OtvPrefixResumeInt(normalCounts.se_active, -1)
+		+ " normal_se_paused=" + OtvPrefixResumeInt(normalCounts.se_paused, -1)
+		+ " normal_bgm_status=" + ("" + normalCounts.bgm_status)
+		+ " normal_bgm_paused=" + OtvPrefixResumeInt(normalCounts.bgm_paused, -1)
+		+ " normal_bgm_position_ms=" + OtvPrefixResumeInt(normalCounts.bgm_position_ms, -1)
+		+ " normal_bgm_volume=" + OtvPrefixResumeInt(normalCounts.bgm_volume, -1)
+		+ " normal_voice_status=" + ("" + normalCounts.voice_status)
+		+ " normal_voice_paused=" + OtvPrefixResumeInt(normalCounts.voice_paused, -1)
+		+ " normal_voice_position_ms=" + OtvPrefixResumeInt(normalCounts.voice_position_ms, -1)
+		+ " normal_voice_volume=" + OtvPrefixResumeInt(normalCounts.voice_volume, -1)
+		+ " normal_audio_active=" + OtvPrefixResumeInt(normalCounts.audio_active, -1)
+		+ " normal_waits=" + normalWaits
+		+ " normal_digest=" + normalDigest
+		+ " scope=" + scope
+		+ " prev=" + snap.prev_scene
+		+ " selection_cursor_schema=" + cursorSchema
+		+ " selection_cursor_scope=" + cursorScope
+		+ " selection_plan_sha256=" + cursorPlan
+		+ " selection_cursor_source=" + cursorSource
+		+ " selection_cursor_input_sha256=" + cursorInputSha
+		+ " selection_cursor_used=" + cursorCount);
+	L.push("var OTV_RESUME_CHECKPOINT = %[");
+	L.push("\tschema: " + OtvPrefixResumeQuote(snap.schema) + ",");
+	L.push("\tboundary: " + OtvPrefixResumeQuote(snap.boundary) + ",");
+	L.push("\ttask_index: " + OtvPrefixResumeInt(snap.task_index, 0) + ",");
+	L.push("\tscene: " + OtvPrefixResumeQuote(snap.scene) + ",");
+	L.push("\tmode: " + OtvPrefixResumeQuote(snap.mode) + ",");
+	L.push("\tcomponent: " + OtvPrefixResumeInt(snap.component, -1) + ",");
+	L.push("\tstart_index: " + OtvPrefixResumeInt(snap.start_index, -1) + ",");
+	L.push("\tproof: " + OtvPrefixResumeInt(snap.proof, -1) + ",");
+	L.push("\treset_save: " + OtvPrefixResumeInt(snap.reset_save, 0) + ",");
+	L.push("\treset_global: " + OtvPrefixResumeInt(snap.reset_global, 0) + ",");
+	L.push("\tcarry: " + OtvPrefixResumeInt(snap.carry, 0) + ",");
+	L.push("\tfrom: " + OtvPrefixResumeQuote(snap.from) + ",");
+	L.push("\tsave: [" + OtvPrefixResumeJoin(save, ", ") + "],");
+	L.push("\tstory: %[");
+	L.push("\t\tschema: " + OtvPrefixResumeQuote(snap.story.schema) + ",");
+	L.push("\t\tflags: [");
+	for(var j = 0; j < flags.count; j++)
+		L.push("\t\t\t%[ name: " + OtvPrefixResumeQuote(flags[j].name)
+			+ ", value: " + OtvPrefixResumeInt(flags[j].value, 0) + " ]"
+			+ (j + 1 < flags.count ? "," : ""));
+	L.push("\t\t],");
+	var achText = [];
+	for(var k = 0; k < ach.count; k++) achText.push("" + OtvPrefixResumeInt(ach[k], 0));
+	L.push("\t\tachievements: [" + OtvPrefixResumeJoin(achText, ", ") + "]");
+	L.push("\t],");
+	L.push("\tbacklog: %[");
+	L.push("\t\tschema: " + OtvPrefixResumeQuote(snap.backlog.schema) + ",");
+	L.push("\t\tentries: [");
+	for(var l = 0; l < bl.count; l++)
+		L.push("\t\t\t%[ task: " + OtvPrefixResumeInt(bl[l].task, -1)
+			+ ", line: " + OtvPrefixResumeInt(bl[l].line, -1)
+			+ ", len: " + OtvPrefixResumeInt(bl[l].len, -1) + " ]"
+			+ (l + 1 < bl.count ? "," : ""));
+	L.push("\t\t]");
+	L.push("\t],");
+	L.push("\tmessage_done: [");
+	for(var m = 0; m < md.count; m++)
+		L.push("\t\t%[ key: " + OtvPrefixResumeQuote(md[m].key)
+			+ ", target: " + OtvPrefixResumeQuote(md[m].target) + " ]"
+			+ (m + 1 < md.count ? "," : ""));
+	L.push("\t],");
+	L.push("\tcg_list: [" + OtvPrefixResumeJoin(cgText, ", ") + "],");
+	L.push("\tscene_title: " + OtvPrefixResumeQuote(snap.scene_title) + ",");
+	L.push("\tscene_title_source: " + OtvPrefixResumeQuote(snap.scene_title_source) + ",");
+	L.push("\tscene_title_task: " + OtvPrefixResumeInt(snap.scene_title_task, -1) + ",");
+	L.push("\tprev_scene: " + OtvPrefixResumeQuote(snap.prev_scene) + ",");
+	L.push("\tcapture_source: " + OtvPrefixResumeQuote(snap.capture_source) + ",");
+	L.push("\texecuted_before_entry: " + OtvPrefixResumeInt(snap.executed_before_entry, -1) + ",");
+	L.push("\ttick: " + OtvPrefixResumeInt(snap.tick, -1) + ",");
+	if(cursorSchema != "")
+	{
+		var cursorRows = snap.selection_cursor;
+		L.push("\tselection_cursor_schema: " + OtvPrefixResumeQuote(cursorSchema) + ",");
+		L.push("\tselection_cursor_scope: " + OtvPrefixResumeQuote(cursorScope) + ",");
+		L.push("\tselection_plan_sha256: " + OtvPrefixResumeQuote(cursorPlan) + ",");
+		L.push("\tselection_cursor_source: " + OtvPrefixResumeQuote(cursorSource) + ",");
+		L.push("\tselection_cursor_input_sha256: " + OtvPrefixResumeQuote(cursorInputSha) + ",");
+		L.push("\tselection_cursor: [");
+		L.push("// OTV_SELECTION_CURSOR_BEGIN");
+		for(var cur = 0; cur < cursorRows.count; cur++)
+			L.push("\t\t%[ key: " + OtvPrefixResumeQuote(cursorRows[cur].key)
+				+ ", scene: " + OtvPrefixResumeQuote(cursorRows[cur].scene)
+				+ ", task: " + OtvPrefixResumeInt(cursorRows[cur].task, -1)
+				+ ", choice: " + OtvPrefixResumeInt(cursorRows[cur].choice, -1) + " ]"
+				+ (cur + 1 < cursorRows.count ? "," : ""));
+		L.push("// OTV_SELECTION_CURSOR_END");
+		L.push("\t],");
+	}
+	L.push("\tnormal_entry_present: " + normalPresent + ",");
+	L.push("\tnormal_engine: " + OtvPrefixResumeInt(snap.normal_engine, 0) + ",");
+	L.push("\tnormal_entry_digest: " + normalDigest + ",");
+	L.push("\tcheckpoint_scope: " + OtvPrefixResumeQuote(scope) + ",");
+	L.push("// OTV_NORMAL_ENTRY_BEGIN");
+	if(normalFieldLines !== null)
+	{
+		for(var ni = 0; ni < normalFieldLines.count; ni++)
+			L.push(normalFieldLines[ni]);
+	}
+	else
+	{
+		L.push("\tnormal_entry: null,");
+	}
+	L.push("// OTV_NORMAL_ENTRY_END");
+	L.push("\tstate_digest: " + OtvPrefixResumeInt(snap.state_digest, -1));
+	L.push("];");
+	return L;
+}
+
+function OtvPrefixResumeWrite(lines, name)
+{
+ var dest = OTVU_REQUEST.outputRoot + "/" + name;
+ try { lines.save(dest, "w"); return %[path:dest, where:"unified_run"]; }
+ catch(e) { return null; }
+}
+
+// Local wrappers over the adapter's core contract.  Keeping them in this
+// module avoids depending on the frontend's optional end-of-file route-state
+// helpers during the initial otvBoot() call.
+function OtvPrefixResumeSnapshot(captureNormal)
+{
+	if(OTV_ENTRY_STATE_READY != true || OTV_SCENE === null || OTV_SCENE === void
+		|| OTV_INDEX != 0) return null;
+	var snap = null;
+	try { snap = OtvEntryStateCheckpointCapture(OTV_SCENE.id, OTV_INDEX); }
+	catch(e) { snap = null; }
+	if(snap === null || snap === void) return null;
+	snap.scene_title = OTV_SCENE_TITLE;
+	snap.scene_title_source = OTV_SCENE_TITLE_SOURCE;
+	snap.scene_title_task = OTV_SCENE_TITLE_TASK;
+	snap.normal_entry = null;
+	snap.normal_entry_present = 0;
+	snap.normal_engine = (typeof OtvNormalEntryStateCapture != "void"
+		&& typeof OtvNormalEntryStateValidate != "void"
+		&& typeof OtvNormalEntryStateRestore != "void"
+		&& typeof OtvNormalEntryStateLastError != "void") ? 1 : 0;
+	snap.normal_entry_reason = "";
+	snap.normal_entry_digest = -1;
+	snap.checkpoint_scope = "diagnostic";
+	if(captureNormal != true) return snap;
+
+	var nes = null;
+	var reason = "";
+	if(snap.normal_engine != 1) reason = "engine_absent";
+	else
+	{
+		try { nes = OtvNormalEntryStateCapture(); }
+		catch(eN) { nes = null; reason = "capture_exception"; }
+		if(nes === null || nes === void)
+			reason = (reason == "" ? OtvPrefixResumeNormalLastError() : reason);
+	}
+	if(nes !== null && nes !== void)
+	{
+		var nv = -1;
+		try { nv = OtvNormalEntryStateValidate(nes); } catch(eV) { nv = -1; }
+		if(nv < 0)
+		{
+			reason = OtvPrefixResumeNormalLastError();
+			if(reason == "") reason = "engine_validate";
+			nes = null;
+		}
+	}
+	if(nes !== null && nes !== void)
+	{
+		if(("" + nes.schema) != OTV_PREFIX_RESUME_NORMAL_SCHEMA) { reason = "schema"; nes = null; }
+		else if(("" + nes.scene) != ("" + snap.scene)) { reason = "scene"; nes = null; }
+		else if(OtvPrefixResumeInt(nes.task_index, -1) != 0) { reason = "task_index"; nes = null; }
+		else if(nes.stage === null || nes.stage === void
+			|| nes.stage.slots === null || nes.stage.slots === void
+			|| nes.stage.slots.count != 11) { reason = "stage_slots"; nes = null; }
+		else if(nes.chars === null || nes.chars === void) { reason = "chars"; nes = null; }
+		else if(nes.audio === null || nes.audio === void
+			|| nes.audio.se === null || nes.audio.se === void || nes.audio.se.count != 12
+			|| nes.audio.se_status === null || nes.audio.se_status === void || nes.audio.se_status.count != 12
+			|| nes.audio.se_paused === null || nes.audio.se_paused === void || nes.audio.se_paused.count != 12
+			|| nes.audio.se_position_ms === null || nes.audio.se_position_ms === void || nes.audio.se_position_ms.count != 12
+			|| nes.audio.se_volume === null || nes.audio.se_volume === void || nes.audio.se_volume.count != 12)
+			{ reason = "audio_se"; nes = null; }
+		else if(nes.waits === null || nes.waits === void) { reason = "waits"; nes = null; }
+		else if(OtvPrefixResumeNormalWaitFlag(nes) != 0) { reason = "waits_pending"; nes = null; }
+	}
+	if(nes !== null && nes !== void)
+	{
+		snap.normal_entry = nes;
+		snap.normal_entry_present = 1;
+		snap.checkpoint_scope = "normal_entry";
+		snap.normal_entry_reason = "";
+	}
+	else
+	{
+		snap.normal_entry_reason = (reason == "" ? "capture_null" : reason);
+	}
+	return snap;
+}
+
+function OtvPrefixResumeValidate(snap)
+{
+	if(OTV_ENTRY_STATE_READY != true) return -1;
+	var r = -1;
+	try { r = OtvEntryStateCheckpointValidate(snap); } catch(e) { r = -1; }
+	if(r < 0) return r;
+	try
+	{
+		var tv = typeof snap.scene_title;
+		if(tv != "String" && tv != "void" && tv != "undefined") return -1;
+		var sv = typeof snap.scene_title_source;
+		if(sv != "String" && sv != "void" && sv != "undefined") return -1;
+	}
+	catch(e2) { return -1; }
+	if(OtvPrefixResumeSelectionCursorValidate(snap) < 0) return -1;
+	return r;
+}
+
+function OtvPrefixResumeRestore(snap)
+{
+	if(OtvPrefixResumeValidate(snap) < 0) return -1;
+	if(OTV_SCENE === null || OTV_SCENE === void
+		|| OTV_SCENE.id != snap.scene || OTV_INDEX != 0) return -1;
+	var np = OtvPrefixResumeInt(snap.normal_entry_present, 0);
+	var scope = "";
+	try { scope = "" + snap.checkpoint_scope; } catch(eS) { scope = ""; }
+	var requireNormal = 0;
+	try { requireNormal = OtvPrefixResumeInt(OTV_TEST_DRIVE.prefix_require_normal_entry, 0); }
+	catch(eR) { requireNormal = 0; }
+	if(np == 1)
+	{
+		if(scope != "normal_entry" || !OtvPrefixResumeNormalDigestValid(snap))
+			return OtvPrefixResumeError("normal_entry_digest_or_scope");
+		if(typeof OtvNormalEntryStateValidate == "void"
+			|| typeof OtvNormalEntryStateRestore == "void")
+			return OtvPrefixResumeError("normal_entry_engine_missing");
+		var nv = -1;
+		try { nv = OtvNormalEntryStateValidate(snap.normal_entry); } catch(eNV) { nv = -1; }
+		if(nv < 0)
+			return OtvPrefixResumeError("normal_entry_invalid:" + OtvPrefixResumeNormalLastError());
+	}
+	else if(scope == "normal_entry" || requireNormal == 1)
+		return OtvPrefixResumeError("normal_entry_required_missing");
+
+	var restored = null;
+	try { restored = OtvEntryStateBeginResume(snap); } catch(e) { restored = null; }
+	if(restored === null || restored === void) return -1;
+	try
+	{
+		if(typeof snap.scene_title == "String")
+			OtvSceneStateSetTitle("" + snap.scene_title,
+				(typeof snap.scene_title_source == "String")
+					? ("" + snap.scene_title_source) : "checkpoint",
+				OtvPrefixResumeInt(snap.scene_title_task, -1));
+	}
+	catch(e2) { return -1; }
+	if(np == 1)
+	{
+		var nr = -1;
+		try { nr = OtvNormalEntryStateRestore(snap.normal_entry); } catch(eNR) { nr = -1; }
+		if(nr < 0)
+			return OtvPrefixResumeError("normal_entry_restore:" + OtvPrefixResumeNormalLastError());
+		OTV_PREFIX_RESUME_NORMAL_RESTORED = 1;
+		var nc = OtvPrefixResumeNormalCount(snap.normal_entry);
+		try
+		{
+			otvLog("NORMAL_ENTRY_RESTORED ok=1 scene=" + snap.scene
+				+ " task_index=0 slots=" + nc.slots + " chars=" + nc.chars
+				+ " se_lanes=" + nc.se + " se_active=" + nc.se_active
+				+ " bgm_status=" + nc.bgm_status + " voice_status=" + nc.voice_status
+				+ " audio_active=" + nc.audio_active + " waits=" + nc.waits
+				+ " digest=" + OtvPrefixResumeInt(snap.normal_entry_digest, -1)
+				+ " tick=" + OTV_TICK);
+		}
+		catch(eNL) { }
+	}
+	else
+	{
+		OTV_PREFIX_RESUME_NORMAL_RESTORED = 0;
+		try { otvLog("NORMAL_ENTRY_RESTORED ok=0 reason=absent scope=diagnostic tick=" + OTV_TICK); }
+		catch(eNL2) { }
+	}
+	if(OtvPrefixResumeSelectionCursorRestore(snap) < 0) return -1;
+	return 1;
+}
+
+function OtvPrefixResumeCapture(nextScene, prevScene)
+{
+	if(OTV_TEST_MODE != true || OTV_TEST_DRIVE === null || OTV_TEST_DRIVE === void) return 0;
+	var want = "";
+	var captureName = OTV_PREFIX_RESUME_CAPTURE_FILE;
+	var multiList = null;
+	var multiMode = 0;
+	var targetIndex = 0;
+	var targetCount = 0;
+	try { multiList = OTV_TEST_DRIVE.prefix_capture_scenes; } catch(eM) { multiList = null; }
+	if(multiList !== null && multiList !== void)
+	{
+		multiMode = 1;
+		try { targetCount = OtvPrefixResumeInt(multiList.count, -1); }
+		catch(eMC) { targetCount = -1; }
+		if(targetCount < 1) return OtvPrefixResumeError("prefix_capture_list_empty");
+		targetIndex = OTV_PREFIX_RESUME_CAPTURE_MULTI_INDEX;
+		if(targetIndex < 0 || targetIndex > targetCount)
+			return OtvPrefixResumeError("prefix_capture_list_index_invalid");
+		if(targetIndex == targetCount) return 0;
+		var targetValue = null;
+		try { targetValue = multiList[targetIndex]; } catch(eTV) { targetValue = null; }
+		if(typeof targetValue != "String" || targetValue == "")
+			return OtvPrefixResumeError("prefix_capture_list_scene_invalid");
+		want = "" + targetValue;
+		captureName = "otv_prefix_checkpoint_multi_" + targetIndex + ".tjs";
+	}
+	else
+	{
+		try { want = "" + OTV_TEST_DRIVE.prefix_capture_scene; } catch(eW) { want = ""; }
+	}
+	if(want == "" || want != nextScene) return 0;
+	if(OTV_ENTRY_STATE_READY != true) return OtvPrefixResumeError("prefix_capture_no_entry_state");
+	if(OTV_INDEX != 0) return OtvPrefixResumeError("prefix_capture_not_scene_entry");
+	var snap = null;
+	try { snap = OtvPrefixResumeSnapshot(1); } catch(eC) { snap = null; }
+	if(snap === null || snap === void) return OtvPrefixResumeError("prefix_capture_empty");
+	snap.prev_scene = "" + prevScene;
+	snap.capture_source = "scene_entry_hook";
+	snap.executed_before_entry = OTV_EXECUTED;
+	snap.tick = OTV_TICK;
+	snap.cg_list = OtvPrefixResumeCgList();
+	if(OtvPrefixResumeSelectionCursorAttach(snap) < 0) return -1;
+	snap.state_digest = OtvPrefixResumeDigest(snap);
+	var requireNormal = 0;
+	try { requireNormal = OtvPrefixResumeInt(OTV_TEST_DRIVE.prefix_require_normal_entry, 0); }
+	catch(eRN) { requireNormal = 0; }
+	if(requireNormal == 1 && snap.normal_entry_present != 1)
+		return OtvPrefixResumeError("normal_entry_unavailable:" + snap.normal_entry_reason);
+	var lines = OtvPrefixResumeLines(snap);
+	var wr = OtvPrefixResumeWrite(lines, captureName);
+	if(wr === null) return OtvPrefixResumeError("prefix_capture_write");
+	var nc = OtvPrefixResumeNormalCount(snap.normal_entry);
+	var normalPresent = (snap.normal_entry_present == 1) ? 1 : 0;
+	try
+	{
+		otvLog("PREFIX_CHECKPOINT scene=" + snap.scene + " component=" + snap.component
+			+ " mode=" + snap.mode + " save=" + snap.save.count
+			+ " story_flags=" + snap.story.flags.count
+			+ " achievements=" + snap.story.achievements.count
+			+ " backlog=" + snap.backlog.entries.count
+			+ " message_done=" + snap.message_done.count
+			+ " cg=" + snap.cg_list.count + " title_len=" + snap.scene_title.length
+			+ " executed=" + snap.executed_before_entry + " digest=" + snap.state_digest
+			+ " normal=" + normalPresent + " normal_engine=" + snap.normal_engine
+			+ " normal_slots=" + nc.slots + " normal_chars=" + nc.chars
+			+ " normal_se=" + nc.se + " normal_waits=" + (normalPresent ? nc.waits : 0)
+			+ " normal_digest=" + snap.normal_entry_digest
+			+ " scope=" + snap.checkpoint_scope
+			+ " normal_reason=" + snap.normal_entry_reason
+			+ " prev=" + snap.prev_scene
+			+ (multiMode == 1 ? (" capture_multi=1 target_index=" + targetIndex
+				+ " target_count=" + targetCount) : "")
+			+ " where=" + wr.where + " file=" + captureName + " tick=" + OTV_TICK);
+	}
+	catch(eL) { }
+	if(multiMode == 1) OTV_PREFIX_RESUME_CAPTURE_MULTI_INDEX++;
+	return 1;
+}
+
+function OtvPrefixResumeLoadScene(snap)
+{
+	var scene = "" + snap.scene;
+	var sc = null;
+	try { sc = OtvSceneLoadForEntry(scene); } catch(eE) { sc = null; }
+	if(sc === null || sc === void)
+	{
+		var prev = "";
+		try { prev = "" + snap.prev_scene; } catch(eP) { prev = ""; }
+		if(prev != "" && OtvDemandScene(scene) !== null
+			&& OtvDemandEdgeSupported(prev, scene, -1))
+		{
+			try { sc = OtvLibLoadSceneDemand(scene, "resume_checkpoint"); } catch(eD) { sc = null; }
+			if(sc !== null && sc !== void)
+			{
+				var pr = otvDemandPreflight(sc, scene);
+				if(pr.ok != 1)
+				{
+					otvLog("PREFIX_RESUME_LOAD scene=" + scene + " mode=on_demand ok=0"
+						+ " gaps=" + pr.gaps + " reason=" + pr.reason);
+					sc = null;
+				}
+			}
+		}
+	}
+	if(sc === null || sc === void)
+	{
+		otvLog("PREFIX_RESUME_LOAD scene=" + scene + " ok=0 reason=" + OtvLibLastReason());
+		return null;
+	}
+	var comp = -1;
+	try { comp = OtvEntryStateComponentOf(scene); } catch(eC) { comp = -1; }
+	otvLog("PREFIX_RESUME_LOAD scene=" + scene + " component=" + comp
+		+ " ok=1 mode=entry_loader");
+	return sc;
+}
+
+function OtvPrefixResumeBoot()
+{
+	if(OTV_TEST_MODE != true || OTV_DRIVE_MODE != "resume") return 0;
+	OTV_PREFIX_RESUME_ACTIVE = 1;
+	var have = false;
+	try { have = OtvUExists(OTV_PREFIX_RESUME_STATE_FILE); } catch(eS) { have = false; }
+	if(!have) return OtvPrefixResumeError("prefix_resume_state_missing");
+	try { OtvUExec(OTV_PREFIX_RESUME_STATE_FILE); }
+	catch(eL) { return OtvPrefixResumeError("prefix_resume_state_load"); }
+	var snap = null;
+	try { snap = OTV_RESUME_CHECKPOINT; } catch(eG) { snap = null; }
+	if(snap === null || snap === void) return OtvPrefixResumeError("prefix_resume_checkpoint_empty");
+	if(OtvPrefixResumeValidate(snap) < 0)
+	{
+		OTV_PREFIX_RESUME_LAST_ERROR = "prefix_resume_checkpoint_invalid:" + OtvEntryStateLastError();
+		try { otvLog("ERROR code=prefix_resume_checkpoint_invalid error=" + OtvEntryStateLastError()); } catch(eV) { }
+		return 0;
+	}
+	var cursorValidation = OtvPrefixResumeSelectionCursorValidate(snap);
+	if(cursorValidation < 0) return 0;
+	var want = "";
+	try { want = "" + OTV_TEST_DRIVE.prefix_resume_scene; } catch(eW) { want = ""; }
+	if(want != "" && want != ("" + snap.scene))
+		return OtvPrefixResumeError("prefix_resume_scene_mismatch");
+	var np = OtvPrefixResumeInt(snap.normal_entry_present, 0);
+	var scope = "";
+	try { scope = "" + snap.checkpoint_scope; } catch(eSc2) { scope = ""; }
+	var requireNormal = 0;
+	try { requireNormal = OtvPrefixResumeInt(OTV_TEST_DRIVE.prefix_require_normal_entry, 0); }
+	catch(eRN3) { requireNormal = 0; }
+	if(np == 1 && scope != "normal_entry")
+		return OtvPrefixResumeError("normal_entry_scope_mismatch");
+	if(np == 0 && scope == "normal_entry")
+		return OtvPrefixResumeError("normal_entry_payload_missing");
+	if(requireNormal == 1 && np != 1)
+		return OtvPrefixResumeError("normal_entry_required_missing");
+	if(np == 1 && !OtvPrefixResumeNormalDigestValid(snap))
+		return OtvPrefixResumeError("normal_entry_digest_mismatch");
+	var sc = OtvPrefixResumeLoadScene(snap);
+	if(sc === null || sc === void) return OtvPrefixResumeError("prefix_resume_scene_load");
+	OTV_SCENES = [sc];
+	try { otvLoadScene(0, false); }
+	catch(eLoad) { return OtvPrefixResumeError("prefix_resume_scene_enter"); }
+	if(OtvPrefixResumeRestore(snap) < 0)
+		return OtvPrefixResumeError("prefix_resume_restore:" + OtvEntryStateLastError());
+	OTV_CG_FLAGS = %[];
+	OTV_CG_LIST = [];
+	var cg = snap.cg_list;
+	if(cg !== null && cg !== void)
+	{
+		for(var i = 0; i < cg.count; i++)
+		{
+			var id = OtvPrefixResumeInt(cg[i], -1);
+			if(id <= 0) continue;
+			if(OTV_CG_FLAGS["" + id] === void)
+			{
+				OTV_CG_FLAGS["" + id] = 1;
+				OTV_CG_LIST.push(id);
+			}
+		}
+	}
+
+	var fresh = OtvPrefixResumeSnapshot(0);
+	if(fresh === null || fresh === void) return OtvPrefixResumeError("prefix_resume_recheck_empty");
+	fresh.cg_list = OtvPrefixResumeCgList();
+	var cursorMatch = true;
+	if(cursorValidation == 1)
+	{
+		var freshCursor = OtvPrefixResumeSelectionCursorCapture();
+		if(freshCursor === null || freshCursor === void)
+			return OtvPrefixResumeError("selection_cursor_recheck_failed");
+		if(freshCursor.count != snap.selection_cursor.count) cursorMatch = false;
+		if(cursorMatch)
+		{
+			for(var c = 0; c < freshCursor.count; c++)
+			{
+				var liveRow = freshCursor[c];
+				var savedRow = snap.selection_cursor[c];
+				if(("" + liveRow.key) != ("" + savedRow.key)
+					|| ("" + liveRow.scene) != ("" + savedRow.scene)
+					|| OtvPrefixResumeInt(liveRow.task, -1) != OtvPrefixResumeInt(savedRow.task, -2)
+					|| OtvPrefixResumeInt(liveRow.choice, -1) != OtvPrefixResumeInt(savedRow.choice, -2))
+				{
+					cursorMatch = false;
+					break;
+				}
+			}
+		}
+		if(!cursorMatch) return OtvPrefixResumeError("selection_cursor_restore_mismatch");
+		fresh.selection_cursor_schema = "" + snap.selection_cursor_schema;
+		fresh.selection_cursor_scope = "" + snap.selection_cursor_scope;
+		fresh.selection_plan_sha256 = "" + snap.selection_plan_sha256;
+		fresh.selection_cursor_source = "" + snap.selection_cursor_source;
+		fresh.selection_cursor_input_sha256 = "" + snap.selection_cursor_input_sha256;
+		fresh.selection_cursor = freshCursor;
+	}
+	var dg = OtvPrefixResumeDigest(fresh);
+	var saved = OtvPrefixResumeInt(snap.state_digest, -1);
+	var match = (saved == dg);
+	try
+	{
+		otvLog("PREFIX_RESUME_ENTRY mode=resume scene=" + snap.scene
+			+ " component=" + snap.component + " saved_mode=" + snap.mode
+			+ " save=" + fresh.save.count + " story_flags=" + fresh.story.flags.count
+			+ " achievements=" + fresh.story.achievements.count
+			+ " backlog=" + fresh.backlog.entries.count
+			+ " message_done=" + fresh.message_done.count
+			+ " cg=" + OTV_CG_LIST.count + " title_len=" + fresh.scene_title.length
+			+ " saved_digest=" + saved + " restored_digest=" + dg
+			+ " digest_match=" + (match ? 1 : 0)
+			+ " normal_entry=" + np + " normal_entry_restored=" + OTV_PREFIX_RESUME_NORMAL_RESTORED
+			+ " normal_schema=" + ((np == 1) ? ("" + snap.normal_entry.schema) : "")
+			+ " normal_digest=" + OtvPrefixResumeInt(snap.normal_entry_digest, -1)
+			+ " normal_av=0 scope=" + scope
+			+ " selection_cursor_match=" + (cursorMatch ? 1 : 0)
+			+ " selection_cursor_source=" + ((cursorValidation == 1) ? ("" + snap.selection_cursor_source) : "legacy_absent")
+			+ " selection_cursor_used=" + ((cursorValidation == 1) ? snap.selection_cursor.count : 0)
+			+ " selection_plan_sha256=" + ((cursorValidation == 1) ? ("" + snap.selection_plan_sha256) : "")
+			+ " prev=" + snap.prev_scene
+			+ " executed_before=" + snap.executed_before_entry + " tick=" + OTV_TICK);
+	}
+	catch(eR) { }
+	if(!match) return OtvPrefixResumeError("prefix_resume_digest_mismatch");
+	OTV_STATE = "running";
+	OTV_START_TICK = OTV_TICK;
+	try
+	{
+		otvLog("PREFIX_RESUME_START scene=" + snap.scene + " component=" + snap.component
+			+ " prefix_replay=0 source=checkpoint normal_entry=" + OtvPrefixResumeInt(snap.normal_entry_present, 0)
+			+ " normal_entry_restored=" + OTV_PREFIX_RESUME_NORMAL_RESTORED
+			+ " normal_av=0 tick=" + OTV_TICK);
+	}
+	catch(eS2) { }
+	return 1;
+}
+
+function OtvPrefixResumeAfterSceneEntry(nextScene, prevScene)
+{
+	return OtvPrefixResumeCapture(nextScene, prevScene);
+}

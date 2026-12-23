@@ -1,0 +1,60 @@
+func _blend_matrix() -> void:
+	var src := PackedByteArray()
+	var dst := PackedByteArray()
+	src.resize(4096*4096*4)
+	dst.resize(4096*4096*4)
+	for i in (4096*4096):
+		src.encode_u32(i*4, (((i>>8)&255)*65793) | ((i>>16)<<24))
+		dst.encode_u32(i*4, ((i&255)*65793) | 0xff000000)
+	var before := Image.create_from_data(4096,4096,false,Image.FORMAT_RGBA8,dst)
+	var over := Image.create_from_data(4096,4096,false,Image.FORMAT_RGBA8,src)
+	var t := Time.get_ticks_usec()
+	before.blend_rect(over,Rect2i(0,0,4096,4096),Vector2i.ZERO)
+	var duration := Time.get_ticks_usec()-t
+	var bytes := before.get_data()
+	var table := PackedByteArray()
+	table.resize(4096*4096)
+	var alpha := true
+	for i in (4096*4096):
+		table[i]=bytes[i*4]
+		if bytes[i*4+3]!=255:
+			alpha=false
+	_check(alpha,"opaque destination")
+	var f := FileAccess.open(output.path_join("blend.bin"),FileAccess.WRITE)
+	f.store_buffer(table)
+	f.close()
+	result.matrix={"ms":duration/1000.0,"sha":data.sha(table),"alpha":alpha}
+	if ClassDB.class_has_method(&"WinglessRaster",&"opaque_page_over"):
+		var shape:=PackedFloat64Array([4096,4096,4096,4096,0,0,0,0,4096,4096,1.0])
+		t=Time.get_ticks_usec()
+		var restored:Variant=ClassDB.class_call_static(&"WinglessRaster",&"opaque_page_over",dst,src,shape)
+		result.matrix.accelerated_ms=(Time.get_ticks_usec()-t)/1000.0
+		_check(restored is PackedByteArray and restored==bytes,"full color-channel matrix")
+		var failures_before:=failures.size()
+		var n:=0
+		var lhs:=dst.slice(0,128*131*4)
+		var rhs:=src.slice(0,149*109*4)
+		var rng:=RandomNumberGenerator.new()
+		rng.seed=476
+		for idx in lhs.size():
+			if idx%4!=3:lhs[idx]=rng.randi_range(0,255)
+		for idx in rhs.size():
+			rhs[idx]=rng.randi_range(0,255)
+		for opacity:float in [1.,0.999,0.5,0.01,0.75,0.2,0.67]:
+			var a:=Image.create_from_data(128,131,false,Image.FORMAT_RGBA8,lhs)
+			var raw:=rhs.duplicate()
+			for i in range(3,rhs.size(),4):raw[i]=roundi(raw[i]*opacity)
+			var b:=Image.create_from_data(149,109,false,Image.FORMAT_RGBA8,raw)
+			a.blend_rect(b,Rect2i(17,12,104,71),Vector2i(10,43))
+			var crop:=PackedFloat64Array([128,131,149,109,10,43,17,12,104,71,opacity])
+			var got:Variant=ClassDB.class_call_static(&"WinglessRaster",&"opaque_page_over",lhs,rhs,crop)
+			if _check(got is PackedByteArray and got==a.get_data(),"offset opacity "+str(opacity)):n+=1
+			for i in 11:
+				var bad:=crop.duplicate()
+				bad[i]=-1
+				_check(ClassDB.class_call_static(&"WinglessRaster",&"opaque_page_over",lhs,rhs,bad)==null,"reject bounds "+str(i))
+			var changed:=lhs.duplicate()
+			changed[4*(43*128+10)+3]=232
+			_check(ClassDB.class_call_static(&"WinglessRaster",&"opaque_page_over",changed,rhs,crop)==null,"reject translucent")
+		result.matrix.clips=n
+		_check(failures_before==failures.size() and n==7,"clip matrix")

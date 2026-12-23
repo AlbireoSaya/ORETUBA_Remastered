@@ -1,0 +1,179 @@
+// Ordinary r05 scope, audio owner and optional hidden-replay interop.
+var OTV_R05_BGM_DEFER = null;
+var OTV_R05_BGM_DEFERRING_TASK = null;
+var OTV_R05_BGM_RESTORE_EPOCH = 0;
+var OTV_R05_BGM_RESTORE_CURRENT = null;
+
+function OtvR05KnownBgmTask(t)
+{
+    if(t === null || t === void || OTV_SCENE === null || OTV_SCENE === void) return false;
+    var source = OTV_R05_BGM_SITES[OTV_SCENE.id];
+    if(source === void || !OtvR04SameSource(OTV_SCENE.id,source.sha)) return false;
+    var site = source.tasks[t.name];
+    return site !== void && OtvR04SameTask(t,site) && t.id == site.node
+        && otvInt(t.div,-1) == site.div && otvInt(otvTaskProp(t,"Wait"),0) == 0
+        && (site.kind == "BgmStop" || otvInt(t.bgm_id,-1) == site.cue);
+}
+
+function OtvR05BgmBufferIdle(buffer)
+{
+    if(buffer === null || buffer === void) return true;
+    var status = "" + buffer.status;
+    return status == "stop" || status == "unload";
+}
+
+function OtvR05BgmOwnerIdle()
+{
+    return OTV_BGM_FADE === null && UIAudioBgmOk && UIAudioBgm !== null && UIAudioBgm !== void
+        && UIAudioBgm !== UIAudioBgmB && OtvR05BgmBufferIdle(UIAudioBgm)
+        && OtvR05BgmBufferIdle(UIAudioBgmB);
+}
+
+function OtvR05SetBgmTaskDeferral(handler)
+{
+    OTV_R05_BGM_DEFER = handler;
+}
+
+function OtvR05CancelBgmRestoreTickets()
+{
+    OTV_R05_BGM_RESTORE_EPOCH++;
+    OTV_R05_BGM_RESTORE_CURRENT = null;
+    OTV_R05_BGM_DEFERRING_TASK = null;
+}
+
+function OtvR05BgmRestoreTicket(t)
+{
+    if(t === null || t === void || OTV_R05_BGM_DEFERRING_TASK !== t || t.task_type != "BgmPlay" || !OtvR05KnownBgmTask(t)) return null;
+    if(OTV_R05_BGM_RESTORE_CURRENT === null)
+        OTV_R05_BGM_RESTORE_CURRENT = %[task:t, scene:OTV_SCENE.id, epoch:OTV_R05_BGM_RESTORE_EPOCH, used:false];
+    return OTV_R05_BGM_RESTORE_CURRENT;
+}
+
+function OtvR05CommitBgmRestore(ticket)
+{
+    if(ticket === null || ticket === void || ticket !== OTV_R05_BGM_RESTORE_CURRENT
+        || ticket.used || ticket.epoch != OTV_R05_BGM_RESTORE_EPOCH
+        || OTV_CLOSING || OTV_SCENE === null || OTV_SCENE.id != ticket.scene
+        || OTV_R05_BGM_DEFERRING_TASK !== null || OTV_NATIVE_BGM_LANES !== null
+        || OTV_WAIT === null || OTV_WAIT.kind != "message" || OTV_MSG === null || OTV_MSG.done !== true
+        || !OtvR05BgmOwnerIdle() || !OtvR05KnownBgmTask(ticket.task)
+        || ticket.task.task_type != "BgmPlay") return false;
+
+    // Mark before opening so a failing or reentrant commit cannot open twice.
+    ticket.used = true;
+    OTV_R05_BGM_RESTORE_CURRENT = null;
+    try
+    {
+        OtvBgmNativeBind();
+        var task = ticket.task;
+        OtvBgmNativePlay(task,otvInt(task.bgm_id,-1),otvInt(task.div,-1));
+        return true;
+    }
+    catch(e)
+    {
+        OtvBgmNativeCancel();
+        otvLog("R05_BGM_RESTORE_FAILED sc=" + ticket.scene + " task=" + ticket.task.name);
+        return false;
+    }
+}
+
+function OtvR05DeferBgmTask(t)
+{
+    var handler = OTV_R05_BGM_DEFER;
+    if(handler === null || handler === void) return false;
+    OTV_R05_BGM_RESTORE_CURRENT = null;
+    OTV_R05_BGM_DEFERRING_TASK = t;
+    var deferred = false;
+    try { deferred = handler(t) === true; }
+    catch(e)
+    {
+        OTV_R05_BGM_DEFERRING_TASK = null;
+        OTV_R05_BGM_RESTORE_CURRENT = null;
+        throw e;
+    }
+    OTV_R05_BGM_DEFERRING_TASK = null;
+    if(!deferred) OTV_R05_BGM_RESTORE_CURRENT = null;
+    if(deferred) otvEndTask(t);
+    return deferred;
+}
+
+function OtvR05BgmDispatch(t)
+{
+    // The following branch is before the legacy fade reset and any buffer call.
+    if(OtvR05DeferBgmTask(t)) return true;
+    OTV_R05_BGM_RESTORE_CURRENT = null;
+    if(!OtvR05KnownBgmTask(t))
+    {
+        if(OTV_NATIVE_BGM_LANES === null) return false;
+        if(OtvR05BgmOwnerIdle() && !OtvBgmNativeTransitionActive() && UIAudioBgmCur == "")
+        {
+            OTV_NATIVE_BGM_LANES = null;
+            OTV_NATIVE_BGM_CURRENT = -1;
+            return false;
+        }
+        otvFail("r05_bgm_legacy_task_while_native_owned");
+        return true;
+    }
+    if(OTV_NATIVE_BGM_LANES === null)
+    {
+        if(!UIAudioBgmOk || UIAudioBgm === null || UIAudioBgm === void)
+        {
+            otvFail("r05_bgm_ordinary_buffer_unavailable");
+            return true;
+        }
+        if(!OtvR05BgmOwnerIdle())
+        {
+            otvLog("R05_BGM_OWNER legacy sc=" + OTV_SCENE.id + " task=" + t.name);
+            return false;
+        }
+        otvLog("R05_BGM_OWNER native sc=" + OTV_SCENE.id + " task=" + t.name);
+    }
+    else if(OTV_BGM_FADE !== null)
+    {
+        otvFail("r05_bgm_concurrent_legacy_fade");
+        return true;
+    }
+    return OtvBgmNativeDispatch(t);
+}
+
+function OtvR05EndingProgress(progress)
+{
+    var site = OTV_R05_ENDING_PROGRESS[progress.scene];
+    if(site === void || site.task != progress.task || site.line != progress.line || site.node != progress.node
+        || !OtvR04SameSource("M09_02",OTV_R05_ENDING_SOURCES["M09_02"])) return;
+    OTVU_HOST.services.log("otv_misaki_progress",
+        "scene=" + progress.scene + " task=" + progress.task + " line=" + progress.line
+        + " kind=" + progress.kind + " next=" + progress.nextScene + " tick=" + progress.tick);
+}
+
+var OTV_R05_PREVIOUS_INPUT = null;
+var OTV_R05_MOVIE_SKIP_HELD = false;
+
+function OtvR05UnifiedInput(host,event)
+{
+    if(event.kind != "movieSkip")
+    {
+        OTV_R05_PREVIOUS_INPUT(host,event);
+        return;
+    }
+    // Only an explicit mapper can post this translated action. It must
+    // supply both edges, including when the first press arrives before wait.
+    if(event.edge == "up")
+    {
+        OTV_R05_MOVIE_SKIP_HELD = false;
+        return;
+    }
+    if(event.edge != "down" || OTV_R05_MOVIE_SKIP_HELD) return;
+    OTV_R05_MOVIE_SKIP_HELD = true;
+    OtvMisakiEndingRequestMovieSkip();
+}
+
+function OtvR05AttachMovieInput()
+{
+    if(OTV_R05_PREVIOUS_INPUT !== null) return;
+    if(UHAdapter === void || UHAdapter === null || UHAdapter.id != "otv"
+        || UHAdapter.input === void || UHAdapter.input === null)
+        throw new Exception("OTV_R05_ORIGINAL_INPUT_OWNER_MISSING");
+    OTV_R05_PREVIOUS_INPUT = UHAdapter.input;
+    UHAdapter.input = OtvR05UnifiedInput;
+}

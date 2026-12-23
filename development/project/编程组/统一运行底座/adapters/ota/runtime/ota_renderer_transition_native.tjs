@@ -1,0 +1,440 @@
+// H39C OTA renderer-transition frame/consumer module.
+//
+// Native anchors (OT_AFTER_CN.EXE, image base 0x400000):
+//   op95 0x4411D0 reads [param+4], [param+0xC], byte[param+0x14] and calls
+//   0x438560.  0x438560:
+//     * finishes the previous transition via 0x438330
+//     * sets ctx+0x6726=1 and calls 0x434d40(ctx,2)
+//     * defaults a zero duration to 1000 ms
+//     * creates the renderer transition named "trans" via 0x437DE0
+//     * returns the transition object (op95 itself returns 0)
+//   op91 0x441160 calls 0x438280(ctx, cond) and returns -1 when the query is
+//   >= 0, else 0.  0x438280 is a renderer/ctx+0x490 transition query.
+//
+// The candidate runtime does not provide the original "trans" handler.  The
+// mature available renderer primitive is a KiriKiri Layer full-screen opacity
+// transition.  This module uses that primitive with the native duration
+// (500 ms for type 86) and a real System.getTickCount clock; it does not use
+// the frame-counted uiStageFade backend (whose 120 ms tick cannot honor 500 ms)
+// and does not create a second VM.
+//
+// Type 86 is the source's standard transition (109/110 op95 records in the
+// local source set are 86,500,1; one is 29,1000,0).  Exact type-86 pixel rule
+// is not decoded; this is an explicit opaque-fade target-equivalent mapping,
+// not a claim of native pixel equality.
+
+var OTATransitionVersion = 'ota-renderer-transition-native/1';
+var OTATransitionType = -1;
+var OTATransitionDurationMs = 0;
+var OTATransitionFlag = 0;
+var OTATransitionActive = 0;
+var OTATransitionComplete = 0;
+var OTATransitionPhase = 'idle';
+var OTATransitionAlpha = 0;
+var OTATransitionStartTick = 0;
+var OTATransitionPhaseTick = 0;
+var OTATransitionLayer = void;
+var OTATransitionViewport = void;
+var OTATransitionTimer = void;
+var OTATransitionStartCount = 0;
+var OTATransitionCompleteCount = 0;
+var OTATransitionQueryCount = 0;
+var OTATransitionWaitCount = 0;
+var OTATransitionCaptureCount = 0;
+var OTATransitionCaptures = [];
+var OTATransitionShotOut = 0;
+var OTATransitionShotPeak = 0;
+var OTATransitionShotIn = 0;
+var OTATransitionShotEnd = 0;
+var OTATransitionLastError = '';
+var OTATransitionWaitState = void;
+var OTATransitionScreenW = 1920;
+var OTATransitionScreenH = 1080;
+var OTATransitionStepMs = 16;
+var OTATransitionMarginMs = 120;
+var OTATransitionEvidenceW = 800;
+var OTATransitionEvidenceH = 600;
+
+function OTATrMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTATrText(v) {
+    if (OTATrMissing(v)) return '';
+    return '' + v;
+}
+
+function OTATrExceptionText(e) {
+    if (OTATrMissing(e)) return 'void';
+    try { if (!OTATrMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTATrLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTATrNow() {
+    try { return 0 + System.getTickCount(); } catch (e) { return 0; }
+}
+
+function OTATrGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTATrIsFunc(v) {
+    if (OTATrMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+
+function OTATrScreenW() {
+    var w = 1920;
+    try { if (!OTATrMissing(global.UI_W) && (0 + global.UI_W) > 0) w = 0 + global.UI_W; }
+    catch (e) { w = 1920; }
+    return w;
+}
+
+function OTATrScreenH() {
+    var h = 1080;
+    try { if (!OTATrMissing(global.UI_H) && (0 + global.UI_H) > 0) h = 0 + global.UI_H; }
+    catch (e) { h = 1080; }
+    return h;
+}
+
+function OTATrEnsureLayer() {
+    if (!OTATrMissing(OTATransitionLayer)) return OTATransitionLayer;
+    var win = OTATrGlobal('UIStoryWin');
+    if (OTATrMissing(win)) throw new global.Exception('OTA_TRANSITION_UI_WINDOW_MISSING');
+    var host = void;
+    try { host = win.primLayer; } catch (e0) { host = void; }
+    if (OTATrMissing(host)) {
+        try { host = win.stageLayer; } catch (e1) { host = void; }
+    }
+    if (OTATrMissing(host)) throw new global.Exception('OTA_TRANSITION_HOST_LAYER_MISSING');
+    OTATransitionScreenW = OTATrScreenW();
+    OTATransitionScreenH = OTATrScreenH();
+    try {
+        OTATransitionLayer = UOTANewLayer(win, host);
+        OTATransitionLayer.type = ltAlpha;
+        OTATransitionLayer.setImageSize(OTATransitionScreenW, OTATransitionScreenH);
+        OTATransitionLayer.setSizeToImageSize();
+        OTATransitionLayer.left = 0;
+        OTATransitionLayer.top = 0;
+        OTATransitionLayer.opacity = 0;
+        OTATransitionLayer.visible = true;
+        OTATransitionLayer.fillRect(0, 0, OTATransitionScreenW,
+                                    OTATransitionScreenH, 0x000000);
+        OTATrLog('[OTA][TRANS] layer create size=' + OTATransitionScreenW +
+            'x' + OTATransitionScreenH + ' host=primLayer');
+        return OTATransitionLayer;
+    } catch (e2) {
+        OTATransitionLayer = void;
+        throw new global.Exception('OTA_TRANSITION_LAYER_CREATE_FAILED:' +
+            OTATrExceptionText(e2));
+    }
+}
+
+function OTATrSetAlpha(a) {
+    var v = Math.floor(0 + a);
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    OTATransitionAlpha = v;
+    if (!OTATrMissing(OTATransitionLayer)) {
+        try { OTATransitionLayer.opacity = v; } catch (e) {}
+    }
+    return v;
+}
+
+function OTATrEnsureViewport(win, host) {
+    if (!OTATrMissing(OTATransitionViewport)) return OTATransitionViewport;
+    try {
+        OTATransitionViewport = UOTANewLayer(win, host);
+        OTATransitionViewport.type = ltAlpha;
+        OTATransitionViewport.setImageSize(OTATransitionEvidenceW,
+                                          OTATransitionEvidenceH);
+        OTATransitionViewport.setSizeToImageSize();
+        OTATransitionViewport.visible = false;
+        return OTATransitionViewport;
+    } catch (e) {
+        OTATransitionViewport = void;
+        OTATrLog('[OTA][TRANS] viewport_fail detail=' + OTATrExceptionText(e));
+        return void;
+    }
+}
+
+// Composite the real background object layer at its current geometry with the
+// current transition alpha into an offscreen viewport.  This is the actual
+// renderer content + actual transition opacity, not a synthetic screen value.
+function OTATrExport(label, seq) {
+    var win = OTATrGlobal('UIStoryWin');
+    if (OTATrMissing(win)) return '';
+    var host = void;
+    try { host = win.primLayer; } catch (e0) { host = void; }
+    if (OTATrMissing(host)) {
+        try { host = win.stageLayer; } catch (e1) { host = void; }
+    }
+    if (OTATrMissing(host)) return '';
+    var src = void;
+    try {
+        var mgr = global.OTAEffectCurrentManager;
+        if (!OTATrMissing(mgr)) {
+            var obj = OTAObjectAcquire(mgr, 1);
+            if (!OTATrMissing(obj)) src = obj.layer;
+        }
+    } catch (eSrc) { src = void; }
+    if (OTATrMissing(src)) {
+        OTATrLog('[OTA][TRANS] capture_skip label=' + label +
+            ' reason=object_layer_missing');
+        return '';
+    }
+    var vp = OTATrEnsureViewport(win, host);
+    if (OTATrMissing(vp)) return '';
+    var dir = '';
+    try { dir = '' + Debug.logLocation; } catch (e2) { dir = ''; }
+    if (dir == '') return '';
+    var last = dir.charAt(dir.length - 1);
+    if (last != '/' && last != '\\') dir = dir + '/';
+    var file = dir + 'ota_transition_' + OTATrText(label) + '.png';
+    try {
+        vp.fillRect(0, 0, OTATransitionEvidenceW, OTATransitionEvidenceH, 0x00000000);
+        vp.copyRect(src.left, src.top, src, 0, 0,
+                    src.imageWidth, src.imageHeight, 0);
+        if (OTATransitionAlpha > 0) {
+            vp.colorRect(0, 0, OTATransitionEvidenceW, OTATransitionEvidenceH,
+                         0x000000, OTATransitionAlpha);
+        }
+        var bmp = new Bitmap();
+        vp.copyToBitmapFromMainImage(bmp);
+        bmp.save(file, 'png');
+        OTATransitionCaptureCount = OTATransitionCaptureCount + 1;
+        OTATransitionCaptures.push(file);
+        OTATrLog('[OTA][TRANS] capture label=' + label +
+            ' mode=viewport_composite alpha=' + OTATransitionAlpha +
+            ' src_left=' + src.left + ' src_top=' + src.top +
+            ' file=' + file);
+        return file;
+    } catch (e3) {
+        OTATrLog('[OTA][TRANS] capture_fail label=' + label +
+            ' detail=' + OTATrExceptionText(e3));
+        return '';
+    }
+}
+
+function OTATrCaptureThresholds(alpha, phase, prevPhase) {
+    if (phase == 'in' && prevPhase == 'out' && OTATransitionShotPeak == 0) {
+        OTATransitionShotPeak = 1;
+        return 'peak';
+    }
+    return '';
+}
+
+function OTATrTick() {
+    if (OTATransitionActive != 1) return 0;
+    var now = OTATrNow();
+    var elapsed = now - OTATransitionStartTick;
+    if (elapsed < 0) elapsed = 0;
+    var half = Math.floor(OTATransitionDurationMs / 2);
+    if (half < 1) half = 1;
+    var phase = 'out';
+    var local = elapsed;
+    if (elapsed >= half) {
+        phase = 'in';
+        local = elapsed - half;
+    }
+    var a = 0;
+    if (phase == 'out') {
+        a = Math.floor(255 * (local / half) + 0.5);
+        if (a > 255) a = 255;
+    } else {
+        var rest = OTATransitionDurationMs - half;
+        if (rest < 1) rest = 1;
+        a = Math.floor(255 * (1 - (local / rest)) + 0.5);
+        if (a < 0) a = 0;
+        if (a > 255) a = 255;
+    }
+    var prev = OTATransitionAlpha;
+    var prevPhase = OTATransitionPhase;
+    OTATransitionPhase = phase;
+    OTATrSetAlpha(a);
+    if (phase != prevPhase || a != prev) {
+        var label = OTATrCaptureThresholds(a, phase, prevPhase);
+        if (label == 'peak') {
+            var keep = OTATransitionAlpha;
+            OTATrSetAlpha(255);
+            OTATrExport(label, OTATransitionCaptureCount + 1);
+            OTATrSetAlpha(keep);
+        } else if (label != '') OTATrExport(label, OTATransitionCaptureCount + 1);
+        OTATrLog('[OTA][TRANS] frame phase=' + phase + ' alpha=' + a +
+            ' elapsed_ms=' + elapsed + ' active=1');
+    }
+    if (elapsed >= OTATransitionDurationMs) {
+        OTATransitionActive = 0;
+        OTATransitionComplete = 1;
+        OTATransitionPhase = 'complete';
+        OTATrSetAlpha(0);
+        if (!OTATrMissing(OTATransitionLayer))
+            try { OTATransitionLayer.visible = false; } catch (eH) {}
+        OTATransitionCompleteCount = OTATransitionCompleteCount + 1;
+        OTATrExport('end', OTATransitionCaptureCount + 1);
+        var srcCur = -1;
+        var srcWait = -1;
+        try {
+            var st = OTATransitionWaitState;
+            if (OTATrMissing(st)) {
+                try { st = global.RSceneActiveState; } catch (eG) { st = void; }
+            }
+            var statusFn = global.RScenePlayerStatus;
+            if (!OTATrMissing(st) && !OTATrMissing(statusFn)) {
+                var ss = statusFn(st, void);
+                if (!OTATrMissing(ss)) {
+                    if (!OTATrMissing(ss.source_offset))
+                        srcCur = 0 + ss.source_offset;
+                    if (!OTATrMissing(ss.waiting))
+                        srcWait = 0 + ss.waiting;
+                }
+            }
+        } catch (eS) { srcCur = -2; srcWait = -2; }
+        OTATrLog('[OTA][TRANS] complete type=' + OTATransitionType +
+            ' duration_ms=' + OTATransitionDurationMs +
+            ' elapsed_ms=' + elapsed + ' native_query=0 complete=1' +
+            ' source_cursor=' + srcCur + ' source_waiting=' + srcWait);
+        if (!OTATrMissing(OTATransitionTimer)) {
+            try { OTATransitionTimer.enabled = false; } catch (eT) {}
+        }
+    }
+    return OTATransitionActive;
+}
+
+function OTATrTimerCallback() {
+    try { OTATrTick(); }
+    catch (e) {
+        OTATransitionLastError = OTATrExceptionText(e);
+        OTATrLog('[OTA][TRANS] tick_fail detail=' + OTATransitionLastError);
+    }
+}
+
+function OTATrEnsureTimer() {
+    if (!OTATrMissing(OTATransitionTimer)) return OTATransitionTimer;
+    try {
+        OTATransitionTimer = UOTANewTimer(OTATrTimerCallback, '');
+        OTATransitionTimer.interval = OTATransitionStepMs;
+        OTATransitionTimer.enabled = true;
+        return OTATransitionTimer;
+    } catch (e) {
+        OTATransitionTimer = void;
+        throw new global.Exception('OTA_TRANSITION_TIMER_FAILED:' +
+            OTATrExceptionText(e));
+    }
+}
+
+function OTATransitionStart(type, duration, flag) {
+    var t = 0 + type;
+    var d = 0 + duration;
+    var f = 0 + flag;
+    if (t != 86)
+        throw new global.Exception('OTA_TRANSITION_TYPE_UNSUPPORTED:' + t);
+    if (d <= 0) d = 1000; // 0x438560 native zero-duration default
+    if (OTATransitionActive == 1) OTATransitionReset('restart');
+    OTATransitionType = t;
+    OTATransitionDurationMs = d;
+    OTATransitionFlag = f;
+    OTATransitionActive = 1;
+    OTATransitionComplete = 0;
+    OTATransitionPhase = 'out';
+    OTATransitionAlpha = 0;
+    OTATransitionCaptures = [];
+    OTATransitionCaptureCount = 0;
+    OTATransitionShotOut = 0;
+    OTATransitionShotPeak = 0;
+    OTATransitionShotIn = 0;
+    OTATransitionShotEnd = 0;
+    OTATrEnsureLayer();
+    OTATrSetAlpha(0);
+    try { OTATransitionLayer.visible = true; } catch (eV) {}
+    // Capture the pre-transition frame before the clock starts; PNG encoding
+    // must not consume the transition's 500 ms budget.
+    OTATrExport('start', 1);
+    OTATransitionStartTick = OTATrNow();
+    OTATransitionPhaseTick = OTATransitionStartTick;
+    OTATrEnsureTimer();
+    OTATransitionStartCount = OTATransitionStartCount + 1;
+    OTATrLog('[OTA][TRANS] start type=' + t + ' duration_ms=' + d +
+        ' flag=' + f + ' backend=kiri_layer_opacity_timer' +
+        ' mapping=type86_opaque_fade exact_native_rule=0' +
+        ' native_abi=0x4411D0->0x438560' +
+        ' native_default_zero_ms=1000');
+    return %[ok: 1, type: t, duration_ms: d, flag: f,
+              backend: 'kiri_layer_opacity_timer',
+              exact_native_rule: 0];
+}
+
+function OTATransitionReset(reason) {
+    var was = OTATransitionActive;
+    OTATransitionActive = 0;
+    OTATransitionComplete = 0;
+    OTATransitionPhase = 'idle';
+    OTATransitionAlpha = 0;
+    if (!OTATrMissing(OTATransitionTimer)) {
+        try { OTATransitionTimer.enabled = false; } catch (e0) {}
+    }
+    if (!OTATrMissing(OTATransitionLayer)) {
+        try { OTATransitionLayer.opacity = 0; } catch (e1) {}
+        try { OTATransitionLayer.visible = false; } catch (e2) {}
+    }
+    OTATrLog('[OTA][TRANS] reset reason=' + OTATrText(reason) +
+        ' was_active=' + was);
+    return %[ok: 1, was_active: was, reason: OTATrText(reason)];
+}
+
+function OTATransitionQuery() {
+    OTATransitionQueryCount = OTATransitionQueryCount + 1;
+    if (OTATransitionActive == 1) {
+        return %[ok: 1, state: 'active', active: 1, complete: 0,
+                  native_ret: -1, type: OTATransitionType,
+                  duration_ms: OTATransitionDurationMs,
+                  phase: OTATransitionPhase, alpha: OTATransitionAlpha,
+                  elapsed_ms: OTATrNow() - OTATransitionStartTick];
+    }
+    if (OTATransitionComplete == 1) {
+        return %[ok: 1, state: 'complete', active: 0, complete: 1,
+                  native_ret: 0, type: OTATransitionType,
+                  duration_ms: OTATransitionDurationMs,
+                  phase: OTATransitionPhase, alpha: OTATransitionAlpha,
+                  elapsed_ms: OTATrNow() - OTATransitionStartTick];
+    }
+    return %[ok: 1, state: 'idle', active: 0, complete: 0, native_ret: 0,
+              type: OTATransitionType, duration_ms: OTATransitionDurationMs,
+              phase: 'idle', alpha: 0, elapsed_ms: 0];
+}
+
+function OTATransitionWaitMs() {
+    if (OTATransitionActive != 1) return 0;
+    var elapsed = OTATrNow() - OTATransitionStartTick;
+    var remain = OTATransitionDurationMs + OTATransitionMarginMs - elapsed;
+    if (remain < OTATransitionStepMs) remain = OTATransitionStepMs;
+    return remain;
+}
+
+function OTATransitionDescribe() {
+    return %[
+        schema: 'ota-renderer-transition/1', version: OTATransitionVersion,
+        state: (OTATransitionActive == 1) ? 'active' :
+            ((OTATransitionComplete == 1) ? 'complete' : 'idle'),
+        type: OTATransitionType, duration_ms: OTATransitionDurationMs,
+        flag: OTATransitionFlag, phase: OTATransitionPhase,
+        alpha: OTATransitionAlpha,
+        start_tick: OTATransitionStartTick,
+        starts: OTATransitionStartCount,
+        completes: OTATransitionCompleteCount,
+        queries: OTATransitionQueryCount,
+        waits: OTATransitionWaitCount,
+        captures: OTATransitionCaptureCount,
+        capture_names: OTATransitionCaptures,
+        backend: 'kiri_layer_opacity_timer',
+        native_abi: '0x4411D0->0x438560; query 0x441160->0x438280',
+        exact_native_rule: 0,
+        last_error: OTATransitionLastError
+    ];
+}
+

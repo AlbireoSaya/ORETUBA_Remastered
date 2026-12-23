@@ -1,0 +1,865 @@
+// OTA After Story independent visual-object manager (H39).
+//
+// Derived from the OTA native object family (OT_AFTER_CN.EXE):
+//   * object array:      ctx + 0x6A84, two slots (ctx+0x6A84 / ctx+0x6A88)
+//   * object instances:  ctx + 0x67BC, ctx + 0x6920, stride 0x164
+//   * constructor:       0x431DA0 (field reset evidence)
+//   * destructor:        0x431E10 (resource-slot release evidence)
+//   * op34 callee:       0x439FE0 (object name/resource setter)
+//   * refresh helper:    0x435B50
+//   * resource release:  0x435B20 (slot at object+0x150)
+//
+// The TJS object is the semantic owner.  The two native-sized instances are
+// also projected into the guest ctx region so callers can inspect the same
+// offsets; pointer slots that would require native object addresses are left
+// zero and are exposed as TJS handles instead.  Unknown field semantics are
+// listed in OTAObjectFieldContract() and are never guessed.
+//
+// Public API (35 can call directly):
+//   OTAObjectManagerInstall(world)          -> manager
+//   OTAObjectManagerForWorld(world)         -> manager
+//   OTAObjectManagerDescribe(manager)       -> dictionary
+//   OTAObjectManagerSnapshot(manager)       -> Array
+//   OTAObjectAcquire(manager, index)        -> object
+//   OTAObjectSetName(manager, index, name)  -> result   (op34 semantics)
+//   OTAObjectBindResource(manager, index, name) -> result
+//   OTAObjectSetVisible(manager, index, v)  -> result
+//   OTAObjectMove(manager, index, x, y)     -> result
+//   OTAObjectPanTo(manager, index, x, ms)   -> result
+//   OTAObjectUpdate(manager, now)           -> updated count
+//   OTAObjectDump(manager, index, label)    -> storage name | ''
+//   OTAObjectRelease(manager, index)        -> result
+//   OTAObjectManagerShutdown(manager)       -> 1
+//   OTAObjectFieldContract()                -> Array
+//
+// 47 bitmap/layer extension hooks (owner: 10; the extension installs them):
+//   OTAObjectLayerSync(manager, obj)       after draw-state/visibility changes
+//   OTAObjectLayerRelease(manager, index)  before an object layer is released
+// When the extension is absent these hooks are skipped.
+
+var OTAObjectManagerVersion = 'ota-object-manager-native/1';
+var OTAObjectSlotCount = 2;
+var OTAObjectStructSize = 0x164;
+var OTAObjectTableOffset = 0x6A84;
+var OTAObjectStructOffsets = [0x67BC, 0x6920];
+var OTAObjectManagerCurrent = void;
+var OTAObjectManagerSerial = 0;
+
+var OTAObjectOffName = 0x00;
+var OTAObjectOffNameSize = 0x20;
+var OTAObjectOffState20 = 0x20;
+var OTAObjectOffField40 = 0x40;
+var OTAObjectOffBgType = 0x44;
+var OTAObjectOffFlag48 = 0x48;
+var OTAObjectOffFlag49 = 0x49;
+var OTAObjectOffField4c = 0x4C;
+var OTAObjectOffField50 = 0x50;
+var OTAObjectOffField54 = 0x54;
+var OTAObjectOffField58 = 0x58;
+var OTAObjectOffField68 = 0x68;
+var OTAObjectOffField70 = 0x70;
+var OTAObjectOffField7c = 0x7C;
+var OTAObjectOffTrackC4 = 0xC4;
+var OTAObjectOffRes150 = 0x150;
+var OTAObjectOffRes154 = 0x154;
+var OTAObjectOffRes158 = 0x158;
+var OTAObjectOffRes15c = 0x15C;
+var OTAObjectOffField160 = 0x160;
+
+// TJS2 has no String.charCodeAt / String.fromCharCode.  Resource paths are
+// ASCII; this fixed table is the byte<->char bridge for the name field.
+var OTAObjAscii =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+function OTAObjByteChar(b) {
+    if (b >= 32 && b <= 126) return OTAObjAscii.charAt(b - 32);
+    if (b == 0) return '';
+    return '?';
+}
+
+function OTAObjCharCode(c) {
+    var i = OTAObjAscii.indexOf(c);
+    if (i < 0) throw new global.Exception('OTA_OBJECT_NAME_NON_ASCII');
+    return i + 32;
+}
+
+function OTAObjMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAObjText(v) {
+    if (OTAObjMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAObjErrorText(e) {
+    if (OTAObjMissing(e)) return 'void';
+    try { if (!OTAObjMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAObjLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTAObjMem8(world, address) {
+    return global.RSceneMemRead8(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTAObjMem32(world, address) {
+    return global.RSceneMemRead32(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAObjMemWrite8(world, address, value) {
+    global.RSceneMemWrite8(world.memory, address & 0xffffffff, value & 0xff);
+}
+
+function OTAObjMemWrite32(world, address, value) {
+    global.RSceneMemWrite32(world.memory, address & 0xffffffff, value & 0xffffffff);
+}
+
+function OTAObjWriteNameBytes(world, address, name) {
+    var n = 0;
+    for (var i = 0; i < name.length && i < OTAObjectOffNameSize - 1; i = i + 1) {
+        var code = OTAObjCharCode(name.charAt(i));
+        OTAObjMemWrite8(world, (address + i) & 0xffffffff, code);
+        n = n + 1;
+    }
+    OTAObjMemWrite8(world, (address + n) & 0xffffffff, 0);
+    return n;
+}
+
+function OTAObjReadName(world, address) {
+    var out = '';
+    for (var i = 0; i < OTAObjectOffNameSize - 1; i = i + 1) {
+        var b = OTAObjMem8(world, (address + i) & 0xffffffff);
+        if (b == 0) break;
+        out = out + OTAObjByteChar(b);
+    }
+    return out;
+}
+
+function OTAObjResetFields(world, base) {
+    for (var i = 0; i < OTAObjectOffNameSize; i = i + 1)
+        OTAObjMemWrite8(world, (base + i) & 0xffffffff, 0);
+    OTAObjMemWrite8(world, (base + OTAObjectOffState20) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField40) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffBgType) & 0xffffffff, 0);
+    OTAObjMemWrite8(world, (base + OTAObjectOffFlag48) & 0xffffffff, 0);
+    OTAObjMemWrite8(world, (base + OTAObjectOffFlag49) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField4c) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField50) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField54) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField58) & 0xffffffff, 0xffffffff);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField68) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField70) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField7c) & 0xffffffff, 0);
+    // Native destructor releases 0xc4/0x150/0x154/0x158/0x15c; those are TJS
+    // handles here, so the guest projection stays zero and the handles live on
+    // the TJS object.  Record the isolated slots explicitly in the snapshot.
+    OTAObjMemWrite32(world, (base + OTAObjectOffTrackC4) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffRes150) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffRes154) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffRes158) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffRes15c) & 0xffffffff, 0);
+    OTAObjMemWrite32(world, (base + OTAObjectOffField160) & 0xffffffff, 0);
+}
+
+function OTAObjNewObject(world, index, base) {
+    return %[
+        index: index,
+        base: base & 0xffffffff,
+        name: '',
+        bg_type: 0,
+        resource: void,
+        layer: void,
+        visible: 0,
+        x: 0,
+        y: 0,
+        pan_active: 0,
+        pan_from: 0,
+        pan_to: 0,
+        pan_start: 0,
+        pan_ms: 0,
+        dump: '',
+        resource_status: 'none',
+        created: 1
+    ];
+}
+
+function OTAObjectManagerInstall(world) {
+    if (OTAObjMissing(world) || OTAObjMissing(world.memory) ||
+        OTAObjMissing(world.ctx))
+        throw new global.Exception('OTA_OBJECT_WORLD_INVALID');
+    var current = global.OTAObjectManagerCurrent;
+    if (!OTAObjMissing(current) && current.ctx == world.ctx &&
+        current.world == world)
+        return current;
+    if (!OTAObjMissing(current)) OTAObjectManagerShutdown(current);
+
+    var ctx = 0 + world.ctx;
+    var manager = %[
+        schema: 'ota-object-manager/1',
+        version: OTAObjectManagerVersion,
+        serial: OTAObjectManagerSerial + 1,
+        world: world,
+        ctx: ctx,
+        memory: world.memory,
+        table: (ctx + OTAObjectTableOffset) & 0xffffffff,
+        slot_count: OTAObjectSlotCount,
+        objects: [],
+        created: 0,
+        resource_loads: 0,
+        resource_fails: 0,
+        last_action: '',
+        last_dump: '',
+        motions: [],
+        motion_updates: 0,
+        motion_blocks: 0,
+        motion_constructor_version: ''
+    ];
+    OTAObjectManagerSerial = manager.serial;
+    for (var i = 0; i < OTAObjectSlotCount; i = i + 1) {
+        var base = (ctx + OTAObjectStructOffsets[i]) & 0xffffffff;
+        var obj = OTAObjNewObject(world, i, base);
+        OTAObjResetFields(world, base);
+        manager.objects.push(obj);
+        OTAObjMemWrite32(world, (ctx + OTAObjectTableOffset + i * 4) & 0xffffffff,
+                         base);
+        manager.created = manager.created + 1;
+    }
+    // The native array is exactly two pointers; the next native field starts
+    // at ctx+0x6A8C, so no third slot is written.
+    global.OTAObjectManagerCurrent = manager;
+    var readback0 = OTAObjMem32(world, (ctx + OTAObjectTableOffset) & 0xffffffff);
+    var readback1 = OTAObjMem32(world, (ctx + OTAObjectTableOffset + 4) & 0xffffffff);
+    OTAObjLog('[OTA][OBJECT] manager install ctx=' + ctx +
+        ' table=' + manager.table + ' slots=' + manager.slot_count +
+        ' obj0=' + manager.objects[0].base +
+        ' obj1=' + manager.objects[1].base +
+        ' obj_size=' + OTAObjectStructSize +
+        ' table_readback=' + readback0 + '/' + readback1);
+    return manager;
+}
+
+function OTAObjectManagerForWorld(world) {
+    var current = global.OTAObjectManagerCurrent;
+    if (!OTAObjMissing(current) && !OTAObjMissing(world) &&
+        current.ctx == world.ctx && current.world == world)
+        return current;
+    return OTAObjectManagerInstall(world);
+}
+
+// 0x42B250/0x469FE0 subfield/motion objects are owned by the same manager
+// lifecycle.  The constructor module registers the host object here; this
+// manager is the only owner that updates or releases it.
+function OTAObjectManagerRegisterMotion(manager, motion) {
+    if (OTAObjMissing(manager) || OTAObjMissing(motion)) return 0;
+    if (OTAObjMissing(manager.motions)) manager.motions = [];
+    var i = 0;
+    while (i < manager.motions.count) {
+        if (manager.motions[i] == motion) return 1;
+        i = i + 1;
+    }
+    motion.manager = manager;
+    manager.motions.push(motion);
+    manager.motion_constructor_version = OTAObjText(global.OTAObjectConstructorVersion);
+    OTAObjLog('[OTA][OBJECT] motion register handle=' + OTAObjText(motion.handle) +
+        ' source=' + OTAObjText(motion.source) +
+        ' count=' + manager.motions.count);
+    return 1;
+}
+
+function OTAObjectManagerMotionStats(manager) {
+    var total = 0;
+    var live = 0;
+    var attached = 0;
+    if (OTAObjMissing(manager) || OTAObjMissing(manager.motions))
+        return %[total:0, live:0, attached:0, updates:0, blocks:0];
+    var i = 0;
+    while (i < manager.motions.count) {
+        var m = manager.motions[i];
+        total = total + 1;
+        if (!OTAObjMissing(m) && m.released != 1) {
+            live = live + 1;
+            if (m.attached == 1) attached = attached + 1;
+        }
+        i = i + 1;
+    }
+    return %[total:total, live:live, attached:attached,
+              updates:0 + manager.motion_updates,
+              blocks:0 + manager.motion_blocks];
+}
+
+function OTAObjectManagerReleaseMotion(manager, motion) {
+    if (OTAObjMissing(manager) || OTAObjMissing(motion)) return 0;
+    if (global.OTAObjectConstructorDestroy instanceof 'Function')
+        return 0 + global.OTAObjectConstructorDestroy(motion);
+    motion.released = 1;
+    motion.started = 0;
+    motion.attached = 0;
+    return 1;
+}
+
+function OTAObjectManagerUpdateMotions(manager, now) {
+    if (OTAObjMissing(manager)) return %[updated:0, blocked:0, released:0, code:''];
+    if (!(global.OTAObjectConstructorUpdateAll instanceof 'Function'))
+        return %[updated:0, blocked:0, released:0, code:'CONSTRUCTOR_NOT_LOADED'];
+    var r = void;
+    try { r = global.OTAObjectConstructorUpdateAll(manager, now); }
+    catch (eMotion) {
+        manager.motion_blocks = (0 + manager.motion_blocks) + 1;
+        OTAObjLog('[OTA][OBJECT] motion update exception ' + OTAObjErrorText(eMotion));
+        return %[updated:0, blocked:1, released:0,
+                  code:'OTA_OBJECT_MOTION_UPDATE_EXCEPTION:' + OTAObjErrorText(eMotion)];
+    }
+    if (!OTAObjMissing(r)) {
+        manager.motion_updates = (0 + manager.motion_updates) + (0 + r.updated);
+        manager.motion_blocks = (0 + manager.motion_blocks) + (0 + r.blocked);
+    }
+    return r;
+}
+
+function OTAObjectAcquire(manager, index) {
+    if (OTAObjMissing(manager) || OTAObjMissing(manager.objects))
+        throw new global.Exception('OTA_OBJECT_MANAGER_MISSING');
+    var i = 0 + index;
+    if (i < 0 || i >= manager.objects.count)
+        throw new global.Exception('OTA_OBJECT_INDEX_OUT_OF_RANGE:' + i);
+    return manager.objects[i];
+}
+
+function OTAObjectParseBgType(name) {
+    var s = OTAObjText(name).toUpperCase();
+    var slash = -1;
+    for (var si = 0; si < s.length; si = si + 1) {
+        var sc = s.charAt(si);
+        if (sc == '/' || sc == '\\') slash = si;
+    }
+    if (slash >= 0) s = s.substring(slash + 1);
+    var dot = -1;
+    for (var di = 0; di < s.length; di = di + 1) {
+        if (s.charAt(di) == '.') dot = di;
+    }
+    if (dot >= 0) s = s.substring(0, dot);
+    var pos = s.indexOf('BG');
+    if (pos < 0) return 0;
+    var i = pos + 2;
+    var digits = 0;
+    while (i < s.length) {
+        var c = s.charAt(i);
+        if (c < '0' || c > '9') break;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0 || i >= s.length) return 0;
+    var code = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.indexOf(s.charAt(i)) + 1;
+    if (code == 1 || code == 5) return 1;
+    if (code >= 2 && code <= 6) return 2;
+    return 0;
+}
+
+function OTAObjectState(manager, obj) {
+    var d = %[
+        index: 0 + obj.index,
+        base: 0 + obj.base,
+        name: OTAObjText(obj.name),
+        name_len: OTAObjText(obj.name).length,
+        bg_type: 0 + obj.bg_type,
+        visible: 0 + obj.visible,
+        x: 0 + obj.x,
+        y: 0 + obj.y,
+        resource_status: OTAObjText(obj.resource_status),
+        resource_present: (OTAObjMissing(obj.resource) ? 0 : 1),
+        layer_present: (OTAObjMissing(obj.layer) ? 0 : 1),
+        layer_visible: 0,
+        layer_left: 0,
+        layer_top: 0,
+        layer_patch_present: 0,
+        layer_patch_mode: '',
+        layer_source_rect: '',
+        layer_patch_full: 0,
+        surface_width: 0,
+        surface_height: 0,
+        resource_path: '',
+        resource_png: '',
+        resource_png_sha256: '',
+        resource_original_sha256: '',
+        dump: OTAObjText(obj.dump),
+        field40: 0,
+        field44: 0,
+        field48: 0,
+        field49: 0,
+        field4c: 0,
+        field50: 0,
+        field54: 0,
+        field58: 0,
+        field68: 0,
+        field70: 0,
+        field7c: 0
+    ];
+    if (!OTAObjMissing(manager) && !OTAObjMissing(manager.world)) {
+        var w = manager.world;
+        var b = obj.base;
+        d.field40 = OTAObjMem32(w, (b + OTAObjectOffField40) & 0xffffffff);
+        d.field44 = OTAObjMem32(w, (b + OTAObjectOffBgType) & 0xffffffff);
+        d.field48 = OTAObjMem8(w, (b + OTAObjectOffFlag48) & 0xffffffff);
+        d.field49 = OTAObjMem8(w, (b + OTAObjectOffFlag49) & 0xffffffff);
+        d.field4c = OTAObjMem32(w, (b + OTAObjectOffField4c) & 0xffffffff);
+        d.field50 = OTAObjMem32(w, (b + OTAObjectOffField50) & 0xffffffff);
+        d.field54 = OTAObjMem32(w, (b + OTAObjectOffField54) & 0xffffffff);
+        d.field58 = OTAObjMem32(w, (b + OTAObjectOffField58) & 0xffffffff);
+        d.field68 = OTAObjMem32(w, (b + OTAObjectOffField68) & 0xffffffff);
+        d.field70 = OTAObjMem32(w, (b + OTAObjectOffField70) & 0xffffffff);
+        d.field7c = OTAObjMem32(w, (b + OTAObjectOffField7c) & 0xffffffff);
+    }
+    if (!OTAObjMissing(obj.resource)) {
+        var rd = OTAResourceDescribe(obj.resource);
+        d.resource_path = OTAObjText(rd.path);
+        d.resource_png = OTAObjText(rd.png);
+        d.resource_png_sha256 = OTAObjText(rd.png_sha256);
+        d.resource_original_sha256 = OTAObjText(rd.original_sha256);
+        d.surface_width = 0 + rd.width;
+        d.surface_height = 0 + rd.height;
+        d.layer_visible = 0 + rd.layer_visible;
+        d.layer_left = 0 + rd.layer_left;
+        d.layer_top = 0 + rd.layer_top;
+    }
+    if (!OTAObjMissing(obj.layer_patch)) {
+        d.layer_patch_present = 1;
+        d.layer_patch_mode = OTAObjText(obj.layer_patch_mode);
+        d.layer_patch_full = (obj.layer_patch_full == 1) ? 1 : 0;
+    }
+    if (!OTAObjMissing(obj.layer_source_rect_text))
+        d.layer_source_rect = OTAObjText(obj.layer_source_rect_text);
+    return d;
+}
+
+function OTAObjectLogState(manager, obj, label) {
+    var s = OTAObjectState(manager, obj);
+    OTAObjLog('[OTA][OBJECT] state label=' + OTAObjText(label) +
+        ' index=' + s.index +
+        ' name=' + s.name +
+        ' name_len=' + s.name_len +
+        ' bg_type=' + s.bg_type +
+        ' visible=' + s.visible +
+        ' resource_status=' + s.resource_status +
+        ' resource=' + s.resource_path +
+        ' png=' + s.resource_png +
+        ' png_sha256=' + s.resource_png_sha256 +
+        ' original_sha256=' + s.resource_original_sha256 +
+        ' surface=' + s.surface_width + 'x' + s.surface_height +
+        ' layer_visible=' + s.layer_visible +
+        ' layer_left=' + s.layer_left +
+        ' layer_top=' + s.layer_top +
+        ' field40=' + s.field40 + ' field44=' + s.field44 +
+        ' field48=' + s.field48 + ' field49=' + s.field49 +
+        ' field58=' + s.field58 + ' field7c=' + s.field7c +
+        ' dump=' + s.dump);
+    return s;
+}
+
+function OTAObjectRelease(manager, index) {
+    var obj = OTAObjectAcquire(manager, index);
+    UOTAReleaseObjectSurface(manager, index, obj);
+    obj.resource = void;
+    obj.layer = void;
+    obj.resource_status = 'released';
+    obj.visible = 0;
+    obj.pan_active = 0;
+    obj.dump = '';
+    OTAObjResetFields(manager.world, obj.base);
+    obj.name = '';
+    obj.bg_type = 0;
+    OTAObjLog('[OTA][OBJECT] release index=' + (0 + index) +
+        ' base=' + obj.base);
+    return %[ok: 1, index: 0 + index, base: 0 + obj.base,
+              name: '', resource_status: 'released'];
+}
+
+// op34 semantics: copy the bounded source name, reset the constructor fields,
+// parse the BG<number><letter> type, release the old resource, and attach a
+// new decoded surface.  The native function returns 0 even when the bitmap
+// load fails; this implementation records that status instead of inventing a
+// successful image.
+function OTAObjectSetName(manager, index, name) {
+    var obj = OTAObjectAcquire(manager, index);
+    var n = OTAObjText(name);
+    if (n.length > OTAObjectOffNameSize - 1)
+        n = n.substring(0, OTAObjectOffNameSize - 1);
+
+    UOTAReleaseObjectSurface(manager, index, obj);
+    obj.resource = void;
+    obj.layer = void;
+    obj.dump = '';
+    obj.visible = 0;
+    obj.pan_active = 0;
+    obj.resource_status = 'none';
+
+    OTAObjResetFields(manager.world, obj.base);
+    OTAObjWriteNameBytes(manager.world, obj.base, n);
+    obj.name = n;
+    obj.bg_type = OTAObjectParseBgType(n);
+    OTAObjMemWrite32(manager.world,
+        (obj.base + OTAObjectOffBgType) & 0xffffffff, obj.bg_type);
+    var memName = OTAObjReadName(manager.world, obj.base);
+    OTAObjLog('[OTA][OBJECT] memory index=' + (0 + index) +
+        ' name_mem=' + memName + ' name_match=' + ((memName == n) ? 1 : 0) +
+        ' field44_mem=' + OTAObjMem32(manager.world,
+            (obj.base + OTAObjectOffBgType) & 0xffffffff) +
+        ' field58_mem=' + OTAObjMem32(manager.world,
+            (obj.base + OTAObjectOffField58) & 0xffffffff));
+    manager.last_action = 'op34';
+    OTAObjectLogState(manager, obj, 'set_name_preload');
+
+    if (n == '') {
+        obj.resource_status = 'empty';
+        OTAObjectLogState(manager, obj, 'set_name_empty');
+        return %[ok: 1, index: 0 + index, name: '', bg_type: 0,
+                  resource_status: 'empty', dump: ''];
+    }
+
+    var res = OTAResourceLoad(void, void, n);
+    if (res.ok == 1) {
+        obj.resource = res;
+        obj.layer = res.layer;
+        obj.resource_status = 'loaded';
+        if (!OTAObjMissing(obj.layer)) {
+            try { obj.layer.left = 0; } catch (eL) {}
+            try { obj.layer.top = 0; } catch (eT) {}
+            try { obj.layer.opacity = 255; } catch (eO) {}
+            try { obj.layer.visible = true; } catch (eV) {}
+            // Diagnostic composition: place the surface behind the UI when the
+            // engine exposes sendToBack; otherwise leave the default order.
+            try {
+                if (typeof obj.layer.sendToBack == 'Function') obj.layer.sendToBack();
+            } catch (eB) {}
+        }
+        obj.visible = 1;
+        obj.dump = OTAResourceSaveLayer(res, 'op34');
+        manager.last_dump = obj.dump;
+        manager.resource_loads = manager.resource_loads + 1;
+    } else {
+        obj.resource_status = OTAObjText(res.code);
+        manager.resource_fails = manager.resource_fails + 1;
+        OTAObjLog('[OTA][OBJECT] set_name resource_fail index=' + (0 + index) +
+            ' name=' + n + ' code=' + obj.resource_status +
+            ' detail=' + OTAObjText(res.detail));
+    }
+    var state = OTAObjectLogState(manager, obj, 'set_name');
+    return %[ok: 1, index: 0 + index, name: n, bg_type: obj.bg_type,
+              resource_status: obj.resource_status, dump: obj.dump,
+              state: state];
+}
+
+function OTAObjectBindResource(manager, index, name) {
+    var obj = OTAObjectAcquire(manager, index);
+    var n = OTAObjText(name);
+    var res = OTAResourceLoad(void, void, n);
+    if (res.ok != 1) {
+        obj.resource_status = OTAObjText(res.code);
+        return %[ok: 0, index: 0 + index, code: obj.resource_status];
+    }
+    if (!OTAObjMissing(obj.resource)) OTAResourceRelease(obj.resource);
+    obj.resource = res;
+    obj.layer = res.layer;
+    obj.resource_status = 'loaded';
+    obj.dump = OTAResourceSaveLayer(res, 'bind');
+    manager.last_dump = obj.dump;
+    manager.resource_loads = manager.resource_loads + 1;
+    OTAObjectLogState(manager, obj, 'bind_resource');
+    return %[ok: 1, index: 0 + index, name: n, dump: obj.dump,
+              state: OTAObjectState(manager, obj)];
+}
+
+function OTAObjectSetVisible(manager, index, visible) {
+    var obj = OTAObjectAcquire(manager, index);
+    var v = (visible == true || (0 + visible) != 0) ? 1 : 0;
+    obj.visible = v;
+    if (!OTAObjMissing(obj.layer)) {
+        try { obj.layer.visible = (v == 1); } catch (e) {}
+    }
+    if (global.OTAObjectLayerSync instanceof 'Function')
+        global.OTAObjectLayerSync(manager, obj);
+    OTAObjLog('[OTA][OBJECT] visible index=' + (0 + index) +
+        ' value=' + v + ' layer_present=' + (OTAObjMissing(obj.layer) ? 0 : 1));
+    return %[ok: 1, index: 0 + index, visible: v,
+              state: OTAObjectState(manager, obj)];
+}
+
+function OTAObjectSetDrawState(manager, index, x, y, source_rect, alpha_bits) {
+    var obj = OTAObjectAcquire(manager, index);
+    var w = manager.world;
+    OTAObjMemWrite32(w, (obj.base + OTAObjectOffField50) & 0xffffffff, 0 + x);
+    OTAObjMemWrite32(w, (obj.base + OTAObjectOffField54) & 0xffffffff, 0 + y);
+    OTAObjMemWrite32(w, (obj.base + OTAObjectOffField58) & 0xffffffff,
+                     (0 + source_rect) & 0xffffffff);
+    OTAObjMemWrite32(w, (obj.base + OTAObjectOffField68) & 0xffffffff,
+                     (0 + alpha_bits) & 0xffffffff);
+    obj.x = 0 + x;
+    obj.y = 0 + y;
+    if (!OTAObjMissing(obj.layer)) {
+        try { obj.layer.left = 0 + x; } catch (e1) {}
+        try { obj.layer.top = 0 + y; } catch (e2) {}
+    }
+    if (global.OTAObjectLayerSync instanceof 'Function')
+        global.OTAObjectLayerSync(manager, obj);
+    OTAObjLog('[OTA][OBJECT] draw_state index=' + (0 + index) +
+        ' x=' + (0 + x) + ' y=' + (0 + y) +
+        ' source_rect=' + (0 + source_rect) +
+        ' alpha_bits=' + ((0 + alpha_bits) & 0xffffffff));
+    return %[ok: 1, index: 0 + index, x: 0 + x, y: 0 + y,
+              source_rect: 0 + source_rect,
+              alpha_bits: (0 + alpha_bits) & 0xffffffff,
+              state: OTAObjectState(manager, obj)];
+}
+
+function OTAObjectGetDrawState(manager, index) {
+    var obj = OTAObjectAcquire(manager, index);
+    var w = manager.world;
+    return %[
+        ok: 1, index: 0 + index, base: obj.base,
+        x: OTAObjMem32(w, (obj.base + OTAObjectOffField50) & 0xffffffff),
+        y: OTAObjMem32(w, (obj.base + OTAObjectOffField54) & 0xffffffff),
+        source_rect: OTAObjMem32(w, (obj.base + OTAObjectOffField58) & 0xffffffff),
+        alpha_bits: OTAObjMem32(w, (obj.base + OTAObjectOffField68) & 0xffffffff),
+        layer_present: (OTAObjMissing(obj.layer) ? 0 : 1),
+        layer_left: (OTAObjMissing(obj.layer) ? 0 : 0 + obj.layer.left),
+        layer_top: (OTAObjMissing(obj.layer) ? 0 : 0 + obj.layer.top)
+    ];
+}
+
+function OTAObjectMove(manager, index, x, y) {
+    var obj = OTAObjectAcquire(manager, index);
+    obj.x = 0 + x;
+    obj.y = 0 + y;
+    if (!OTAObjMissing(obj.layer)) {
+        try { obj.layer.left = obj.x; } catch (e1) {}
+        try { obj.layer.top = obj.y; } catch (e2) {}
+    }
+    OTAObjLog('[OTA][OBJECT] move index=' + (0 + index) +
+        ' x=' + obj.x + ' y=' + obj.y);
+    return %[ok: 1, index: 0 + index, x: obj.x, y: obj.y,
+              state: OTAObjectState(manager, obj)];
+}
+
+function OTAObjectPanTo(manager, index, target_x, ms) {
+    var obj = OTAObjectAcquire(manager, index);
+    if (OTAObjMissing(obj.layer))
+        return %[ok: 0, index: 0 + index, code: 'OTA_OBJECT_LAYER_MISSING'];
+    obj.pan_active = 1;
+    obj.pan_from = 0 + obj.x;
+    obj.pan_to = 0 + target_x;
+    obj.pan_ms = (0 + ms > 0) ? (0 + ms) : 1;
+    obj.pan_start = 0;
+    try { obj.pan_start = 0 + System.getTickCount(); } catch (e) { obj.pan_start = 0; }
+    OTAObjLog('[OTA][OBJECT] pan index=' + (0 + index) +
+        ' from=' + obj.pan_from + ' to=' + obj.pan_to + ' ms=' + obj.pan_ms);
+    return %[ok: 1, index: 0 + index, from: obj.pan_from, to: obj.pan_to,
+              ms: obj.pan_ms];
+}
+
+function OTAObjectUpdate(manager, now) {
+    if (OTAObjMissing(manager) || OTAObjMissing(manager.objects)) return 0;
+    var current = 0;
+    if (OTAObjMissing(now)) {
+        try { current = 0 + System.getTickCount(); } catch (e) { current = 0; }
+    } else {
+        current = 0 + now;
+    }
+    var updated = 0;
+    for (var i = 0; i < manager.objects.count; i = i + 1) {
+        var obj = manager.objects[i];
+        if (obj.pan_active != 1 || OTAObjMissing(obj.layer)) continue;
+        var t = current - obj.pan_start;
+        if (t < 0) t = 0;
+        var p = (t >= obj.pan_ms) ? 1.0 : (t * 1.0 / obj.pan_ms);
+        var x = obj.pan_from + (obj.pan_to - obj.pan_from) * p;
+        obj.x = x;
+        try { obj.layer.left = x; } catch (eL) {}
+        if (t >= obj.pan_ms) obj.pan_active = 0;
+        updated = updated + 1;
+    }
+    var motions = OTAObjectManagerUpdateMotions(manager, current);
+    if (!OTAObjMissing(motions) && !OTAObjMissing(motions.updated))
+        updated = updated + (0 + motions.updated);
+    return updated;
+}
+
+function OTAObjectDump(manager, index, label) {
+    var obj = OTAObjectAcquire(manager, index);
+    if (OTAObjMissing(obj.resource)) return '';
+    var p = OTAResourceSaveLayer(obj.resource, label);
+    if (p != '') {
+        obj.dump = p;
+        manager.last_dump = p;
+    }
+    return p;
+}
+
+// Exercise the full independent lifecycle on object 0 without moving the real
+// source object (index 1).  This is a self-check of the API, not a synthetic
+// source action: it uses the same real resource and produces a real surface.
+function OTAObjectLifecycleSelfCheck(manager) {
+    var checks = [];
+    var failed = 0;
+    var obj = OTAObjectAcquire(manager, 0);
+    var r = OTAObjectSetName(manager, 0, 'PIC\\BG18B.ELG');
+    checks.push(%[name: 'set_name', ok: (r.ok == 1 && r.resource_status == 'loaded') ? 1 : 0,
+                 detail: OTAObjText(r.resource_status)]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var s1 = OTAObjectState(manager, obj);
+    checks.push(%[name:'legacy_surface_1200x600',status:'not_applicable',applicable:0,
+        detail:'old export-size assumption; logical destination 800x600 is separate; actual='+s1.surface_width+'x'+s1.surface_height]);
+    var expectedW=0+obj.resource.expected_width,expectedH=0+obj.resource.expected_height;
+    checks.push(%[name:'bind_surface_catalog',status:'checked',applicable:1,
+        ok:(expectedW>0 && expectedH>0 && s1.surface_width==expectedW && s1.surface_height==expectedH)?1:0,
+        detail:'actual='+s1.surface_width+'x'+s1.surface_height+' catalog='+expectedW+'x'+expectedH+' logical_destination=800x600']);
+    if (checks[checks.count-1].ok!=1) failed++;
+    var releasedLayer=obj.layer;
+    var v = OTAObjectSetVisible(manager, 0, 1);
+    checks.push(%[name: 'visible', ok: (v.visible == 1 && v.state.layer_visible == 1) ? 1 : 0,
+                 detail: '' + v.visible]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var m = OTAObjectMove(manager, 0, 7, 11);
+    checks.push(%[name: 'move', ok: (m.state.layer_left == 7 && m.state.layer_top == 11) ? 1 : 0,
+                 detail: m.state.layer_left + ',' + m.state.layer_top]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var p = OTAObjectPanTo(manager, 0, 107, 1);
+    var now = 0;
+    try { now = 0 + System.getTickCount(); } catch (e) { now = 0; }
+    var u = OTAObjectUpdate(manager, now + 2);
+    var s2 = OTAObjectState(manager, obj);
+    checks.push(%[name: 'pan_update', ok: (p.ok == 1 && u >= 1 && s2.x >= 100) ? 1 : 0,
+                 detail: 'x=' + s2.x + ' updated=' + u]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var dump = OTAObjectDump(manager, 0, 'selfcheck');
+    checks.push(%[name: 'dump', ok: (dump != '') ? 1 : 0, detail: dump]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var rel = OTAObjectRelease(manager, 0);
+    var s3 = OTAObjectState(manager, obj);
+    checks.push(%[name: 'release', ok: (rel.ok == 1 && s3.resource_present == 0 &&
+                 s3.layer_present == 0 && s3.name == '' && !(isvalid releasedLayer)) ? 1 : 0,
+                 detail: OTAObjText(s3.resource_status)]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var result = %[ok: (failed == 0) ? 1 : 0, failed: failed, checks: checks, applicable:7, not_applicable:1,
+                   dump: dump, object_index: 0];
+    OTAObjLog('[OTA][OBJECT] selfcheck result=' +
+        ((failed == 0) ? 'PASS' : 'FAIL') +
+        ' failed=' + failed + ' checks=' + checks.count + ' applicable=7 not_applicable=1 legacy_size=not_applicable' +
+        ' surface=' + s1.surface_width + 'x' + s1.surface_height +
+        ' dump=' + dump + ' release=' + OTAObjText(s3.resource_status));
+    return result;
+}
+
+function OTAObjectManagerSnapshot(manager) {
+    var out = [];
+    if (OTAObjMissing(manager) || OTAObjMissing(manager.objects)) return out;
+    for (var i = 0; i < manager.objects.count; i = i + 1)
+        out.push(OTAObjectState(manager, manager.objects[i]));
+    return out;
+}
+
+function OTAObjectManagerDescribe(manager) {
+    if (OTAObjMissing(manager)) return %[ok: 0];
+    return %[
+        ok: 1,
+        schema: 'ota-object-manager/1',
+        version: OTAObjectManagerVersion,
+        serial: 0 + manager.serial,
+        ctx: 0 + manager.ctx,
+        table: 0 + manager.table,
+        slot_count: 0 + manager.slot_count,
+        object_size: OTAObjectStructSize,
+        objects: OTAObjectManagerSnapshot(manager),
+        resource_loads: 0 + manager.resource_loads,
+        resource_fails: 0 + manager.resource_fails,
+        last_action: OTAObjText(manager.last_action),
+        last_dump: OTAObjText(manager.last_dump),
+        resource_module: OTAObjText(global.OTAResourceVersion),
+        motions: OTAObjectManagerMotionStats(manager),
+        motion_constructor_version: OTAObjText(manager.motion_constructor_version),
+        motion_constructor_present: (global.OTAObjectConstructorInvoke instanceof 'Function') ? 1 : 0
+    ];
+}
+
+function OTAObjectManagerShutdown(manager) {
+    if (OTAObjMissing(manager)) return 0;
+    if (!OTAObjMissing(manager.motions)) {
+        var mi = 0;
+        while (mi < manager.motions.count) {
+            var motion = manager.motions[mi];
+            if (!OTAObjMissing(motion)) OTAObjectManagerReleaseMotion(manager, motion);
+            mi = mi + 1;
+        }
+        manager.motions = [];
+    }
+    if (!OTAObjMissing(manager.objects)) {
+        for (var i = 0; i < manager.objects.count; i = i + 1) {
+            var obj = manager.objects[i];
+            UOTAReleaseObjectSurface(manager, i, obj);
+            obj.resource = void;
+            obj.layer = void;
+        }
+    }
+    if (global.OTAObjectManagerCurrent == manager)
+        global.OTAObjectManagerCurrent = void;
+    OTAObjLog('[OTA][OBJECT] manager shutdown ctx=' + (0 + manager.ctx));
+    return 1;
+}
+
+// Field contract: every offset used by this module, with evidence status.
+// "known" means the offset and reset/assignment behaviour are directly
+// evidenced; "unknown" means the byte range is preserved/zeroed but its
+// semantics are not guessed.
+function OTAObjectFieldContract() {
+    return [
+        %[offset: 0x00, size: 0x20, name: 'name', status: 'known',
+          evidence: '0x439FE0 calls lstrcmpiA/lstrcpynA on object+0 (limit 0x20)'],
+        %[offset: 0x20, size: 1, name: 'state20', status: 'unknown',
+          evidence: '0x431DA0 zeroes it; semantics not derived'],
+        %[offset: 0x40, size: 4, name: 'field40', status: 'unknown',
+          evidence: '0x431DA0/0x439FE0 zero it; 0x43A1D0 sets it'],
+        %[offset: 0x44, size: 4, name: 'bg_type', status: 'known',
+          evidence: '0x439FE0 parses BG<number><letter>; A/E -> 1, B/C/D/F -> 2'],
+        %[offset: 0x48, size: 1, name: 'flag48', status: 'unknown',
+          evidence: '0x431DA0 zeroes it; no write site observed'],
+        %[offset: 0x49, size: 1, name: 'flag49', status: 'unknown',
+          evidence: '0x439FE0 compares/zeroes it'],
+        %[offset: 0x4c, size: 4, name: 'field4c', status: 'unknown',
+          evidence: '0x439FE0 compares/zeroes it'],
+        %[offset: 0x50, size: 4, name: 'field50', status: 'unknown',
+          evidence: '0x439FE0 compares/zeroes it; 0x435FE0 writes it'],
+        %[offset: 0x54, size: 4, name: 'field54', status: 'unknown',
+          evidence: '0x439FE0 compares/zeroes it; 0x435FE0 writes it'],
+        %[offset: 0x58, size: 4, name: 'source_rect_left', status: 'known',
+          evidence: '0x431DA0/0x439FE0 set it to -1; op42 0x43a720 writes left; 0x438050 draws the rect when >= 0'],
+        %[offset: 0x5c, size: 4, name: 'source_rect_top', status: 'known',
+          evidence: 'op42 0x43a720 writes top; 0x438050 passes +0x58..+0x64 to 0x44fc50'],
+        %[offset: 0x60, size: 4, name: 'source_rect_right', status: 'known',
+          evidence: 'op42 0x43a720 writes left+width; 0x438050 passes +0x58..+0x64 to 0x44fc50'],
+        %[offset: 0x64, size: 4, name: 'source_rect_bottom', status: 'known',
+          evidence: 'op42 0x43a720 writes top+height; 0x438050 passes +0x58..+0x64 to 0x44fc50'],
+        %[offset: 0x68, size: 4, name: 'field68', status: 'unknown',
+          evidence: '0x439FE0 zeroes it and compares as float'],
+        %[offset: 0x70, size: 4, name: 'field70', status: 'unknown',
+          evidence: '0x435B50 tests it == 1'],
+        %[offset: 0x7c, size: 4, name: 'field7c', status: 'unknown',
+          evidence: '0x435B50/0x436780 branch on 2 and 4..7'],
+        %[offset: 0xc4, size: 4, name: 'track_c4', status: 'unknown',
+          evidence: '0x439EB0 allocates a 0x88-byte object and stores it here'],
+        %[offset: 0x150, size: 4, name: 'res150', status: 'known',
+          evidence: '0x435B20/0x431E10 release it via global resource manager'],
+        %[offset: 0x154, size: 4, name: 'res154', status: 'unknown',
+          evidence: '0x431E10 releases it; 0x436780 uses it'],
+        %[offset: 0x158, size: 4, name: 'res158', status: 'unknown',
+          evidence: '0x431E10 releases it; 0x436780 uses it'],
+        %[offset: 0x15c, size: 4, name: 'res15c', status: 'unknown',
+          evidence: '0x435B50/0x431E10 use it'],
+        %[offset: 0x160, size: 4, name: 'field160', status: 'unknown',
+          evidence: '0x431DA0/0x431E10 zero it'],
+        %[offset: 0x164, size: 0, name: 'end', status: 'known',
+          evidence: 'array stride 0x164 from 0x4315C2 construction']
+    ];
+}

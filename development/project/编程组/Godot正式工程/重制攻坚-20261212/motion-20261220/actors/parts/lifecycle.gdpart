@@ -1,0 +1,146 @@
+
+# Isolated host for the post-story QA. Registration, pause, seek, reset and
+# stock_state() all run on the shipped bridge with its actual Node lifecycle.
+class Clock extends "res://motion/bridge.gd":
+	var actors: Node
+	var active := false
+	var _stage_canvas: Node
+	var _playing := true
+	var _progress_modes := {"busy":false}
+	var _confirm := {"visible":false}
+	var _navigation := {"visible":false}
+	var _overlay: Node
+	var _age_rating := {"ready":true}
+	var _ui := {"mode":"","pending_quick_load":null}
+	var _state := {"kind":"line"}
+	var _progress_epoch := 2
+	var _restoring := false
+	var _applying_route := false
+	var _prelude_restore_pending := false
+	var _quick_load_owner := 0
+	var _force_skip_keys := []
+	var _chapter_modifier_keys := []
+	var _np_fast_input := []
+
+	func _init() -> void:
+		_host = self
+		_accepted = true
+		_accepted_epoch = _progress_epoch
+		_accepted_state = _state
+		_row = {"source":"Prelude","scene":"02_02a.sob","step":"test","epoch":2,"visit_id":"after-home"}
+
+	func _stock_context() -> Dictionary:
+		return _row.duplicate() if _stock_clock() == 1 else {}
+
+	func _story_live() -> bool:
+		return active
+
+	func _request(key: String) -> Variant:
+		return actors if active and key == "actors" else null
+
+
+func _loaded_stages() -> Dictionary:
+	var results := {}
+	for entry: String in TEN_CLASSES:
+		var resource := load("res://"+entry) as Script
+		var loaded := resource != null and resource.can_instantiate()
+		var stage: Variant = resource.new() if loaded else null
+		var base: String = resource.get_base_script().resource_path if loaded and resource.get_base_script() else ""
+		var ok: bool = loaded and stage is Control and stage.has_method(&"rerender") \
+			and stage.has_method(&"execute_candidate_plan") and stage.has_method(&"_portrait_rows") \
+			and stage.has_method(&"_start_transition") and base == TEN_CLASSES[entry]
+		_check(ok,"template/"+entry)
+		results[entry] = {"instantiated":ok,"base":base}
+		if is_instance_valid(stage):
+			stage.free()
+	_check(results.size()==10,"all-subclasses")
+	return results
+
+
+func _lifecycle(host: Node, gate: Clock, a: Dictionary, b: Dictionary, front: int, missing: bool) -> Dictionary:
+	var stage: Variant = load("res://candidate_stage_02.gd").new()
+	stage.size = Vector2(800,600)
+	gate.active = missing
+	gate.add_child(stage)
+	stage.set_process(false)
+	# Both physical orders must resolve in the same process frame.
+	stage.front = front
+	var header := int(Art._header_state)
+	if missing:
+		Art._header_state = -1
+	stage._actor(front,0,a)
+	stage._copy()
+	stage._actor(1-front,0,b)
+	stage._start_transition(300,"cross")
+	Art._header_state = header
+	var current: TextureRect = stage._portrait_rows(stage.front)["0"].node
+	var former: TextureRect = stage._portrait_rows(1-stage.front)["0"].node
+	var delay: Variant = current.get_node_or_null(Pages.HOLD)
+	var mirror: Variant = former.get_node_or_null(Pages.ECHO)
+	var label := ("unavailable" if missing else "static")+str(front)
+	var report := {"front":front,"missing":missing,"start":gate._stock_nodes.size()}
+	_check(delay!=null and mirror!=null and gate._stock_nodes.size()==2,label+"/registered")
+	_check(not gate.is_processing() and not current.has_node(Hooks.CHILD) and not former.has_node(Hooks.CHILD),label+"/idle")
+	if delay==null or mirror==null:
+		stage.free()
+		return report
+	_check(delay.process_priority<mirror.process_priority,label+"/process-priority")
+	delay.born = -1
+	delay._process(0.050)
+	gate._overlay = stage
+	gate._sync_pause()
+	delay._process(0.300)
+	_check(is_equal_approx(delay.remaining,0.100) and delay.stock_paused and mirror.stock_paused,label+"/pause")
+	report.paused_ms = roundi(delay.remaining*1000)
+	await RenderingServer.frame_post_draw
+	gate._overlay = null
+	gate._sync_pause()
+	delay._process(0.099)
+	_check(delay.is_inside_tree() and delay.remaining>0 and mirror.base==a.texture,label+"/149")
+	var before := _sha_here(stage.viewports[stage.front])
+	_check(before==_sha_here(stage.viewports[1-stage.front]),label+"/before")
+	# At the next complete engine process the last millisecond expires.
+	# Read immediately at post_draw, before any second process or settling frame.
+	await host.get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	var after := _sha_here(stage.viewports[stage.front])
+	var target: Texture2D = current.texture
+	_check(not current.has_node(Pages.HOLD) and mirror.base==target and gate._stock_nodes.size()==1,label+"/first-frame")
+	_check(before!=after and after==_sha_here(stage.viewports[1-stage.front]),label+"/same-render")
+	report["frames"] = [before,after]
+	stage._finish_transition()
+	_check(gate._stock_nodes.is_empty(),label+"/after-finish")
+	for mode: String in ["fast","restore","replacement","missed-fast"]:
+		stage._copy()
+		stage._actor(1-stage.front,0,a if current.texture==b.texture else b)
+		if missing:
+			Art._header_state = -1
+		stage._start_transition(300,"cross")
+		Art._header_state = header
+		current = stage._portrait_rows(stage.front)["0"].node
+		former = stage._portrait_rows(1-stage.front)["0"].node
+		delay = current.get_node_or_null(Pages.HOLD)
+		_check(delay!=null and former.has_node(Pages.ECHO),label+"/"+mode+"/before")
+		if mode=="fast":
+			gate.enter_fast()
+		elif mode=="restore":
+			gate._stock_changed(true)
+		elif mode=="replacement":
+			gate._release("test-reset")
+		else:
+			gate._ui.mode="快进"
+			if delay:
+				delay._process(0.2)
+			var old_layer: Variant = former.get_node_or_null(Pages.ECHO)
+			if old_layer:
+				old_layer._process(0.2)
+			gate._ui.mode=""
+		var clean: bool = gate._stock_nodes.is_empty() and not current.has_node(Pages.HOLD) \
+			and not former.has_node(Pages.ECHO) and current.self_modulate.a==1 and former.self_modulate.a==1
+		_check(clean,label+"/"+mode+"/closed")
+		report[mode]=clean
+		stage._finish_transition()
+	stage.free()
+	gate.active=false
+	_check(gate._stock_nodes.is_empty() and not gate.is_processing(),label+"/inactive")
+	return report

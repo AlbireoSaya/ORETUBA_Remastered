@@ -1,0 +1,855 @@
+// r_scene_bgm_crossfade_product.tjs
+// Product adapter for canonical RBgmCrossCreate/RBgmCrossInit/RBgmCrossUpdate.
+// It owns the two physical BGM buffers (UIAudioBgm + one standard second
+// WaveSoundBuffer) and never rewrites those canonical functions or their
+// scheduler.  Cross jobs are advanced from the existing K05 business timer.
+
+var RBgmCrossfadeProductVersion = 'r-bgm-crossfade-product/1';
+var RBgmCrossfadeProductCurrent = void;
+var RBgmCrossfadeProductSecondary = null;
+var RBgmCrossfadeProductSecondaryOk = 0;
+
+function RBCPGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RBCPMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RBCPIsFunction(v)
+{
+    if (RBCPMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch(e) { }
+    return (typeof v == 'Function') ? 1 : 0;
+}
+
+function RBCPInt(v, d)
+{
+    if (typeof v == 'Integer') return 0 + v;
+    return d;
+}
+
+function RBCPClamp100(v)
+{
+    var n = 0 + v;
+    if (n < 0) n = 0;
+    if (n > 100) n = 100;
+    return Math.floor(n);
+}
+
+function RBCPExceptionText(e)
+{
+    if (RBCPMissing(e)) return 'void';
+    try { if (!RBCPMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+function RBCPBufferStatus(buffer)
+{
+    if (RBCPMissing(buffer)) return '';
+    try { return '' + buffer.status; } catch(e) { return ''; }
+}
+
+function RBCPBufferVolume(buffer)
+{
+    if (RBCPMissing(buffer)) return 0;
+    try { return Math.floor(0 + buffer.volume); } catch(e) { return 0; }
+}
+
+function RBCPSetBufferVolume(buffer, physical)
+{
+    if (RBCPMissing(buffer)) return 0;
+    try { buffer.volume = physical; return 1; } catch(e) { return 0; }
+}
+
+function RBCPCreateWaveBuffer()
+{
+    var win = RBCPGlobal('Window');
+    if (RBCPMissing(win)) return void;
+    try { return new WaveSoundBuffer(win); } catch(e) { return void; }
+}
+
+function RBCPScale100(value)
+{
+    var v = RBCPClamp100(value);
+    var scale = RBCPGlobal('uiAudioScaleVol');
+    if (RBCPIsFunction(scale))
+    {
+        try
+        {
+            var call = scale incontextof global;
+            return 0 + call(v);
+        }
+        catch(e) { }
+    }
+    return Math.floor(v * 1000);
+}
+
+function RBCPPlayerPhysicalVolume(player)
+{
+    if (RBCPMissing(player)) return 0;
+    return RBCPBufferVolume(player.buffer);
+}
+
+function RBCPPlayerSetVolume100(player, value)
+{
+    if (RBCPMissing(player) || RBCPMissing(player.buffer)) return 0;
+    var v = RBCPClamp100(value);
+    var physical = RBCPScale100(v);
+    player.lastVolume100 = v;
+    player.lastVolumePhysical = physical;
+    return RBCPSetBufferVolume(player.buffer, physical);
+}
+
+function RBCPPathExists(product, path)
+{
+    var p = '' + path;
+    if (p == '') return 0;
+    if (!RBCPMissing(product) && !RBCPMissing(product.path_exists))
+    {
+        var f = product.path_exists;
+        if (RBCPIsFunction(f))
+        {
+            try
+            {
+                var call = f incontextof product;
+                return ((0 + call(p)) != 0) ? 1 : 0;
+            }
+            catch(e) { return 0; }
+        }
+    }
+    var storages = RBCPGlobal('Storages');
+    if (RBCPMissing(storages)) return 0;
+    var sf = storages.isExistentStorage;
+    if (!RBCPIsFunction(sf)) return 0;
+    try
+    {
+        var sc = sf incontextof storages;
+        return (sc(p) == true) ? 1 : 0;
+    }
+    catch(e2) { return 0; }
+}
+
+function RBCPProductTargetVolume100()
+{
+    var product = this;
+    if (!RBCPMissing(product.options_target_volume100))
+        return RBCPClamp100(product.options_target_volume100);
+    var pres = product.presentation;
+    if (!RBCPMissing(pres) && !RBCPMissing(pres.bgmTargetVolume100))
+    {
+        var f = pres.bgmTargetVolume100;
+        if (RBCPIsFunction(f))
+        {
+            try { var c = f incontextof pres; return RBCPClamp100(c()); }
+            catch(e) { }
+        }
+    }
+    var v = 100;
+    var uf = RBCPGlobal('uiAudioVol');
+    if (RBCPIsFunction(uf))
+    {
+        try { var uc = uf incontextof global; v = 0 + uc('vol_bgm'); }
+        catch(e2) { v = 100; }
+    }
+    var mute = 0;
+    var sf = RBCPGlobal('UISettingGet');
+    if (RBCPIsFunction(sf))
+    {
+        try { var sc = sf incontextof global; mute = (('' + sc('mute_vol_bgm')) == 'on') ? 1 : 0; }
+        catch(e3) { mute = 0; }
+    }
+    if (mute == 1) v = 0;
+    return RBCPClamp100(v);
+}
+
+function RBCPProductPrepare(host)
+{
+    var product = this;
+    var manager = product.manager;
+    if (RBCPMissing(manager) || RBCPMissing(manager.players)
+        || manager.players.count < 2)
+        throw new Exception('RBCP_PRODUCT_MANAGER_PLAYERS_MISSING');
+    var target = product.targetVolume100();
+    var i = 0;
+    while (i < 2)
+    {
+        var p = manager.players[i];
+        if (RBCPMissing(p))
+            throw new Exception('RBCP_PRODUCT_PLAYER_MISSING:' + i);
+        p.index = i;
+        p.targetVolume = target;
+        if (RBCPMissing(p.fieldE4)) p.fieldE4 = 0;
+        if (RBCPMissing(p.byteE8)) p.byteE8 = 0;
+        if (RBCPMissing(p.currentPath)) p.currentPath = null;
+        if (RBCPMissing(p.secondPath)) p.secondPath = null;
+        if (RBCPMissing(p.buffer))
+            throw new Exception('RBCP_PRODUCT_PLAYER_BUFFER_MISSING:' + i);
+        i = i + 1;
+    }
+    var active = -1;
+    if (RBCPBufferStatus(manager.players[0].buffer) == 'play') active = 0;
+    else if (RBCPBufferStatus(manager.players[1].buffer) == 'play') active = 1;
+    if (active == 0 && (RBCPMissing(manager.players[0].currentPath)
+        || ('' + manager.players[0].currentPath) == ''))
+    {
+        var hostPath = '';
+        if (!RBCPMissing(host) && !RBCPMissing(host.player)
+            && !RBCPMissing(host.player.currentPath))
+            hostPath = '' + host.player.currentPath;
+        if (hostPath != '') manager.players[0].currentPath = hostPath;
+        else if (!RBCPMissing(product.initial_path) && ('' + product.initial_path) != '')
+            manager.players[0].currentPath = '' + product.initial_path;
+    }
+    if (active < 0 && !RBCPMissing(product.initial_path)
+        && ('' + product.initial_path) != '')
+    {
+        active = 0;
+        if (RBCPMissing(manager.players[0].currentPath)
+            || ('' + manager.players[0].currentPath) == '')
+            manager.players[0].currentPath = '' + product.initial_path;
+    }
+    if (active < 0) active = 0;
+    manager.currentIndex = active;
+    manager.selectedFlag = active;
+    if (RBCPMissing(manager.stateFlag20D)) manager.stateFlag20D = 0;
+    if (RBCPMissing(manager.enable208)) manager.enable208 = 1;
+    if (RBCPMissing(manager.enable209)) manager.enable209 = 1;
+    if (RBCPMissing(manager.arg1EC)) manager.arg1EC = 0;
+    product.prepare_count = (0 + product.prepare_count) + 1;
+    return target;
+}
+
+function RBCPProductFinalize(job)
+{
+    var product = this;
+    var manager = product.manager;
+    var idx = 0 + manager.currentIndex;
+    if (idx < 0 || idx > 1) idx = 0;
+    var p = manager.players[idx];
+    var path = '';
+    var second = '';
+    var playing = 0;
+    if (!RBCPMissing(p))
+    {
+        if (!RBCPMissing(p.currentPath)) path = '' + p.currentPath;
+        if (!RBCPMissing(p.secondPath)) second = '' + p.secondPath;
+        playing = (RBCPBufferStatus(p.buffer) == 'play') ? 1 : 0;
+    }
+    if (playing == 0) { path = ''; second = ''; }
+    var host = product.host;
+    if (!RBCPMissing(host) && !RBCPMissing(host.player))
+    {
+        host.player.currentPath = path;
+        host.player.secondPath = second;
+        host.player.targetVolume = RBCPPlayerPhysicalVolume(p);
+    }
+    if (!RBCPMissing(host) && !RBCPMissing(host.business))
+    {
+        host.business.bgm_path = path;
+        host.business.bgm_second_path = second;
+        if (RBCPIsFunction(host.jobCount))
+        {
+            var jc = host.jobCount incontextof host;
+            host.business.bgm_job_is_pending = (jc() > 0) ? 1 : 0;
+        }
+    }
+    try { global.UIAudioBgmCur = path; } catch(e) { }
+    product.active_slot = (playing == 1) ? idx : -1;
+    product.finalize_count = (0 + product.finalize_count) + 1;
+    job.cross_finalized = 1;
+    return 0;
+}
+
+function RBCPProductCancel(job)
+{
+    var product = this;
+    var manager = product.manager;
+    var newIdx = -1;
+    if (!RBCPMissing(job) && !RBCPMissing(job.cross_new_index))
+    {
+        newIdx = 0 + job.cross_new_index;
+        if (newIdx < 0 || newIdx > 1) newIdx = -1;
+    }
+    if (newIdx >= 0 && !RBCPMissing(manager.players[newIdx]))
+    {
+        var np = manager.players[newIdx];
+        if (RBCPBufferStatus(np.buffer) == 'play')
+        {
+            try { np.buffer.stop(); } catch(e) { }
+            np.stop_count = (0 + np.stop_count) + 1;
+        }
+        np.active = 0;
+        np.playing = 0;
+    }
+    var oldIdx = 0 + manager.currentIndex;
+    if (oldIdx < 0 || oldIdx > 1) oldIdx = 0;
+    var op = manager.players[oldIdx];
+    var oldPath = '';
+    if (!RBCPMissing(op) && !RBCPMissing(op.currentPath)
+        && RBCPBufferStatus(op.buffer) == 'play')
+        oldPath = '' + op.currentPath;
+    var host = product.host;
+    if (!RBCPMissing(host) && !RBCPMissing(host.player))
+    {
+        host.player.currentPath = oldPath;
+        host.player.secondPath = '';
+        host.player.targetVolume = RBCPPlayerPhysicalVolume(op);
+    }
+    if (!RBCPMissing(host) && !RBCPMissing(host.business))
+    {
+        host.business.bgm_path = oldPath;
+        host.business.bgm_second_path = '';
+    }
+    try { global.UIAudioBgmCur = oldPath; } catch(e2) { }
+    product.active_slot = (oldPath != '') ? oldIdx : -1;
+    product.cancel_count = (0 + product.cancel_count) + 1;
+    job.cross_cancelled = 1;
+    return 0;
+}
+
+function RBCPProductDiscard(job)
+{
+    var product = this;
+    var manager = product.manager;
+    var newIdx = -1;
+    if (!RBCPMissing(job) && !RBCPMissing(job.cross_new_index))
+    {
+        newIdx = 0 + job.cross_new_index;
+        if (newIdx < 0 || newIdx > 1) newIdx = -1;
+    }
+    if (newIdx >= 0 && newIdx != manager.currentIndex
+        && !RBCPMissing(manager.players[newIdx]))
+    {
+        var p = manager.players[newIdx];
+        if (RBCPBufferStatus(p.buffer) == 'play')
+        {
+            try { p.buffer.stop(); } catch(e) { }
+            p.stop_count = (0 + p.stop_count) + 1;
+        }
+        p.active = 0;
+        p.playing = 0;
+    }
+    product.discard_count = (0 + product.discard_count) + 1;
+    return 0;
+}
+
+function RBCPProductTick(queue, tick, backend, host)
+{
+    var product = this;
+    if (RBCPMissing(queue) || RBCPMissing(queue.jobs)
+        || typeof queue.jobs.count != 'Integer')
+        throw new Exception('RBCP_PRODUCT_QUEUE_MISSING');
+    if (RBCPMissing(backend))
+        throw new Exception('RBCP_PRODUCT_BACKEND_MISSING');
+    var t = RBCPInt(tick, 0) & 0xffffffff;
+    var i = 0;
+    while (i < queue.jobs.count)
+    {
+        var job = queue.jobs[i];
+        if (RBCPMissing(job))
+        {
+            queue.jobs.erase(i);
+            if (queue.count > 0) queue.count = queue.count - 1;
+            continue;
+        }
+        var paused = RBCPInt(job.pausedWord, 0) & 0xffffffff;
+        var kill = RBCPInt(job.killByte, 0) & 0xff;
+        var due = RBCPInt(job.dueTick, 0) & 0xffffffff;
+        var del = 0;
+        var ret = 0;
+        if (paused != 0)
+        {
+            if (kill != 0) del = 1;
+            else { i = i + 1; continue; }
+        }
+        else if (kill != 0) del = 1;
+        else if (t < due) { i = i + 1; continue; }
+        else
+        {
+            try { ret = RBgmCrossUpdate(job.fadeState, t, backend) & 0xffffffff; }
+            catch(e)
+            {
+                product.last_error = 'RBCP_PRODUCT_CROSS_UPDATE:' + RBCPExceptionText(e);
+                job.killByte = 1;
+                del = 1;
+            }
+            if (del == 0 && ret != 0)
+            {
+                product.finalize(job);
+                del = 1;
+            }
+            if (del == 0)
+            {
+                var remaining = RBCPInt(job.remaining, 0) & 0xffffffff;
+                if (remaining != 0)
+                {
+                    remaining = (remaining - 1) & 0xffffffff;
+                    job.remaining = remaining;
+                    if (remaining == 0) del = 1;
+                }
+                var interval = RBCPInt(job.interval, 0) & 0xffffffff;
+                if (interval != 0)
+                {
+                    var nextDue = (due + interval) & 0xffffffff;
+                    job.dueTick = nextDue;
+                    if (t >= nextDue) job.dueTick = (t + interval) & 0xffffffff;
+                }
+            }
+        }
+        if (del == 1)
+        {
+            if (ret != 1) product.cancel(job);
+            RBgmSchedulerDelete(queue, job);
+        }
+        else
+            i = i + 1;
+    }
+    product.tick_count = (0 + product.tick_count) + 1;
+    return queue.count;
+}
+
+function RBCPProductActiveIndex()
+{
+    var product = this;
+    var manager = product.manager;
+    var idx = 0 + manager.currentIndex;
+    if (idx < 0 || idx > 1) idx = 0;
+    if (RBCPBufferStatus(manager.players[idx].buffer) == 'play') return idx;
+    if (RBCPBufferStatus(manager.players[0].buffer) == 'play') return 0;
+    if (RBCPBufferStatus(manager.players[1].buffer) == 'play') return 1;
+    return -1;
+}
+
+function RBCPProductActiveBufferVolume()
+{
+    var idx = this.activeIndex();
+    if (idx < 0) return 0;
+    return RBCPBufferVolume(this.manager.players[idx].buffer);
+}
+
+function RBCPProductSetActiveVolumePhysical(value)
+{
+    var idx = this.activeIndex();
+    if (idx < 0) return 0;
+    var physical = RBCPInt(value, 0);
+    if (physical < 0) physical = 0;
+    if (physical > 100000) physical = 100000;
+    RBCPSetBufferVolume(this.manager.players[idx].buffer, physical);
+    return 0;
+}
+
+function RBCPProductIsPlaying()
+{
+    return (this.activeIndex() >= 0) ? 1 : 0;
+}
+
+function RBCPProductStopAll()
+{
+    var product = this;
+    var manager = product.manager;
+    var i = 0;
+    while (i < 2)
+    {
+        var p = manager.players[i];
+        if (!RBCPMissing(p))
+        {
+            if (RBCPBufferStatus(p.buffer) == 'play')
+            {
+                try { p.buffer.stop(); } catch(e) { }
+                p.stop_count = (0 + p.stop_count) + 1;
+            }
+            p.active = 0;
+            p.playing = 0;
+            p.currentPath = null;
+            p.secondPath = null;
+        }
+        i = i + 1;
+    }
+    manager.currentIndex = 0;
+    manager.selectedFlag = 0;
+    manager.stateFlag20D = 0;
+    var host = product.host;
+    if (!RBCPMissing(host) && !RBCPMissing(host.player))
+    {
+        host.player.currentPath = '';
+        host.player.secondPath = '';
+        host.player.targetVolume = 0;
+    }
+    if (!RBCPMissing(host) && !RBCPMissing(host.business))
+    {
+        host.business.bgm_path = '';
+        host.business.bgm_second_path = '';
+    }
+    try { global.UIAudioBgmCur = ''; } catch(e2) { }
+    product.active_slot = -1;
+    product.stop_all_count = (0 + product.stop_all_count) + 1;
+    return 0;
+}
+
+function RBCPProductStatus()
+{
+    var p = this;
+    var m = p.manager;
+    return %[
+        ok:1, version:RBgmCrossfadeProductVersion,
+        manager_index:m.currentIndex, selected:m.selectedFlag, state20d:m.stateFlag20D,
+        p0_status:RBCPBufferStatus(m.players[0].buffer),
+        p0_volume:RBCPBufferVolume(m.players[0].buffer),
+        p0_path:('' + m.players[0].currentPath),
+        p1_status:RBCPBufferStatus(m.players[1].buffer),
+        p1_volume:RBCPBufferVolume(m.players[1].buffer),
+        p1_path:('' + m.players[1].currentPath),
+        prepare:p.prepare_count, tick:p.tick_count, finalize:p.finalize_count,
+        cancel:p.cancel_count, discard:p.discard_count,
+        play:p.play_count, stop:p.stop_count, load:p.load_count,
+        volume_writes:p.volume_write_count, last_error:p.last_error
+    ];
+}
+
+function RBCPProductSummary()
+{
+    var p = this;
+    var s = p.status();
+    return 'bgm-crossfade ' + s.version + ' index=' + s.manager_index
+        + ' p0=' + s.p0_status + '/' + s.p0_volume
+        + ' p1=' + s.p1_status + '/' + s.p1_volume
+        + ' tick=' + s.tick + ' final=' + s.finalize + ' cancel=' + s.cancel
+        + ' last_error=' + s.last_error;
+}
+
+function RBCPBackendDispatchClear(dispatcher, eventId)
+{
+    var product = this.product;
+    var host = product.host;
+    if (RBCPMissing(host) || !RBCPIsFunction(host.dispatchClear)) return 0;
+    var call = host.dispatchClear incontextof host;
+    this.clear_count = (0 + this.clear_count) + 1;
+    return call(dispatcher, eventId);
+}
+
+function RBCPBackendLock(manager)
+{
+    this.lock_count = (0 + this.lock_count) + 1;
+    return 0;
+}
+
+function RBCPBackendUnlock(manager)
+{
+    this.unlock_count = (0 + this.unlock_count) + 1;
+    return 0;
+}
+
+function RBCPBackendComparePath(a, b)
+{
+    if (RBCPMissing(b)) return 1;
+    return (('' + a) == ('' + b)) ? 0 : 1;
+}
+
+function RBCPBackendEligibility(target)
+{
+    var slot = -1;
+    if (typeof target == 'Integer') slot = 0 + target;
+    else if (!RBCPMissing(target) && typeof target == 'Object'
+        && !RBCPMissing(target.index)) slot = 0 + target.index;
+    if (slot < 0 || slot > 1) return 0;
+    var p = this.product.manager.players[slot];
+    if (RBCPMissing(p) || p.play_failed == 1) return 0;
+    return (RBCPBufferStatus(p.buffer) == 'play') ? 1 : 0;
+}
+
+function RBCPBackendSetVolume(target, value, mask, flag)
+{
+    var slot = -1;
+    if (typeof target == 'Integer') slot = 0 + target;
+    else if (!RBCPMissing(target) && typeof target == 'Object'
+        && !RBCPMissing(target.index)) slot = 0 + target.index;
+    if (slot < 0 || slot > 1) return 0;
+    var p = this.product.manager.players[slot];
+    if (RBCPMissing(p)) return 0;
+    RBCPPlayerSetVolume100(p, value);
+    this.volume_calls = (0 + this.volume_calls) + 1;
+    this.product.volume_write_count = (0 + this.product.volume_write_count) + 1;
+    return 0;
+}
+
+function RBCPBackendFreePath(path)
+{
+    if (RBCPMissing(path) || ('' + path) == '') return 0;
+    var key = '' + path;
+    var manager = this.product.manager;
+    var i = 0;
+    while (i < 2)
+    {
+        var p = manager.players[i];
+        if (!RBCPMissing(p))
+        {
+            var match = 0;
+            if (!RBCPMissing(p.currentPath) && ('' + p.currentPath) == key) match = 1;
+            if (!RBCPMissing(p.secondPath) && ('' + p.secondPath) == key) match = 1;
+            if (match == 1)
+            {
+                if (RBCPBufferStatus(p.buffer) == 'play')
+                {
+                    try { p.buffer.stop(); } catch(e) { }
+                    p.stop_count = (0 + p.stop_count) + 1;
+                }
+                p.active = 0;
+                p.playing = 0;
+                if (!RBCPMissing(p.currentPath) && ('' + p.currentPath) == key)
+                    p.currentPath = null;
+                if (!RBCPMissing(p.secondPath) && ('' + p.secondPath) == key)
+                    p.secondPath = null;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+function RBCPBackendLoadPlayer(player, pathA, pathB)
+{
+    var product = this.product;
+    var candidates = [];
+    if (!RBCPMissing(pathA) && ('' + pathA) != '') candidates.push('' + pathA);
+    if (!RBCPMissing(pathB) && ('' + pathB) != '')
+    {
+        var pb = '' + pathB;
+        if (candidates.count == 0 || candidates[0] != pb) candidates.push(pb);
+    }
+    var chosen = '';
+    var i = candidates.count - 1;
+    while (i >= 0)
+    {
+        if (RBCPPathExists(product, candidates[i]) == 1)
+        {
+            chosen = candidates[i];
+            break;
+        }
+        i = i - 1;
+    }
+    if (chosen == '') return 1;
+    var buffer = player.buffer;
+    if (RBCPMissing(buffer)) return 1;
+    try { buffer.stop(); } catch(e0) { }
+    try { buffer.open(chosen); }
+    catch(e)
+    {
+        product.last_error = 'RBCP_LOAD:' + RBCPExceptionText(e);
+        return 1;
+    }
+    player.loadedPath = chosen;
+    player.load_count = (0 + player.load_count) + 1;
+    product.load_count = (0 + product.load_count) + 1;
+    return 0;
+}
+
+function RBCPBackendAllocatePath(path)
+{
+    if (RBCPMissing(path) || ('' + path) == '') return null;
+    return '' + path;
+}
+
+function RBCPBackendConfigurePlayer(player, arg)
+{
+    player.configure_arg = RBCPInt(arg, 0);
+    this.configure_count = (0 + this.configure_count) + 1;
+    return 0;
+}
+
+function RBCPBackendAddJob(dispatcher, job, a0, a1, a2)
+{
+    var host = this.product.host;
+    if (RBCPMissing(host) || !RBCPIsFunction(host.addJob)) return 1;
+    var call = host.addJob incontextof host;
+    this.add_job_count = (0 + this.add_job_count) + 1;
+    return call(dispatcher, job, a0, a1, a2);
+}
+
+function RBCPBackendSelector(value)
+{
+    this.product.manager.selectedFlag = RBCPInt(value, 0);
+    this.selector_count = (0 + this.selector_count) + 1;
+    return 0;
+}
+
+function RBCPBackendPlay(slot, method)
+{
+    var product = this.product;
+    var s = RBCPInt(slot, -1);
+    if (s < 0 || s > 1) return 0;
+    var p = product.manager.players[s];
+    if (RBCPMissing(p) || RBCPMissing(p.buffer)) return 0;
+    if (RBCPMissing(p.loadedPath) || ('' + p.loadedPath) == '')
+    {
+        if (!RBCPMissing(p.currentPath) && ('' + p.currentPath) != ''
+            && RBCPPathExists(product, p.currentPath) == 1)
+        {
+            try { p.buffer.open('' + p.currentPath); }
+            catch(e0) { p.play_failed = 1; return 0; }
+            p.loadedPath = '' + p.currentPath;
+        }
+    }
+    var m = RBCPInt(method, 14);
+    try { p.buffer.loop = (m == 18) ? true : false; } catch(e1) { }
+    try { p.buffer.play(); }
+    catch(e2)
+    {
+        p.play_failed = 1;
+        product.last_error = 'RBCP_PLAY:' + RBCPExceptionText(e2);
+        return 0;
+    }
+    p.play_failed = 0;
+    p.playing = 1;
+    p.active = 1;
+    p.play_count = (0 + p.play_count) + 1;
+    product.play_count = (0 + product.play_count) + 1;
+    product.active_slot = s;
+    this.play_calls = (0 + this.play_calls) + 1;
+    var path = '';
+    if (!RBCPMissing(p.currentPath)) path = '' + p.currentPath;
+    if (path != '')
+    {
+        try { global.UIAudioBgmCur = path; } catch(e3) { }
+    }
+    var host = product.host;
+    if (!RBCPMissing(host) && !RBCPMissing(host.player))
+    {
+        host.player.currentPath = path;
+        host.player.secondPath = (RBCPMissing(p.secondPath) ? '' : '' + p.secondPath);
+        host.player.targetVolume = RBCPPlayerPhysicalVolume(p);
+    }
+    return 0;
+}
+
+function RBCPBackendStop(slot)
+{
+    var product = this.product;
+    var s = RBCPInt(slot, -1);
+    if (s < 0 || s > 1) return 0;
+    var p = product.manager.players[s];
+    if (RBCPMissing(p)) return 0;
+    try { p.buffer.stop(); } catch(e) { }
+    p.active = 0;
+    p.playing = 0;
+    p.stop_count = (0 + p.stop_count) + 1;
+    product.stop_count = (0 + product.stop_count) + 1;
+    if (product.active_slot == s) product.active_slot = -1;
+    this.stop_calls = (0 + this.stop_calls) + 1;
+    return 0;
+}
+
+function RBCPMakeBackend(product)
+{
+    var b = %[product:product, lock_count:0, unlock_count:0, selector_count:0,
+        clear_count:0, add_job_count:0, configure_count:0,
+        play_calls:0, stop_calls:0, volume_calls:0];
+    b.dispatchClear = RBCPBackendDispatchClear incontextof b;
+    b.lock = RBCPBackendLock incontextof b;
+    b.unlock = RBCPBackendUnlock incontextof b;
+    b.comparePath = RBCPBackendComparePath incontextof b;
+    b.eligibility = RBCPBackendEligibility incontextof b;
+    b.setVolume = RBCPBackendSetVolume incontextof b;
+    b.freePath = RBCPBackendFreePath incontextof b;
+    b.loadPlayer = RBCPBackendLoadPlayer incontextof b;
+    b.allocatePath = RBCPBackendAllocatePath incontextof b;
+    b.configurePlayer = RBCPBackendConfigurePlayer incontextof b;
+    b.addJob = RBCPBackendAddJob incontextof b;
+    b.selector = RBCPBackendSelector incontextof b;
+    b.play = RBCPBackendPlay incontextof b;
+    b.stop = RBCPBackendStop incontextof b;
+    return b;
+}
+
+function RBgmCrossfadeProductCreate(options)
+{
+    if (RBCPMissing(options) || typeof options != 'Object')
+        return %[ok:0, code:'RBCP_OPTIONS_REQUIRED'];
+    var host = options.host;
+    var manager = options.manager;
+    if (RBCPMissing(manager) || typeof manager != 'Object')
+        manager = %[stateFlag20D:0];
+    var buffers = options.buffers;
+    if (RBCPMissing(buffers) || typeof buffers != 'Object' || buffers.count < 2)
+    {
+        var primary = RBCPGlobal('UIAudioBgm');
+        var secondary = void;
+        var ensure = RBCPGlobal('uiAudioBgmSecondEnsure');
+        if (RBCPIsFunction(ensure))
+        {
+            try { var ec = ensure incontextof global; secondary = ec(); }
+            catch(e) { secondary = void; }
+        }
+        if (RBCPMissing(secondary) || secondary === null)
+            secondary = RBCPCreateWaveBuffer();
+        if (RBCPMissing(primary) || primary === null)
+            return %[ok:0, code:'RBCP_PRIMARY_BUFFER_MISSING'];
+        if (RBCPMissing(secondary) || secondary === null)
+            return %[ok:0, code:'RBCP_SECONDARY_BUFFER_MISSING'];
+        buffers = [primary, secondary];
+    }
+    var initialPath = options.initial_path;
+    if (RBCPMissing(initialPath) || ('' + initialPath) == '')
+    {
+        var cur = RBCPGlobal('UIAudioBgmCur');
+        if (!RBCPMissing(cur) && ('' + cur) != '') initialPath = '' + cur;
+    }
+    if (RBCPMissing(initialPath)) initialPath = '';
+    var target = 100;
+    if (!RBCPMissing(options.target_volume100))
+        target = RBCPClamp100(options.target_volume100);
+    var p0 = %[index:0, targetVolume:target, fieldE4:0, byteE8:0,
+        currentPath:((('' + initialPath) != '') ? ('' + initialPath) : null),
+        secondPath:null, buffer:buffers[0], loadedPath:'',
+        play_count:0, stop_count:0, load_count:0, lastVolume100:-1];
+    var p1 = %[index:1, targetVolume:target, fieldE4:0, byteE8:0,
+        currentPath:null, secondPath:null, buffer:buffers[1], loadedPath:'',
+        play_count:0, stop_count:0, load_count:0, lastVolume100:-1];
+    manager.players = [p0, p1];
+    manager.currentIndex = 0;
+    manager.selectedFlag = 0;
+    if (RBCPMissing(manager.stateFlag20D)) manager.stateFlag20D = 0;
+    if (RBCPMissing(manager.enable208)) manager.enable208 = 1;
+    if (RBCPMissing(manager.enable209)) manager.enable209 = 1;
+    if (RBCPMissing(manager.arg1EC)) manager.arg1EC = 0;
+    var product = %[
+        ok:1, version:RBgmCrossfadeProductVersion, host:host,
+        presentation:options.presentation, manager:manager, backend:void,
+        profile:(RBCPMissing(options.profile) ? '' : ('' + options.profile)),
+        buffers:buffers, initial_path:('' + initialPath),
+        path_exists:options.path_exists, options_target_volume100:options.target_volume100,
+        active_slot:-1, prepare_count:0, tick_count:0, finalize_count:0,
+        cancel_count:0, discard_count:0, play_count:0, stop_count:0,
+        load_count:0, volume_write_count:0, stop_all_count:0, last_error:''
+    ];
+    product.targetVolume100 = RBCPProductTargetVolume100 incontextof product;
+    product.prepare = RBCPProductPrepare incontextof product;
+    product.tick = RBCPProductTick incontextof product;
+    product.finalize = RBCPProductFinalize incontextof product;
+    product.cancel = RBCPProductCancel incontextof product;
+    product.discard = RBCPProductDiscard incontextof product;
+    product.stopAll = RBCPProductStopAll incontextof product;
+    product.activeIndex = RBCPProductActiveIndex incontextof product;
+    product.activeBufferVolume = RBCPProductActiveBufferVolume incontextof product;
+    product.setActiveVolumePhysical = RBCPProductSetActiveVolumePhysical incontextof product;
+    product.isPlaying = RBCPProductIsPlaying incontextof product;
+    product.status = RBCPProductStatus incontextof product;
+    product.summary = RBCPProductSummary incontextof product;
+    product.backend = RBCPMakeBackend(product);
+    RBgmCrossfadeProductCurrent = product;
+    return %[ok:1, product:product, backend:product.backend, manager:manager];
+}
+
+function RBgmCrossfadeProductStatus()
+{
+    var p = RBgmCrossfadeProductCurrent;
+    if (RBCPMissing(p)) return %[ok:0, code:'RBCP_PRODUCT_NOT_CREATED'];
+    try { return p.status(); }
+    catch(e) { return %[ok:0, code:'RBCP_STATUS_EXCEPTION', message:RBCPExceptionText(e)]; }
+}
+

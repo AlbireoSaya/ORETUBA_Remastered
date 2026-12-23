@@ -1,0 +1,114 @@
+// Versioned delta from 2919 page r04. Shares read marks, voice, timers and canonical completion.
+function OTAInputPageFinish(o,reason) {
+    var cursorCalled=0,cursorApplied=0;
+    if(o.options.control_mode=='source_fields'&&reason!='skip_initial_source') {
+        if(o.nonempty==1) {
+            var c=o.text.world.ctx;
+            if(OTA2919Read8(o.text,c+0x85a8)!=0) {
+                if((OTA2919Read8(o.text,o.options.config_address+0x64)&1)!=0) {
+                    var p=o.source_ports;
+                    if(typeof p.voiceStop!='Object'||!(p.voiceStop instanceof 'Function'))throw new Exception('OTA2919_ADVANCE_VOICE_STOP_UNBOUND');
+                    if(OTA2919Missing(o.audio)||!(isvalid o.audio)||global.UIAudioVoice!==o.audio)throw new Exception('OTA2919_VOICE_CHANNEL_OWNER_CHANGED');
+                    var fn=p.voiceStop incontextof p;fn(6,o.audio);
+                    if(global.UIAudioVoice!==o.audio||!(isvalid o.audio)||(''+o.audio.status!='stop'&&''+o.audio.status!='unload'))
+                        throw new Exception('OTA2919_ADVANCE_VOICE_STOP_NOT_OBSERVED');
+                    o.voice_stopped_by_advance++;
+                }
+                OTA2919Write8(o.text,c+0x85a8,0);
+            }
+            OTA2919Write8(o.text,c+0x85a9,0);
+        }
+        // EBP is source argument mode2, NOT the low nonempty flag. Empty op16
+        // pages therefore take this policy too. Held skip bypasses it.
+        if(reason!='skip_held_source'&&reason!='skip_ui_source') {
+            var p=o.source_ports,policy=p.advanceMousePolicy incontextof p,result=policy();
+            if(OTA2919Missing(result)||result.ok!=1||(result.applied!=0&&result.applied!=1))
+                throw new Exception('OTA2919_CURSOR_POLICY_RECEIPT_REQUIRED');
+            cursorCalled=1;cursorApplied=result.applied;
+        }
+    }
+    var id=OTA2919Read32(o.text,o.text.world.ctx+0x488);
+    // Source439450 ignores the native mark return, but target retains it as evidence.
+    OTA2919Write8(o.text,o.text.world.ctx+0x4ba,0);
+    var mark=OTA2919PageV2MarkRead(o.text,id);
+    var r=OTA2919PageFinish(o,reason);
+    r.mark_read_return=mark;r.wait_token=o.continuation.token;r.record_start=o.continuation.record_start;
+    r.record_end=o.continuation.record_end;r.cursor_policy_called=cursorCalled;r.cursor_policy_applied=cursorApplied;o.receipt=r;
+    // Only TakeCompletion exports native_return0, exactly once to the caller.
+    return %[completed:0,pending:0,receipt_available:1];
+}
+function OTAInputPagePoll(o,identity,now,frameSeq,waitToken) {
+    OTA2919PageV2Check(o,identity);
+    if(o.blocked_input==1)throw new Exception('OTA2919_SYNTHETIC_INPUT_REJECTED');
+    if(OTA2919Missing(o.continuation)||waitToken!==o.continuation.token)throw new Exception('OTA2919_WAIT_TOKEN_MISMATCH');
+    if(!OTA2919Missing(o.receipt))return %[completed:0,pending:0,receipt_available:o.receipt_taken==0?1:0];
+    if(o.pending!=1)throw new Exception('OTA2919_PAGE_PENDING_REQUIRED');
+    if(typeof now!='Integer'||typeof frameSeq!='Integer')throw new Exception('OTA2919_PAGE_FRAME_REQUIRED');
+    if(o.frame_seq==frameSeq || o.last_input_frame==frameSeq)return %[pending:1,completed:0,reason:'same_frame_no_duplicate_input'];
+    var ui=%[handled:0,action_index:-1,action_return:0,frame_seq:frameSeq];
+    if(o.options.control_mode=='source_fields') {
+        // Validate without reading the manual predicate: a UI-handled frame
+        // must never consume its source mouse/Enter/held-skip input path.
+        var world=o.options.input_world,frame=world.ota_source_frame;
+        if(OTA2919Missing(frame)||frame.active!=1||frame.seq!=frameSeq)throw new Exception('OTA2919_PAGE_INPUT_FRAME_NOT_LATCHED');
+        if(OTA2919Missing(world.ota_mouse_input)||world.ota_mouse_input.world!==world)throw new Exception('OTA2919_PAGE_MOUSE_WORLD_MISMATCH');
+        var p=o.source_ports,pollUI=p.uiInput incontextof p;ui=pollUI(now&0xffffffff,frameSeq);
+        if(OTA2919Missing(ui)||typeof ui.handled!='Integer'||typeof ui.action_index!='Integer'||typeof ui.action_return!='Integer'||ui.frame_seq!==frameSeq
+            ||(ui.handled!=0&&ui.handled!=1))throw new Exception('OTA2919_UI_RESULT_REQUIRED');
+        if((ui.handled==0&&(ui.action_index!=-1||ui.action_return!=0))
+            ||(ui.handled==1&&!((ui.action_index==-1&&ui.action_return==0)||(ui.action_index==6&&ui.action_return==-1)||(ui.action_index==5&&(ui.action_return==0||ui.action_return==3||ui.action_return==4)))))
+            throw new Exception('OTA2919_UI_ACTION_UNBOUND');
+    }
+    var manual=ui.handled==0||(ui.action_index==5&&ui.action_return==0);
+    var input=manual?OTAInputPagePredicate(o,frameSeq):%[value:0,key:0,mouse:0,bucket19:0];
+    if(global.UIAudioVoice!==o.audio)throw new Exception('OTA2919_VOICE_CHANNEL_OWNER_CHANGED');
+    o.frame_seq=frameSeq;o.now=now&0xffffffff;
+    var typing=o.nonempty==1&&global.UIDlgTyping==true;
+    if(!manual) {
+        o.trace.push(%[event:'source_ui_handled',frame_seq:frameSeq,action_index:ui.action_index,action_return:ui.action_return]);
+        // Original local[esp+12] is not synchronized from the renderer on the
+        // UI branch. Empty pages start ready; nonempty pages need a plain frame.
+        if(o.initial_skip!=1&&ui.action_return==3)return OTAInputPageFinish(o,'skip_ui_source');
+        if(o.initial_skip!=1&&o.source_text_ready!=1)return %[pending:1,completed:0,reason:'ui_handled_wait_source_ready'];
+    }
+    var voice=OTA2919PageObserveVoice(o),controls=OTA2919PageV2Controls(o,manual?0:1);
+    if(o.initial_skip==1) {
+        var appGate=0;
+        if(o.options.control_mode=='source_fields') {
+            var ports=o.source_ports,appByte=ports.applicationByte incontextof ports;
+            appGate=appByte(0x1b59);
+            if(typeof appGate!='Integer'||appGate<0||appGate>255)throw new Exception('OTA2919_APPLICATION_BYTE_REQUIRED');
+        }
+        if(input.value==0&&appGate==0)return OTAInputPageFinish(o,'skip_initial_source');
+        var clear=OTA2919PageV2ClearUnread incontextof o.text.ports;clear();
+        if(o.options.control_mode=='component_explicit')o.options.skip_mode=0;
+        o.initial_skip=0;o.initial_persistent_skip=OTA2919PageV2Controls(o,1).persistent_skip;OTA2919PageV2StartVoice(o);
+        return %[pending:1,completed:0,reason:'skip_cancel_input_not_page_advance'];
+    }
+    if(controls.persistent_skip!=o.initial_persistent_skip)throw new Exception('OTA2919_SKIP_UI_ACTION_UNBOUND');
+    if(manual&&!typing)o.source_text_ready=1;
+    if(input.value!=0||controls.held_skip!=0) {
+        o.last_input_frame=frameSeq;o.input_consumed++;
+        if(o.source_text_ready!=1){global.uiDialogCompleteTyping();global.UOTARepaint();o.reveal_inputs++;o.phase='input_or_auto';
+            return %[pending:1,completed:0,reason:'typing_completed_only'];}
+        o.advance_inputs++;return OTAInputPageFinish(o,controls.held_skip!=0?'skip_held_source':(input.mouse!=0?'manual_source_mouse0':(input.bucket19!=0?'manual_source_bucket19':'manual_source_bucket4')));
+    }
+    if(o.source_text_ready!=1)return %[pending:1,completed:0,reason:'real_dialog_typing'];
+    if(controls.voice_phase==1) {
+        if(voice.busy==1){o.phase='voice_before_timer';return %[pending:1,completed:0,reason:'real_voice_before_timer'];}
+        OTA2919PageV2TimerStart(o,o.now);o.voice_first_phase=2;
+        if(o.options.control_mode=='source_fields')OTA2919Write8(o.text,o.text.world.ctx+0x85a9,2);
+        return %[pending:1,completed:0,reason:'voice_first_timer_started'];
+    }
+    if(controls.voice_phase==0&&controls.auto_mode!=1)return %[pending:1,completed:0,reason:'manual_input_required'];
+    if(o.timer_started==0&&controls.voice_phase==0)OTA2919PageV2TimerStart(o,o.now);
+    if(o.options.control_mode=='source_fields'&&controls.voice_phase==0) {
+        var p=o.source_ports,readApp=p.applicationByte incontextof p,app=readApp(0x1b59);
+        if(typeof app!='Integer'||app<0||app>255)throw new Exception('OTA2919_APPLICATION_BYTE_REQUIRED');
+        if(app!=0){OTA2919PageV2TimerStart(o,o.now);return %[pending:1,completed:0,reason:'source_app_timer_reset'];}
+    }
+    var elapsed=OTA2919PageV2TimerElapsed(o,o.now);
+    if(elapsed<=(controls.delay&0xffffffff)){o.phase='auto_delay';return %[pending:1,completed:0,reason:'strict_auto_delay',elapsed:elapsed];}
+    if(controls.voice_phase==0&&voice.busy==1){o.phase='voice_after_delay';return %[pending:1,completed:0,reason:'real_voice_busy_after_delay',elapsed:elapsed];}
+    o.auto_finishes++;return OTAInputPageFinish(o,'auto_voice_and_delay');
+}

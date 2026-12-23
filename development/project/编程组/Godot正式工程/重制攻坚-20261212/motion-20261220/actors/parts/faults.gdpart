@@ -1,0 +1,71 @@
+# Optional, post-route memory-only resilience checks. The approved asset index
+# and all sampled artwork remain byte-for-byte intact on disk.
+const FaceCheck := preload("res://motion/faces/face.gd")
+
+
+func _bind_status(face: RefCounted, sprite: Sprite2D, id: String) -> Dictionary:
+	var row := Identity.profile("portrait:"+id)
+	if row.is_empty():
+		_errors.append(id+"/missing-profile")
+		return {}
+	var spec: Dictionary = row.facial.duplicate()
+	spec.id = row.id
+	face.bind(sprite,spec,Vector2(row["size"][0],row["size"][1]))
+	face.apply_frame({"blink":1.0,"gaze":Vector2(0.8,0.5),"mouth":0.75,"speech":1.0})
+	var state: Dictionary = face.snapshot()
+	var mat := sprite.material as ShaderMaterial
+	state["live_lid"] = mat != null and mat.get_shader_parameter(&"motion_closed") != null
+	state["live_lip"] = mat != null and mat.get_shader_parameter(&"speech_path") != null
+	return state
+
+
+func _resilience() -> Dictionary:
+	var checks := []
+	if not Art.available():
+		_errors.append("assets-unavailable")
+		return {}
+	var face := FaceCheck.new()
+	var sprite := Sprite2D.new()
+	# Spoil one expected strip checksum in the local test process only. IO must
+	# reject the real bytes. No file is written and no alternative is supplied.
+	for block: Array in [["ai_01","ai_01n","lid"],["ai_01","ai_01b","lip"],
+			["aki01","aki01a","cover"],["asu02","asu02b","lip"]]:
+		var id: String = block[0]
+		var key: String = "portrait:"+block[1]
+		var test: String = block[2]
+		var original := _bind_status(face,sprite,id)
+		var issued: Array = Art._table.regions.get(key,[])
+		if issued.size()!=9 or original.is_empty():
+			_errors.append(key+"/unregistered")
+			continue
+		var damaged := issued.duplicate()
+		damaged[8] = "0".repeat(64)
+		var faults_before := int(Art.stats().failures)
+		Art._table.regions[key] = damaged
+		var held := _bind_status(face,sprite,id)
+		Art._table.regions[key] = issued
+		var denied := int(Art.stats().failures)-faults_before
+		_check(denied == 1,key+"/bad-block")
+		_check(original.blink==1.0 and original.mouth>0 and original.speech==1.0,key+"/normal")
+		if test=="lip":
+			_check(not held.can_speak and held.mouth==0.0 and held.speech==0.0 and not held.live_lip,key+"/mouth-off")
+			_check(held.closed_source==original.closed_source and held.blink==original.blink and held.gaze==original.gaze,key+"/eyes-only")
+		else:
+			_check(held.blink==0.0 and held.gaze==Vector2.ZERO and held.eyes==0 and held.fringe_status=="held",key+"/eyes-off")
+			_check(held.speech_source==original.speech_source and held.live_lip and held.mouth==original.mouth and held.speech==original.speech,key+"/mouth-only")
+		Art.clear()
+		_check(Art.available(),key+"/reopen")
+		var recovered := _bind_status(face,sprite,id)
+		_check(recovered==original,key+"/rebind")
+		checks.append({"owner":id,"failed":key,"kind":test,"denied":denied,
+			"blink":held.blink,"mouth":held.mouth,"speech":held.speech,
+			"recovered":recovered==original,"before_eye":original.closed_source,
+			"before_lip":original.speech_source})
+	var local := _bind_status(face,sprite,"men01")
+	_check(local.get("speech_source","?")=="" and float(local.get("mouth",0))>0.0,"local-line")
+	var own := _bind_status(face,sprite,"ai_01b")
+	_check(own.get("speech_source","")=="portrait:ai_01b" and float(own.get("mouth",0))>0.0,"native-cavity")
+	_check(checks.size()==4,"four-local-failures")
+	face.clear()
+	sprite.free()
+	return {"cases":checks,"local_line":local.get("mouth",0.0),"native":own.get("mouth",0.0)}

@@ -1,0 +1,191 @@
+// S2906: pinned BCS consumers of the same retained BP state and real task VM.
+// Controlled byte66 bootstrap; no claim of original startup/heap or AV parity.
+function NPS2906Enabled() { return NPUGet(NPRetainedBackendConfig,'semantic_services',false)==true; }
+function NPS2906Contract(name)
+{
+    if(!NPS2906Enabled()) return void;
+    if(name=='_WaveBG') return %['entry'=>0xC118,'start'=>0x1A4,'end'=>0x204,'ret'=>0xC4C0,
+        'event'=>'np_a01_a0_0001A4_wavebg','span'=>'f29bfdc3d906e7ccbeb9f854f5f01297d96b92d0caf853f03c8f3537cd9e71c6',
+        'args'=>[1,0,-300,500,35,0,0,1,0]];
+    if(name=='_FadeFilm') return %['entry'=>0x6DBC,'start'=>0x220,'end'=>0x234,'ret'=>0x6E38,
+        'event'=>'np_a01_a0_000220_fadefilm','span'=>'8f5eaf5ac2ff8d5271da48fb626ee963077786b5998ca2041c38cde456bc9b17','args'=>[1000]];
+    return void;
+}
+function NPS2906PinEvent(event)
+{
+    if(!NPS2906Enabled() || NPBgiSAIsMissing(event) || NPBgiSAIsMissing(event.wrapper)) return false;
+    var c=NPS2906Contract(event.wrapper.name);
+    if(NPBgiSAIsMissing(c) || event.event_id!=c.event || event.span.sha256!=c.span
+        || event.source_ref.source_id!='np_a01_a0' || event.source_ref.source_sha!='dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc'
+        || event.continuation.source_resume_file_offset!=c.end) return false;
+    var args=event.ordered_cells.source_arguments_left_to_right;
+    if(args.count!=c.args.count) return false;
+    for(var i=0;i<args.count;i++) if(args[i].kind!='integer' || args[i].value!=c.args[i]) return false;
+    return true;
+}
+function NPS2906Request(operation,event,dispatch,entry,slot,cells)
+{
+    var cfg=NPRetainedBackendConfigR01();var session=NPUHost.source.semantic_backend;
+    if(NPBgiSAIsMissing(session)) throw new Exception('NP_S2906_BACKEND_ABSENT');
+    var index=NPUGet(session,'semantic_sequence',0);session.semantic_sequence=index+1;
+    var callId=session.nonce+'_sem_'+index;
+    var cellText='';for(var i=0;i<cells.count;i++){if(i>0)cellText+=',';cellText+=''+cells[i];}
+    var command=NPRetainedBackendArgR01(cfg.client_script)+' call'
+        +NPRetainedBackendCommandArgR01('inbox-dir',cfg.inbox_dir)
+        +NPRetainedBackendCommandArgR01('session-dir',session.session_dir)
+        +NPRetainedBackendCommandArgR01('session-id',session.session_id)
+        +NPRetainedBackendCommandArgR01('timeout-ms',cfg.call_timeout_ms)
+        +NPRetainedBackendCommandArgR01('call-id',callId)
+        +NPRetainedBackendCommandArgR01('event-id',event.event_id)
+        +NPRetainedBackendCommandArgR01('source-id',event.source_ref.source_id)
+        +NPRetainedBackendCommandArgR01('source-sha',event.source_ref.source_sha)
+        +NPRetainedBackendCommandArgR01('source-offset','0x'+NPBgiSAHex(operation=='drawfilm'?0xCC:(event.wrapper.name=='_WaveBG'?0x1A4:0x220),4))
+        +NPRetainedBackendCommandArgR01('dispatch-offset','0x'+NPBgiSAHex(dispatch,4))
+        +NPRetainedBackendCommandArgR01('caller-next-offset','0x'+NPBgiSAHex(event.continuation.source_resume_file_offset,4))
+        +NPRetainedBackendCommandArgR01('framework-sha',NPBCS06FrameworkSha)
+        +NPRetainedBackendCommandArgR01('framework-export',event.wrapper.name)
+        +NPRetainedBackendCommandArgR01('framework-entry-offset','0x'+NPBgiSAHex(entry,4))
+        +NPRetainedBackendCommandArgR01('slot-or-selector','0x'+NPBgiSAHex(slot,4))
+        +NPRetainedBackendCommandArgR01('ring-cells-bottom-to-top',cellText)
+        +NPRetainedBackendCommandArgR01('semantic-operation',operation);
+    if(operation=='drawfilm') command+=NPRetainedBackendCommandArgR01('semantic-state66',cfg.semantic_byte66);
+    var state=NPUHost.source.session.runtime.source_state;
+    var before=NPSourceR04ControlSnapshot(state).signature;
+    if(NPRetainedBackendLaunchR01(cfg.python_exe,command)!=1) throw new Exception('NP_S2906_CLIENT_LAUNCH_FAILED');
+    var path=NPRetainedBackendWaitStorageR07(session.session_dir+'/responses/'+callId+'.tjs',cfg.call_timeout_ms,25);
+    if(path=='') throw new Exception('NP_S2906_RESPONSE_TIMEOUT');
+    global.NP_RetainedBackendLastResponse=void;Scripts.execStorage(path);
+    var result=global.NP_RetainedBackendLastResponse;
+    if(NPBgiSAIsMissing(result) || result.ok!=1 || result.vm_call_id!=callId || result.backend_session_id!=session.backend_session_id)
+        throw new Exception('NP_S2906_SOURCE_SERVICE_FAILED:'+NPUGet(result,'error','binding'));
+    if(NPSourceR04ControlSnapshot(state).signature!=before) throw new Exception('NP_S2906_SOURCE_CONTROL_MUTATED_BY_SERVICE');
+    NPUHost.source.semantic_last=result;
+    if(result.status=='completed') session.call_sequence=session.call_sequence+1;
+    Debug.message('NP_S2906_SERVICE op='+operation+' call='+callId+' status='+result.status+' bcs_pc='+state.pc);
+    return result;
+}
+var NPS2906LegacyDrawFilmConsumer=NPDFConsumeDrawFilmGraphCall;
+global.NPDFConsumeDrawFilmGraphCall=function(event,target,identity,frame)
+{
+    var source=void;
+    if(NPS2906Enabled()) source=NPS2906Request('drawfilm',event,0x104,0x2F40,0x380,[0,0,0,256,0,0,0,0]);
+    var receipt=NPS2906LegacyDrawFilmConsumer(event,target,identity,frame);
+    if(!NPBgiSAIsMissing(source)) {
+        var filter=source.state.filters[0];
+        if(source.status!='completed' || source.state.film_handle!=filter.handle || filter.strength9c!=0)
+            throw new Exception('NP_S2906_DRAWFILM_SOURCE_STATE_INVALID');
+        receipt.same_session_source_producer=source;
+        receipt.native_object_static_candidate.object_plus_0xA0=filter.overrideA0;
+        receipt.native_alpha_basis='same retained source380 producer; exact native field formula guest; original runtime not observed';
+    }
+    return receipt;
+};
+function NPS2906ApplyFilter(host,response)
+{
+    var target=NPUGet(host.source,'semantic_filter_target',void);
+    if(target===void) {
+        target=NPUCreateTarget(1280,720,'np_source_filter_s2906',0xFF000000);
+        host.source.semantic_filter_target=target;
+    }
+    var filters=response.state.filters;
+    if(NPBgiSAIsMissing(host.source.semantic_filter_history)) host.source.semantic_filter_history=[];
+    var history=host.source.semantic_filter_history;
+    if(filters.count==0) {
+        target.layer.visible=false;
+        history[history.count]=%['operation'=>response.operation,'sourceHandle'=>0,'visibleReadback'=>target.layer.visible,'sourceReleased'=>true];
+        return;
+    }
+    if(filters.count!=1 || filters[0].handle!=response.state.film_handle) throw new Exception('NP_S2906_FILTER_REGISTRY_MISMATCH');
+    var f=filters[0];var alpha=((256-f.overrideA0)*f.strength9c)>>8;
+    if(alpha<0 || alpha>256) throw new Exception('NP_S2906_FILTER_ALPHA_RANGE');
+    target.layer.visible=(f.display_state!=0);target.layer.opacity=Math.floor(alpha*255/256);
+    target.layer.left=f.position24_28[0];target.layer.top=f.position24_28[1];target.layer.absolute=1216;
+    if(target.layer.opacity!=Math.floor(alpha*255/256) || target.layer.left!=f.position24_28[0] || target.layer.top!=f.position24_28[1])
+        throw new Exception('NP_S2906_FILTER_TARGET_READBACK');
+    host.services.log('NP_SOURCE_FILTER','handle='+f.handle+'|strength='+f.strength9c+'|alpha='+alpha+'|opacity='+target.layer.opacity);
+    history[history.count]=%['operation'=>response.operation,'sourceHandle'=>f.handle,'sourceStrength'=>f.strength9c,
+        'sourceAlpha'=>alpha,'opacityReadback'=>target.layer.opacity,'visibleReadback'=>target.layer.visible,
+        'leftReadback'=>target.layer.left,'topReadback'=>target.layer.top,'orderReadback'=>target.layer.absolute];
+}
+function NPS2906Marker(session,rec)
+{
+    var s=session.runtime.source_state;var row=s.module_records[s.active_script_index];
+    var offset=NPBgiSAReadU32(s.bundle,s.pc+4);var line=NPBgiSAReadU32(s.bundle,s.pc+8);
+    if(offset.ok!=1 || line.ok!=1 || offset.value!=0xC4AC || row.entry_offset!=0x6F0
+        || NPBgiSAReadStringBytes(s.bundle,row.entry_offset+offset.value).value!='framework.bsc')
+        return NPFDR03Block(session,rec,'NP_S2906_MARKER_PIN_MISMATCH',line);
+    s.global_0x20C=line.value;s.global_0x204=row.entry_offset+offset.value;
+    s.global_0x208=%['kind'=>'address_expression','base'=>'global_0x169C0','offset'=>s.global_0x204,'resolved'=>0];
+    // Preserve the established unknown VM word as a deferred conditional write.
+    if(!NPBgiSAIsMissing(s.vm_word_0x10)) {if(s.vm_word_0x10!=0)s.vm_word_0x45C08=1;}
+    else s.deferred_vm_writes[s.deferred_vm_writes.count]=%['kind'=>'conditional_vm_word_write','condition'=>'u16(vm_address_0x10)!=0','address'=>0x45C08,'value'=>1,'source_offset'=>rec.source_offset,'status'=>'condition_unobserved'];
+    return NPFDR03AdvanceCustom(session,rec,'source_line_marker',%['line'=>line.value]);
+}
+function NPS2906Step(host)
+{
+    var session=host.source.session;var s=session.runtime.source_state;
+    if(s.call_stack.count<1) {
+        if(s.terminal=='blocked') {
+            if(NPBgiSAIsMissing(s.pending_visual) || !NPS2906PinEvent(s.pending_visual)) return false;
+            var entered=NPBCS06EnterNamedCall(session,s.pending_visual,host.source.semantic_run_identity);
+            if(entered.ok!=1) throw new Exception('NP_S2906_FRAME_ENTRY:'+entered.code);
+            entered.frame.source_frame_id=host.runId+'_'+entered.frame.wrapper_export+'_s2906';
+        }else {NPBgiSourceAdapterSessionStep(session);return true;}
+    }
+    var f=s.call_stack[s.call_stack.count-1];var rec=s.boundaries[''+s.pc];
+    if(f.semantic_frame_status!='active') throw new Exception('NP_S2906_ACTIVE_FRAME_REQUIRED');
+    if(rec.opcode==0x0A) {NPBCS06MoveArgument(session,rec);return true;}
+    if(rec.opcode==0x08) {NPFDR03LocalLoad(session,rec);return true;}
+    if(rec.opcode==0x7F) {NPS2906Marker(session,rec);return true;}
+    if(rec.opcode==0x129 || rec.opcode==0x388) {
+        var count=(rec.opcode==0x129?0:2);var cells=[];
+        if(s.operand_stack.count!=f.caller_operand_stack_prefix.count+count) throw new Exception('NP_S2906_DISPATCH_STACK');
+        for(var ci=0;ci<count;ci++) cells[ci]=s.operand_stack[f.caller_operand_stack_prefix.count+ci].value;
+        var op=(rec.opcode==0x129?'sys129':(NPUGet(f,'semantic_waiting',false)?'poll388':'fade388'));
+        var result=NPS2906Request(op,s.pending_visual,rec.source_offset,f.wrapper_entry_offset,rec.opcode,cells);
+        NPS2906ApplyFilter(host,result);
+        if(result.status=='pending') {f.semantic_waiting=true;return false;}
+        if(rec.opcode==0x129) {
+            if(result.detail.result_cells.count!=1) throw new Exception('NP_S2906_SYS129_ARITY');
+            s.operand_stack[s.operand_stack.count]=%['kind'=>'integer','value'=>result.detail.result_cells[0],
+                'source_offset'=>rec.source_offset,'source_end'=>rec.next_offset,'origin'=>'same_retained_BP_ring_14EF0'];
+        } else {
+            if(result.detail.normal_return!=true) throw new Exception('NP_S2906_FADE_SOURCE_RETURN_REQUIRED');
+            s.operand_stack=NPBCS06CopyCells(s.operand_stack,f.caller_operand_stack_prefix.count);
+        }
+        f.semantic_receipts[f.semantic_receipts.count]=result;
+        NPFDR03AdvanceCustom(session,rec,'same_session_BP_call_completed',result);return true;
+    }
+    if(rec.opcode==0x24E || rec.opcode==0x0E0 || rec.opcode==0x0AA) {
+        NPFDR03Block(session,rec,'NP_S2906_WAVE_NONZERO_STATE_DEPENDENCY_UNINITIALIZED','same-domain BG source object/cache and alternate branch remain unproven');return false;
+    }
+    if(rec.opcode==0x1B) {
+        var returned=NPBCS06ReturnNamedCall(session,rec);
+        if(returned.ok!=1) return false;
+        host.source.semantic_returns=NPUGet(host.source,'semantic_returns',0)+1;
+        host.services.log('NP_SOURCE_NAMED_RETURN',f.wrapper_export+'|caller='+s.pc+'|depth='+s.call_stack.count+'|base='+s.base_pointer);
+        return true;
+    }
+    var pending=s.pending_visual;s.pending_visual=void;s.terminal='ready';s.last_block=void;
+    session.status='ready';session.runtime.status='ready';session.runtime.last_block=void;
+    var stepped=NPBgiSourceAdapterSessionStep(session);
+    if(NPSourceSessionDriverR03HasActiveVisualCall(s)) s.pending_visual=pending;
+    return stepped.ok==1;
+}
+function NPS2906Poll(host)
+{
+    for(var i=0;i<32;i++) if(!NPS2906Step(host)) break;
+    var s=host.source.session.runtime.source_state;
+    var status=s.terminal=='blocked'?'blocked':'running';
+    var reason=(status=='running'?'NP_SOURCE_SERVICE_RUNNING':NPUGet(s.last_block,'code','NP_NEXT_SOURCE_BOUNDARY_UNIMPLEMENTED'));
+    var receipts=[];
+    for(var ri=0;ri<s.framework_named_call_receipts.count;ri++) {
+        var receipt=s.framework_named_call_receipts[ri];
+        if(receipt.wrapper_export=='_WaveBG' || receipt.wrapper_export=='_FadeFilm') receipts[receipts.count]=receipt;
+    }
+    return %['state'=>status,'reason'=>reason,'position'=>s.bundle.source_id+'@0x'+NPBgiSAHex(s.pc,4),
+        'namedCallReceipts'=>receipts,'filterHistory'=>NPUGet(host.source,'semantic_filter_history',[]),
+        'backendLast'=>NPUGet(host.source,'semantic_last',void),
+        'sourcePosition'=>%['sourceId'=>s.bundle.source_id,'pc'=>s.pc,'semanticReturns'=>NPUGet(host.source,'semantic_returns',0),
+            'callDepth'=>s.call_stack.count,'base'=>s.base_pointer,'sourceModel'=>true,'originalBgiEquivalence'=>false]];
+}

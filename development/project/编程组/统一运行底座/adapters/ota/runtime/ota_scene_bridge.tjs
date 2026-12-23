@@ -1,0 +1,354 @@
+// OTA V2 K11 scene bridge.
+// Connects the existing OTA source bundle and OTA SOB1 declaration bank to the
+// existing public R scene player/session.  It does not copy R native addresses,
+// R native registration vectors, or the R observed-partial / bank2 state.
+//
+// The bridge supplies:
+//   * a real COW source image built from the OTA bundle source bytes;
+//   * a real OTA cold declaration bank built from OTA user_var.sob;
+//   * an explicitly UNKNOWN OTA VM context region (reads throw, never zero-fill);
+//   * a literal-payload identity check through the existing RLiteralRun;
+//   * status logging only (hashes, offsets, opcodes, counts; no source text).
+//
+// The public high-opcode preflight still reads ctx+0x653c and the fixed format
+// handler cell used by the R player.  Those are R-side public-player constants;
+// this bridge does not claim they are OTA addresses.  When the context is
+// unknown, the player blocks at the first high-opcode source record, which is
+// the intended precise contract boundary for this candidate.
+
+var OTABridgeVersion = 'ota-v2-k11-scene-bridge/1';
+var OTA_SOURCE_BASE = 0x74000000;
+var OTA_CONTEXT_BASE = 0x73000000;
+var OTA_CONTEXT_SIZE = 0x10000;
+var OTA_SOURCE_LITERAL_BYTES = void;
+var OTA_LITERAL_IDENTITY_RESULT = void;
+var OTA_LAST_STATUS_KEY = '';
+var OTA_ORIGINAL_K09_REPORT_STATUS = void;
+var OTA_SHARED_MEMORY = void;
+var OTA_ORIGINAL_PLAYER_CREATE_WORLD = void;
+
+function OTAMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAInt(v, d) {
+    if (typeof v == 'Integer') return 0 + v;
+    return d;
+}
+
+function OTAText(v) {
+    if (OTAMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAErrorText(e) {
+    if (OTAMissing(e)) return 'void';
+    try { if (!OTAMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTALog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTAContextReadByte(offset) {
+    throw new global.Exception('UNKNOWN_INITIAL_MEMORY:ota_ctx:' + (0 + offset));
+}
+
+function OTASourceReadForLiteral(address) {
+    if (OTAMissing(OTA_SOURCE_LITERAL_BYTES)) {
+        throw new global.Exception('OTA_SOURCE_LITERAL_READER_MISSING');
+    }
+    var off = (0 + address) - OTA_SOURCE_BASE;
+    if (off < 0 || off >= OTA_SOURCE_LITERAL_BYTES.count) {
+        throw new global.Exception('OTA_SOURCE_LITERAL_OUT_OF_RANGE:' + off);
+    }
+    return 0 + OTA_SOURCE_LITERAL_BYTES[off];
+}
+
+function OTALiteralIdentity(bundle) {
+    if (OTAMissing(bundle) || OTAMissing(bundle.literals)) {
+        throw new global.Exception('OTA_LITERAL_TABLE_MISSING');
+    }
+    var literals = bundle.literals;
+    var matched = 0;
+    var mismatch = 0;
+    var exceptions = 0;
+    var payloadBytes = 0;
+    var firstMismatch = '';
+    for (var i = 0; i < literals.count; i++) {
+        var lit = literals[i];
+        if (OTAMissing(lit) || OTAMissing(lit.payload_hex) ||
+            OTAMissing(lit.start) || OTAMissing(lit.end)) {
+            mismatch++;
+            if (firstMismatch == '') firstMismatch = 'literal:' + i + ':missing';
+            continue;
+        }
+        try {
+            var expected = RScenePlayerBytesFromHex('' + lit.payload_hex);
+            var absStart = (OTA_SOURCE_BASE + (0 + lit.start)) & 0xffffffff;
+            var absEnd = (OTA_SOURCE_BASE + (0 + lit.end)) & 0xffffffff;
+            var run = RLiteralRun(OTASourceReadForLiteral, absStart, absEnd);
+            var ok = 1;
+            if ((0 + run.end) != (0 + absEnd)) ok = 0;
+            // RLiteralRun stops at the segment end without inspecting the
+            // following marker byte; the descriptor's stop may therefore be
+            // "marker" while the run returns "limit".  End/payload/units remain
+            // exact byte checks below.
+            if (('' + run.stop) != ('' + lit.stop)) {
+                if (!((('' + run.stop) == 'limit') && (('' + lit.stop) == 'marker')))
+                    ok = 0;
+            }
+            if ((0 + run.units.count) != (0 + OTAInt(lit.unit_count, -1))) ok = 0;
+            if ((0 + run.payload.count) != (0 + expected.count)) ok = 0;
+            if (ok == 1) {
+                for (var j = 0; j < expected.count; j++) {
+                    if ((0 + run.payload[j]) != (0 + expected[j])) { ok = 0; break; }
+                }
+            }
+            payloadBytes += expected.count;
+            if (ok == 1) {
+                matched++;
+            } else {
+                mismatch++;
+                if (firstMismatch == '') firstMismatch = 'literal:' + i + ':start=' + lit.start;
+            }
+        } catch (e) {
+            exceptions++;
+            mismatch++;
+            if (firstMismatch == '') firstMismatch = 'literal:' + i + ':exception=' + OTAErrorText(e);
+        }
+    }
+    var result = %[
+        count: literals.count,
+        matched: matched,
+        mismatch: mismatch,
+        exceptions: exceptions,
+        payload_bytes: payloadBytes,
+        first_mismatch: firstMismatch
+    ];
+    OTA_LITERAL_IDENTITY_RESULT = result;
+    OTALog('[OTA][LITERAL] count=' + result.count + ' matched=' + result.matched +
+        ' mismatch=' + result.mismatch + ' exceptions=' + result.exceptions +
+        ' payload_bytes=' + result.payload_bytes + ' first_mismatch=' + result.first_mismatch);
+    if (mismatch != 0) {
+        throw new global.Exception('OTA_LITERAL_IDENTITY_FAILED:' + firstMismatch);
+    }
+    return result;
+}
+
+function OTABuildInitialState() {
+    var b = global.K09FindBundle();
+    if (OTAMissing(b)) throw new global.Exception('OTA_BUNDLE_NOT_FOUND');
+    if (!OTAMissing(OTAExpectedBundleId) && ('' + b.id) != ('' + OTAExpectedBundleId)) {
+        throw new global.Exception('OTA_BUNDLE_ID_MISMATCH:' + b.id);
+    }
+    if (!OTAMissing(OTAExpectedSourceSha) && ('' + b.source.sha256) != ('' + OTAExpectedSourceSha)) {
+        throw new global.Exception('OTA_SOURCE_SHA_MISMATCH:' + b.source.sha256);
+    }
+    if (OTAMissing(b.records) || b.records.count < 1) {
+        throw new global.Exception('OTA_RECORD_TABLE_MISSING');
+    }
+    var entryOffset = 0 + b.records[0].start;
+    if (!OTAMissing(OTAExpectedEntryOffset) && entryOffset != (0 + OTAExpectedEntryOffset)) {
+        throw new global.Exception('OTA_ENTRY_OFFSET_MISMATCH:' + entryOffset);
+    }
+    var srcBytes = RScenePlayerBytesFromHex('' + b.source.hex);
+    if ((0 + srcBytes.count) != (0 + b.source.size)) {
+        throw new global.Exception('OTA_SOURCE_HEX_SIZE_MISMATCH');
+    }
+    OTA_SOURCE_LITERAL_BYTES = srcBytes;
+    var lit = OTALiteralIdentity(b);
+
+    var desc = global.OTAColdDeclarationBankData;
+    if (OTAMissing(desc)) throw new global.Exception('OTA_COLD_DECLARATION_BANK_MISSING');
+    var layout = RColdDeclarationBankMakeRegionLayout(desc);
+    var declMem = RColdDeclarationBankCreateMemory(desc, layout);
+
+    var srcBase = OTA_SOURCE_BASE;
+    var ctxBase = OTA_CONTEXT_BASE;
+    var srcOwner = %[bytes: srcBytes, base: srcBase, size: srcBytes.count];
+    srcOwner.read_byte = RSceneRegionReadByte incontextof srcOwner;
+    var srcRegion = %[
+        base: srcBase,
+        size: srcBytes.count,
+        writable: 1,
+        read_byte: srcOwner.read_byte,
+        kind: 'ota_source_execution_image',
+        source_original_sha256: b.source.sha256
+    ];
+
+    var ctxOwner = %[size: OTA_CONTEXT_SIZE];
+    ctxOwner.read_byte = OTAContextReadByte incontextof ctxOwner;
+    var ctxRegion = %[
+        base: ctxBase,
+        size: OTA_CONTEXT_SIZE,
+        writable: 1,
+        read_byte: ctxOwner.read_byte,
+        kind: 'ota_ctx_unknown'
+    ];
+
+    var regions = [];
+    for (var i = 0; i < declMem.regions.count; i++) {
+        var r = declMem.regions[i];
+        regions.push(%[
+            base: r.base,
+            size: r.size,
+            writable: r.writable,
+            read_byte: r.read_byte,
+            kind: 'ota_cold_declaration'
+        ]);
+    }
+    regions.push(srcRegion);
+    regions.push(ctxRegion);
+    var shared = RMemoryCreate(regions);
+    OTA_SHARED_MEMORY = shared;
+
+    var init = %[
+        entry: (srcBase + entryOffset) & 0xffffffff,
+        entry_offset: entryOffset,
+        source_load_base: srcBase,
+        ctx: ctxBase,
+        source_sha256: b.source.sha256,
+        origin: 'declared_source_state',
+        memory: shared.regions,
+        shared_memory: shared,
+        include_source_region: 1
+    ];
+    var wrapper = %[
+        init: init,
+        origin: 'declared_source_state',
+        label: 'ota-k11-representative-13_4f-not-opening',
+        source_sha256: b.source.sha256,
+        source_size: b.source.size,
+        entry: init.entry,
+        entry_offset: entryOffset,
+        declared_initial_state: 1,
+        representative_not_opening: 1,
+        opening_claim: 0
+    ];
+    OTALog('[OTA][INIT] bundle=' + b.id + ' sha=' + b.source.sha256 +
+        ' size=' + b.source.size + ' entry_offset=' + entryOffset +
+        ' source_base=' + srcBase + ' ctx_base=' + ctxBase +
+        ' regions=' + shared.regions.count + ' decl_base=' + desc.layout.base +
+        ' decl_arraybase=' + desc.layout.arraybase +
+        ' decl_records=' + desc.source.declaration_count +
+        ' decl_relocs=' + desc.source.relocation_count +
+        ' literal_count=' + lit.count + ' literal_matched=' + lit.matched +
+        ' ctx=unknown');
+    return wrapper;
+}
+
+// The public product-session clone copies a fixed set of init fields and does
+// not preserve init.shared_memory.  This thin wrapper re-attaches the OTA
+// shared memory (source image + declaration regions + explicitly unknown ctx)
+// to the raw init immediately before the existing RScenePlayerCreateWorld.
+// It does not change the player, VM, memory model, or native tables.
+function OTARScenePlayerCreateWorld(state, initState, bundleArg) {
+    if (!OTAMissing(initState) && OTAMissing(initState.shared_memory) &&
+        !OTAMissing(OTA_SHARED_MEMORY)) {
+        initState.shared_memory = OTA_SHARED_MEMORY;
+        if (OTAMissing(initState.memory)) initState.memory = OTA_SHARED_MEMORY.regions;
+        OTALog('[OTA][ADAPTER] reattached shared_memory regions=' +
+            OTA_SHARED_MEMORY.regions.count);
+    }
+    return OTA_ORIGINAL_PLAYER_CREATE_WORLD(state, initState, bundleArg);
+}
+
+function OTAInstallPlayerWorldAdapter() {
+    if (!OTAMissing(OTA_ORIGINAL_PLAYER_CREATE_WORLD)) return;
+    var original = global.RScenePlayerCreateWorld;
+    if (OTAMissing(original)) throw new global.Exception('OTA_PLAYER_CREATE_WORLD_MISSING');
+    OTA_ORIGINAL_PLAYER_CREATE_WORLD = original;
+    global.RScenePlayerCreateWorld = OTARScenePlayerCreateWorld;
+    OTALog('[OTA][ADAPTER] RScenePlayerCreateWorld wrapped for shared_memory');
+}
+
+function OTABridgePrepareWorld(session, world) {
+    if (OTAMissing(world)) throw new global.Exception('OTA_WORLD_MISSING');
+    if (OTAMissing(world.memory)) throw new global.Exception('OTA_WORLD_MEMORY_MISSING');
+    try { Debug.message('[OTA][HOOK] provider=' + typeof OTANativeProviderCurrentTable + ' init=' + typeof world.init); } catch(eHook0) {}
+    if (typeof OTANativeProviderCurrentTable != 'void' && OTANativeProviderCurrentTable !== null) {
+        world.init.handler_table_locator = %[
+            Resolve: function(w) { return OTANativeProviderCurrentTable(w); }
+        ];
+        world.init.handler_table_count = 126;
+        world.init.native_invoke = OTANativeProviderInvoke;
+        try { Debug.message('[OTA][HOOK] set invoke=' + typeof world.init.native_invoke + ' locator=' + typeof world.init.handler_table_locator); } catch(eHook1) {}
+    }
+    if (typeof OTAInitReaderContext != 'void' && OTAInitReaderContext !== null)
+        OTAInitReaderContext(world);
+    if (world.ota_declared_state_applied == 1) {
+        OTALog('[OTA][DECL][REUSE] applied=1');
+        return %[ok: 1, code: 'OTA_DECLARED_STATE_ALREADY_APPLIED'];
+    }
+    var desc = global.OTAColdDeclarationBankData;
+    if (OTAMissing(desc)) throw new global.Exception('OTA_COLD_DECLARATION_BANK_MISSING');
+    var layout = RColdDeclarationBankMakeRegionLayout(desc);
+    var bank = RColdDeclarationBankApply(world.memory, desc, layout);
+    world.ota_cold_declaration_bank = bank;
+    world.ota_declared_state_applied = 1;
+    world.ota_literal_identity = OTA_LITERAL_IDENTITY_RESULT;
+    OTALog('[OTA][DECL] source_sha=' + bank.source_sha256 +
+        ' base=' + bank.base + ' arraybase=' + bank.arraybase +
+        ' records=' + bank.bank_records.count +
+        ' arrays=' + bank.array_slots.count +
+        ' known_regions=' + bank.known_regions.count +
+        ' unknowns=' + bank.unknowns.count + ' applied=1');
+    return %[ok: 1, code: 'OTA_DECLARED_STATE_APPLIED'];
+}
+
+function OTALogStatus(st) {
+    if (OTAMissing(st)) return;
+    var terminal = OTAText(st.terminal);
+    var code = '';
+    var off = -1;
+    var opcode = -1;
+    var params = 0;
+    var fb = st.first_block;
+    if (!OTAMissing(fb)) {
+        if (!OTAMissing(fb.code)) code = '' + fb.code;
+        if (!OTAMissing(fb.source_offset)) off = 0 + fb.source_offset;
+        if (!OTAMissing(fb.opcode)) opcode = 0 + fb.opcode;
+        if (!OTAMissing(fb.param_count)) params = 0 + fb.param_count;
+    }
+    // The session's copied first_block may omit opcode/param_count.  The
+    // player sub-status preserves the record fields; use it as a read-only
+    // fallback for logging.
+    if (!OTAMissing(st.player) && !OTAMissing(st.player.first_block)) {
+        var pb = st.player.first_block;
+        if (!OTAMissing(pb.code) && code == '') code = '' + pb.code;
+        if (!OTAMissing(pb.source_offset) && off < 0) off = 0 + pb.source_offset;
+        if (!OTAMissing(pb.opcode) && opcode < 0) opcode = 0 + pb.opcode;
+        if (!OTAMissing(pb.param_count) && params == 0) params = 0 + pb.param_count;
+    }
+    if (off < 0 && !OTAMissing(st.source_offset)) off = 0 + st.source_offset;
+    var steps = OTAInt(st.steps, 0);
+    var key = terminal + '|' + code + '|' + off + '|' + steps;
+    if (key == OTA_LAST_STATUS_KEY) return;
+    OTA_LAST_STATUS_KEY = key;
+    var blocked = ((st.blocked == 1) ? 1 : 0);
+    var waiting = ((st.waiting == 1) ? 1 : 0);
+    var eof = ((st.natural_eof == 1) ? 1 : 0);
+    var complete = ((st.scene_complete == 1) ? 1 : 0);
+    OTALog('[OTA][STATUS] terminal=' + terminal + ' code=' + code +
+        ' offset=' + off + ' opcode=' + opcode + ' params=' + params +
+        ' steps=' + steps + ' blocked=' + blocked + ' waiting=' + waiting +
+        ' natural_eof=' + eof + ' scene_complete=' + complete);
+    if (blocked == 1) {
+        OTALog('[OTA][DONE] result=blocked code=' + code + ' offset=' + off +
+            ' opcode=' + opcode + ' first_source_position=1');
+    } else if (eof == 1 || complete == 1) {
+        OTALog('[OTA][DONE] result=complete offset=' + off);
+    } else if (waiting == 1) {
+        OTALog('[OTA][DONE] result=waiting offset=' + off);
+    }
+}
+
+function OTAK09ReportStatusWrapper(st) {
+    if (!OTAMissing(OTA_ORIGINAL_K09_REPORT_STATUS)) {
+        try { OTA_ORIGINAL_K09_REPORT_STATUS(st); } catch (e) {}
+    }
+    OTALogStatus(st);
+}

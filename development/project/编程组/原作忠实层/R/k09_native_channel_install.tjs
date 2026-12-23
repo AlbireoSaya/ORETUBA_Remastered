@@ -1,0 +1,457 @@
+// k09_native_channel_install.tjs
+// -----------------------------------------------------------------------------
+// Composition installer for the target channel lifecycle service
+// (handlers 0x426420 create and 0x426520 stop).
+//
+// Installation:
+//   * Load after k09_native_keyboard_install.tjs and before K09Boot.
+//   * Wrap K09CompositionOwner.prepare_world.  Call the previous wrapper first,
+//     then bind world.init.native_invoke.  The previous chain (keyboard ->
+//     flags -> original guard) is preserved.
+//   * Only 0x426420 and 0x426520 are handled by the installed provider; every
+//     other address is forwarded to the previous native_invoke unchanged.
+//   * No VM, IR, native handler table or original global (0x531098, app member
+//     0x14C, ...) is created or replaced.  Only the world.init cell is wrapped.
+//
+// Load behaviour:
+//   * Top-level load does not force a specific bootstrap owner.  When the
+//     composition owner and an installed native-keyboard owner are already
+//     present (the real load order), prepare_world is wrapped automatically.
+//   * Otherwise the installer stays pending and exposes
+//     K09NativeChannelInstallComposition(), which the real load site may call
+//     explicitly once the composition/keyboard chain exists.
+// -----------------------------------------------------------------------------
+
+var K09NativeChannelInstallVersion = 'k09-native-channel-install/2';
+var K09NativeChannelHandlerCreate = 0x426420;
+var K09NativeChannelHandlerStop = 0x426520;
+
+var K09NativeChannelInstallOptions = %[
+    label:'k09-native-channel',
+    count_mode:'observed_partial',
+    ledger_max:1024
+];
+
+var K09NativeChannelInstallOwner = %[
+    kind:'k09-native-channel-install-owner',
+    version:K09NativeChannelInstallVersion,
+    installed:0,
+    pending:0,
+    pending_reason:void,
+    bound:0,
+    previous_prepare_world:void,
+    session:void,
+    world:void,
+    service:void,
+    last_bind:void,
+    base_provider:void,
+    volume_state_bound:0,
+    volume_state_generation:void,
+    volume_state_error:'',
+    volume_state_provider_wrapped:0
+];
+
+function K09NCMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function K09NCIsFunction(fn)
+{
+    if (K09NCMissing(fn)) return 0;
+    try { return (fn instanceof 'Function') ? 1 : 0; } catch(e) { return 0; }
+}
+
+function K09NCGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function K09NCFail(code)
+{
+    throw new global.Exception('' + code);
+}
+
+function K09NCLog(code, message)
+{
+    try { Debug.message('[K09][CHANNEL-INSTALL][' + code + '] ' + message); } catch(e) { }
+}
+
+function K09NCErrorText(e)
+{
+    if (K09NCMissing(e)) return 'void';
+    try { if (!K09NCMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return '' + e;
+}
+
+// Native volume-state lifecycle.  The state object is the same object exposed
+// as service.audio_volume_state and service.volume_manager; the existing H24
+// lane/channel consumers use it without a second table or player.  Binding is
+// attempted at service creation and again after the native 0x426420 create
+// handler has made the 12-channel count known.  Unbind clears only the adapter
+// owned state.
+function K09NativeChannelEnsureVolumeState(service)
+{
+    var owner = K09NativeChannelInstallOwner;
+    if (K09NCMissing(service)) return %[ok:0, code:'SERVICE_MISSING'];
+    var ensure = K09NCGlobal('RSceneAudioVolumeStateAdapterEnsureManager');
+    var countKnown = ((!K09NCMissing(service.count_known) &&
+        (0 + service.count_known) == 1) ? 1 : 0);
+    var count = (countKnown == 1 && !K09NCMissing(service.count)) ? (0 + service.count) : -1;
+    if (K09NCIsFunction(ensure) == 1 && countKnown == 1 && count > 0)
+    {
+        try
+        {
+            var manager = ensure(service, 0);
+            owner.volume_state_bound = 1;
+            owner.volume_state_generation = service.generation;
+            owner.volume_state_error = '';
+            return %[ok:1, mode:'adapter', manager:manager, count:count];
+        }
+        catch(eEnsure)
+        {
+            owner.volume_state_error = K09NCErrorText(eEnsure);
+            K09NCLog('VOLUME', 'adapter bind failed: ' + owner.volume_state_error);
+        }
+    }
+
+    // At service creation the count is not known yet.  Attach the native
+    // defaults to the same service fields now; the adapter preserves these
+    // fields and fills missing channel types once the 12 lanes exist.
+    var create = K09NCGlobal('RSceneAudioVolumeStateNativeCreate');
+    if (K09NCIsFunction(create) == 1)
+    {
+        try
+        {
+            var existing = service.audio_volume_state;
+            if (K09NCMissing(existing))
+            {
+                existing = create(%[
+                    label:'audio-volume-state',
+                    source:'native_app_config_defaults'
+                ]);
+                service.audio_volume_state = existing;
+                service.volume_manager = existing;
+            }
+            owner.volume_state_bound = 1;
+            owner.volume_state_generation = service.generation;
+            owner.volume_state_error = '';
+            return %[ok:1, mode:'native_create', manager:existing, count:count];
+        }
+        catch(eCreate)
+        {
+            owner.volume_state_error = K09NCErrorText(eCreate);
+            K09NCLog('VOLUME', 'native create failed: ' + owner.volume_state_error);
+            return %[ok:0, code:'NATIVE_CREATE_FAILED', detail:owner.volume_state_error];
+        }
+    }
+    owner.volume_state_error = 'STATE_API_MISSING';
+    return %[ok:0, code:'STATE_API_MISSING'];
+}
+
+function K09NativeChannelUnbindVolumeState(service)
+{
+    var owner = K09NativeChannelInstallOwner;
+    var unbind = K09NCGlobal('RSceneAudioVolumeStateAdapterUnbind');
+    if (K09NCIsFunction(unbind) != 1)
+    {
+        owner.volume_state_error = 'UNBIND_API_MISSING';
+        return %[ok:0, code:'UNBIND_API_MISSING'];
+    }
+    if (K09NCMissing(service)) return %[ok:0, code:'SERVICE_MISSING'];
+    try
+    {
+        var cleared = unbind(service);
+        owner.volume_state_bound = 0;
+        owner.volume_state_generation = void;
+        owner.volume_state_error = '';
+        return %[ok:1, cleared:cleared];
+    }
+    catch(eUnbind)
+    {
+        owner.volume_state_error = K09NCErrorText(eUnbind);
+        return %[ok:0, code:'UNBIND_FAILED', detail:owner.volume_state_error];
+    }
+}
+
+// The existing service provider remains the only dispatcher.  This hook only
+// observes a successful 0x426420 create and then binds the volume state once
+// the channel count/lane table exists.
+function K09NativeChannelProviderInvoke(addr, ctx, args, payload)
+{
+    var owner = K09NativeChannelInstallOwner;
+    var base = owner.base_provider;
+    if (K09NCIsFunction(base) != 1 && !K09NCMissing(owner.service) &&
+        K09NCIsFunction(owner.service.k09_volume_base_provider) == 1)
+        base = owner.service.k09_volume_base_provider;
+    if (K09NCIsFunction(base) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_BASE_PROVIDER_MISSING');
+    var result = base(addr, ctx, args, payload);
+    if ((0 + addr) == K09NativeChannelHandlerCreate)
+    {
+        try { K09NativeChannelEnsureVolumeState(owner.service); }
+        catch(eState)
+        {
+            owner.volume_state_error = K09NCErrorText(eState);
+            K09NCLog('VOLUME', 'post-create bind failed: ' + owner.volume_state_error);
+        }
+    }
+    return result;
+}
+
+function K09NativeChannelBind(session, world, options)
+{
+    var owner = K09NativeChannelInstallOwner;
+    if (K09NCMissing(session)) K09NCFail('K09_NATIVE_CHANNEL_SESSION_MISSING');
+    if (K09NCMissing(world)) K09NCFail('K09_NATIVE_CHANNEL_WORLD_MISSING');
+    if ((0 + owner.bound) == 1)
+    {
+        if (owner.world === world) return owner.last_bind;
+        K09NCFail('K09_NATIVE_CHANNEL_WORLD_MISMATCH');
+    }
+
+    var state = K09NCGlobal('K09CompositionState');
+    if (K09NCMissing(state)) K09NCFail('K09_NATIVE_CHANNEL_COMPOSITION_STATE_MISSING');
+    if (K09NCMissing(state.installed) || (0 + state.installed) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_COMPOSITION_NOT_INSTALLED');
+    if (!K09NCMissing(state.world) && state.world !== world)
+        K09NCFail('K09_NATIVE_CHANNEL_COMPOSITION_WORLD_MISMATCH');
+    if (!K09NCMissing(state.session) && state.session !== session)
+        K09NCFail('K09_NATIVE_CHANNEL_COMPOSITION_SESSION_MISMATCH');
+
+    var init = world.init;
+    if (K09NCMissing(init)) K09NCFail('K09_NATIVE_CHANNEL_WORLD_INIT_MISSING');
+    var current = init.native_invoke;
+    if (K09NCMissing(current) || K09NCIsFunction(current) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_NATIVE_INVOKE_MISSING');
+
+    var existing = init.native_channel_service;
+    if (!K09NCMissing(existing) && !K09NCMissing(existing.provider) &&
+        existing.provider === current)
+    {
+        owner.bound = 1;
+        owner.session = session;
+        owner.world = world;
+        owner.service = existing;
+        if (K09NCIsFunction(owner.base_provider) != 1 &&
+            K09NCIsFunction(existing.k09_volume_base_provider) == 1)
+            owner.base_provider = existing.k09_volume_base_provider;
+        var existingVolume = K09NativeChannelEnsureVolumeState(existing);
+        owner.last_bind = %[
+            ok:1,
+            installed:1,
+            state:'already_installed',
+            handler_create:K09NativeChannelHandlerCreate,
+            handler_stop:K09NativeChannelHandlerStop,
+            init_cell:'world.init.native_invoke',
+            count_mode:existing.count_mode,
+            count_known:existing.count_known,
+            volume_state:existingVolume,
+            world_id:world.id
+        ];
+        K09NCLog('BIND', 'already installed');
+        return owner.last_bind;
+    }
+
+    var keyboard = init.native_keyboard_service;
+    if (K09NCMissing(keyboard))
+        K09NCFail('K09_NATIVE_CHANNEL_KEYBOARD_SERVICE_MISSING');
+
+    var opt = K09NCMissing(options) ? K09NativeChannelInstallOptions : options;
+    var label = 'k09-native-channel';
+    if (!K09NCMissing(opt.label)) label = '' + opt.label;
+    var service = RSceneNativeChannelServicesCreate(%[
+        fallback:current,
+        label:label,
+        ledger_max:opt.ledger_max,
+        count_mode:opt.count_mode
+    ]);
+    var applied = RSceneNativeChannelServiceInstall(service, init);
+    if (K09NCMissing(applied) || (0 + applied.ok) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_APPLY_FAILED');
+
+    // Preserve the original provider as the only dispatcher and add only the
+    // post-create volume-state hook.  The invocation cell is re-pointed to the
+    // same wrapped provider so later binds still see provider identity.
+    owner.base_provider = service.provider;
+    service.k09_volume_base_provider = owner.base_provider;
+    service.provider = K09NativeChannelProviderInvoke;
+    init.native_invoke = service.provider;
+    owner.volume_state_provider_wrapped = 1;
+
+    owner.bound = 1;
+    owner.session = session;
+    owner.world = world;
+    owner.service = service;
+    var volumeState = K09NativeChannelEnsureVolumeState(service);
+    owner.last_bind = %[
+        ok:1,
+        installed:1,
+        state:'installed',
+        handler_create:K09NativeChannelHandlerCreate,
+        handler_stop:K09NativeChannelHandlerStop,
+        init_cell:'world.init.native_invoke',
+        previous_type:typeof current,
+        previous_is_keyboard_provider:((!K09NCMissing(keyboard.provider) && current === keyboard.provider) ? 1 : 0),
+        keyboard_service_present:1,
+        count_mode:service.count_mode,
+        count_known:service.count_known,
+        count:(K09NCMissing(service.count) ? void : service.count),
+        volume_state:volumeState,
+        volume_state_provider_wrapped:owner.volume_state_provider_wrapped,
+        world_id:world.id
+    ];
+    K09NCLog('BIND', 'init.native_invoke wrapped after native keyboard; count_known=' +
+        service.count_known + ' count_mode=' + service.count_mode);
+    return owner.last_bind;
+}
+
+// Call the previous prepare_world chain first; only after it has completed is
+// the canonical invocation cell wrapped.  Nothing else is replaced.
+function K09NativeChannelPrepareWorld(session, world)
+{
+    var owner = K09NativeChannelInstallOwner;
+    var previous = owner.previous_prepare_world;
+    if (K09NCIsFunction(previous) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_PREPARE_WORLD_MISSING');
+    var result = previous(session, world);
+    if (result === false) return result;
+    if (!K09NCMissing(result) && typeof result == 'Object' &&
+        !K09NCMissing(result.ok) && (0 + result.ok) != 1)
+        return result;
+    K09NativeChannelBind(session, world);
+    return result;
+}
+
+function K09NativeChannelInstallComposition(options)
+{
+    var owner = K09NativeChannelInstallOwner;
+    if ((0 + owner.installed) == 1)
+        return %[
+            ok:1,
+            installed:1,
+            state:'already_installed',
+            previous_is_keyboard_wrapper:((K09NCIsFunction(K09NCGlobal('K09NativeKeyboardPrepareWorld')) == 1 &&
+                owner.previous_prepare_world === K09NCGlobal('K09NativeKeyboardPrepareWorld')) ? 1 : 0)
+        ];
+
+    var composition = K09NCGlobal('K09CompositionOwner');
+    if (K09NCMissing(composition) || K09NCMissing(composition.prepare_world))
+        K09NCFail('K09_NATIVE_CHANNEL_COMPOSITION_OWNER_MISSING');
+    if (K09NCIsFunction(composition.prepare_world) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_PREPARE_WORLD_NOT_FUNCTION');
+
+    var keyboardOwner = K09NCGlobal('K09NativeKeyboardInstallOwner');
+    if (K09NCMissing(keyboardOwner) || K09NCMissing(keyboardOwner.installed) ||
+        (0 + keyboardOwner.installed) != 1)
+        K09NCFail('K09_NATIVE_CHANNEL_LOAD_ORDER_NATIVE_KEYBOARD_FIRST');
+
+    var previous = composition.prepare_world;
+    var keyboardWrapper = K09NCGlobal('K09NativeKeyboardPrepareWorld');
+    var previousIsKeyboardWrapper = 0;
+    if (K09NCIsFunction(keyboardWrapper) == 1 && previous === keyboardWrapper)
+        previousIsKeyboardWrapper = 1;
+
+    owner.previous_prepare_world = previous;
+    composition.prepare_world = K09NativeChannelPrepareWorld;
+
+    var live = K09NCGlobal('K09ProductSession');
+    var livePatched = 0;
+    if (!K09NCMissing(live) && !K09NCMissing(live.services) &&
+        live.services.prepare_world === previous)
+    {
+        live.services.prepare_world = K09NativeChannelPrepareWorld;
+        livePatched = 1;
+    }
+
+    owner.installed = 1;
+    owner.pending = 0;
+    owner.pending_reason = void;
+    K09NCLog('INSTALL', 'wrapped prepare_world after previous chain; previous_is_keyboard=' +
+        previousIsKeyboardWrapper + ' live_session_patched=' + livePatched);
+    return %[
+        ok:1,
+        installed:1,
+        state:'installed',
+        previous_is_keyboard_wrapper:previousIsKeyboardWrapper,
+        live_session_patched:livePatched
+    ];
+}
+
+// Explicit own-lifecycle teardown: clear the adapter-owned volume state and
+// restore the original provider/invocation cell.  It is safe to call when no
+// service was bound; it never clears a foreign volume_manager.
+function K09NativeChannelRelease()
+{
+    var owner = K09NativeChannelInstallOwner;
+    if (K09NCMissing(owner.service))
+        return %[ok:0, code:'NOT_BOUND'];
+    var unbind = K09NativeChannelUnbindVolumeState(owner.service);
+    var init = void;
+    try { if (!K09NCMissing(owner.world)) init = owner.world.init; } catch(eInit) { init = void; }
+    if (!K09NCMissing(init) && init.native_invoke === K09NativeChannelProviderInvoke &&
+        K09NCIsFunction(owner.base_provider) == 1)
+        init.native_invoke = owner.base_provider;
+    if (owner.service.provider === K09NativeChannelProviderInvoke &&
+        K09NCIsFunction(owner.base_provider) == 1)
+        owner.service.provider = owner.base_provider;
+    try { owner.service.k09_volume_base_provider = void; } catch(eBase) { }
+    var released_service = owner.service;
+    owner.bound = 0;
+    owner.session = void;
+    owner.world = void;
+    owner.service = void;
+    owner.last_bind = void;
+    owner.volume_state_bound = 0;
+    owner.volume_state_generation = void;
+    owner.volume_state_provider_wrapped = 0;
+    owner.base_provider = void;
+    K09NCLog('RELEASE', 'own volume state unbound and provider restored');
+    return %[ok:1, unbind:unbind, service:released_service];
+}
+
+function K09NativeChannelInstallStatus()
+{
+    var owner = K09NativeChannelInstallOwner;
+    return %[
+        ok:1,
+        kind:'k09-native-channel-install-status',
+        version:K09NativeChannelInstallVersion,
+        handler_create:K09NativeChannelHandlerCreate,
+        handler_stop:K09NativeChannelHandlerStop,
+        installed:owner.installed,
+        pending:owner.pending,
+        pending_reason:owner.pending_reason,
+        bound:owner.bound,
+        service_present:K09NCMissing(owner.service) ? 0 : 1,
+        volume_state_bound:owner.volume_state_bound,
+        volume_state_generation:owner.volume_state_generation,
+        volume_state_error:owner.volume_state_error,
+        volume_state_provider_wrapped:owner.volume_state_provider_wrapped,
+        last_bind:owner.last_bind
+    ];
+}
+
+// Top-level: wrap only when the real previous chain already exists.  Otherwise
+// stay pending; no bootstrap owner is forced at load time.
+var K09NCLoadComposition = K09NCGlobal('K09CompositionOwner');
+var K09NCLoadKeyboard = K09NCGlobal('K09NativeKeyboardInstallOwner');
+var K09NCLoadReady = 0;
+if (!K09NCMissing(K09NCLoadComposition) &&
+    !K09NCMissing(K09NCLoadComposition.prepare_world) &&
+    !K09NCMissing(K09NCLoadKeyboard) &&
+    !K09NCMissing(K09NCLoadKeyboard.installed) &&
+    (0 + K09NCLoadKeyboard.installed) == 1)
+    K09NCLoadReady = 1;
+
+if (K09NCLoadReady == 1)
+{
+    K09NativeChannelInstallComposition();
+}
+else
+{
+    K09NativeChannelInstallOwner.pending = 1;
+    K09NativeChannelInstallOwner.pending_reason = 'composition_or_native_keyboard_absent_at_load';
+    K09NCLog('PENDING', 'no bootstrap owner at load; call K09NativeChannelInstallComposition() from the real load site');
+}

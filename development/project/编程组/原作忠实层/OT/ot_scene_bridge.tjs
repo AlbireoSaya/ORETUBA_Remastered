@@ -1,0 +1,2105 @@
+// ot_scene_bridge.tjs
+// OT K10 representative-scene bridge.
+//
+// Owns only:
+//   * candidate guest memory (segments, byte/word access);
+//   * OT SOB1 declaration binding from the generated bundle;
+//   * OT native-vector dispatch contract;
+//   * a bounded RVMEntry/RVMStep driver with a shadow call stack.
+//
+// Reuses, without modification, the frozen K09 backend modules:
+//   RVMEntry / RVMStep              (shared 47-opcode Lucifen VM)
+//   RSobContainerRead               (SOB0/SOB2 structure reader)
+//   RSobCopyRelocate                (six-table copy + relocation)
+//
+// It does not implement a VM, a renderer, an audio backend or a second
+// executor.  Unknown native calls block with a precise source position.
+// No source text or dialogue is logged.
+
+var OTK10Version = "ot-k10-scene-bridge/1";
+var OTK10Segments = [];
+var OTK10Context = 0;
+var OTK10ModuleBase = 0;
+var OTK10FunctionBase = 0;
+var OTK10SceneSize = 0;
+var OTK10ShadowAdded = 0;
+var OTK10FunctionSize = 0;
+var OTK10NativeByVa = %[];
+var OTK10NativeHandlers = %[];
+var OTK10ProbeMode = 1;
+var OTK10VarRecords = [];
+var OTK10SavedVecBase = 0x60050000;
+var OTK10SavedVecSize = 0x00004000;
+var OTK10SavedSlotBase = 0x60060000;
+var OTK10SavedSlotSize = 0x00010000;
+var OTK10SavedSlotCursor = 0;
+var OTK10H28CopyCount = 0;
+var OTK10H28CopyBytes = 0;
+var OTK10AppConfig = [];
+for (var otkConfigIndex = 0; otkConfigIndex < 16; otkConfigIndex++)
+    OTK10AppConfig.push(0);
+// OT constructor writes app+0xE43 = 0; the real config loader is not run in
+// this candidate.  h9 returns this observed constructor value, not an R bank.
+OTK10AppConfig[13] = 0;
+// OT app constructor bytes at app+0xE36..+0xE43: 1,0,1,0,0,0,0,0,0,0,1,0,0,0.
+OTK10AppConfig[0] = 1;
+OTK10AppConfig[2] = 1;
+OTK10AppConfig[10] = 1;
+OTK10AppConfig[6] = 1;
+var OTK10SceneRequestState = 0;
+var OTK10SceneRequestBase = 0x60070000;
+var OTK10SceneRequestSize = 0x00001000;
+var OTK10SceneRequestLength = 0;
+var OTK10SceneRequestSeq = 0;
+var OTK10SceneRequestHash = 0;
+var OTK10Bundle1 = void;
+var OTK10Vectors = void;
+var OTK10ActiveScene = 1;
+var OTK10ScratchBase = 0x60090000;
+var OTK10ScratchSize = 0x00004000;
+var OTK10ResObjBase = 0x600B0000;
+var OTK10ResObjSize = 0x00010000;
+var OTK10ResObjStride = 0x80;
+var OTK10TextObjBase = 0x600C0000;
+var OTK10TextObjSize = 0x00004000;
+var OTK10TextRecBase = 0x600D0000;
+var OTK10TextRecSize = 0x00001000;
+var OTK10CurrentTextObject = 0;
+var OTK10ResObjCount = 0;
+var OTK10ResObjVtable = 0x4EE290;
+var OTK10LastNativeIndex = -1;
+var OTK10LastNativeVa = -1;
+var OTK10LastNativeArgPtr = -1;
+var OTK10LastNativeArg0 = -1;
+var OTK10LastNativeArg4 = -1;
+var OTK10LastNativeIndices = "";
+var OTK10Status = "not_started";
+var OTK10StepNow = 0;
+var OTK10WaitStateAddr = 0;
+var OTK10WaitStateAuxAddr = 0;
+var OTK10VMCallStack = [];
+var OTK10VMSteps = 0;
+var OTK10VMWaitPc = 0;
+var OTK10InputPending = 0;
+var OTK10DebugTrace = 0;
+
+// 40S real source-request continuation / end-wait lifecycle.  The h1 handler
+// only observes a real request; it never installs or starts a scene.
+var OTK10SourceRequestPhase = "idle";
+var OTK10SourceRequestLastHash = 0;
+var OTK10SourceRequestLastState = 0;
+var OTK10SourceRequestLastSeq = 0;
+var OTK10SourceRequestCatalogStatus = "none";
+var OTK10SourceRequestMapStatus = "none";
+var OTK10SourceRequestTextEntries = 0;
+var OTK10SourceRequestVoiceEntries = 0;
+var OTK10SourceRequestVoiceArchive = -1;
+var OTK10SourceRequestVoiceStatus = "none";
+var OTK10SourceRequestBlockReason = "";
+var OTK10SourceScenePhase = "none";
+var OTK10SourcePreparedHash = 0;
+var OTK10SourceEndedHash = 0;
+
+function OTK10Log(code, message)
+{
+    try { Debug.message("[OTK10] " + code + " " + message); } catch (e) { }
+}
+
+function OTK10Missing(value)
+{
+    var t = typeof value;
+    return (t == "void" || t == "undefined" || t == "Undefined" || value === null);
+}
+
+function OTK10IsFunction(value)
+{
+    if (OTK10Missing(value)) return 0;
+    try { return (value instanceof "Function") ? 1 : 0; } catch (e) { return 0; }
+}
+
+function OTK10ExceptionText(e)
+{
+    if (OTK10Missing(e)) return "void";
+    try { if (!OTK10Missing(e.message)) return "" + e.message; } catch (e2) { }
+    return "" + e;
+}
+
+function OTK10AddSegment(base, size)
+{
+    var s = %[base: base, size: size, bytes: []];
+    OTK10Segments.push(s);
+    return s;
+}
+
+function OTK10AddFrontSegment(base, size)
+{
+    var s = %[base: base, size: size, bytes: []];
+    OTK10Segments.unshift(s);
+    return s;
+}
+
+function OTK10SegmentAt(address, width)
+{
+    if (typeof address != "Integer" || address < 0)
+        throw new Exception("OTK10_ADDRESS_INVALID");
+    for (var i = 0; i < OTK10Segments.count; i++)
+    {
+        var s = OTK10Segments[i];
+        if (address >= s.base && address + width <= s.base + s.size)
+            return s;
+    }
+    return void;
+}
+
+function OTK10Read8(address)
+{
+    var s = OTK10SegmentAt(address, 1);
+    if (typeof s == "void")
+        throw new Exception("OTK10_MEMORY_UNMAPPED:" + address);
+    var v = s.bytes[address - s.base];
+    if (typeof v == "void") return 0;
+    return v & 255;
+}
+
+function OTK10Write8(address, value)
+{
+    var s = OTK10SegmentAt(address, 1);
+    if (typeof s == "void")
+        throw new Exception("OTK10_MEMORY_UNMAPPED:" + address);
+    s.bytes[address - s.base] = value & 255;
+}
+
+function OTK10Read32(address)
+{
+    var b0 = OTK10Read8(address);
+    var b1 = OTK10Read8(address + 1);
+    var b2 = OTK10Read8(address + 2);
+    var b3 = OTK10Read8(address + 3);
+    var v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    return v & 0xffffffff;
+}
+
+function OTK10Write32(address, value)
+{
+    if (OTK10DebugTrace == 1 && OTK10Context != 0 &&
+        ((address >= 0x5100615c && address <= 0x51006168) ||
+         (address >= 0x60040060 && address <= 0x60040068)))
+        OTK10Log("WATCH_W32", "addr=" + address + " value=" + value +
+                 " step=" + OTK10StepNow + " pc=" + OTK10Read32(OTK10Context + 8));
+    OTK10Write8(address, value & 255);
+    OTK10Write8(address + 1, (value >> 8) & 255);
+    OTK10Write8(address + 2, (value >> 16) & 255);
+    OTK10Write8(address + 3, (value >> 24) & 255);
+}
+
+function OTK10TryRead32(address)
+{
+    try { return OTK10Read32(address); } catch (e) { return -1; }
+}
+
+function OTK10Checksum32(base, size)
+{
+    var sum = 0;
+    for (var i = 0; i < size; i++)
+        sum = (sum + OTK10Read8(base + i)) & 0xffffffff;
+    return sum & 0xffffffff;
+}
+
+function OTK10LoadWords(words, totalBytes, base)
+{
+    for (var i = 0; i < words.count; i++)
+    {
+        var word = words[i];
+        var offset = i * 4;
+        var count = 4;
+        if (offset + count > totalBytes) count = totalBytes - offset;
+        for (var j = 0; j < count; j++)
+            OTK10Write8(base + offset + j, (word >> (8 * j)) & 255);
+    }
+}
+
+function OTK10ModuleOf(address)
+{
+    if (address >= OTK10ModuleBase && address < OTK10ModuleBase + OTK10SceneSize)
+        return %[name: OTK10Bundle.scene.module, offset: address - OTK10ModuleBase,
+                 header: OTK10Bundle.scene.header, kind: "scene"];
+    if (address >= OTK10FunctionBase && address < OTK10FunctionBase + OTK10FunctionSize)
+        return %[name: OTK10Bundle.func_lib.module, offset: address - OTK10FunctionBase,
+                 header: OTK10Bundle.func_lib.header, kind: "func_lib"];
+    return %[name: "unknown", offset: -1, header: 0, kind: "unknown"];
+}
+
+function OTK10FileOffset(info)
+{
+    if (typeof info == "void" || info.offset < 0) return -1;
+    return info.header + info.offset;
+}
+
+function OTK10NativeIndices(va)
+{
+    var key = "" + va;
+    if (OTK10Missing(OTK10NativeByVa[key])) return "";
+    var list = OTK10NativeByVa[key];
+    var out = "";
+    for (var i = 0; i < list.count; i++)
+    {
+        if (out != "") out = out + ",";
+        out = out + list[i];
+    }
+    return out;
+}
+
+function OTK10BuildSavedBank(decl)
+{
+    OTK10VarRecords = [];
+    OTK10SavedSlotCursor = 0;
+    var arrayOrdinal = 0;
+    for (var i = 0; i < decl.records.count; i++)
+    {
+        var row = decl.records[i];
+        var index = row[0];
+        var type = row[1];
+        var flags = row[2];
+        var extra = row[4];
+        var arrayBase = 0;
+        if (type == 1)
+        {
+            arrayBase = decl.array_slots[arrayOrdinal];
+            arrayOrdinal = arrayOrdinal + 1;
+        }
+        var destSlot = OTK10SavedSlotBase + OTK10SavedSlotCursor;
+        OTK10Write32(OTK10SavedVecBase + i * 12, destSlot);
+        OTK10SavedSlotCursor = OTK10SavedSlotCursor + extra + 4;
+        if (OTK10SavedSlotCursor > OTK10SavedSlotSize)
+            throw new Exception("OTK10_SAVED_BANK_OVERFLOW");
+        OTK10VarRecords.push(%[index: index, type: type, flags: flags,
+                            extra: extra, slot: decl.variable_addresses[index],
+                            array: arrayBase]);
+    }
+    OTK10Check("saved_bank_records", decl.records.count, OTK10VarRecords.count);
+    OTK10Check("saved_bank_array_ordinals", decl.array_slots.count, arrayOrdinal);
+    OTK10Log("SAVED_BANK", "records=" + OTK10VarRecords.count +
+             " bytes=" + OTK10SavedSlotCursor);
+}
+
+function OTK10H28(framePtr)
+{
+    var mode = OTK10Read8(framePtr);
+    var selector = OTK10Read8(framePtr + 4);
+    if (selector != 0)
+        throw new Exception("OTK10_H28_SELECTOR_UNSUPPORTED:" + selector);
+    var copied = 0;
+    var bytes = 0;
+    for (var i = 0; i < OTK10VarRecords.count; i++)
+    {
+        var rec = OTK10VarRecords[i];
+        if (mode == 1 && rec.flags != 0) continue;
+        if (mode == 2 && rec.flags != 1) continue;
+        if (mode == 3 && rec.flags != 2) continue;
+        var source = (rec.type == 1) ? rec.array : rec.slot;
+        var dest = OTK10Read32(OTK10SavedVecBase + i * 12);
+        var count = rec.extra;
+        for (var b = 0; b < count; b++)
+            OTK10Write8(dest + b, OTK10Read8(source + b));
+        copied = copied + 1;
+        bytes = bytes + count;
+    }
+    OTK10H28CopyCount = copied;
+    OTK10H28CopyBytes = bytes;
+    OTK10Log("H28", "mode=" + mode + " selector=" + selector +
+             " records=" + copied + " bytes=" + bytes);
+    return 0;
+}
+
+function OTK10H58(framePtr)
+{
+    var dest = OTK10Read32(framePtr);
+    var source = OTK10Read32(framePtr + 4) + OTK10Read32(framePtr + 8);
+    var limit = OTK10Read32(framePtr + 12);
+    var count = 0;
+    while (count < limit)
+    {
+        var value = OTK10Read8(source + count);
+        if (value == 0) break;
+        OTK10Write8(dest + count, value);
+        count = count + 1;
+    }
+    OTK10Write8(dest + count, 0);
+    OTK10Log("H58_SUBSTR", "dest=" + dest + " src=" + source +
+             " limit=" + limit + " bytes=" + count);
+    return dest;
+}
+
+function OTK10H68(framePtr)
+{
+    var obj = OTK10Read32(framePtr);
+    OTK10Log("H68_RELEASE", "obj=" + obj);
+    return 0;
+}
+
+function OTK10H57(framePtr)
+{
+    var dest = OTK10Read32(framePtr);
+    var source = OTK10Read32(framePtr + 4);
+    var limit = 0x10000;
+    var count = 0;
+    while (count < limit)
+    {
+        var value = OTK10Read8(source + count);
+        OTK10Write8(dest + count, value);
+        count = count + 1;
+        if (value == 0) break;
+    }
+    if (count >= limit)
+        throw new Exception("OTK10_H57_STRING_LIMIT");
+    OTK10Log("H57", "dest=" + dest + " src=" + source + " bytes=" + count);
+    return dest;
+}
+
+function OTK10H9(framePtr)
+{
+    var arg0 = OTK10Read32(framePtr);
+    var selector = OTK10Read8(framePtr + 4);
+    if (arg0 != 0)
+    {
+        // h9 has groups 0..8; the candidate only owns group 0's values.
+        // Other groups are read-only UI/config selectors; default 0 is the
+        // engine's own initial configuration value.
+        OTK10Log("H9_GROUP", "arg0=" + arg0 + " selector=" + selector +
+                 " value=0");
+        return 0;
+    }
+    if (selector > 13)
+        throw new Exception("OTK10_H9_SELECTOR_UNSUPPORTED:" + selector);
+    var value = OTK10AppConfig[selector] & 255;
+    OTK10Log("H9", "selector=" + selector + " value=" + value);
+    return value;
+}
+
+function OTK10CopyCString(dest, source, limit)
+{
+    var count = 0;
+    while (count < limit)
+    {
+        var value = OTK10Read8(source + count);
+        OTK10Write8(dest + count, value);
+        count = count + 1;
+        if (value == 0) break;
+    }
+    if (count >= limit)
+        throw new Exception("OTK10_CSTRING_LIMIT");
+    return count;
+}
+
+function OTK10SceneRequest(framePtr, state)
+{
+    var source = OTK10Read32(framePtr);
+    var count = OTK10CopyCString(OTK10SceneRequestBase, source,
+                                 OTK10SceneRequestSize);
+    var hash = 0;
+    for (var i = 0; i + 1 < count; i++)
+        hash = ((hash * 33) + OTK10Read8(OTK10SceneRequestBase + i)) & 0xffffffff;
+    // The state=2 caller frame must be captured before the request lifecycle
+    // below mutates the shared request/scene fields.  The seam only captures
+    // and reports; it does not execute a provider or skip the wait.
+    var prevReqState = OTK10SceneRequestState;
+    var prevReqHash = OTK10SceneRequestHash;
+    var prevReqSeq = OTK10SceneRequestSeq;
+    var prevReqLen = OTK10SceneRequestLength;
+    OTK10SceneRequestState = state;
+    OTK10SceneRequestLength = count;
+    OTK10SceneRequestHash = hash;
+    OTK10SceneRequestSeq = OTK10SceneRequestSeq + 1;
+    OTK10Log("SCENE_REQUEST", "state=" + state + " seq=" +
+             OTK10SceneRequestSeq + " bytes=" + count + " hash=" + hash +
+             " source=" + source + " source_off=" + (source - OTK10ModuleBase) +
+             " first=" + OTK10Read8(source) + "," + OTK10Read8(source + 1) +
+             "," + OTK10Read8(source + 2) + "," + OTK10Read8(source + 3));
+    if (state == 2)
+    {
+        try
+        {
+            if (OTK10IsFunction(OTK10SeamOnSystemRequest))
+                OTK10SeamOnSystemRequest(hash, state, source, count,
+                                         prevReqState, prevReqHash,
+                                         prevReqSeq, prevReqLen);
+        }
+        catch (eSeamRequest)
+        {
+            OTK10Log("SEAM_REQUEST_ERROR", "error=" + eSeamRequest.message);
+        }
+    }
+    if (OTK10IsFunction(OTK10SourceRequestObserve))
+        OTK10SourceRequestObserve(hash, state);
+    // The normal host adapter records the request here but never installs or
+    // starts a scene from h1 alone.  It acts only at the existing h656
+    // transition boundary in OTK10TransitionAfterCover.
+    if (OTK10IsFunction(OTK10SourceHostOnRequest))
+        OTK10SourceHostOnRequest(hash, state);
+    if (state == 1 && OTK10TransitionState == "covered")
+        OTK10TransitionAfterCover();
+    return 0;
+}
+
+function OTK10H0(framePtr) { return OTK10SceneRequest(framePtr, 2); }
+function OTK10H1(framePtr) { return OTK10SceneRequest(framePtr, 1); }
+function OTK10H2(framePtr)
+{
+    OTK10SceneRequestState = 3;
+    OTK10SceneRequestSeq = OTK10SceneRequestSeq + 1;
+    OTK10Log("SCENE_REQUEST", "state=3 seq=" + OTK10SceneRequestSeq);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 40S real source-request continuation.
+//
+// h1 supplies the real 32-bit scene-request hash.  Observation is read-only:
+// it resolves the existing 51 catalog and the map catalog, records counts, and
+// never executes a bundle or a sidecar.  Installation happens only through the
+// explicit OTK10SourceRequestContinue / OTK10SourceRequestStart host calls.
+// ---------------------------------------------------------------------------
+
+function OTK10SourceRequestObserve(hash, state)
+{
+    OTK10SourceRequestLastHash = hash;
+    OTK10SourceRequestLastState = state;
+    OTK10SourceRequestLastSeq = OTK10SceneRequestSeq;
+    OTK10SourceRequestBlockReason = "";
+    OTK10SourceRequestCatalogStatus = "not_h1";
+    OTK10SourceRequestMapStatus = "not_h1";
+    OTK10SourceRequestTextEntries = 0;
+    OTK10SourceRequestVoiceEntries = 0;
+    OTK10SourceRequestVoiceArchive = -1;
+    OTK10SourceRequestVoiceStatus = "none";
+    if (state != 1)
+    {
+        OTK10SourceRequestPhase = "observed_non_h1";
+        OTK10Log("SOURCE_REQUEST_OBSERVED", "state=" + state + " hash=" + hash +
+                 " route=non_h1");
+        return 0;
+    }
+    var entry = void;
+    if (OTK10IsFunction(OTK10BulkCatalogLookup))
+        entry = OTK10BulkCatalogLookup(hash);
+    if (OTK10Missing(entry))
+    {
+        OTK10SourceRequestCatalogStatus = "catalog_missing";
+        OTK10SourceRequestMapStatus = "not_checked";
+        OTK10SourceRequestPhase = "blocked";
+        OTK10SourceRequestBlockReason = "catalog_missing";
+        OTK10Log("SOURCE_REQUEST_CATALOG", "hash=" + hash +
+                 " found=0 reason=catalog_missing");
+        return 0;
+    }
+    OTK10SourceRequestCatalogStatus = "catalogued";
+    var map = void;
+    if (OTK10IsFunction(OTK10SourceMapDescribe))
+        map = OTK10SourceMapDescribe(hash);
+    if (OTK10Missing(map))
+    {
+        OTK10SourceRequestMapStatus = "map_missing";
+        OTK10SourceRequestPhase = "blocked";
+        OTK10SourceRequestBlockReason = "map_missing";
+        OTK10Log("SOURCE_REQUEST_MAP", "hash=" + hash +
+                 " found=1 map=0 reason=map_missing");
+        return 0;
+    }
+    var mapStorage = "";
+    var mapExists = 0;
+    try { mapStorage = OTK10SourceMapRoot + "/" + map.map; }
+    catch (eMapStorage) { mapStorage = ""; }
+    try { mapExists = Storages.isExistentStorage(mapStorage) ? 1 : 0; }
+    catch (eMapExists) { mapExists = 0; }
+    if (mapExists != 1)
+    {
+        OTK10SourceRequestMapStatus = "map_storage_missing";
+        OTK10SourceRequestPhase = "blocked";
+        OTK10SourceRequestBlockReason = "map_storage_missing";
+        OTK10Log("SOURCE_REQUEST_MAP", "hash=" + hash +
+                 " found=1 map=0 reason=map_storage_missing");
+        return 0;
+    }
+    OTK10SourceRequestMapStatus = "map_ready";
+    OTK10SourceRequestTextEntries = map.text_entries;
+    OTK10SourceRequestVoiceEntries = map.voice_entries;
+    OTK10SourceRequestVoiceStatus = "" + map.voice_status;
+    OTK10SourceRequestPhase = "observed";
+    OTK10Log("SOURCE_REQUEST_READY", "hash=" + hash +
+             " module_len=" + ("" + map.module).length +
+             " text=" + map.text_entries +
+             " voices=" + map.voice_entries +
+             " voice_status=" + map.voice_status +
+             " map_storage=1 phase=observed");
+    return 1;
+}
+
+function OTK10SourceAtBoundary()
+{
+    // A static scene that is still running or waiting is not a source-scene
+    // boundary; the host must end it explicitly before a source continuation.
+    if (OTK10ActiveScene != 0 &&
+        (OTK10Status == "running" || OTK10Status == "waiting_input"))
+        return 0;
+    if (OTK10SourceScenePhase == "none" ||
+        OTK10SourceScenePhase == "prepared" ||
+        OTK10SourceScenePhase == "ended" ||
+        OTK10SourceScenePhase == "terminal")
+        return 1;
+    if (OTK10Status == "waiting_input") return 1;
+    return 0;
+}
+
+function OTK10SourceRequestReady()
+{
+    return (OTK10SourceRequestPhase == "observed" &&
+            OTK10SourceRequestLastState == 1 &&
+            OTK10SourceRequestCatalogStatus == "catalogued" &&
+            OTK10SourceRequestMapStatus == "map_ready" &&
+            OTK10SourceAtBoundary() == 1) ? 1 : 0;
+}
+
+function OTK10SourceRequestStatus()
+{
+    return %[phase: OTK10SourceRequestPhase,
+             hash: OTK10SourceRequestLastHash,
+             state: OTK10SourceRequestLastState,
+             seq: OTK10SourceRequestLastSeq,
+             catalog: OTK10SourceRequestCatalogStatus,
+             map: OTK10SourceRequestMapStatus,
+             text_entries: OTK10SourceRequestTextEntries,
+             voice_entries: OTK10SourceRequestVoiceEntries,
+             voice_archive: OTK10SourceRequestVoiceArchive,
+             voice_status: OTK10SourceRequestVoiceStatus,
+             scene_phase: OTK10SourceScenePhase,
+             prepared_hash: OTK10SourcePreparedHash,
+             ended_hash: OTK10SourceEndedHash,
+             block_reason: OTK10SourceRequestBlockReason,
+             boundary: OTK10SourceAtBoundary()];
+}
+
+function OTK10SourceEndScene(reason)
+{
+    var previousHash = OTK10SourcePreparedHash;
+    if (OTK10IsFunction(OTK10VoiceStop))
+        OTK10VoiceStop("source-end:" + reason);
+    if (OTK10IsFunction(OTK10SeStop))
+        OTK10SeStop("source-end:" + reason);
+    if (OTK10IsFunction(OTK10SeSourceStopAll))
+        OTK10SeSourceStopAll("source-end:" + reason);
+    OTK10InputPending = 0;
+    OTK10AdvanceRequested = 0;
+    OTK10VMWaitPc = 0;
+    if (OTK10IsFunction(OTK10SourceMapRestoreStatic))
+        OTK10SourceMapRestoreStatic();
+    else if (OTK10IsFunction(OTK10SourceMapClear))
+        OTK10SourceMapClear("source-end");
+    OTK10SourceScenePhase = "ended";
+    OTK10SourceEndedHash = previousHash;
+    OTK10SourcePreparedHash = 0;
+    if (OTK10SourceRequestPhase == "prepared")
+        OTK10SourceRequestPhase = "ended";
+    OTK10Status = "ended";
+    OTK10Log("SOURCE_SCENE_END", "reason=" + reason +
+             " hash=" + previousHash +
+             " transition=" + (typeof OTK10TransitionState == "void" ? "void" :
+                               OTK10TransitionState));
+    return 1;
+}
+
+function OTK10SourceRequestContinue(hash)
+{
+    if (hash == 0) hash = OTK10SourceRequestLastHash;
+    if (hash == 0 || OTK10SourceRequestLastState != 1 ||
+        hash != OTK10SourceRequestLastHash)
+    {
+        OTK10SourceRequestBlockReason = "request_mismatch";
+        OTK10Log("SOURCE_REQUEST_BLOCKED", "hash=" + hash +
+                 " reason=request_mismatch last=" + OTK10SourceRequestLastHash);
+        return 0;
+    }
+    if (OTK10SourceRequestPhase == "prepared" &&
+        OTK10SourcePreparedHash == hash &&
+        OTK10SourceLoadStatus == "installed")
+        return 1;
+    if (OTK10SourceRequestPhase != "observed")
+    {
+        OTK10SourceRequestBlockReason = "not_observed";
+        OTK10Log("SOURCE_REQUEST_BLOCKED", "hash=" + hash +
+                 " reason=not_observed phase=" + OTK10SourceRequestPhase);
+        return 0;
+    }
+    if (OTK10SourceAtBoundary() != 1)
+    {
+        OTK10SourceRequestBlockReason = "not_at_boundary";
+        OTK10Log("SOURCE_REQUEST_BLOCKED", "hash=" + hash +
+                 " reason=not_at_boundary scene=" + OTK10SourceScenePhase +
+                 " status=" + OTK10Status);
+        return 0;
+    }
+    if (OTK10SourceScenePhase == "prepared" ||
+        OTK10SourceScenePhase == "terminal" ||
+        OTK10SourceScenePhase == "ended")
+        OTK10SourceEndScene("request-continue");
+    if (OTK10SourceInstallBundle(hash) != 1)
+    {
+        OTK10SourceRequestPhase = "blocked";
+        OTK10SourceRequestBlockReason = "install_failed";
+        return 0;
+    }
+    if (OTK10SourceLoadStatus != "installed")
+    {
+        OTK10SourceRequestPhase = "blocked";
+        OTK10SourceRequestBlockReason = "install_status_" + OTK10SourceLoadStatus;
+        OTK10Log("SOURCE_REQUEST_BLOCKED", "hash=" + hash +
+                 " reason=install_status_" + OTK10SourceLoadStatus +
+                 " map=" + OTK10SourceMapInstallResult);
+        return 0;
+    }
+    OTK10SourcePreparedHash = hash;
+    OTK10SourceScenePhase = "prepared";
+    OTK10SourceRequestPhase = "prepared";
+    OTK10SourceRequestVoiceArchive = -1;
+    var coverageText = "coverage=unavailable";
+    if (OTK10IsFunction(OTK10SourceVoiceCoverage))
+    {
+        var coverage = OTK10SourceVoiceCoverage();
+        OTK10SourceRequestVoiceArchive = coverage.archive_only;
+        coverageText = "exported=" + coverage.ready_exported +
+                       " materialized=" + coverage.ready_materialized +
+                       " archive_only=" + coverage.archive_only +
+                       " blocked=" + coverage.blocked;
+    }
+    OTK10Log("SOURCE_REQUEST_CONTINUE", "hash=" + hash +
+             " phase=prepared " + coverageText +
+             " run=0");
+    return 1;
+}
+
+function OTK10SourceRequestStart(hash)
+{
+    // Explicit host entry.  Never called from h1 or from OTK10SourceRequestObserve.
+    if (OTK10SourceRequestContinue(hash) != 1) return 0;
+    return OTK10LoadCatalogScene(OTK10SourcePreparedHash);
+}
+
+function OTK10NameHash(offset, count)
+{
+    var hash = 0;
+    for (var i = 0; i < count; i++)
+    {
+        var b = OTK10Read8(offset + i);
+        if (b >= 65 && b <= 90) b = b + 32;
+        if ((b >= 48 && b <= 57) || (b >= 97 && b <= 122))
+            hash = ((hash * 131) + b) & 0xffffffff;
+    }
+    return hash;
+}
+
+
+OTK10NativeHandlers["" + 4297696] = OTK10H28;
+OTK10NativeHandlers["" + 4298432] = OTK10H68;
+OTK10NativeHandlers["" + 4298064] = OTK10H58;
+OTK10NativeHandlers["" + 4298032] = OTK10H57;
+OTK10NativeHandlers["" + 4295168] = OTK10H9;
+OTK10NativeHandlers["" + 4334032] = OTK10H0;
+OTK10NativeHandlers["" + 4334000] = OTK10H1;
+OTK10NativeHandlers["" + 4334064] = OTK10H2;
+OTK10NativeHandlers["" + 4352288] = OTK10ResAlloc;
+OTK10NativeHandlers["" + 4389264] = OTK10Res413;
+OTK10NativeHandlers["" + 4389520] = OTK10Res414;
+OTK10NativeHandlers["" + 4389664] = OTK10Res415;
+OTK10NativeHandlers["" + 4389792] = OTK10Res416;
+OTK10NativeHandlers["" + 4390144] = OTK10Res418;
+OTK10NativeHandlers["" + 4304768] = OTK10H564;
+OTK10NativeHandlers["" + 4298336] = OTK10H65;
+OTK10NativeHandlers["" + 4299648] = OTK10H78;
+OTK10NativeHandlers["" + 4398752] = OTK10H462;
+
+function OTK10ResAlloc(framePtr)
+{
+    var source = OTK10Read32(framePtr);
+    var count = OTK10CopyCString(OTK10ScratchBase, source, OTK10ScratchSize);
+    var hash = OTK10NameHash(OTK10ScratchBase, count);
+    if (OTK10ResObjCount >= 128)
+        throw new Exception("OTK10_RES_OBJECT_LIMIT");
+    var obj = OTK10ResObjBase + OTK10ResObjCount * OTK10ResObjStride;
+    OTK10Write32(obj, OTK10ResObjVtable);
+    for (var off = 4; off < OTK10ResObjStride; off = off + 4)
+        OTK10Write32(obj + off, 0);
+    OTK10ResObjCount = OTK10ResObjCount + 1;
+    OTK10Log("H228_PROBE", "obj=" + obj + " name_hash=" + hash +
+             " bytes=" + count);
+    return obj;
+}
+
+function OTK10ResKnownObjectType(address)
+{
+    if (address == 0) return 0;
+    if (OTK10TryRead32(address) == OTK10ResObjVtable) return 4;
+    return -1;
+}
+
+function OTK10ResUnprovenObject(name, address, other)
+{
+    var vtable = OTK10TryRead32(address);
+    throw new Exception("OTK10_" + name + "_OBJECT_TYPE_UNPROVEN:ptr=" +
+                        address + ":vtable=" + vtable + ":other=" + other);
+}
+
+function OTK10Res413(framePtr)
+{
+    var a0 = OTK10Read32(framePtr);
+    var a4 = OTK10Read32(framePtr + 4);
+    var a8 = OTK10Read32(framePtr + 8);
+    var ac = OTK10Read32(framePtr + 12);
+    OTK10Log("H413_PROBE", "a0=" + a0 + " a4=" + a4 +
+             " a8=" + a8 + " ac=" + ac);
+    var type4 = OTK10ResKnownObjectType(a4);
+    if (a4 != 0 && type4 != 4) OTK10ResUnprovenObject("H413_ARG4", a4, a0);
+    if (a0 == 0) return 0;
+    var type0 = OTK10ResKnownObjectType(a0);
+    if (type0 == 4) return 0;
+    OTK10ResUnprovenObject("H413_ARG0", a0, a4);
+}
+
+function OTK10Res414(framePtr)
+{
+    var a0 = OTK10Read32(framePtr);
+    var a4 = OTK10Read32(framePtr + 4);
+    var a8 = OTK10Read8(framePtr + 8);
+    OTK10Log("H414_PROBE", "a0=" + a0 + " a4=" + a4 + " a8=" + a8);
+    if (a0 == 0) return 0;
+    if (OTK10ResKnownObjectType(a0) == 4) return 0;
+    OTK10ResUnprovenObject("H414_ARG0", a0, a4);
+}
+
+function OTK10Res415(framePtr)
+{
+    var a0 = OTK10Read32(framePtr);
+    var a4 = OTK10Read32(framePtr + 4);
+    var a8 = OTK10Read32(framePtr + 8);
+    OTK10Log("H415_NULL_OR_TYPE4", "a0=" + a0 + " a4=" + a4 + " a8=" + a8);
+    if (a0 == 0) return -1;
+    if (OTK10ResKnownObjectType(a0) == 4) return -1;
+    OTK10ResUnprovenObject("H415_ARG0", a0, a4);
+}
+
+function OTK10Res416(framePtr)
+{
+    var a0 = OTK10Read32(framePtr);
+    var a4 = OTK10Read32(framePtr + 4);
+    OTK10Log("H416_NULL_OR_TYPE4", "a0=" + a0 + " a4=" + a4);
+    if (a0 == 0) return -1;
+    if (OTK10ResKnownObjectType(a0) == 4) return -1;
+    OTK10ResUnprovenObject("H416_ARG0", a0, a4);
+}
+
+function OTK10Res418(framePtr)
+{
+    var a0 = OTK10Read32(framePtr);
+    var a4 = OTK10Read32(framePtr + 4);
+    OTK10Log("H418_NULL_OR_TYPE4", "a0=" + a0 + " a4=" + a4);
+    if (a0 == 0) return -1;
+    if (OTK10ResKnownObjectType(a0) == 4) return -1;
+    OTK10ResUnprovenObject("H418_ARG0", a0, a4);
+}
+
+function OTK10H564(framePtr)
+{
+    var mode = 0;
+    try { if (OTK10AppConfig[7] != 0) mode = 1; } catch (eMode) { }
+    var leftVk = (mode == 1) ? 162 : 160;
+    var rightVk = (mode == 1) ? 163 : 161;
+    var left = System.getKeyState(leftVk, true) ? 1 : 0;
+    var right = System.getKeyState(rightVk, true) ? 1 : 0;
+    var value = (left | right) & 1;
+    OTK10Log("H564", "mode=" + mode + " left=" + left +
+             " right=" + right + " value=" + value);
+    return value;
+}
+
+function OTK10H78(framePtr)
+{
+    var dest = OTK10Read32(framePtr);
+    var source = OTK10Read32(framePtr + 4);
+    var count = OTK10Read32(framePtr + 8);
+    if (count > 0x100000)
+        throw new Exception("OTK10_H78_COUNT_LIMIT:" + count);
+    for (var i = 0; i < count; i++)
+        OTK10Write8(dest + i, OTK10Read8(source + i));
+    OTK10Log("H78_MEMCPY", "dest=" + dest + " src=" + source +
+             " count=" + count);
+    return 1;
+}
+
+var OTK10AsciiTable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+function OTK10AsciiChar(code)
+{
+    if (code < 32 || code > 126)
+        throw new Exception("OTK10_ASCII_NONPRINTABLE:" + code);
+    return OTK10AsciiTable.substr(code - 32, 1);
+}
+
+function OTK10AsciiCode(ch)
+{
+    var index = OTK10AsciiTable.indexOf(ch);
+    if (index < 0)
+        throw new Exception("OTK10_ASCII_UNMAPPED");
+    return index + 32;
+}
+
+function OTK10H65(framePtr)
+{
+    var dest = OTK10Read32(framePtr);
+    var fmt = OTK10Read32(framePtr + 4);
+    var args = framePtr + 8;
+    var out = "";
+    var argIndex = 0;
+    var i = 0;
+    while (true)
+    {
+        var b = OTK10Read8(fmt + i);
+        if (b == 0) break;
+        if (b != 37)
+        {
+            out = out + OTK10AsciiChar(b);
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        b = OTK10Read8(fmt + i);
+        if (b == 37)
+        {
+            out = out + "%";
+            i = i + 1;
+            continue;
+        }
+        var zero = 0;
+        if (b == 48) { zero = 1; i = i + 1; b = OTK10Read8(fmt + i); }
+        var width = 0;
+        while (b >= 48 && b <= 57)
+        {
+            width = width * 10 + (b - 48);
+            i = i + 1;
+            b = OTK10Read8(fmt + i);
+        }
+        if (b != 100 && b != 117 && b != 115)
+            throw new Exception("OTK10_H65_FORMAT_UNPROVEN:" + b);
+        var value = OTK10Read32(args + argIndex * 4);
+        argIndex = argIndex + 1;
+        var piece = "";
+        if (b == 115)
+        {
+            var j = 0;
+            while (true)
+            {
+                var c = OTK10Read8(value + j);
+                if (c == 0) break;
+                piece = piece + OTK10AsciiChar(c);
+                j = j + 1;
+            }
+        }
+        else
+        {
+            var n = (b == 100) ? value : value;
+            if (n >= 0x80000000) n = n - 0x100000000;
+            piece = "" + n;
+        }
+        while (piece.length < width)
+            piece = (zero == 1 ? "0" : " ") + piece;
+        out = out + piece;
+        i = i + 1;
+    }
+    for (var k = 0; k < out.length; k++)
+        OTK10Write8(dest + k, OTK10AsciiCode(out.substr(k, 1)));
+    OTK10Write8(dest + out.length, 0);
+    OTK10Log("H65_WVSPRINTF", "dest=" + dest + " fmt=" + fmt +
+             " out_len=" + out.length + " args=" + argIndex);
+    return 0;
+}
+
+function OTK10H462(framePtr)
+{
+    var ptr = OTK10Read32(framePtr);
+    // Source scenes must be consumed by the real presentation handler bound
+    // by ot_text_voice_map_loader.tjs.  This probe must never turn an
+    // unmapped source line into a silent success.
+    if (OTK10ActiveScene == 0 &&
+        typeof OTK10SourceMapHash != "void" && OTK10SourceMapHash != 0)
+        throw new Exception("OTK10_TEXT_CONSUMER_MISSING:" + ptr);
+    var n = 0;
+    var hash = 0;
+    while (n < 0x100000)
+    {
+        var b = OTK10Read8(ptr + n);
+        if (b == 0) break;
+        hash = ((hash * 131) + b) & 0xffffffff;
+        n = n + 1;
+    }
+    OTK10Log("H462_TEXT", "ptr=" + ptr + " bytes=" + n + " hash=" + hash);
+    return 0;
+}
+
+function OTK10Native(handlerVa, argPtr)
+{
+    var indices = OTK10NativeIndices(handlerVa);
+    var arg0 = OTK10TryRead32(argPtr);
+    var arg4 = OTK10TryRead32(argPtr + 4);
+    OTK10LastNativeVa = handlerVa;
+    OTK10LastNativeArgPtr = argPtr;
+    OTK10LastNativeArg0 = arg0;
+    OTK10LastNativeArg4 = arg4;
+    OTK10LastNativeIndices = indices;
+    OTK10LastNativeIndex = -1;
+    if (!OTK10Missing(OTK10NativeByVa["" + handlerVa]))
+    {
+        var list = OTK10NativeByVa["" + handlerVa];
+        if (list.count > 0) OTK10LastNativeIndex = list[0];
+    }
+    OTK10Log("NATIVE",
+        "va=" + handlerVa + " indices=" + indices + " arg_ptr=" + argPtr);
+    OTK10Log("NATIVE_ARGS", "arg0=" + arg0 + " arg4=" + arg4);
+    var handler = OTK10NativeHandlers["" + handlerVa];
+    if (!OTK10Missing(handler))
+    {
+        var handled = handler(argPtr);
+        OTK10Log("NATIVE_HANDLED", "va=" + handlerVa +
+                 " index=" + OTK10LastNativeIndex + " result=" + handled);
+        return handled;
+    }
+    if (handlerVa == 4352288 || handlerVa == 4352336)
+    {
+        var namePtr = OTK10TryRead32(argPtr);
+        if (namePtr >= 0)
+        {
+            var nameBytes = OTK10CopyCString(OTK10ScratchBase, namePtr,
+                                             OTK10ScratchSize);
+            var nameHash = OTK10NameHash(OTK10ScratchBase, nameBytes);
+            OTK10Log("OT_RESOURCE_NAME", "handler=" + handlerVa +
+                     " name_hash=" + nameHash + " bytes=" + nameBytes);
+        }
+    }
+    if (OTK10ProbeMode == 1)
+    {
+        OTK10Log("PROBE_UNKNOWN", "va=" + handlerVa + " index=" +
+                 OTK10LastNativeIndex + " arg0=" + OTK10TryRead32(argPtr) +
+                 " arg4=" + OTK10TryRead32(argPtr + 4));
+        return 0;
+    }
+    throw new Exception("OTK10_NATIVE_UNRESOLVED:va=" + handlerVa +
+                        ":index=" + OTK10LastNativeIndex);
+}
+
+function OTK10Check(name, expected, actual)
+{
+    var ok = (expected == actual) ? 1 : 0;
+    OTK10Log("CHECK", "name=" + name + " expected=" + expected +
+             " actual=" + actual + " ok=" + ok);
+    if (ok != 1) throw new Exception("OTK10_CHECK_FAILED:" + name);
+}
+
+var OTK10Win = void;
+var OTK10WinLayer = void;
+var OTK10WinText = void;
+var OTK10WinStatus = void;
+var OTK10WinTransition = void;
+var OTK10WinEffect = void;
+var OTK10WinChar = void;
+var OTK10WinName = void;
+var OTK10WinChoice = void;
+var OTK10AutoMode = 0;
+var OTK10AutoScene2 = 0;
+var OTK10ProbeSoftAssets = 0;
+var OTK10AudioMuted = 0;
+var OTK10PresentationActive = 0;
+var OTK10TextLines = 0;
+var OTK10PauseRequested = 0;
+
+class OTK10Window extends Window
+{
+    var layer;
+    var effectLayer;
+    var charLayer;
+    var textLayer;
+    var nameLayer;
+    var statusLayer;
+    var transitionLayer;
+    var choiceLayer;
+    function OTK10Window()
+    {
+        super.Window();
+        caption = "OT K10 representative scene";
+        borderStyle = bsSingle;
+        add(layer = new Layer(this, null));
+        setInnerSize(800, 600);
+        layer.setImageSize(800, 600);
+        layer.setSizeToImageSize();
+        layer.type = ltOpaque;
+        layer.fillRect(0, 0, 800, 600, 0xff101010);
+        layer.visible = true;
+        add(effectLayer = new Layer(this, layer));
+        effectLayer.setImageSize(800, 600);
+        effectLayer.setSizeToImageSize();
+        effectLayer.type = ltAlpha;
+        effectLayer.opacity = 0;
+        effectLayer.visible = false;
+        add(charLayer = new Layer(this, layer));
+        charLayer.setImageSize(800, 600);
+        charLayer.setSizeToImageSize();
+        charLayer.type = ltAlpha;
+        charLayer.visible = true;
+        add(textLayer = new Layer(this, layer));
+        textLayer.setImageSize(800, 600);
+        textLayer.setSizeToImageSize();
+        textLayer.type = ltAlpha;
+        textLayer.visible = true;
+        add(nameLayer = new Layer(this, textLayer));
+        nameLayer.setImageSize(800, 600);
+        nameLayer.setSizeToImageSize();
+        nameLayer.type = ltAlpha;
+        nameLayer.visible = true;
+        add(statusLayer = new Layer(this, layer));
+        statusLayer.setImageSize(800, 600);
+        statusLayer.setSizeToImageSize();
+        statusLayer.type = ltAlpha;
+        statusLayer.visible = true;
+        statusLayer.drawText(24, 24, "OT K10", 0xffffff, 255, true, 0, 0, 0, 0, 0);
+        add(transitionLayer = new Layer(this, layer));
+        transitionLayer.setImageSize(800, 600);
+        transitionLayer.setSizeToImageSize();
+        transitionLayer.type = ltAlpha;
+        transitionLayer.fillRect(0, 0, 800, 600, 0xff000000);
+        transitionLayer.opacity = 0;
+        transitionLayer.visible = true;
+        add(choiceLayer = new Layer(this, layer));
+        choiceLayer.setImageSize(800, 600);
+        choiceLayer.setSizeToImageSize();
+        choiceLayer.type = ltAlpha;
+        choiceLayer.visible = false;
+    }
+    function onClick(x, y)
+    {
+        OTK10Log("WINDOW_EVENT", "click x=" + x + " y=" + y);
+        if (OTK10Status == "waiting_input")
+        {
+            try
+            {
+                if (typeof OTK10ChoiceActive != "void" &&
+                    OTK10ChoiceActive == 1 &&
+                    OTK10IsFunction(OTK10ChoiceInput) &&
+                    OTK10ChoiceInput("click", x, y, 0) == 1)
+                    return;
+            }
+            catch (eChoiceClick)
+            {
+                OTK10Log("CHOICE_CLICK_ERROR", OTK10ExceptionText(eChoiceClick));
+            }
+            OTK10RequestAdvance("click");
+            return;
+        }
+        try { System.exit(); } catch (e) { }
+    }
+    function onMouseDown(x, y, button)
+    {
+        OTK10Log("WINDOW_EVENT", "mousedown x=" + x + " y=" + y + " b=" + button);
+    }
+    function onMouseUp(x, y, button)
+    {
+        OTK10Log("WINDOW_EVENT", "mouseup x=" + x + " y=" + y + " b=" + button);
+    }
+    function onKeyDown(key, shift)
+    {
+        OTK10Log("WINDOW_EVENT", "keydown key=" + key);
+        if (key == 27) { try { System.exit(); } catch (e) { return; } }
+        try
+        {
+            if (typeof OTK10ChoiceActive != "void" &&
+                OTK10ChoiceActive == 1 &&
+                OTK10IsFunction(OTK10ChoiceInput) &&
+                OTK10ChoiceInput("key", 0, 0, key) == 1)
+                return;
+        }
+        catch (eChoiceKey)
+        {
+            OTK10Log("CHOICE_KEY_ERROR", OTK10ExceptionText(eChoiceKey));
+        }
+        if (key == 13 || key == 32)
+        {
+            if (OTK10Status == "waiting_input")
+                OTK10RequestAdvance("key:" + key);
+        }
+    }
+}
+
+function OTK10EnsureWindow()
+{
+    if (!OTK10Missing(OTK10Win)) return;
+    try
+    {
+        OTK10Win = new OTK10Window();
+        OTK10WinLayer = OTK10Win.layer;
+        OTK10WinText = OTK10Win.textLayer;
+        OTK10WinStatus = OTK10Win.statusLayer;
+        OTK10WinTransition = OTK10Win.transitionLayer;
+        OTK10WinEffect = OTK10Win.effectLayer;
+        OTK10WinChar = OTK10Win.charLayer;
+        OTK10WinName = OTK10Win.nameLayer;
+        OTK10WinChoice = OTK10Win.choiceLayer;
+        OTK10Win.visible = true;
+        OTK10Log("WINDOW", "created 800x480 visible=1");
+    }
+    catch (e)
+    {
+        OTK10Win = void;
+        OTK10WinLayer = void;
+        OTK10Log("WINDOW_ERROR", OTK10ExceptionText(e));
+    }
+}
+
+function OTK10StatusSet(text)
+{
+    if (OTK10Missing(OTK10WinStatus)) return;
+    if (OTK10Status == "waiting_input" && OTK10PresentationActive == 1)
+    {
+        try { OTK10WinStatus.visible = false; } catch (eWaitHide) { }
+        return;
+    }
+    try
+    {
+        OTK10WinStatus.fillRect(0, 0, 800, 600, 0xff101010);
+        OTK10WinStatus.drawText(24, 24, "" + text, 0xffffff, 255, true,
+                                0, 0, 0, 0, 0);
+        OTK10WinStatus.visible = true;
+    }
+    catch (e)
+    {
+        OTK10Log("WINDOW_DRAW_ERROR", OTK10ExceptionText(e));
+    }
+}
+
+function OTK10BundleValue()
+{
+    try { var top = OTK10Bundle; if (!OTK10Missing(top)) return top; } catch (eTop) { }
+    try { var glob = global.OTK10Bundle; if (!OTK10Missing(glob)) return glob; }
+    catch (eGlobal) { }
+    return void;
+}
+
+// Normal-host module hand-off.  The source resolver, the one-token audio
+// demand adapter and the source host adapter belong to this module; load them
+// from the game storage when the startup script has not already done so.  A
+// missing module leaves the explicit request API intact and is reported,
+// never silently faked.
+var OTK10SourceModulesLoadAttempted = 0;
+
+function OTK10EnsureSourceHostModules()
+{
+    // TJS2 throws "Member not found" when an undeclared global is read, even
+    // through typeof.  The source modules are not part of the startup load,
+    // so load them once before probing their entry points.
+    if (OTK10SourceModulesLoadAttempted == 0)
+    {
+        OTK10SourceModulesLoadAttempted = 1;
+        try { Scripts.execStorage("ot_source_scene_continuation_native.tjs"); }
+        catch (eSeamLoad)
+        {
+            OTK10Log("SEAM_LOAD_FAILED", "error=" + eSeamLoad.message);
+        }
+        try { Scripts.execStorage("ot_source_voice_resolver.tjs"); }
+        catch (eResolver)
+        {
+            OTK10Log("SOURCE_RESOLVER_LOAD_FAILED", "error=" + eResolver.message);
+        }
+        try { Scripts.execStorage("ot_source_audio_demand_native.tjs"); }
+        catch (eDemand)
+        {
+            OTK10Log("SOURCE_DEMAND_LOAD_FAILED", "error=" + eDemand.message);
+        }
+        try { Scripts.execStorage("ot_source_host_native.tjs"); }
+        catch (eHost)
+        {
+            OTK10Log("SOURCE_HOST_LOAD_FAILED", "error=" + eHost.message);
+        }
+    }
+    var resolver = 0;
+    try
+    {
+        if (typeof OTK10SourceVoiceResolvePath != "void")
+            resolver = OTK10IsFunction(OTK10SourceVoiceResolvePath);
+    }
+    catch (eResolverProbe) { resolver = 0; }
+    var demand = 0;
+    try
+    {
+        if (typeof OTK10SourceAudioDemand != "void")
+            demand = OTK10IsFunction(OTK10SourceAudioDemand);
+    }
+    catch (eDemandProbe) { demand = 0; }
+    var host = 0;
+    try
+    {
+        if (typeof OTK10SourceHostInstall != "void")
+            host = OTK10IsFunction(OTK10SourceHostInstall);
+    }
+    catch (eHostProbe) { host = 0; }
+    var cacheText = "unavailable";
+    try
+    {
+        if (typeof OTK10SourceVoiceCacheRootsText != "void" &&
+            OTK10IsFunction(OTK10SourceVoiceCacheRootsText))
+            cacheText = OTK10SourceVoiceCacheRootsText();
+    }
+    catch (eCacheText) { cacheText = "unavailable"; }
+    OTK10Log("SOURCE_MODULES", "resolver=" + resolver +
+             " demand=" + demand + " host=" + host +
+             " cache_roots=" + cacheText);
+    if (demand == 1)
+    {
+        try { OTK10SourceAudioInstall(); }
+        catch (eDemandInstall)
+        {
+            OTK10Log("SOURCE_DEMAND_INSTALL_FAILED",
+                     "error=" + eDemandInstall.message);
+        }
+    }
+    if (host == 1)
+    {
+        try { OTK10SourceHostInstall(); }
+        catch (eInstall)
+        {
+            OTK10Log("SOURCE_HOST_INSTALL_FAILED", "error=" + eInstall.message);
+        }
+    }
+    return (resolver == 1 && host == 1) ? 1 : 0;
+}
+
+function OTK10Install()
+{
+    OTK10Bundle = OTK10BundleValue();
+    if (typeof OTK10Bundle == "void")
+        throw new Exception("OTK10_BUNDLE_MISSING");
+
+    try { OTK10AutoMode = Storages.isExistentStorage("ot_auto.txt") ? 1 : 0; }
+    catch (eMode) { OTK10AutoMode = 0; }
+    try { OTK10AutoScene2 = Storages.isExistentStorage("ot_auto2.txt") ? 1 : 0; }
+    catch (eAuto2) { OTK10AutoScene2 = 0; }
+    try { OTK10ProbeSoftAssets = Storages.isExistentStorage("ot_probe_soft.txt") ? 1 : 0; }
+    catch (eSoft) { OTK10ProbeSoftAssets = 0; }
+    try { OTK10AudioMuted = Storages.isExistentStorage("ot_mute.txt") ? 1 : 0; }
+    catch (eMute) { OTK10AudioMuted = 0; }
+    OTK10Log("BOOT", "version=" + OTK10Version + " bundle=" +
+             OTK10Bundle.schema + " auto=" + OTK10AutoMode +
+             " audio_muted=" + OTK10AudioMuted);
+    var caps = (OTK10IsFunction(RVMEntry) ? 1 : 0) +
+               (OTK10IsFunction(RVMStep) ? 1 : 0) +
+               (OTK10IsFunction(RSobContainerRead) ? 1 : 0) +
+               (OTK10IsFunction(RSobCopyRelocate) ? 1 : 0);
+    OTK10Log("CAPS", "rvm_entry=" + (OTK10IsFunction(RVMEntry) ? 1 : 0) +
+             " rvm_step=" + (OTK10IsFunction(RVMStep) ? 1 : 0) +
+             " sob_read=" + (OTK10IsFunction(RSobContainerRead) ? 1 : 0) +
+             " sob_relocate=" + (OTK10IsFunction(RSobCopyRelocate) ? 1 : 0) +
+             " count=" + caps);
+    if (caps != 4) throw new Exception("OTK10_SHARED_CAPABILITY_MISSING");
+
+    var bases = OTK10Bundle.bases;
+    var sizes = OTK10Bundle.sizes;
+    OTK10Context = bases.context;
+    OTK10ModuleBase = bases.module;
+    OTK10FunctionBase = bases.func;
+    OTK10SceneSize = OTK10Bundle.scene.se;
+    OTK10FunctionSize = OTK10Bundle.func_lib.se;
+
+    OTK10AddSegment(bases.variable, sizes.variable);
+    OTK10AddSegment(bases.array, sizes.array);
+    OTK10AddSegment(bases.symbol, sizes.symbol);
+    OTK10AddSegment(bases.context, sizes.context);
+    OTK10AddSegment(bases.stack, sizes.stack);
+    OTK10AddSegment(bases.func, sizes.func);
+    OTK10AddSegment(bases.module, sizes.module);
+    OTK10AddSegment(bases.function_source, sizes.function_source);
+    OTK10AddSegment(bases.module_source, sizes.module_source);
+    OTK10AddSegment(OTK10SavedVecBase, OTK10SavedVecSize);
+    OTK10AddSegment(OTK10SavedSlotBase, OTK10SavedSlotSize);
+    OTK10AddSegment(OTK10SceneRequestBase, OTK10SceneRequestSize);
+    OTK10AddSegment(OTK10ScratchBase, OTK10ScratchSize);
+    OTK10AddSegment(OTK10ResObjBase, OTK10ResObjSize);
+    OTK10AddSegment(0x600E0000, 0x00001000);
+    OTK10AddSegment(0x600F0000, 0x00001000);
+    OTK10AddSegment(OTK10TextObjBase, OTK10TextObjSize);
+    OTK10AddSegment(OTK10TextRecBase, OTK10TextRecSize);
+
+    // Local candidate bundle loads the real source words only into the
+    // candidate-owned source segments.  Nothing is copied from R.
+    OTK10LoadWords(OTK10Bundle.scene.source_words, OTK10Bundle.scene.size,
+                   bases.module_source);
+    OTK10LoadWords(OTK10Bundle.func_lib.source_words, OTK10Bundle.func_lib.size,
+                   bases.function_source);
+
+    var decl = OTK10Bundle.declaration;
+    OTK10LoadWords(decl.initial_words, decl.initial_bytes, bases.variable);
+    for (var i = 0; i < decl.local_relocations.count; i++)
+    {
+        var row = decl.local_relocations[i];
+        OTK10Write32(bases.variable + row[0],
+                     (bases.variable + row[1]) & 0xffffffff);
+    }
+    var type1Ordinal = 0;
+    for (var j = 0; j < decl.records.count; j++)
+    {
+        var record = decl.records[j];
+        if (record[1] == 1)
+        {
+            OTK10Write32(decl.variable_addresses[record[0]],
+                         decl.array_slots[type1Ordinal]);
+            type1Ordinal = type1Ordinal + 1;
+        }
+    }
+    OTK10Check("type1_pointer_cells", decl.array_slots.count, type1Ordinal);
+    OTK10BuildSavedBank(decl);
+    // The wait loop at func_lib+0x5EB4 reads these declared user variables.
+    // 0x50000D38 (record 846) is the text/wait state; 0x50000D30 (record 844)
+    // gates the alternate input branch.
+    OTK10WaitStateAddr = decl.variable_addresses[846];
+    OTK10WaitStateAuxAddr = decl.variable_addresses[844];
+    OTK10Log("WAIT_VARS", "state=" + OTK10WaitStateAddr +
+             " aux=" + OTK10WaitStateAuxAddr);
+
+    var symbolAddresses = OTK10Bundle.symbols;
+    for (var k = 0; k < symbolAddresses.count; k++)
+        OTK10Write32(symbolAddresses[k], 0);
+
+    var vectors = [decl.variable_addresses, OTK10Bundle.native.vector,
+                   symbolAddresses];
+    OTK10Vectors = vectors;
+    OTK10Bundle1 = OTK10Bundle;
+    var funcDesc = RSobContainerRead(OTK10Read8, OTK10Read32,
+                                     bases.function_source,
+                                     OTK10Bundle.func_lib.size);
+    OTK10Log("SOB", "module=func_lib.sob header=" + funcDesc.header +
+             " ss=" + funcDesc.ss + " se=" + funcDesc.se);
+    OTK10Check("func_lib_expected_ss", OTK10Bundle.func_lib.ss, funcDesc.ss);
+    OTK10Check("func_lib_expected_se", OTK10Bundle.func_lib.se, funcDesc.se);
+    RSobCopyRelocate(OTK10Read32, OTK10Write32, OTK10Read8, OTK10Write8,
+                     funcDesc, bases.func, bases.func, vectors);
+
+    var sceneDesc = RSobContainerRead(OTK10Read8, OTK10Read32,
+                                      bases.module_source,
+                                      OTK10Bundle.scene.size);
+    OTK10Log("SOB", "module=" + OTK10Bundle.scene.module +
+             " header=" + sceneDesc.header + " ss=" + sceneDesc.ss +
+             " se=" + sceneDesc.se);
+    OTK10Check("scene_expected_ss", OTK10Bundle.scene.ss, sceneDesc.ss);
+    OTK10Check("scene_expected_se", OTK10Bundle.scene.se, sceneDesc.se);
+    RSobCopyRelocate(OTK10Read32, OTK10Write32, OTK10Read8, OTK10Write8,
+                     sceneDesc, bases.module, bases.func, vectors);
+
+    var expected = OTK10Bundle.expected;
+    OTK10Check("declaration_checksum",
+               expected.declaration.checksum32,
+               OTK10Checksum32(bases.variable, decl.initial_bytes));
+    OTK10Check("func_lib_checksum",
+               expected.func_lib_relocation.checksum32,
+               OTK10Checksum32(bases.func, OTK10Bundle.func_lib.se));
+    OTK10Check("scene_checksum",
+               expected.module_relocation.checksum32,
+               OTK10Checksum32(bases.module, OTK10Bundle.scene.se));
+    OTK10Check("native_vector_count",
+               expected.native_vector_count, OTK10Bundle.native.vector.count);
+    OTK10Check("native_vector_first",
+               expected.native_vector_first, OTK10Bundle.native.vector[0]);
+    OTK10Check("native_vector_last",
+               expected.native_vector_last,
+               OTK10Bundle.native.vector[OTK10Bundle.native.vector.count - 1]);
+
+    for (var n = 0; n < OTK10Bundle.native.vector.count; n++)
+    {
+        var va = OTK10Bundle.native.vector[n];
+        var key = "" + va;
+        if (OTK10Missing(OTK10NativeByVa[key])) OTK10NativeByVa[key] = [];
+        OTK10NativeByVa[key].push(n);
+    }
+
+    OTK10Write32(OTK10Context + 8, OTK10ModuleBase + OTK10Bundle.entry.codeoffset);
+    OTK10Write32(OTK10Context + 12, bases.stack);
+    OTK10Write32(OTK10Context + 16, 0);
+    OTK10Write32(OTK10Context + 20, 0);
+    OTK10Write32(OTK10Context + 24, 0);
+    OTK10Status = "installed";
+    OTK10Log("READY", "module=" + OTK10Bundle.scene.module +
+             " entry=" + OTK10Bundle.entry.codeoffset +
+             " native_vector=" + OTK10Bundle.native.vector.count +
+             " first_expected=" + OTK10Bundle.expected_first_native.codeoffset);
+    try
+    {
+        Scripts.execStorage("ot_audio_catalog.tjs");
+        Scripts.execStorage("ot_se_catalog.tjs");
+        Scripts.execStorage("ot_scene_audio_native.tjs");
+        OTK10Log("AUDIO_MODULE_READY", "se_catalog=1 audio_native=1");
+    }
+    catch (eAudioLoad)
+    {
+        OTK10Log("AUDIO_MODULE_LOAD_FAILED", "error=" + eAudioLoad.message);
+    }
+    try
+    {
+        Scripts.execStorage("ot_se_source_adapter.tjs");
+        Scripts.execStorage("ot_se_source_native.tjs");
+        OTK10SeSourceInstall();
+        try
+        {
+            // H171 audio-manager provider: construct the PE-proven
+            // initial/empty manager state and bind it to family 658 before
+            // the family adapter replaces H673/H677.  Load order is part of
+            // the contract: manager native -> family native -> manager
+            // adapter -> family adapter.
+            Scripts.execStorage("ot_source_audio_manager_native.tjs");
+            Scripts.execStorage("ot_family658_native.tjs");
+            Scripts.execStorage("ot_source_audio_manager_adapter.tjs");
+            Scripts.execStorage("ot_family658_adapter.tjs");
+            if (OTK10F658Manager === void || OTK10F658Manager === null)
+                throw new Exception("OTK10_F658_MANAGER_NOT_BOUND_AFTER_PROVIDER");
+            OTK10Log("F658_MODULE_LOAD",
+                     "after_se_source_install=1 manager_bound=1 provider=" +
+                     OTK10SourceAudioManagerNativeVersion +
+                     " channels=" + OTK10F658Manager.channel_count);
+        }
+        catch (eF658Load)
+        {
+            OTK10Log("F658_LOAD_FAILED", "error=" + eF658Load.message);
+        }
+    }
+    catch (eSeSourceLoad)
+    {
+        OTK10Log("SE_SOURCE_LOAD_FAILED", "code=load");
+    }
+    OTK10EnsureSourceHostModules();
+    return 1;
+}
+
+function OTK10CallStackText(stack)
+{
+    var out = "";
+    for (var i = 0; i < stack.count; i++)
+    {
+        if (out != "") out = out + ">";
+        var info = OTK10ModuleOf(stack[i]);
+        out = out + info.name + "+" + info.offset;
+    }
+    if (out == "") out = "(none)";
+    return out;
+}
+
+function OTK10InstallScene2()
+{
+    if (typeof OTK10Bundle2 == "void")
+        throw new Exception("OTK10_SCENE2_BUNDLE_MISSING");
+    var b2 = OTK10Bundle2;
+    var bases = OTK10Bundle.bases;
+    if (OTK10Missing(OTK10Vectors))
+        throw new Exception("OTK10_VECTORS_MISSING");
+    // s01_02a is larger than the original 64 KiB staging/module windows.
+    // Add larger shadow segments at the front so the same base addresses
+    // remain valid for the precomputed text map.
+    if (OTK10ShadowAdded == 0)
+    {
+        OTK10AddFrontSegment(bases.module_source, 0x00040000);
+        OTK10AddFrontSegment(bases.module, 0x00040000);
+        OTK10ShadowAdded = 1;
+    }
+    OTK10SceneSize = b2.scene.se;
+    OTK10Log("SCENE2_STEP", "load_source words=" + b2.scene.source_words.count +
+             " size=" + b2.scene.size + " base=" + bases.module_source);
+    OTK10LoadWords(b2.scene.source_words, b2.scene.size, bases.module_source);
+    OTK10Log("SCENE2_STEP", "source_loaded");
+    var sceneDesc = RSobContainerRead(OTK10Read8, OTK10Read32,
+                                      bases.module_source, b2.scene.size);
+    OTK10Log("SCENE2_STEP", "container header=" + sceneDesc.header +
+             " ss=" + sceneDesc.ss + " se=" + sceneDesc.se);
+    OTK10Check("scene2_expected_ss", b2.scene.ss, sceneDesc.ss);
+    OTK10Check("scene2_expected_se", b2.scene.se, sceneDesc.se);
+    RSobCopyRelocate(OTK10Read32, OTK10Write32, OTK10Read8, OTK10Write8,
+                     sceneDesc, bases.module, bases.func, OTK10Vectors);
+    OTK10Bundle = b2;
+    OTK10ActiveScene = 2;
+    OTK10ResObjectCount = 0;
+    OTK10ResObjects = %[];
+    OTK10Scene2ImageLoaded = 0;
+    if (OTK10IsFunction(OTK10CharacterHide)) OTK10CharacterHide("scene2-install");
+    if (OTK10IsFunction(OTK10EffectQuery)) OTK10EffectState = "none";
+    OTK10Write32(OTK10Context + 8, bases.module + b2.entry.codeoffset);
+    OTK10Write32(OTK10Context + 12, bases.stack);
+    OTK10Write32(OTK10Context + 16, 0);
+    OTK10Write32(OTK10Context + 20, 0);
+    OTK10Write32(OTK10Context + 24, 0);
+    OTK10VMCallStack = [];
+    OTK10VMSteps = 0;
+    OTK10TextLines = 0;
+    OTK10AdvanceRequested = 0;
+    OTK10InputPending = 0;
+    OTK10SceneRequestState = 0;
+    OTK10SceneRequestHash = 0;
+    OTK10SceneRequestSeq = 0;
+    OTK10VoiceStop("scene2-install");
+    OTK10Status = "installed";
+    OTK10Log("SCENE2_INSTALL", "module=" + b2.scene.module +
+             " header=" + sceneDesc.header + " ss=" + sceneDesc.ss +
+             " entry=" + b2.entry.codeoffset);
+    return 1;
+}
+
+function OTK10RunScene2()
+{
+    OTK10InstallScene2();
+    OTK10TransitionSetOpacity(0);
+    OTK10Log("SCENE2_ENTER", "pc=" + OTK10Read32(OTK10Context + 8) +
+             " text_lines=0");
+    return OTK10Run();
+}
+
+function OTK10InstallScene3()
+{
+    if (typeof OTK10Bundle3 == "void")
+        throw new Exception("OTK10_SCENE3_BUNDLE_MISSING");
+    var b3 = OTK10Bundle3;
+    var bases = OTK10Bundle.bases;
+    if (OTK10ShadowAdded == 0)
+    {
+        OTK10AddFrontSegment(bases.module_source, 0x00040000);
+        OTK10AddFrontSegment(bases.module, 0x00040000);
+        OTK10ShadowAdded = 1;
+    }
+    OTK10SceneSize = b3.scene.se;
+    OTK10Log("SCENE3_STEP", "load_source words=" + b3.scene.source_words.count +
+             " size=" + b3.scene.size + " base=" + bases.module_source);
+    OTK10LoadWords(b3.scene.source_words, b3.scene.size, bases.module_source);
+    var sceneDesc = RSobContainerRead(OTK10Read8, OTK10Read32,
+                                      bases.module_source, b3.scene.size);
+    OTK10Log("SCENE3_STEP", "container header=" + sceneDesc.header +
+             " ss=" + sceneDesc.ss + " se=" + sceneDesc.se);
+    OTK10Check("scene3_expected_ss", b3.scene.ss, sceneDesc.ss);
+    OTK10Check("scene3_expected_se", b3.scene.se, sceneDesc.se);
+    RSobCopyRelocate(OTK10Read32, OTK10Write32, OTK10Read8, OTK10Write8,
+                     sceneDesc, bases.module, bases.func, OTK10Vectors);
+    OTK10Bundle = b3;
+    OTK10ActiveScene = 3;
+    OTK10ResObjectCount = 0;
+    OTK10ResObjects = %[];
+    if (OTK10IsFunction(OTK10CharacterHide)) OTK10CharacterHide("scene3-install");
+    if (OTK10IsFunction(OTK10EffectQuery)) OTK10EffectState = "none";
+    OTK10Write32(OTK10Context + 8, bases.module + b3.entry.codeoffset);
+    OTK10Write32(OTK10Context + 12, bases.stack);
+    OTK10Write32(OTK10Context + 16, 0);
+    OTK10Write32(OTK10Context + 20, 0);
+    OTK10Write32(OTK10Context + 24, 0);
+    OTK10VMCallStack = [];
+    OTK10VMSteps = 0;
+    OTK10TextLines = 0;
+    OTK10AdvanceRequested = 0;
+    OTK10InputPending = 0;
+    OTK10SceneRequestState = 0;
+    OTK10SceneRequestHash = 0;
+    OTK10SceneRequestSeq = 0;
+    OTK10VoiceStop("scene3-install");
+    OTK10Status = "installed";
+    OTK10Log("SCENE3_INSTALL", "module=" + b3.scene.module +
+             " header=" + sceneDesc.header + " ss=" + sceneDesc.ss +
+             " entry=" + b3.entry.codeoffset);
+    return 1;
+}
+
+function OTK10RunScene3()
+{
+    OTK10InstallScene3();
+    OTK10TransitionSetOpacity(0);
+    OTK10Log("SCENE3_ENTER", "pc=" + OTK10Read32(OTK10Context + 8) +
+             " text_lines=0");
+    return OTK10Run();
+}
+
+function OTK10Run()
+{
+    if (OTK10Status != "installed")
+        throw new Exception("OTK10_NOT_INSTALLED");
+    var ctx = OTK10Context;
+    var entry = OTK10ModuleBase + OTK10Bundle.entry.codeoffset;
+    OTK10EnsureWindow();
+    OTK10StatusSet("OT K10 " + OTK10Bundle.scene.module +
+                   " start entry=" + OTK10Bundle.entry.codeoffset +
+                   " native=" + OTK10Bundle.native.vector.count);
+    RVMEntry(OTK10Read32, OTK10Write32, ctx, entry, 0);
+    OTK10VMCallStack = [];
+    OTK10VMSteps = 0;
+    OTK10Status = "running";
+    if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "running";
+    OTK10Log("VM_START", "pc=" + OTK10Read32(ctx + 8) +
+             " sp=" + OTK10Read32(ctx + 12) +
+             " module=" + OTK10Bundle.scene.module +
+             " entry=" + OTK10Bundle.entry.codeoffset);
+    return OTK10RunLoop(entry);
+}
+
+function OTK10Resume()
+{
+    if (OTK10Status != "waiting_input")
+        return 0;
+    var ctx = OTK10Context;
+    OTK10Write32(ctx + 8, OTK10VMWaitPc + 4);
+    OTK10Status = "running";
+    if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "running";
+    OTK10Log("INPUT_RESUME", "wait_pc=" + OTK10VMWaitPc +
+             " next=" + (OTK10VMWaitPc + 4) +
+             " steps=" + OTK10VMSteps);
+    return OTK10RunLoop(OTK10VMWaitPc + 4);
+}
+
+function OTK10RequestAdvance(kind)
+{
+    if (OTK10Status != "waiting_input")
+        return 0;
+    OTK10InputPending = 1;
+    OTK10AdvanceRequested = 1;
+    OTK10Log("INPUT_EVENT", "kind=" + kind + " wait_pc=" + OTK10VMWaitPc);
+    // The EyeCatch card owns the original H0 wait.  Leave it on the same real
+    // input edge before the caller VM resumes into its next source body.
+    try
+    {
+        if (OTK10IsFunction(OTSystemSceneDismiss) &&
+            (OTSystemSceneState == "presented" ||
+             OTSystemSceneState == "presented_with_gaps"))
+            OTSystemSceneDismiss("caller-input");
+    }
+    catch (eSystemDismiss)
+    {
+        OTK10Log("SYSTEM_SCENE_DISMISS_FAILED",
+                 "error=" + OTK10ExceptionText(eSystemDismiss));
+    }
+    try
+    {
+        if (OTK10IsFunction(OTK10SeamComplete))
+            OTK10SeamComplete("caller-input");
+    }
+    catch (eSeamComplete)
+    {
+        OTK10Log("SEAM_COMPLETE_FAILED",
+                 "error=" + OTK10ExceptionText(eSeamComplete));
+    }
+    OTK10Resume();
+    return 1;
+}
+
+function OTK10RunLoop(firstPc)
+{
+    var ctx = OTK10Context;
+    var maxSteps = 1200000;
+    var steps = OTK10VMSteps;
+    var callStack = OTK10VMCallStack;
+    var trace = 0;
+    var lastPc = firstPc;
+    var status = "running";
+    var reason = "";
+    for (steps = OTK10VMSteps + 1; steps <= maxSteps; steps++)
+    {
+        OTK10VMSteps = steps;
+        OTK10StepNow = steps;
+        var pc = OTK10Read32(ctx + 8);
+        var op = OTK10Read32(pc);
+        var info = OTK10ModuleOf(pc);
+        lastPc = pc;
+        if (pc == OTK10FunctionBase + 0x5dc8 && OTK10CurrentTextObject != 0)
+        {
+            var bindSp = OTK10Read32(ctx + 12);
+            OTK10Write32(bindSp - 8, OTK10CurrentTextObject);
+            OTK10Log("TEXT_BIND", "step=" + steps + " sp=" + bindSp +
+                     " obj=" + OTK10CurrentTextObject);
+        }
+        if (pc == OTK10FunctionBase + 0x637c || pc == OTK10FunctionBase + 0x65c4 ||
+            pc == OTK10FunctionBase + 0x68a4)
+        {
+            OTK10Log("WAIT_PATH", "step=" + steps + " off=" +
+                     (pc - OTK10FunctionBase) + " pc=" + pc +
+                     " adv=" + OTK10AdvanceRequested +
+                     " state=" + OTK10Read32(OTK10WaitStateAddr));
+        }
+        if (OTK10DebugTrace == 1 &&
+            (pc == OTK10FunctionBase + 0x6130 || pc == OTK10FunctionBase + 0x6160 ||
+             pc == OTK10FunctionBase + 0x6170 || pc == OTK10FunctionBase + 0x617c ||
+             pc == OTK10FunctionBase + 0x6194 || pc == OTK10FunctionBase + 0x61bc ||
+             pc == OTK10FunctionBase + 0x62c4 || pc == OTK10FunctionBase + 0x6334 ||
+             pc == OTK10FunctionBase + 0x638c || pc == OTK10FunctionBase + 0x63ec ||
+             pc == OTK10FunctionBase + 0x6404 || pc == OTK10FunctionBase + 0x6454 ||
+             pc == OTK10FunctionBase + 0x64b0))
+        {
+            OTK10Log("WAIT_BRANCH", "off=" + (pc - OTK10FunctionBase) +
+                     " state=" + OTK10Read32(OTK10WaitStateAddr) +
+                     " aux=" + OTK10Read32(OTK10WaitStateAuxAddr) +
+                     " adv=" + OTK10AdvanceRequested);
+        }
+        if (trace < 64)
+        {
+            trace = trace + 1;
+            OTK10Log("STEP", "n=" + steps + " pc=" + pc + " module=" + info.name +
+                     " offset=" + info.offset + " op=" + op +
+                     " sp=" + OTK10Read32(ctx + 12));
+        }
+        if (op == 4)
+        {
+            callStack.push(pc);
+        }
+        else if (op == 1 || op == 2)
+        {
+            if (callStack.count > 0) callStack.pop();
+        }
+        var control = void;
+        try
+        {
+            var row = RVMStep(OTK10Read32, OTK10Write32, ctx, OTK10Native);
+            control = row[2];
+        }
+        catch (e)
+        {
+            var message = OTK10ExceptionText(e);
+            var blockInfo = OTK10ModuleOf(lastPc);
+            if (message.indexOf("OTK10_NATIVE_UNRESOLVED") >= 0)
+            {
+                status = "blocked_first_native";
+                reason = "OTK10_NATIVE_UNRESOLVED";
+                OTK10Status = status;
+                if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "terminal";
+                OTK10Log("FIRST_BLOCK",
+                    "code=" + reason + " step=" + steps + " pc=" + lastPc);
+                OTK10Log("FIRST_POS",
+                    "module=" + blockInfo.name + " offset=" + blockInfo.offset +
+                    " fileoffset=" + OTK10FileOffset(blockInfo));
+                OTK10Log("FIRST_HANDLER",
+                    "opcode=5 handler_index=" + OTK10LastNativeIndex +
+                    " handler_va=" + OTK10LastNativeVa +
+                    " handler_indices=" + OTK10LastNativeIndices);
+                OTK10Log("FIRST_ARGS",
+                    "arg_ptr=" + OTK10LastNativeArgPtr +
+                    " arg0=" + OTK10LastNativeArg0 +
+                    " arg4=" + OTK10LastNativeArg4 +
+                    " expected_offset=" + OTK10Bundle.expected_first_native.codeoffset);
+                OTK10Log("CALLCHAIN", OTK10CallStackText(callStack));
+                break;
+            }
+            if (message.indexOf("OTK10_CHECK_FAILED") >= 0)
+            {
+                status = "runtime_check_failed";
+                reason = message;
+            }
+            else
+            {
+                status = "vm_error";
+                reason = message;
+            }
+            OTK10Status = status;
+            if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "terminal";
+            OTK10Log("VM_ERROR", "step=" + steps + " pc=" + lastPc +
+                     " module=" + blockInfo.name + " offset=" + blockInfo.offset +
+                     " code=" + reason);
+            break;
+        }
+        if (!OTK10Missing(control))
+        {
+            if (control == 1)
+            {
+                if (typeof OTK10ChoicePendingAdvance != "void" &&
+                    OTK10ChoicePendingAdvance == 1)
+                {
+                    OTK10ChoicePendingAdvance = 0;
+                    OTK10Write32(ctx + 8, lastPc + 4);
+                    OTK10Log("CHOICE_ADVANCE_CONSUMED", "step=" + steps +
+                             " pc=" + lastPc + " next=" + (lastPc + 4));
+                    continue;
+                }
+                if (OTK10AutoMode == 1 &&
+                    (OTK10ActiveScene == 1 || OTK10AutoScene2 == 1))
+                {
+                    OTK10AdvanceRequested = 1;
+                    OTK10Write32(ctx + 8, lastPc + 4);
+                    OTK10Log("WAIT_AUTO", "step=" + steps + " pc=" + lastPc +
+                             " next=" + (lastPc + 4) + " text_lines=" + OTK10TextLines);
+                    continue;
+                }
+                if (OTK10InputPending == 1)
+                {
+                    OTK10InputPending = 0;
+                    OTK10Write32(ctx + 8, lastPc + 4);
+                    OTK10Log("INPUT_CONSUMED", "step=" + steps + " pc=" + lastPc +
+                             " next=" + (lastPc + 4) + " text_lines=" + OTK10TextLines);
+                    continue;
+                }
+                OTK10VMWaitPc = lastPc;
+                OTK10Status = "waiting_input";
+                if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "waiting";
+                OTK10Log("WAIT_INPUT", "step=" + steps + " pc=" + lastPc +
+                         " module=" + info.name + " offset=" + info.offset +
+                         " text_lines=" + OTK10TextLines);
+                OTK10StatusSet("OT K10 " + OTK10Bundle.scene.module +
+                               " line " + OTK10TextLines +
+                               "  Click / Return / Space to advance  Esc to close");
+                return "waiting_input";
+            }
+            if (control == 0)
+            {
+                status = "vm_return";
+                reason = "RET_SENTINEL_ZERO";
+            }
+            else
+            {
+                status = "vm_halt";
+                reason = "HALT_" + control;
+            }
+            OTK10Status = status;
+            if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "terminal";
+            OTK10Log("TERMINAL", "step=" + steps + " pc=" + lastPc +
+                     " module=" + OTK10ModuleOf(lastPc).name +
+                     " offset=" + OTK10ModuleOf(lastPc).offset +
+                     " control=" + control + " code=" + reason);
+            break;
+        }
+    }
+    if (steps > maxSteps)
+    {
+        status = "step_budget";
+        reason = "STEP_BUDGET";
+        OTK10Status = status;
+        if (OTK10ActiveScene == 0) OTK10SourceScenePhase = "terminal";
+        OTK10Log("STEP_BUDGET", "max=" + maxSteps + " pc=" + lastPc);
+    }
+    if (OTK10Status == "running") OTK10Status = status;
+    var lastInfo = OTK10ModuleOf(lastPc);
+    OTK10Log("DONE", "status=" + status + " steps=" + steps +
+             " pc=" + lastPc + " calls=" + callStack.count +
+             " block_offset=" +
+             (status == "blocked_first_native" ? ("" + lastInfo.offset) : "-"));
+    var finalText = "OT K10 " + OTK10Bundle.scene.module +
+                    " status=" + status + " steps=" + steps +
+                    " scene_req=" + OTK10SceneRequestState + "/" +
+                    OTK10SceneRequestLength +
+                    " last=" + lastInfo.name + "+" + lastInfo.offset +
+                    "  Click or Esc to close";
+    OTK10StatusSet(finalText);
+    if (OTK10AutoMode == 1 && OTK10SceneRequestState == 0 &&
+        (typeof OTK10TransitionState == "void" || OTK10TransitionState == "idle"))
+    {
+        OTK10VoiceStop("auto-exit");
+        try { System.exit(); } catch (exitError) { }
+    }
+    return status;
+}
+
+// 51 data-only bulk catalog API. Host loads ot_bulk_scene_catalog.tjs;
+// this function never starts a scene or invents an entry.
+function OTK10BulkCatalogLookup(hash)
+{
+    var entry = void;
+    try { entry = OTK10BulkSceneCatalog["" + hash]; }
+    catch (eBulk) { entry = void; }
+    if (OTK10Missing(entry)) return void;
+    return entry;
+}
+
+// 40K catalog-driven source wiring. Data/contract only: no auto-start.
+var OTK10BulkRoot = "D:/E盘暂存/codex借用/ISSUE-20261011-02/dispatch-20261031-node6-ot-bulk/converted/ot-bulk-20261101-01";
+
+function OTK10SourceCatalogDescribe(hash)
+{
+    var entry = OTK10BulkCatalogLookup(hash);
+    if (OTK10Missing(entry))
+        return %[hash: hash, found: 0, status: "unknown"];
+    var path = "";
+    try { path = OTK10BulkRoot + "/" + entry.bundle; } catch (ePath) { path = ""; }
+    var exists = 0;
+    try { exists = Storages.isExistentStorage(path) ? 1 : 0; } catch (eStorage) { exists = 0; }
+    return %[hash: hash, found: 1, module: entry.module,
+             bundle: entry.bundle, bundle_id: entry.bundle_id,
+             role: entry.role, state: entry.state,
+             path: path, exists: exists];
+}
+
+function OTK10SourceCatalogReachable(hash)
+{
+    var d = OTK10SourceCatalogDescribe(hash);
+    return (d.found == 1 && d.exists == 1) ? 1 : 0;
+}
+
+function OTK10SourceCatalogBundlePath(hash)
+{
+    var entry = OTK10BulkCatalogLookup(hash);
+    if (OTK10Missing(entry)) return "";
+    try { return OTK10BulkRoot + "/" + entry.bundle; } catch (ePath) { return ""; }
+}
+
+var OTK10SourceLoadedHash = 0;
+var OTK10SourceLoadedBundleId = "";
+var OTK10SourceLoadStatus = "idle";
+var OTK10SourceResolveAuto = 0;
+// New in the 40 map module: detailed result of the sidecar install.  The
+// legacy public status remains installed_no_text_map when a map is missing or
+// blocked, so old callers keep their meaning.
+var OTK10SourceMapInstallResult = "none";
+
+function OTK10SourceLoadBundle(hash)
+{
+    var d = OTK10SourceCatalogDescribe(hash);
+    if (d.found != 1)
+    {
+        OTK10SourceLoadStatus = "catalog_missing";
+        OTK10Log("SOURCE_LOAD_BLOCKED", "hash=" + hash + " reason=catalog_missing");
+        return 0;
+    }
+    if (d.exists != 1)
+    {
+        OTK10SourceLoadStatus = "storage_missing";
+        OTK10Log("SOURCE_LOAD_BLOCKED", "hash=" + hash + " reason=storage_missing");
+        return 0;
+    }
+    try { Scripts.execStorage(d.path); }
+    catch (eLoad)
+    {
+        OTK10SourceLoadStatus = "exec_failed";
+        OTK10Log("SOURCE_LOAD_BLOCKED", "hash=" + hash +
+                 " reason=exec_failed error=" + eLoad.message);
+        return 0;
+    }
+    if (typeof OTK10Bundle2 == "void")
+    {
+        OTK10SourceLoadStatus = "bundle_missing";
+        OTK10Log("SOURCE_LOAD_BLOCKED", "hash=" + hash + " reason=bundle_missing");
+        return 0;
+    }
+    var got = "";
+    try { got = OTK10BulkBundleId; } catch (eId) { got = ""; }
+    if (got != d.bundle_id)
+    {
+        OTK10SourceLoadStatus = "bundle_id_mismatch";
+        OTK10Log("SOURCE_LOAD_BLOCKED", "hash=" + hash +
+                 " reason=bundle_id_mismatch got_len=" + ("" + got).length);
+        return 0;
+    }
+    OTK10SourceLoadedHash = hash;
+    OTK10SourceLoadedBundleId = got;
+    OTK10SourceLoadStatus = "loaded";
+    OTK10Log("SOURCE_LOADED", "hash=" + hash + " bundle_id_len=" + ("" + got).length +
+             " module_len=" + ("" + d.module).length);
+    return 1;
+}
+
+function OTK10SourceInstallBundle(hash)
+{
+    if (OTK10SourceLoadBundle(hash) != 1) return 0;
+    var b2 = OTK10Bundle2;
+    var bases = OTK10Bundle.bases;
+    if (OTK10ShadowAdded == 0)
+    {
+        OTK10AddFrontSegment(bases.module_source, 0x00040000);
+        OTK10AddFrontSegment(bases.module, 0x00040000);
+        OTK10ShadowAdded = 1;
+    }
+    OTK10SceneSize = b2.scene.se;
+    OTK10LoadWords(b2.scene.source_words, b2.scene.size, bases.module_source);
+    var sceneDesc = RSobContainerRead(OTK10Read8, OTK10Read32,
+                                      bases.module_source, b2.scene.size);
+    if (sceneDesc.ss != b2.scene.ss || sceneDesc.se != b2.scene.se)
+    {
+        OTK10SourceLoadStatus = "container_mismatch";
+        OTK10Log("SOURCE_LOAD_BLOCKED", "hash=" + hash +
+                 " reason=container_mismatch");
+        return 0;
+    }
+    RSobCopyRelocate(OTK10Read32, OTK10Write32, OTK10Read8, OTK10Write8,
+                     sceneDesc, bases.module, bases.func, OTK10Vectors);
+    OTK10Bundle = b2;
+    OTK10ActiveScene = 0;   // source scene; the sidecar supplies the text map
+    OTK10ResObjectCount = 0;
+    OTK10ResObjects = %[];
+    OTK10Write32(OTK10Context + 8, bases.module + b2.entry.codeoffset);
+    OTK10Write32(OTK10Context + 12, bases.stack);
+    OTK10Write32(OTK10Context + 16, 0);
+    OTK10Write32(OTK10Context + 20, 0);
+    OTK10Write32(OTK10Context + 24, 0);
+    OTK10VMCallStack = [];
+    OTK10VMSteps = 0;
+    OTK10TextLines = 0;
+    OTK10AdvanceRequested = 0;
+    OTK10InputPending = 0;
+    // Preserve the real h1 request that selected this hash before the scene
+    // request slots are cleared for the new module.
+    if (OTK10SceneRequestState == 1 && OTK10SceneRequestHash == hash)
+    {
+        OTK10SourceRequestLastHash = hash;
+        OTK10SourceRequestLastState = 1;
+        OTK10SourceRequestLastSeq = OTK10SceneRequestSeq;
+    }
+    OTK10SceneRequestState = 0;
+    OTK10SceneRequestHash = 0;
+    OTK10SceneRequestSeq = 0;
+    OTK10VoiceStop("catalog-install");
+    OTK10SourceMapInstallResult = "map_loader_missing";
+    if (OTK10IsFunction(OTK10SourceMapInstall))
+    {
+        OTK10SourceMapInstallResult = OTK10SourceMapInstall(
+            hash, OTK10SourceLoadedBundleId, b2.scene.module);
+    }
+    OTK10Status = "installed";
+    if (OTK10SourceMapInstallResult == "complete" ||
+        OTK10SourceMapInstallResult == "empty_text")
+    {
+        OTK10SourceLoadStatus = "installed";
+        OTK10SourcePreparedHash = hash;
+        OTK10SourceScenePhase = "prepared";
+        if (OTK10SourceRequestLastHash == hash)
+            OTK10SourceRequestPhase = "prepared";
+        OTK10Log("SOURCE_INSTALLED", "hash=" + hash +
+                 " text_map=" + OTK10SourceMapInstallResult +
+                 " voice_map=sidecar name_map=sidecar" +
+                 " phase=prepared run=0");
+    }
+    else
+    {
+        // Preserve the legacy public state so older callers still see the
+        // real block; the detailed reason is in OTK10SourceMapInstallResult.
+        OTK10SourceLoadStatus = "installed_no_text_map";
+        OTK10SourceScenePhase = "blocked";
+        if (OTK10SourceRequestLastHash == hash)
+            OTK10SourceRequestPhase = "blocked";
+        OTK10Log("SOURCE_INSTALLED_BLOCKED", "hash=" + hash +
+                 " reason=" + OTK10SourceMapInstallResult);
+    }
+    return 1;
+}
+
+function OTK10LoadCatalogScene(hash)
+{
+    // Explicit host entry only. Never called by OTK10LoadNextScene and never
+    // called by the h1 observer.  A scene prepared by
+    // OTK10SourceRequestContinue is not installed twice.
+    if (OTK10SourceResolveAuto == 1)
+        throw new Exception("OTK10_SOURCE_AUTO_FORBIDDEN");
+    if (OTK10SourcePreparedHash == hash &&
+        OTK10SourceScenePhase == "prepared" &&
+        OTK10SourceLoadStatus == "installed")
+    {
+        OTK10SourceScenePhase = "running";
+        OTK10Log("SOURCE_RUN", "hash=" + hash + " install=prepared run=1");
+        return OTK10Run();
+    }
+    if (OTK10SourceInstallBundle(hash) != 1)
+    {
+        OTK10SourceScenePhase = "blocked";
+        return 0;
+    }
+    if (OTK10SourceLoadStatus != "installed")
+    {
+        OTK10SourceScenePhase = "blocked";
+        OTK10Log("SOURCE_RUN_BLOCKED", "hash=" + hash +
+                 " status=" + OTK10SourceLoadStatus +
+                 " map=" + OTK10SourceMapInstallResult);
+        return 0;
+    }
+    OTK10SourceScenePhase = "running";
+    return OTK10Run();
+}

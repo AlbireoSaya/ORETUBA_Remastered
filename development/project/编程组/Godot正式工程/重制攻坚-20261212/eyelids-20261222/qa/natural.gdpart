@@ -1,0 +1,111 @@
+# Observe the regular render loop without seeking, pausing or changing any motion state.
+func grid(tag:String,eye:int,cycle:int,buffer:Array,entry:Dictionary)->bool:
+	var first:Image=buffer[0][eye]
+	var dims:Vector2i=first.get_size()
+	var cols:=5
+	var rows:=5
+	entry.eyes[eye].tiles=[]
+	for idx in range(0,buffer.size(),cols*rows):
+		var count:=mini(cols*rows,buffer.size()-idx)
+		var sheet:=Image.create_empty(dims.x*cols,dims.y*ceili(count/float(cols)),false,first.get_format())
+		for i in count:
+			var image:Image=buffer[idx+i][eye]
+			if image.get_size()!=dims or image.get_format()!=first.get_format():return false
+			sheet.blit_rect(image,Rect2i(Vector2i.ZERO,dims),Vector2i(dims.x*(i%cols),dims.y*floori(i/float(cols))))
+		var name:="%s-eye%02d-b%d-f%03d.png"%[tag,eye+1,cycle+1,idx]
+		if sheet.save_png(folder.path_join(name))!=OK:return false
+		entry.eyes[eye].tiles.append({"name":name,"first":idx,"count":count,"columns":cols})
+	return true
+
+func examine(id:String,dest:Array)->bool:
+	var viewer=album._viewer
+	if selected().get("id")!=id:viewer._show(dest[0],dest[1])
+	await settle(4)
+	if not guarded_view() or not gate(selected()) or selected().id!=id or viewer._motion_mode()!="playing":return false
+	if viewer._bar.visible:await key(KEY_H)
+	var row:=selected()
+	var service=bridge.get_node("events")
+	var pic:TextureRect=viewer._picture
+	var layer=pic.get_node_or_null("MotionEvent")
+	if not is_instance_valid(layer) or not layer._mesh.is_visible_in_tree() or layer._mesh.texture!=pic.texture or service._live.size()!=1:return false
+	var record:Dictionary=service._live[pic.get_instance_id()]
+	var details:={"id":id,"name":record.entry.id,"mode":record.entry.mode,"source":record.entry.image.sha256,"group":dest,"blinks":[]}
+	details.shader=layer._mat.shader.resource_path
+	details.title=pic.accessibility_name
+	details.period=service._period
+	details.fields=["ticks_us","draw","process","time","applied_s","closure","shoulder","read_us"]
+	data.samples[TAGS[id]]=details
+	if details.mode!="motion" or details.source!=row.image.sha256:return false
+	var basis:Transform2D=get_window().get_final_transform()*pic.get_global_transform_with_canvas()
+	var box:Rect2=basis*Rect2(Vector2.ZERO,pic.size)
+	var source:Vector2=pic.texture.get_size()
+	if source!=Vector2(float(row.image.size[0]),float(row.image.size[1])):return false
+	var target:=source*minf(1440./source.x,1080./source.y)
+	if box.position.x< -2 or box.position.y< -2 or box.end.x>1922 or box.end.y>1082 or (box.size-target).length()>2. or (box.get_center()-Vector2(960,540)).length()>2.:return false
+	details.geometry=[box.position.x,box.position.y,box.size.x,box.size.y,source.x,source.y]
+	var rects:Array[Rect2i]=[]
+	var extent:=box.size/source
+	var pad:=Vector2(24,24)
+	for area:Array in EYES[id]:
+		var p:=Vector2(area[0],area[1])
+		var ext:=Vector2(area[2],area[3])
+		var a:Vector2=(box.position+p*extent-pad).floor()
+		var b:Vector2=(box.position+(p+ext)*extent+pad).ceil()
+		var r:=Rect2i(Vector2i(a),Vector2i(b-a)).intersection(Rect2i(0,0,1920,1080))
+		if not r.has_area():return false
+		rects.append(r)
+	var owners:Array=[]
+	for i in layer._people.size():
+		for eye in layer._people[i].get("eyes",[]):owners.append(i)
+	if owners.size()!=rects.size() or owners.is_empty():return false
+	details.owners=owners
+	details.skipped=[]
+	details.fields.append("all_closures")
+	var actors:Dictionary={}
+	for actor_index in owners:actors[actor_index]=true
+	for who:int in actors:
+		var actor:Dictionary=layer._people[who]
+		var interval:=4.83+float(actor.phase)*.91+.33*float(who%3)
+		var start:=1.02+1.16*who+float(actor.phase)*.37
+		var accepted:=0
+		for cycle in 6:
+			var at:=start+interval*cycle-(.42 if cycle%2 else .0)
+			if record.time>at-.145:continue
+			var span:={"at":at,"actor":who,"cycle":cycle,"frames":[],"eyes":[]}
+			for r in rects:span.eyes.append({"box":[r.position.x,r.position.y,r.size.x,r.size.y]})
+			var buffer:Array=[]
+			var full:=false
+			while true:
+				await RenderingServer.frame_post_draw
+				var ticks:=Time.get_ticks_usec()
+				if not is_instance_valid(layer) or not service.is_processing() or not is_same(service._live.get(pic.get_instance_id()),record):return false
+				var time:float=record.time
+				if time<at-.165:continue
+				if time>at+.610:break
+				if not guarded_view() or not gate(selected()) or selected().id!=id or viewer._bar.visible or viewer._picture!=pic or viewer._motion_mode()!="playing":return false
+				if record.state.has("closure") or record.state.has("breath") or basis!=get_window().get_final_transform()*pic.get_global_transform_with_canvas():return false
+				var states:Array=layer.details().channels
+				var channel:Dictionary=states[who]
+				var event:=[ticks,Engine.get_frames_drawn(),Engine.get_process_frames(),time,record.state.t,channel.closure,channel.shoulder]
+				var frame:Image=get_window().get_texture().get_image()
+				if frame==null or frame.get_size()!=Vector2i(1920,1080):return false
+				var eyes:Array=[]
+				for r in rects:eyes.append(frame.get_region(r))
+				buffer.append(eyes)
+				event.append(Time.get_ticks_usec()-ticks)
+				event.append(states.map(func(s):return s.closure))
+				span.frames.append(event)
+				if channel.closure>=.999:full=true
+				if buffer.size()>380:return false
+			if buffer.size()<8 or span.frames.front()[5]>.001 or span.frames.back()[5]>.001:return false
+			if not full:
+				details.skipped.append({"actor":who,"cycle":cycle,"at":at,"frames":span.frames})
+				continue
+			for n in rects.size():
+				if not grid(TAGS[id],n,details.blinks.size(),buffer,span):return false
+			details.blinks.append(span)
+			accepted+=1
+			report()
+			if accepted==2:break
+		if accepted!=2:return false
+	return true

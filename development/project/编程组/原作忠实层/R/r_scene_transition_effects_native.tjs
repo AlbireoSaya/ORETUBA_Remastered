@@ -1,0 +1,1768 @@
+// r_scene_transition_effects_native.tjs
+// H25 target-equivalent native effect driver for the remaining R transition
+// families that have no exact krkrz handler:
+//
+//   * op102 / slot95 / 0x435660 "trans" with type 0x56 (86)
+//   * slot96 / 0x435730 index 0 "zoomflip" (types 0, 2 and 5)
+//   * slot96 / 0x435730 index 1..7 "wave/mosaic/rotaxis/rotcenter/addsub/
+//     hblur/scroll" from the same 0x5297D8 table.
+//
+// The static source facts below are read-only ORETUBAR.EXE disassembly.  The
+// H25 inspect script re-checks the PE SHA and the anchor instructions; this
+// header records the derived field layout, not a copy of the original code.
+//
+//   0x435730(index clamped 0..7, duration, type, arg3, arg4, ...)
+//     0x5297D8[index] -> provider name; 0x434ED0 receives the same params.
+//   Handler inits read params as: +0 duration dword, +4 type byte,
+//     +8 arg3 dword, +0xc arg4 dword, +0x10 arg5 dword, +0x14 arg6 dword.
+//
+//   index 1 wave      ctor 0x49B190 vtable 0x51ADB4 init 0x49B530
+//                     render 0x49B1D0 apply 0x49B340
+//                     type 0..3, arg3 = horizontal amplitude, arg4 = period.
+//   index 2 mosaic    ctor 0x49B680 vtable 0x51ADDC init 0x49B9A0
+//                     render 0x49B6C0 apply 0x49B700
+//                     type 0..4, arg3 = half of the phase span, arg4 = mode.
+//   index 3 rotaxis   ctor 0x49BAB0 vtable 0x51AE04 init 0x49BF20
+//                     render 0x49BAF0 apply 0x49BB50
+//                     type 0..3 selects the fixed edge/axis.
+//   index 4 rotcenter ctor 0x42D650 vtable 0x518EC8 init 0x42D9B0
+//                     render 0x42D690 apply 0x42D6F0
+//                     type 0..2; 0/2 forward, 1 reverse.
+//   index 5 addsub    ctor 0x42DAE0 vtable 0x518EF0 init 0x42DD50
+//                     render 0x42DB20 apply 0x42DB90
+//                     type 0 add, type 1 subtract.
+//   index 6 hblur     ctor 0x42DDC0 vtable 0x518F18 init 0x42E0D0
+//                     render 0x49B6C0 apply 0x42DE10
+//                     type 0 triangle radius, type 1 ramp; arg3 = radius.
+//   index 7 scroll    ctor 0x49A9D0 vtable 0x51AD8C init 0x49B020
+//                     render 0x49A9F0 apply 0x49AB20
+//                     type 0..3 direction; arg3 = mode (records use 2).
+//
+// The original object graph is not copied.  This module uses the target's real
+// 0x88 resource Layers, a real target Bitmap snapshot, internal real scratch
+// Layers (same krkrz Layer class, removed at completion) and a real target
+// Timer.  It owns the per-frame pixel update and the final frame.  It does not
+// expose a caller progress value, a caller completion flag or a
+// rendererEvidence sentinel.  release_previous() is called only after the real
+// final frame has been composed and the real new Layer is visible.
+//
+// The visual geometry is target-equivalent: source durations/types/arg3/arg4
+// drive target pixel operations, but exact original palette order, the original
+// guest bitmap ABI, the complete wave vertical component, the exact mosaic
+// alignment order and the addsub frame colors are not claimed.  Unknown types
+// fail closed with an explicit code and keep the original name/args.
+
+global.RSceneTransitionEffectVersion = 'r-scene-transition-effects-native/2';
+global.RSceneTransitionEffectSchema = 'r-scene-transition-effects-native/2';
+global.RSceneTransitionEffectOriginalIndexNames = [
+    'zoomflip', 'wave', 'mosaic', 'rotaxis',
+    'rotcenter', 'addsub', 'hblur', 'scroll'
+];
+global.RSceneTransitionEffectIndexTableAddress = 0x5297D8;
+global.RSceneTransitionEffectTrans86TableAddress = 0x52D544;
+global.RSceneTransitionEffectTrans86Handler = 0x4CF4A0;
+global.RSceneTransitionEffectZoomflipHandler = 0x42D1B0;
+global.RSceneTransitionEffectTrans86SourceType = 86;
+global.RSceneTransitionEffectTrans86SourceDurationDefault = 1000;
+global.RSceneTransitionEffectTickIntervalMs = 16;
+global.RSceneTransitionEffectMaxPhase = 256;
+global.RSceneTransitionEffectPi = 3.141592653589793;
+global.RSceneTransitionEffectIndexHandlers = %[
+    zoomflip:   %[name:'zoomflip',   ctor:0x42D100, init:0x42D4C0, render:0x42D1B0, apply:0x42D1B0],
+    wave:       %[name:'wave',       ctor:0x49B190, init:0x49B530, render:0x49B1D0, apply:0x49B340],
+    mosaic:     %[name:'mosaic',     ctor:0x49B680, init:0x49B9A0, render:0x49B6C0, apply:0x49B700],
+    rotaxis:    %[name:'rotaxis',    ctor:0x49BAB0, init:0x49BF20, render:0x49BAF0, apply:0x49BB50],
+    rotcenter:  %[name:'rotcenter',  ctor:0x42D650, init:0x42D9B0, render:0x42D690, apply:0x42D6F0],
+    addsub:     %[name:'addsub',     ctor:0x42DAE0, init:0x42DD50, render:0x42DB20, apply:0x42DB90],
+    hblur:      %[name:'hblur',      ctor:0x42DDC0, init:0x42E0D0, render:0x49B6C0, apply:0x42DE10],
+    scroll:     %[name:'scroll',     ctor:0x49A9D0, init:0x49B020, render:0x49A9F0, apply:0x49AB20]
+];
+
+global.RSceneTransitionEffectRegistry = [];
+global.RSceneTransitionEffectCurrent = void;
+global.RSceneTransitionEffectNextId = 1;
+global.RSceneTransitionEffectBegun = 0;
+global.RSceneTransitionEffectStarted = 0;
+global.RSceneTransitionEffectCompleted = 0;
+global.RSceneTransitionEffectCancelled = 0;
+global.RSceneTransitionEffectReleased = 0;
+global.RSceneTransitionEffectFailed = 0;
+global.RSceneTransitionEffectLastError = '';
+global.RSceneTransitionEffectLastEffect = void;
+global.RSceneTransitionEffectTimerDriver = void;
+
+function RSceneTransitionEffectMissing(value)
+{
+    var kind = typeof value;
+    return (kind == 'void' || kind == 'undefined' || kind == 'Undefined' || value === null);
+}
+function RSceneTransitionEffectIsInteger(value)
+{
+    return (typeof value == 'Integer');
+}
+function RSceneTransitionEffectIsFunction(value)
+{
+    if (RSceneTransitionEffectMissing(value)) return 0;
+    try { if (value instanceof 'Function') return 1; } catch (e1) { }
+    try { return (typeof value == 'Function') ? 1 : 0; } catch (e2) { }
+    return 0;
+}
+function RSceneTransitionEffectText(value)
+{
+    if (RSceneTransitionEffectMissing(value)) return 'void';
+    try { return '' + value; } catch (e) { return 'text'; }
+}
+function RSceneTransitionEffectError(code, detail)
+{
+    return %[ok:0, code:code,
+        detail:(RSceneTransitionEffectMissing(detail) ? '' : RSceneTransitionEffectText(detail))];
+}
+function RSceneTransitionEffectLog(code, detail)
+{
+    try
+    {
+        Debug.message('[R][TRANSITION-EFFECT] ' + ('' + code) + ' '
+            + (RSceneTransitionEffectMissing(detail) ? '' : RSceneTransitionEffectText(detail)));
+    }
+    catch (eLog) { }
+}
+function RSceneTransitionEffectProp(object, name)
+{
+    if (RSceneTransitionEffectMissing(object)) return void;
+    try { return object[name]; } catch (e) { return void; }
+}
+function RSceneTransitionEffectGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+function RSceneTransitionEffectClamp(value, lo, hi)
+{
+    var v = 0 + value;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+function RSceneTransitionEffectMin(value, other)
+{
+    var a = 0 + value;
+    var b = 0 + other;
+    return (a < b) ? a : b;
+}
+function RSceneTransitionEffectMax(value, other)
+{
+    var a = 0 + value;
+    var b = 0 + other;
+    return (a > b) ? a : b;
+}
+function RSceneTransitionEffectAbs(value)
+{
+    var v = 0 + value;
+    return (v < 0) ? -v : v;
+}
+function RSceneTransitionEffectIsNumber(value)
+{
+    var kind = typeof value;
+    return (kind == 'Integer' || kind == 'Real');
+}
+function RSceneTransitionEffectArg(args, index, fallback)
+{
+    // Source op96 params are [index, duration, type, arg3, arg4, arg5, ...].
+    // Missing trailing entries are a real source absence, not a zero-filled
+    // unit: the caller gets the explicit fallback returned here.
+    if (RSceneTransitionEffectMissing(args)) return fallback;
+    var count = 0;
+    try { count = 0 + args.count; } catch (eCount) { count = 0; }
+    if (count <= index) return fallback;
+    var value = void;
+    try { value = args[index]; } catch (eArg) { return fallback; }
+    if (RSceneTransitionEffectMissing(value)) return fallback;
+    if (!RSceneTransitionEffectIsNumber(value)) return fallback;
+    return 0 + value;
+}
+function RSceneTransitionEffectArgPresent(args, index)
+{
+    if (RSceneTransitionEffectMissing(args)) return 0;
+    var count = 0;
+    try { count = 0 + args.count; } catch (eCount) { return 0; }
+    if (count <= index) return 0;
+    var value = void;
+    try { value = args[index]; } catch (eArg) { return 0; }
+    if (RSceneTransitionEffectMissing(value)) return 0;
+    return (RSceneTransitionEffectIsNumber(value) == 1) ? 1 : 0;
+}
+function RSceneTransitionEffectIndexTypeSupported(index, type)
+{
+    if (index == 0) return ((type == 0 || type == 2 || type == 5) ? 1 : 0);
+    if (index == 1) return ((type >= 0 && type <= 3) ? 1 : 0);
+    if (index == 2) return ((type >= 0 && type <= 4) ? 1 : 0);
+    if (index == 3) return ((type >= 0 && type <= 3) ? 1 : 0);
+    if (index == 4) return ((type >= 0 && type <= 2) ? 1 : 0);
+    if (index == 5) return ((type == 0 || type == 1) ? 1 : 0);
+    if (index == 6) return ((type == 0 || type == 1) ? 1 : 0);
+    if (index == 7) return ((type >= 0 && type <= 3) ? 1 : 0);
+    return 0;
+}
+function RSceneTransitionEffectIndexGeometry(index, type)
+{
+    if (index == 0)
+        return (type == 0 ? 'vertical-slide' : (type == 2 ? 'horizontal-slide' : 'center-zoom'));
+    if (index == 1)
+        return (type == 3 ? 'linear-wave-shift' : (type == 2 ? 'sawtooth-wave' : 'sine-wave'));
+    if (index == 2)
+        return 'block-mosaic';
+    if (index == 3)
+        return (type == 0 ? 'right-edge-axis' : (type == 1 ? 'left-edge-axis'
+            : (type == 2 ? 'bottom-edge-axis' : 'top-edge-axis')));
+    if (index == 4)
+        return 'center-rotate';
+    if (index == 5)
+        return (type == 1 ? 'subtractive-wash' : 'additive-wash');
+    if (index == 6)
+        return 'horizontal-box-blur';
+    if (index == 7)
+        return (type == 0 ? 'scroll-left' : (type == 1 ? 'scroll-right'
+            : (type == 2 ? 'scroll-up' : 'scroll-down')));
+    return 'unknown';
+}
+function RSceneTransitionEffectIndexStrategy(index)
+{
+    if (index == 0)
+        return 'real Bitmap + Timer + composite Layer.copyRect/stretchCopy';
+    if (index == 1)
+        return 'real Bitmap + Timer + composite Layer.copyRect row strips';
+    if (index == 2)
+        return 'real Bitmap + Timer + two scratch Layers stretchCopy down/up + operateRect alpha';
+    if (index == 3)
+        return 'real Bitmap + Timer + composite Layer.stretchCopy anchored edge scale';
+    if (index == 4)
+        return 'real Bitmap + Timer + composite Layer.affineCopy three-point center rotation';
+    if (index == 5)
+        return 'real Bitmap + Timer + additive/subtractive scratch Layer.fillRect + opacity';
+    if (index == 6)
+        return 'real Bitmap + Timer + composite Layer.doBoxBlur(x,0) + operateRect alpha';
+    if (index == 7)
+        return 'real Bitmap + Timer + composite Layer.copyRect directional push';
+    return 'unsupported';
+}
+function RSceneTransitionEffectIndexUnknown(index)
+{
+    if (index == 1)
+        return ['the original wave also uses its private sine table and a vertical/color component; only the horizontal amplitude/period geometry is reconstructed',
+                'exact original palette bytes and guest bitmap ABI are not reproduced'];
+    if (index == 2)
+        return ['the original five alignment cases 0..4 are not pixel-identical; type 0 is the only observed type',
+                'original block sampling order and the exact 2*arg3 phase span are target-equivalent here'];
+    if (index == 3)
+        return ['the original apply builds four projected corners; this driver uses a three-point affine edge scale (no perspective)',
+                'the exact fixed-edge mapping of types 0..3 is reconstructed from the branch order, not from original pixels'];
+    if (index == 4)
+        return ['the original uses its private sine table and a 0..512 phase; this driver uses a standard three-point center rotation',
+                'the original final fill color path is not reproduced'];
+    if (index == 5)
+        return ['original add/sub colors come from the source frame fields, not op96 args; this driver uses a white wash',
+                'type 2+ blend branches have no observed record and fail closed'];
+    if (index == 6)
+        return ['the original horizontal blur kernel/coefficients are not reproduced; this driver uses target doBoxBlur(x,0)',
+                'original triangle/ramp radius mapping is target-equivalent'];
+    if (index == 7)
+        return ['the original mode-2 easing and alpha band use private math; this driver uses a linear push',
+                'the exact from/stay crop variants are reconstructed from branch order'];
+    return [];
+}
+function RSceneTransitionEffectCreateLayer(oldLayer, w, h, orderOffset, visible, layerType)
+{
+    // One real krkrz Layer, same class as the resource cache.  It is not a new
+    // Window and not a parallel renderer.  Working layers are invisible and
+    // removed at completion/cancel.
+    var parent = RSceneTransitionEffectProp(oldLayer, 'parent');
+    if (RSceneTransitionEffectMissing(parent)) return void;
+    var win = RSceneTransitionEffectProp(oldLayer, 'window');
+    var layer = void;
+    try { layer = new Layer(win, parent); }
+    catch (eNewLayer)
+    {
+        try { layer = new Layer(); layer.parent = parent; }
+        catch (eNewLayer2) { return void; }
+    }
+    if (RSceneTransitionEffectMissing(layer)) return void;
+    try { layer.setImageSize(w, h); }
+    catch (eImageSize) { return void; }
+    try { layer.setSize(w, h); } catch (eDisplaySize) { }
+    try
+    {
+        var left = RSceneTransitionEffectProp(oldLayer, 'left');
+        var top = RSceneTransitionEffectProp(oldLayer, 'top');
+        var order = RSceneTransitionEffectProp(oldLayer, 'order');
+        if (!RSceneTransitionEffectMissing(left)) layer.left = 0 + left;
+        if (!RSceneTransitionEffectMissing(top)) layer.top = 0 + top;
+        if (!RSceneTransitionEffectMissing(order)) layer.order = (0 + order) + orderOffset;
+    }
+    catch (ePlace) { }
+    try
+    {
+        layer.visible = (visible == 1) ? true : false;
+        layer.opacity = 255;
+        layer.type = (RSceneTransitionEffectMissing(layerType) ? ltAlpha : layerType);
+    }
+    catch (eShow) { }
+    return layer;
+}
+function RSceneTransitionEffectDropLayer(layer, oldLayer)
+{
+    if (RSceneTransitionEffectMissing(layer)) return 0;
+    try { layer.visible = false; } catch (eHide) { }
+    var win = RSceneTransitionEffectProp(oldLayer, 'window');
+    if (!RSceneTransitionEffectMissing(win))
+    {
+        try { win.remove(layer); } catch (eRemove) { }
+    }
+    try { layer.setImageSize(1, 1); } catch (eSize) { }
+    return 1;
+}
+function RSceneTransitionEffectAddExtra(effect, layer)
+{
+    if (RSceneTransitionEffectMissing(effect) || RSceneTransitionEffectMissing(layer)) return 0;
+    try { effect.extra_layers.add(layer); } catch (ePush) { return 0; }
+    effect.layer_created = (0 + effect.layer_created) + 1;
+    return 1;
+}
+function RSceneTransitionEffectReleaseExtras(effect)
+{
+    if (RSceneTransitionEffectMissing(effect)) return;
+    try
+    {
+        var i = 0;
+        while (i < effect.extra_layers.count)
+        {
+            RSceneTransitionEffectDropLayer(effect.extra_layers[i], effect.old_layer);
+            i = i + 1;
+        }
+        effect.extra_layers = [];
+    }
+    catch (eExtras) { }
+    effect.mosaic_work = void;
+    effect.mosaic_full = void;
+    effect.wash_layer = void;
+}
+function RSceneTransitionEffectCopyNewFull(effect)
+{
+    try { effect.composite_layer.copyRect(0, 0, effect.new_layer, 0, 0, effect.width, effect.height); return 1; }
+    catch (eNewFull)
+    {
+        return RSceneTransitionEffectError('EFFECT_NEW_FRAME_COPY_FAILED', eNewFull);
+    }
+}
+function RSceneTransitionEffectCopyOldFull(effect)
+{
+    try { effect.composite_layer.copyRect(0, 0, effect.old_bitmap, 0, 0, effect.width, effect.height); return 1; }
+    catch (eOldFull)
+    {
+        return RSceneTransitionEffectError('EFFECT_OLD_FRAME_COPY_FAILED', eOldFull);
+    }
+}
+function RSceneTransitionEffectNow()
+{
+    // The target's engine clock.  This is the same clock already used by the
+    // existing target UI modules; it is never a caller-supplied progress.
+    try { return 0 + System.getTickCount(); }
+    catch (eNow) { return 0; }
+}
+function RSceneTransitionEffectElapsed(start, now)
+{
+    var elapsed = (0 + now) - (0 + start);
+    if (elapsed < 0) elapsed = elapsed + 4294967296;
+    return elapsed;
+}
+function RSceneTransitionEffectLayerSize(layer)
+{
+    var w = 0;
+    var h = 0;
+    // imageWidth/imageHeight are the resource's real bitmap size.  width and
+    // height are the display size and are only a fallback.
+    try { w = 0 + layer.imageWidth; } catch (eIw) { w = 0; }
+    try { h = 0 + layer.imageHeight; } catch (eIh) { h = 0; }
+    if (w <= 0) { try { w = 0 + layer.width; } catch (eW) { w = 0; } }
+    if (h <= 0) { try { h = 0 + layer.height; } catch (eH) { h = 0; } }
+    if (w <= 0) w = 800;
+    if (h <= 0) h = 600;
+    return %[w:(w & 0xffff), h:(h & 0xffff)];
+}
+function RSceneTransitionEffectSetVisible(layer, visible)
+{
+    if (RSceneTransitionEffectMissing(layer)) return 0;
+    try { layer.visible = (visible == 1) ? true : false; return 1; }
+    catch (eVisible) { return 0; }
+}
+function RSceneTransitionEffectSetOpacity(layer, opacity)
+{
+    if (RSceneTransitionEffectMissing(layer)) return 0;
+    try { layer.opacity = RSceneTransitionEffectClamp(opacity, 0, 255); return 1; }
+    catch (eOpacity) { return 0; }
+}
+function RSceneTransitionEffectSetAlphaType(layer)
+{
+    if (RSceneTransitionEffectMissing(layer)) return 0;
+    try { layer.type = ltAlpha; return 1; }
+    catch (eType) { return 0; }
+}
+function RSceneTransitionEffectCopyFull(dst, src, w, h)
+{
+    try { dst.copyRect(0, 0, src, 0, 0, w, h); return 1; }
+    catch (eCopy)
+    {
+        RSceneTransitionEffectLog('COPY-FULL-FAILED', eCopy);
+        return 0;
+    }
+}
+function RSceneTransitionEffectSnapshot(layer, w, h)
+{
+    // A real Bitmap snapshot of the old frame.  This is a pixel buffer, not a
+    // second target tag, a ready flag or a rendererEvidence object.
+    var bitmap = void;
+    try
+    {
+        bitmap = new Bitmap();
+        bitmap.setSize(w, h);
+        layer.copyToBitmapFromMainImage(bitmap);
+    }
+    catch (eSnapshot)
+    {
+        try { bitmap = void; } catch (eDrop) { }
+        return %[ok:0, code:'EFFECT_OLD_FRAME_SNAPSHOT_FAILED',
+            detail:RSceneTransitionEffectText(eSnapshot)];
+    }
+    return %[ok:1, bitmap:bitmap];
+}
+function RSceneTransitionEffectDropScratchLayer(layer, win)
+{
+    if (RSceneTransitionEffectMissing(layer)) return 0;
+    try { layer.visible = false; } catch (eHide0) { }
+    if (!RSceneTransitionEffectMissing(win))
+    {
+        try { win.remove(layer); } catch (eRemove0) { }
+    }
+    try { layer.setImageSize(1, 1); } catch (eSize0) { }
+    return 1;
+}
+function RSceneTransitionEffectCreateScratch(oldLayer, w, h)
+{
+    // A real target Layer used only as the visible composite.  It is not a new
+    // Window and it is not a parallel renderer: it is the same krkrz Layer
+    // class used by the resource cache, attached to the real frame parent.
+    var parent = RSceneTransitionEffectProp(oldLayer, 'parent');
+    if (RSceneTransitionEffectMissing(parent))
+        return RSceneTransitionEffectError('EFFECT_COMPOSITE_PARENT_MISSING');
+    var win = RSceneTransitionEffectProp(oldLayer, 'window');
+    var layer = void;
+    try { layer = new Layer(win, parent); }
+    catch (eNewLayer)
+    {
+        try
+        {
+            layer = new Layer();
+            layer.parent = parent;
+        }
+        catch (eNewLayer2)
+        {
+            return RSceneTransitionEffectError('EFFECT_COMPOSITE_LAYER_CREATE_FAILED', eNewLayer2);
+        }
+    }
+    if (RSceneTransitionEffectMissing(layer))
+        return RSceneTransitionEffectError('EFFECT_COMPOSITE_LAYER_CREATE_EMPTY');
+    try { layer.setImageSize(w, h); }
+    catch (eImageSize)
+    {
+        RSceneTransitionEffectDropScratchLayer(layer, win);
+        return RSceneTransitionEffectError('EFFECT_COMPOSITE_IMAGE_SIZE_FAILED', eImageSize);
+    }
+    try { layer.setSize(w, h); } catch (eDisplaySize) { }
+    try
+    {
+        var left = RSceneTransitionEffectProp(oldLayer, 'left');
+        var top = RSceneTransitionEffectProp(oldLayer, 'top');
+        var order = RSceneTransitionEffectProp(oldLayer, 'order');
+        if (!RSceneTransitionEffectMissing(left)) layer.left = 0 + left;
+        if (!RSceneTransitionEffectMissing(top)) layer.top = 0 + top;
+        // Keep the composite immediately above the old frame, below later UI
+        // layers; do not bring it to the absolute front.
+        if (!RSceneTransitionEffectMissing(order)) layer.order = (0 + order) + 1;
+    }
+    catch (ePlace) { }
+    try
+    {
+        layer.visible = true;
+        layer.opacity = 255;
+        layer.type = ltAlpha;
+    }
+    catch (eShow)
+    {
+        RSceneTransitionEffectDropScratchLayer(layer, win);
+        return RSceneTransitionEffectError('EFFECT_COMPOSITE_LAYER_SHOW_FAILED', eShow);
+    }
+    var compositeWin = win;
+    if (RSceneTransitionEffectMissing(compositeWin))
+        compositeWin = RSceneTransitionEffectProp(oldLayer, 'window');
+    return %[ok:1, layer:layer, window:compositeWin, parent:parent];
+}
+function RSceneTransitionEffectReleaseScratch(effect)
+{
+    if (RSceneTransitionEffectMissing(effect)
+        || RSceneTransitionEffectMissing(effect.composite_layer))
+        return 1;
+    var layer = effect.composite_layer;
+    try { layer.visible = false; } catch (eHide) { }
+    var win = effect.composite_window;
+    if (!RSceneTransitionEffectMissing(win))
+    {
+        try { win.remove(layer); } catch (eRemove) { }
+    }
+    try { layer.setImageSize(1, 1); } catch (eSize) { }
+    effect.composite_layer = void;
+    effect.composite_window = void;
+    return 1;
+}
+function RSceneTransitionEffectResolveTrans86(spec)
+{
+    var type = RSceneTransitionEffectProp(spec, 'trans_type');
+    if (RSceneTransitionEffectMissing(type)) type = RSceneTransitionEffectProp(spec, 'type');
+    if (RSceneTransitionEffectMissing(type))
+        return RSceneTransitionEffectError('EFFECT_TRANS_TYPE_REQUIRED');
+    if (!RSceneTransitionEffectIsInteger(type))
+        return RSceneTransitionEffectError('EFFECT_TRANS_TYPE_INVALID', type);
+    if ((0 + type) != global.RSceneTransitionEffectTrans86SourceType)
+        return RSceneTransitionEffectError('EFFECT_TRANS_TYPE_UNPROVEN',
+            'type=' + (0 + type) + '; decoded handler table only covers 0x56 in this module');
+    var duration = RSceneTransitionEffectProp(spec, 'duration');
+    if (RSceneTransitionEffectMissing(duration)) duration = RSceneTransitionEffectProp(spec, 'duration_metadata');
+    if (RSceneTransitionEffectMissing(duration) || (0 + duration) <= 0)
+        duration = global.RSceneTransitionEffectTrans86SourceDurationDefault;
+    var flag = RSceneTransitionEffectProp(spec, 'trans_flag');
+    if (RSceneTransitionEffectMissing(flag)) flag = 0;
+    return %[ok:1, family:'trans', handler:'trans86',
+        source_handler:0x49C040, source_render:0x49C120,
+        source_dispatch:0x4BF980, source_type:0x56,
+        source_effect:global.RSceneTransitionEffectTrans86Handler,
+        duration:(0 + duration), trans_type:(0 + type),
+        trans_flag:(0 + flag),
+        geometry:'horizontal-center-band',
+        geometry_source:'0x4CF4A0 SetRect bands around vertical centre',
+        exact_pixels:0, target_equivalent:1];
+}
+function RSceneTransitionEffectResolveIndex(spec)
+{
+    var index = RSceneTransitionEffectProp(spec, 'transition_index');
+    if (RSceneTransitionEffectMissing(index)) index = RSceneTransitionEffectProp(spec, 'index');
+    if (RSceneTransitionEffectMissing(index) || !RSceneTransitionEffectIsInteger(index))
+        return RSceneTransitionEffectError('EFFECT_TRANSITION_INDEX_REQUIRED');
+    var ix = 0 + index;
+    if (ix < 0 || ix > 7)
+        return RSceneTransitionEffectError('EFFECT_TRANSITION_INDEX_INVALID', ix);
+    var name = global.RSceneTransitionEffectOriginalIndexNames[ix];
+    var handler = global.RSceneTransitionEffectIndexHandlers[name];
+    if (RSceneTransitionEffectMissing(handler))
+        return RSceneTransitionEffectError('EFFECT_INDEX_HANDLER_MISSING', name);
+    var duration = RSceneTransitionEffectProp(spec, 'duration');
+    if (RSceneTransitionEffectMissing(duration) || (0 + duration) <= 0) duration = 1000;
+    var args = RSceneTransitionEffectProp(spec, 'args');
+    if (RSceneTransitionEffectMissing(args)) args = RSceneTransitionEffectProp(spec, 'flags');
+    var type = RSceneTransitionEffectArg(args, 2, 0);
+    var arg0 = RSceneTransitionEffectArg(args, 0, ix);
+    var arg1 = RSceneTransitionEffectArg(args, 1, 0 + duration);
+    var arg3 = RSceneTransitionEffectArg(args, 3, 0);
+    var arg4 = RSceneTransitionEffectArg(args, 4, 0);
+    var arg5 = RSceneTransitionEffectArg(args, 5, 0);
+    var arg6 = RSceneTransitionEffectArg(args, 6, 0);
+    var arg3p = RSceneTransitionEffectArgPresent(args, 3);
+    var arg4p = RSceneTransitionEffectArgPresent(args, 4);
+    var arg5p = RSceneTransitionEffectArgPresent(args, 5);
+    var arg6p = RSceneTransitionEffectArgPresent(args, 6);
+    if (!RSceneTransitionEffectIsNumber(type) || type != Math.floor(type))
+        return RSceneTransitionEffectError('EFFECT_INDEX_TYPE_INVALID', type);
+    type = Math.floor(type);
+    if (!RSceneTransitionEffectIndexTypeSupported(ix, type))
+        return RSceneTransitionEffectError('EFFECT_INDEX_TYPE_UNPROVEN',
+            'index=' + ix + ' original=' + name + ' type=' + type);
+    if (ix == 1)
+    {
+        // wave reads duration, type, arg3 (amplitude) and arg4 (period).
+        if (arg3p != 1 && arg4p != 1)
+            return RSceneTransitionEffectError('EFFECT_WAVE_PARAMETERS_ABSENT',
+                'index=1 original=wave requires arg3/arg4 from the source site');
+    }
+    else if (ix == 2)
+    {
+        // mosaic reads duration, type, arg3 (phase scale) and arg4 (mode).
+        if (arg3p != 1 || arg3 < 1)
+            return RSceneTransitionEffectError('EFFECT_MOSAIC_ARG3_ABSENT',
+                'index=2 original=mosaic requires arg3 from the source site');
+    }
+    else if (ix == 6)
+    {
+        // hblur reads duration, type and arg3 (radius, clamped 1..127).
+        // Two observed type-1 records omit arg3; the source init clamps the
+        // absent/zero byte to 1.  Preserve that decoded default instead of
+        // inventing a zero radius or dropping the record.
+        if (arg3p != 1) arg3 = 1;
+        if (arg3 < 1) arg3 = 1;
+        if (arg3 > 127) arg3 = 127;
+    }
+    else if (ix == 7)
+    {
+        // scroll records all carry arg3=2; a missing mode is not zero-filled.
+        if (arg3p != 1 || arg3 < 0 || arg3 > 4)
+            return RSceneTransitionEffectError('EFFECT_SCROLL_MODE_UNPROVEN', arg3);
+    }
+    var geometry = RSceneTransitionEffectIndexGeometry(ix, type);
+    var result = %[ok:1, family:'index', handler:name,
+        original_name:name, transition_index:ix,
+        duration:(0 + duration), index_type:type,
+        index_arg0:arg0, index_arg1:arg1,
+        index_arg3:arg3, index_arg4:arg4, index_arg5:arg5, index_arg6:arg6,
+        index_arg3_present:arg3p, index_arg4_present:arg4p,
+        index_arg5_present:arg5p, index_arg6_present:arg6p,
+        source_handler:handler.ctor, source_init:handler.init,
+        source_render:handler.render, source_apply:handler.apply,
+        geometry:geometry,
+        target_strategy:RSceneTransitionEffectIndexStrategy(ix),
+        target_strategy_source:'H25 ORETUBAR.EXE handler field decode + target krkrz Layer API',
+        exact_pixels:0, target_equivalent:1,
+        unknown_fields:RSceneTransitionEffectIndexUnknown(ix)];
+    if (ix == 0)
+    {
+        result.zoomflip_type = type;
+        result.zoomflip_direction = arg3;
+    }
+    return result;
+}
+function RSceneTransitionEffectResolve(spec)
+{
+    if (RSceneTransitionEffectMissing(spec))
+        return RSceneTransitionEffectError('EFFECT_SPEC_REQUIRED');
+    var family = RSceneTransitionEffectProp(spec, 'family');
+    if (RSceneTransitionEffectMissing(family)) family = RSceneTransitionEffectProp(spec, 'effect_family');
+    if (RSceneTransitionEffectMissing(family) || ('' + family) == '')
+        return RSceneTransitionEffectError('EFFECT_FAMILY_REQUIRED');
+    family = '' + family;
+    if (family == 'cross' || family == 'rule')
+    {
+        return %[ok:1, family:family, handler:'engine-delegate',
+            delegate:'RSceneFrameEffectLifecycle',
+            reason:'cross/rule keep the frozen H23 engine-driven beginTransition lifecycle',
+            update_source:'krkrz-Layer.beginTransition',
+            completion_source:'krkrz-Layer.onTransitionCompleted'];
+    }
+    if (family == 'trans')
+        return RSceneTransitionEffectResolveTrans86(spec);
+    if (family == 'index')
+        return RSceneTransitionEffectResolveIndex(spec);
+    return RSceneTransitionEffectError('EFFECT_FAMILY_UNSUPPORTED', family);
+}
+function RSceneTransitionEffectRenderTrans86(effect, phase)
+{
+    var w = effect.width;
+    var h = effect.height;
+    var half = h >> 1;
+    var shift = (half * phase) >> 8;
+    if (RSceneTransitionEffectCopyFull(effect.composite_layer, effect.old_bitmap, w, h) != 1)
+        return RSceneTransitionEffectError('EFFECT_OLD_FRAME_COPY_FAILED');
+    if (shift > 0)
+    {
+        var y = half - shift;
+        var band = shift * 2;
+        if (y < 0) { band = band + y; y = 0; }
+        if (y + band > h) band = h - y;
+        if (band > 0)
+        {
+            try { effect.composite_layer.copyRect(0, y, effect.new_layer, 0, y, w, band); }
+            catch (eBand)
+            {
+                return RSceneTransitionEffectError('EFFECT_NEW_BAND_COPY_FAILED', eBand);
+            }
+        }
+    }
+    effect.new_band_height = shift * 2;
+    effect.new_band_top = half - shift;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderZoomflip(effect, phase)
+{
+    var w = effect.width;
+    var h = effect.height;
+    var mode = effect.zoomflip_type;
+    var direction = effect.zoomflip_direction;
+    if (mode == 0)
+    {
+        // Original 0x42D1F3 mode 0: a vertical extent derived from the phase.
+        // Target equivalent: the old frame slides down and the new frame is
+        // revealed from the top.
+        var dy = (h * phase) >> 8;
+        if (RSceneTransitionEffectCopyFull(effect.composite_layer, effect.new_layer, w, h) != 1)
+            return RSceneTransitionEffectError('EFFECT_NEW_FRAME_COPY_FAILED');
+        if (dy < h)
+        {
+            try { effect.composite_layer.copyRect(0, dy, effect.old_bitmap, 0, 0, w, h - dy); }
+            catch (eSlideY)
+            {
+                return RSceneTransitionEffectError('EFFECT_ZOOMFLIP_SLIDE_Y_FAILED', eSlideY);
+            }
+        }
+    }
+    else if (mode == 2)
+    {
+        // Original 0x42D224 mode 2: the horizontal counterpart.
+        var dx = (w * phase) >> 8;
+        if (RSceneTransitionEffectCopyFull(effect.composite_layer, effect.new_layer, w, h) != 1)
+            return RSceneTransitionEffectError('EFFECT_NEW_FRAME_COPY_FAILED');
+        if (dx < w)
+        {
+            try { effect.composite_layer.copyRect(dx, 0, effect.old_bitmap, 0, 0, w - dx, h); }
+            catch (eSlideX)
+            {
+                return RSceneTransitionEffectError('EFFECT_ZOOMFLIP_SLIDE_X_FAILED', eSlideX);
+            }
+        }
+    }
+    else
+    {
+        // Original 0x42D26C mode 4/5 branch: a centred scale rect.  The
+        // direction flag is the original 0x42D2CA branch; it reverses the
+        // scale phase rather than inventing a second geometry.
+        var scale = 256 - phase;
+        if (direction != 0) scale = phase;
+        var dw = (w * scale) >> 8;
+        var dh = (h * scale) >> 8;
+        var dstx = (w - dw) >> 1;
+        var dsty = (h - dh) >> 1;
+        if (RSceneTransitionEffectCopyFull(effect.composite_layer, effect.new_layer, w, h) != 1)
+            return RSceneTransitionEffectError('EFFECT_NEW_FRAME_COPY_FAILED');
+        if (dw > 0 && dh > 0)
+        {
+            try { effect.composite_layer.stretchCopy(dstx, dsty, dw, dh, effect.old_bitmap, 0, 0, w, h, 0); }
+            catch (eZoom)
+            {
+                return RSceneTransitionEffectError('EFFECT_ZOOMFLIP_ZOOM_FAILED', eZoom);
+            }
+        }
+    }
+    effect.render_mode = mode;
+    effect.render_direction = direction;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderWave(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    var copy = RSceneTransitionEffectCopyNewFull(effect);
+    if (copy != 1) return copy;
+    var w = effect.width;
+    var h = effect.height;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    var amplitude = RSceneTransitionEffectAbs(effect.index_arg3);
+    var period = effect.index_arg4;
+    if (period <= 0) period = h;
+    var y = 0;
+    while (y < h)
+    {
+        var off = 0;
+        if (effect.index_type == 3)
+        {
+            off = amplitude * p;
+        }
+        else
+        {
+            var phaseArg = (y / period) + p;
+            if (effect.index_type == 1) phaseArg = (y / period) - p;
+            var unit = Math.sin(phaseArg * 2 * global.RSceneTransitionEffectPi);
+            if (effect.index_type == 2)
+            {
+                var frac = phaseArg - Math.floor(phaseArg);
+                unit = (frac * 2) - 1;
+            }
+            off = unit * amplitude * p;
+        }
+        off = Math.floor(off);
+        if (off > w - 1) off = w - 1;
+        if (off < -(w - 1)) off = -(w - 1);
+        var sx = (off < 0) ? -off : 0;
+        var dx = (off > 0) ? off : 0;
+        var cw = w - ((off < 0) ? -off : off);
+        if (cw > 0)
+        {
+            try { effect.composite_layer.copyRect(dx, y, effect.old_bitmap, sx, y, cw, 1); }
+            catch (eWaveRow)
+            {
+                return RSceneTransitionEffectError('EFFECT_WAVE_ROW_COPY_FAILED', eWaveRow);
+            }
+        }
+        y = y + 1;
+    }
+    effect.wave_amplitude = amplitude;
+    effect.wave_period = period;
+    effect.wave_last_phase = p;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderMosaic(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    if (RSceneTransitionEffectMissing(effect.mosaic_work)
+        || RSceneTransitionEffectMissing(effect.mosaic_full))
+        return RSceneTransitionEffectError('EFFECT_MOSAIC_SCRATCH_MISSING');
+    // The two working layers are sources only; keep them off-screen.
+    try { effect.mosaic_work.visible = false; effect.mosaic_full.visible = false; }
+    catch (eMosaicHide) { }
+    var w = effect.width;
+    var h = effect.height;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    var span = RSceneTransitionEffectMax(effect.index_arg3, 1) * 2;
+    var progress = p * span;
+    var maxdim = RSceneTransitionEffectMax(w, h);
+    var mindim = RSceneTransitionEffectMin(w, h);
+    var block = Math.floor((mindim * progress) / maxdim);
+    if (block < 2) block = 2;
+    if (block > mindim) block = mindim;
+    var sw = Math.floor(w / block);
+    if (sw < 1) sw = 1;
+    var sh = Math.floor(h / block);
+    if (sh < 1) sh = 1;
+    try
+    {
+        effect.mosaic_work.setImageSize(sw, sh);
+        effect.mosaic_work.setSize(sw, sh);
+    }
+    catch (eMosaicSize)
+    {
+        return RSceneTransitionEffectError('EFFECT_MOSAIC_SIZE_FAILED', eMosaicSize);
+    }
+    var ox = 0;
+    var oy = 0;
+    if (effect.index_type == 2 || effect.index_type == 4) ox = Math.floor(block / 2);
+    if (effect.index_type == 3 || effect.index_type == 4) oy = Math.floor(block / 2);
+    var sx = ox;
+    var sy = oy;
+    var sww = w - ox;
+    var shh = h - oy;
+    if (sww < 1 || shh < 1) { sx = 0; sy = 0; sww = w; shh = h; }
+    try
+    {
+        effect.mosaic_work.stretchCopy(0, 0, sw, sh,
+            effect.new_layer, sx, sy, sww, shh, 0);
+        effect.mosaic_full.stretchCopy(0, 0, w, h,
+            effect.mosaic_work, 0, 0, sw, sh, 0);
+    }
+    catch (eMosaicCopy)
+    {
+        return RSceneTransitionEffectError('EFFECT_MOSAIC_COPY_FAILED', eMosaicCopy);
+    }
+    var oldCopy = RSceneTransitionEffectCopyOldFull(effect);
+    if (oldCopy != 1) return oldCopy;
+    var alpha = Math.floor(p * 255);
+    if (effect.index_arg4 != 0) alpha = 255 - alpha;
+    if (alpha > 0)
+    {
+        try { effect.composite_layer.operateRect(0, 0, effect.mosaic_full,
+            0, 0, w, h, 2, alpha); }
+        catch (eMosaicAlpha)
+        {
+            return RSceneTransitionEffectError('EFFECT_MOSAIC_ALPHA_FAILED', eMosaicAlpha);
+        }
+    }
+    effect.mosaic_block = block;
+    effect.mosaic_work_width = sw;
+    effect.mosaic_work_height = sh;
+    effect.mosaic_alpha = alpha;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderRotaxis(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    var w = effect.width;
+    var h = effect.height;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    var cosv = Math.cos(p * global.RSceneTransitionEffectPi);
+    var scale = RSceneTransitionEffectAbs(cosv);
+    var newCopy = RSceneTransitionEffectCopyNewFull(effect);
+    if (newCopy != 1) return newCopy;
+    if (cosv >= 0 && scale > 0)
+    {
+        try
+        {
+            if (effect.index_type == 0 || effect.index_type == 1)
+            {
+                var dw = Math.floor(w * scale);
+                if (dw > 0)
+                {
+                    var dx = (effect.index_type == 0) ? (w - dw) : 0;
+                    effect.composite_layer.stretchCopy(dx, 0, dw, h,
+                        effect.old_bitmap, 0, 0, w, h, 0);
+                }
+            }
+            else
+            {
+                var dh = Math.floor(h * scale);
+                if (dh > 0)
+                {
+                    var dy = (effect.index_type == 2) ? (h - dh) : 0;
+                    effect.composite_layer.stretchCopy(0, dy, w, dh,
+                        effect.old_bitmap, 0, 0, w, h, 0);
+                }
+            }
+        }
+        catch (eRotaxis)
+        {
+            return RSceneTransitionEffectError('EFFECT_ROTAXIS_SCALE_FAILED', eRotaxis);
+        }
+    }
+    effect.rotaxis_scale = scale;
+    effect.rotaxis_cosine = cosv;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderRotcenter(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    var w = effect.width;
+    var h = effect.height;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    var oldCopy = RSceneTransitionEffectCopyOldFull(effect);
+    if (oldCopy != 1) return oldCopy;
+    var scale = p;
+    if (scale <= 0.001) return %[ok:1];
+    var angle = -(global.RSceneTransitionEffectPi / 2) * (1 - p);
+    if (effect.index_type == 1) angle = (global.RSceneTransitionEffectPi / 2) * (1 - p);
+    else if (effect.index_type == 2) angle = -(global.RSceneTransitionEffectPi * 2) * (1 - p);
+    if (effect.index_arg4 != 0) angle = -angle;
+    var cx = w / 2;
+    var cy = h / 2;
+    var hw = (w / 2) * scale;
+    var hh = (h / 2) * scale;
+    var c = Math.cos(angle);
+    var s = Math.sin(angle);
+    var p0x = cx + (c * (-hw)) - (s * (-hh));
+    var p0y = cy + (s * (-hw)) + (c * (-hh));
+    var p1x = cx + (c * hw) - (s * (-hh));
+    var p1y = cy + (s * hw) + (c * (-hh));
+    var p2x = cx + (c * (-hw)) - (s * hh);
+    var p2y = cy + (s * (-hw)) + (c * hh);
+    try
+    {
+        effect.composite_layer.affineCopy(effect.new_layer, 0, 0, w, h, false,
+            p0x, p0y, p1x, p1y, p2x, p2y, 0, 0);
+    }
+    catch (eRotcenter)
+    {
+        return RSceneTransitionEffectError('EFFECT_ROTCENTER_AFFINE_FAILED', eRotcenter);
+    }
+    effect.rotcenter_angle = angle;
+    effect.rotcenter_scale = scale;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderAddsub(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (!RSceneTransitionEffectMissing(effect.wash_layer))
+        {
+            try { effect.wash_layer.visible = false; } catch (eHideWash) { }
+        }
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    if (RSceneTransitionEffectMissing(effect.wash_layer))
+        return RSceneTransitionEffectError('EFFECT_ADDSUB_WASH_MISSING');
+    var oldCopy = RSceneTransitionEffectCopyOldFull(effect);
+    if (oldCopy != 1) return oldCopy;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    // Source addsub render writes 0..255 from elapsed/duration (0x42DB20).
+    var alpha = Math.floor(p * 255);
+    try
+    {
+        effect.wash_layer.type = (effect.index_type == 1) ? ltSubtractive : ltAdditive;
+        effect.wash_layer.visible = true;
+        effect.wash_layer.opacity = alpha;
+    }
+    catch (eWash)
+    {
+        return RSceneTransitionEffectError('EFFECT_ADDSUB_WASH_FAILED', eWash);
+    }
+    effect.addsub_alpha = alpha;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderHblur(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    var oldCopy = RSceneTransitionEffectCopyOldFull(effect);
+    if (oldCopy != 1) return oldCopy;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    var radius = RSceneTransitionEffectClamp(effect.index_arg3, 1, 127);
+    var current = 0;
+    if (effect.index_type == 0)
+    {
+        var span = (radius * 2) + 1;
+        var progress = Math.floor(p * span);
+        current = RSceneTransitionEffectMin(progress, span - progress);
+    }
+    else
+    {
+        current = Math.floor(p * radius);
+    }
+    if (current > 0)
+    {
+        try { effect.composite_layer.doBoxBlur(current, 0); }
+        catch (eBlur)
+        {
+            return RSceneTransitionEffectError('EFFECT_HBLUR_BLUR_FAILED', eBlur);
+        }
+    }
+    var alpha = Math.floor(p * 255);
+    if (alpha > 0)
+    {
+        try { effect.composite_layer.operateRect(0, 0, effect.new_layer,
+            0, 0, effect.width, effect.height, 2, alpha); }
+        catch (eBlurAlpha)
+        {
+            return RSceneTransitionEffectError('EFFECT_HBLUR_ALPHA_FAILED', eBlurAlpha);
+        }
+    }
+    effect.hblur_radius = current;
+    effect.hblur_alpha = alpha;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRenderScroll(effect, phase)
+{
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var finalCopy = RSceneTransitionEffectCopyNewFull(effect);
+        if (finalCopy != 1) return finalCopy;
+        return %[ok:1];
+    }
+    var w = effect.width;
+    var h = effect.height;
+    var p = phase / global.RSceneTransitionEffectMaxPhase;
+    var newCopy = RSceneTransitionEffectCopyNewFull(effect);
+    if (newCopy != 1) return newCopy;
+    var offset = 0;
+    if (effect.index_type == 0 || effect.index_type == 1)
+        offset = Math.floor(p * w);
+    else
+        offset = Math.floor(p * h);
+    if (offset <= 0)
+    {
+        var full = RSceneTransitionEffectCopyOldFull(effect);
+        if (full != 1) return full;
+        effect.scroll_offset = 0;
+        return %[ok:1];
+    }
+    try
+    {
+        if (effect.index_type == 0)
+        {
+            var cw = w - offset;
+            if (cw > 0) effect.composite_layer.copyRect(0, 0, effect.old_bitmap,
+                offset, 0, cw, h);
+        }
+        else if (effect.index_type == 1)
+        {
+            var cw2 = w - offset;
+            if (cw2 > 0) effect.composite_layer.copyRect(offset, 0, effect.old_bitmap,
+                0, 0, cw2, h);
+        }
+        else if (effect.index_type == 2)
+        {
+            var ch = h - offset;
+            if (ch > 0) effect.composite_layer.copyRect(0, 0, effect.old_bitmap,
+                0, offset, w, ch);
+        }
+        else
+        {
+            var ch2 = h - offset;
+            if (ch2 > 0) effect.composite_layer.copyRect(0, offset, effect.old_bitmap,
+                0, 0, w, ch2);
+        }
+    }
+    catch (eScroll)
+    {
+        return RSceneTransitionEffectError('EFFECT_SCROLL_COPY_FAILED', eScroll);
+    }
+    effect.scroll_offset = offset;
+    effect.scroll_mode = effect.index_arg3;
+    return %[ok:1];
+}
+function RSceneTransitionEffectRender(effect, phase)
+{
+    if (effect.family == 'trans')
+        return RSceneTransitionEffectRenderTrans86(effect, phase);
+    if (effect.family != 'index')
+        return RSceneTransitionEffectError('EFFECT_RENDER_UNPROVEN',
+            effect.family + '/' + effect.handler);
+    if (effect.handler == 'zoomflip')
+        return RSceneTransitionEffectRenderZoomflip(effect, phase);
+    if (effect.handler == 'wave')
+        return RSceneTransitionEffectRenderWave(effect, phase);
+    if (effect.handler == 'mosaic')
+        return RSceneTransitionEffectRenderMosaic(effect, phase);
+    if (effect.handler == 'rotaxis')
+        return RSceneTransitionEffectRenderRotaxis(effect, phase);
+    if (effect.handler == 'rotcenter')
+        return RSceneTransitionEffectRenderRotcenter(effect, phase);
+    if (effect.handler == 'addsub')
+        return RSceneTransitionEffectRenderAddsub(effect, phase);
+    if (effect.handler == 'hblur')
+        return RSceneTransitionEffectRenderHblur(effect, phase);
+    if (effect.handler == 'scroll')
+        return RSceneTransitionEffectRenderScroll(effect, phase);
+    return RSceneTransitionEffectError('EFFECT_RENDER_UNPROVEN',
+        effect.family + '/' + effect.handler);
+}
+function RSceneTransitionEffectReleasePrevious(effect)
+{
+    if (RSceneTransitionEffectMissing(effect))
+        return RSceneTransitionEffectError('EFFECT_NOT_FOUND');
+    var fn = effect.release_previous;
+    if (RSceneTransitionEffectIsFunction(fn) != 1)
+        return %[ok:1, code:'EFFECT_NO_RESOURCE_TO_RELEASE'];
+    var result = void;
+    try { result = fn(); }
+    catch (eRelease)
+    {
+        return RSceneTransitionEffectError('EFFECT_RELEASE_EXCEPTION', eRelease);
+    }
+    if (RSceneTransitionEffectMissing(result) || result.ok != 1)
+        return RSceneTransitionEffectError('EFFECT_RELEASE_FAILED',
+            (RSceneTransitionEffectMissing(result) ? 'void' : ('' + result.code)));
+    return result;
+}
+function RSceneTransitionEffectRemove(effect)
+{
+    var kept = [];
+    var i = 0;
+    while (i < global.RSceneTransitionEffectRegistry.count)
+    {
+        if (global.RSceneTransitionEffectRegistry[i] !== effect)
+            kept.add(global.RSceneTransitionEffectRegistry[i]);
+        i = i + 1;
+    }
+    global.RSceneTransitionEffectRegistry = kept;
+    if (global.RSceneTransitionEffectCurrent === effect)
+        global.RSceneTransitionEffectCurrent = void;
+    if (global.RSceneTransitionEffectTimerDriver === effect)
+        global.RSceneTransitionEffectTimerDriver = void;
+}
+function RSceneTransitionEffectStopTimer(effect)
+{
+    if (RSceneTransitionEffectMissing(effect) || RSceneTransitionEffectMissing(effect.timer))
+        return 0;
+    try { effect.timer.enabled = false; } catch (eStopTimer) { }
+    try { effect.timer = void; } catch (eDropTimer) { }
+    if (global.RSceneTransitionEffectTimerDriver === effect)
+        global.RSceneTransitionEffectTimerDriver = void;
+    return 1;
+}
+function RSceneTransitionEffectFinish(effect, completion)
+{
+    if (RSceneTransitionEffectMissing(effect))
+        return RSceneTransitionEffectError('EFFECT_NOT_FOUND');
+    if (effect.state == 'completed' || effect.state == 'cancelled')
+        return RSceneTransitionEffectError('EFFECT_NOT_RUNNING', effect.state);
+    RSceneTransitionEffectStopTimer(effect);
+    // Make the real new Layer visible and the old Layer invisible only after
+    // the final real pixel frame has been composed into the old Layer.
+    RSceneTransitionEffectSetVisible(effect.new_layer, 1);
+    RSceneTransitionEffectSetOpacity(effect.new_layer, 255);
+    RSceneTransitionEffectSetVisible(effect.old_layer, 0);
+    RSceneTransitionEffectSetOpacity(effect.old_layer, 0);
+    RSceneTransitionEffectReleaseExtras(effect);
+    RSceneTransitionEffectReleaseScratch(effect);
+    var release = RSceneTransitionEffectReleasePrevious(effect);
+    if (release.ok != 1)
+    {
+        effect.state = 'completed-release-failed';
+        effect.completion = 'completed-release-failed';
+        effect.release_error = release;
+        global.RSceneTransitionEffectLastError = release.code;
+        global.RSceneTransitionEffectFailed = global.RSceneTransitionEffectFailed + 1;
+        if (!RSceneTransitionEffectMissing(effect.adapter)
+            && effect.adapter.active === effect)
+            effect.adapter.active = void;
+        if (!RSceneTransitionEffectMissing(effect.controller)
+            && effect.controller.active === effect)
+            effect.controller.active = void;
+        if (!RSceneTransitionEffectMissing(effect.native)
+            && effect.native.active === effect)
+            effect.native.active = void;
+        RSceneTransitionEffectLog('RELEASE-FAILED', release.code + ' id=' + effect.id);
+        return %[ok:0, code:'EFFECT_COMPLETION_RELEASE_FAILED', release:release];
+    }
+    try { effect.old_bitmap = void; } catch (eDropBitmap) { }
+    effect.state = 'completed';
+    effect.completion = completion;
+    effect.completed = 1;
+    if (!RSceneTransitionEffectMissing(effect.adapter))
+    {
+        effect.adapter.completed = (0 + effect.adapter.completed) + 1;
+        effect.adapter.last_result = %[id:effect.id, family:effect.family,
+            handler:effect.handler, completion:effect.completion,
+            update_source:effect.update_source, release:release];
+        if (effect.adapter.active === effect) effect.adapter.active = void;
+    }
+    if (!RSceneTransitionEffectMissing(effect.controller)
+        && effect.controller.active === effect)
+        effect.controller.active = void;
+    if (!RSceneTransitionEffectMissing(effect.native))
+    {
+        effect.native.completed = (0 + effect.native.completed) + 1;
+        effect.native.last_effect = effect;
+        if (effect.native.active === effect) effect.native.active = void;
+    }
+    global.RSceneTransitionEffectCompleted = global.RSceneTransitionEffectCompleted + 1;
+    global.RSceneTransitionEffectLastEffect = effect;
+    RSceneTransitionEffectRemove(effect);
+    RSceneTransitionEffectLog('COMPLETED', 'id=' + effect.id + ' family='
+        + effect.family + ' handler=' + effect.handler + ' phase=' + effect.phase
+        + ' completion=' + completion);
+    return %[ok:1, code:'EFFECT_COMPLETED_TARGET_EQUIVALENT', id:effect.id,
+        family:effect.family, handler:effect.handler, completion:effect.completion,
+        phase:effect.phase, release:release];
+}
+function RSceneTransitionEffectTick(effect)
+{
+    if (RSceneTransitionEffectMissing(effect) || effect.state != 'running')
+        return;
+    var now = RSceneTransitionEffectNow();
+    var elapsed = RSceneTransitionEffectElapsed(effect.start_tick, now);
+    var duration = 0 + effect.duration;
+    if (duration <= 0) duration = 1;
+    var phase = (elapsed * global.RSceneTransitionEffectMaxPhase) / duration;
+    phase = (phase < 0) ? 0 : Math.floor(phase);
+    if (phase > global.RSceneTransitionEffectMaxPhase) phase = global.RSceneTransitionEffectMaxPhase;
+    effect.phase = phase;
+    var rendered = RSceneTransitionEffectRender(effect, phase);
+    if (rendered.ok != 1)
+    {
+        effect.last_render_error = rendered;
+        global.RSceneTransitionEffectLastError = rendered.code;
+        RSceneTransitionEffectLog('RENDER-FAILED', rendered.code + ' id=' + effect.id);
+        effect.state = 'render-failed';
+        RSceneTransitionEffectStopTimer(effect);
+        RSceneTransitionEffectSetVisible(effect.new_layer, 1);
+        RSceneTransitionEffectSetOpacity(effect.new_layer, 255);
+        RSceneTransitionEffectSetVisible(effect.old_layer, 0);
+        RSceneTransitionEffectReleaseExtras(effect);
+        RSceneTransitionEffectReleaseScratch(effect);
+        var failedRelease = RSceneTransitionEffectReleasePrevious(effect);
+        effect.release_error = (failedRelease.ok == 1) ? void : failedRelease;
+        global.RSceneTransitionEffectFailed = global.RSceneTransitionEffectFailed + 1;
+        if (!RSceneTransitionEffectMissing(effect.adapter))
+        {
+            effect.adapter.failed = (0 + effect.adapter.failed) + 1;
+            if (effect.adapter.active === effect) effect.adapter.active = void;
+        }
+        if (!RSceneTransitionEffectMissing(effect.native))
+        {
+            effect.native.failed = (0 + effect.native.failed) + 1;
+            if (effect.native.active === effect) effect.native.active = void;
+        }
+        if (!RSceneTransitionEffectMissing(effect.controller)
+            && effect.controller.active === effect)
+            effect.controller.active = void;
+        if (failedRelease.ok == 1)
+        {
+            RSceneTransitionEffectRemove(effect);
+        }
+        else
+        {
+            effect.state = 'render-failed-release-failed';
+        }
+        return;
+    }
+    if (phase >= global.RSceneTransitionEffectMaxPhase)
+    {
+        var done = RSceneTransitionEffectFinish(effect,
+            'target-effect-final-frame');
+        if (done.ok != 1 && !RSceneTransitionEffectMissing(effect.adapter))
+            effect.adapter.last_error = done.code;
+    }
+}
+function RSceneTransitionEffectTimerTick()
+{
+    var effect = global.RSceneTransitionEffectTimerDriver;
+    if (RSceneTransitionEffectMissing(effect)) return;
+    if (effect.state != 'running') return;
+    try { RSceneTransitionEffectTick(effect); }
+    catch (eTick)
+    {
+        effect.state = 'tick-exception';
+        RSceneTransitionEffectStopTimer(effect);
+        global.RSceneTransitionEffectLastError = 'EFFECT_TICK_EXCEPTION';
+        global.RSceneTransitionEffectFailed = global.RSceneTransitionEffectFailed + 1;
+        RSceneTransitionEffectLog('TICK-EXCEPTION', eTick);
+        RSceneTransitionEffectSetVisible(effect.new_layer, 1);
+        RSceneTransitionEffectSetOpacity(effect.new_layer, 255);
+        RSceneTransitionEffectSetVisible(effect.old_layer, 0);
+        RSceneTransitionEffectReleaseExtras(effect);
+        RSceneTransitionEffectReleaseScratch(effect);
+        var release = RSceneTransitionEffectReleasePrevious(effect);
+        effect.release_error = (release.ok == 1) ? void : release;
+        if (!RSceneTransitionEffectMissing(effect.adapter)
+            && effect.adapter.active === effect)
+        {
+            effect.adapter.failed = (0 + effect.adapter.failed) + 1;
+            effect.adapter.active = void;
+        }
+        if (!RSceneTransitionEffectMissing(effect.native))
+        {
+            effect.native.failed = (0 + effect.native.failed) + 1;
+            if (effect.native.active === effect) effect.native.active = void;
+        }
+        if (!RSceneTransitionEffectMissing(effect.controller)
+            && effect.controller.active === effect)
+            effect.controller.active = void;
+        if (release.ok == 1)
+        {
+            RSceneTransitionEffectRemove(effect);
+        }
+        else
+        {
+            effect.state = 'render-failed-release-failed';
+        }
+    }
+}
+function RSceneTransitionEffectStartTimer(effect)
+{
+    if (RSceneTransitionEffectMissing(effect))
+        return RSceneTransitionEffectError('EFFECT_NOT_CREATED');
+    // A single active driver is the adapter's contract.  If another driver is
+    // still around, fail closed rather than silently stealing its clock.
+    if (!RSceneTransitionEffectMissing(global.RSceneTransitionEffectTimerDriver)
+        && global.RSceneTransitionEffectTimerDriver !== effect)
+        return RSceneTransitionEffectError('EFFECT_TIMER_BUSY',
+            '' + global.RSceneTransitionEffectTimerDriver.id);
+    var timer = new Timer(RSceneTransitionEffectTimerTick, '');
+    timer.interval = global.RSceneTransitionEffectTickIntervalMs;
+    effect.timer = timer;
+    global.RSceneTransitionEffectTimerDriver = effect;
+    timer.enabled = true;
+    return %[ok:1, interval_ms:global.RSceneTransitionEffectTickIntervalMs];
+}
+function RSceneTransitionEffectBegin(spec, oldLayer, newLayer, releasePrevious)
+{
+    if (RSceneTransitionEffectMissing(this))
+        return RSceneTransitionEffectError('EFFECT_DRIVER_NOT_CREATED');
+    if (!RSceneTransitionEffectMissing(this.active))
+        return RSceneTransitionEffectError('EFFECT_DRIVER_ACTIVE', '' + this.active.id);
+    var resolved = RSceneTransitionEffectResolve(spec);
+    if (resolved.ok != 1) return resolved;
+    if (resolved.delegate == 'RSceneFrameEffectLifecycle')
+        return %[ok:0, code:'EFFECT_ENGINE_DELEGATE_REQUIRED',
+            family:resolved.family,
+            update_source:resolved.update_source,
+            completion_source:resolved.completion_source];
+    if (RSceneTransitionEffectMissing(oldLayer) || RSceneTransitionEffectMissing(newLayer))
+        return RSceneTransitionEffectError('EFFECT_LAYER_PAIR_REQUIRED');
+    if (oldLayer === newLayer)
+        return RSceneTransitionEffectError('EFFECT_LAYER_SAME');
+    var size = RSceneTransitionEffectLayerSize(oldLayer);
+    if (size.w <= 0 || size.h <= 0)
+        return RSceneTransitionEffectError('EFFECT_LAYER_SIZE_INVALID');
+    var newSize = RSceneTransitionEffectLayerSize(newLayer);
+    if (newSize.w != size.w || newSize.h != size.h)
+        return RSceneTransitionEffectError('EFFECT_LAYER_SIZE_MISMATCH',
+            '' + size.w + 'x' + size.h + ' vs ' + newSize.w + 'x' + newSize.h);
+    var oldHasImage = 1;
+    var newHasImage = 1;
+    try { oldHasImage = (oldLayer.hasImage == false) ? 0 : 1; } catch (eOldImage) { oldHasImage = 1; }
+    try { newHasImage = (newLayer.hasImage == false) ? 0 : 1; } catch (eNewImage) { newHasImage = 1; }
+    if (oldHasImage != 1 || newHasImage != 1)
+        return RSceneTransitionEffectError('EFFECT_LAYER_IMAGE_MISSING',
+            'old=' + oldHasImage + ' new=' + newHasImage);
+    var snapshot = RSceneTransitionEffectSnapshot(oldLayer, size.w, size.h);
+    if (snapshot.ok != 1) return snapshot;
+    var scratch = RSceneTransitionEffectCreateScratch(oldLayer, size.w, size.h);
+    if (scratch.ok != 1)
+    {
+        try { snapshot.bitmap = void; } catch (eDropSnapshot) { }
+        return scratch;
+    }
+    RSceneTransitionEffectSetAlphaType(oldLayer);
+    RSceneTransitionEffectSetAlphaType(newLayer);
+    RSceneTransitionEffectSetVisible(oldLayer, 1);
+    RSceneTransitionEffectSetVisible(newLayer, 0);
+    RSceneTransitionEffectSetOpacity(oldLayer, 255);
+    RSceneTransitionEffectSetOpacity(newLayer, 255);
+    var effect = %[
+        ok:1, id:global.RSceneTransitionEffectNextId, state:'running',
+        version:global.RSceneTransitionEffectVersion,
+        family:resolved.family, handler:resolved.handler,
+        original_name:RSceneTransitionEffectText(RSceneTransitionEffectProp(resolved, 'original_name')),
+        transition_index:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'transition_index'))
+            ? -1 : (0 + RSceneTransitionEffectProp(resolved, 'transition_index'))),
+        trans_type:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'trans_type'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'trans_type'))),
+        trans_flag:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'trans_flag'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'trans_flag'))),
+        zoomflip_type:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'zoomflip_type'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'zoomflip_type'))),
+        zoomflip_direction:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'zoomflip_direction'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'zoomflip_direction'))),
+        index_type:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_type'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_type'))),
+        index_arg0:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg0'))
+            ? -1 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg0'))),
+        index_arg1:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg1'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg1'))),
+        index_arg3:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg3'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg3'))),
+        index_arg4:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg4'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg4'))),
+        index_arg5:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg5'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg5'))),
+        index_arg6:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg6'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg6'))),
+        index_arg3_present:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg3_present'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg3_present'))),
+        index_arg4_present:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg4_present'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg4_present'))),
+        index_arg5_present:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg5_present'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg5_present'))),
+        index_arg6_present:(RSceneTransitionEffectMissing(
+            RSceneTransitionEffectProp(resolved, 'index_arg6_present'))
+            ? 0 : (0 + RSceneTransitionEffectProp(resolved, 'index_arg6_present'))),
+        geometry:RSceneTransitionEffectText(RSceneTransitionEffectProp(resolved, 'geometry')),
+        geometry_source:RSceneTransitionEffectText(RSceneTransitionEffectProp(resolved, 'geometry_source')),
+        target_strategy:RSceneTransitionEffectText(RSceneTransitionEffectProp(resolved, 'target_strategy')),
+        target_strategy_source:RSceneTransitionEffectText(RSceneTransitionEffectProp(resolved, 'target_strategy_source')),
+        source_handler:(RSceneTransitionEffectProp(resolved, 'source_handler')),
+        source_init:(RSceneTransitionEffectProp(resolved, 'source_init')),
+        source_render:(RSceneTransitionEffectProp(resolved, 'source_render')),
+        source_apply:(RSceneTransitionEffectProp(resolved, 'source_apply')),
+        index_unknown:RSceneTransitionEffectProp(resolved, 'unknown_fields'),
+        extra_layers:[], mosaic_work:void, mosaic_full:void, wash_layer:void,
+        wave_amplitude:0, wave_period:0, wave_last_phase:0,
+        mosaic_block:0, mosaic_work_width:0, mosaic_work_height:0, mosaic_alpha:0,
+        rotaxis_scale:1, rotaxis_cosine:1,
+        rotcenter_angle:0, rotcenter_scale:0,
+        addsub_alpha:0, hblur_radius:0, hblur_alpha:0,
+        scroll_offset:0, scroll_mode:0,
+        duration:(0 + RSceneTransitionEffectProp(resolved, 'duration')),
+        old_layer:oldLayer, new_layer:newLayer,
+        old_bitmap:snapshot.bitmap,
+        composite_layer:scratch.layer, composite_window:scratch.window,
+        width:size.w, height:size.h,
+        release_previous:releasePrevious,
+        controller:this, adapter:this.adapter,
+        phase:0, completion:'pending-final-frame',
+        update_source:'krkrz-Timer + target Layer.copyRect/stretchCopy/affineCopy/doBoxBlur/operateRect/opacity',
+        completion_source:'target-effect-final-frame-after-real-pixel-update',
+        caller_progress_supported:0, caller_completion_supported:0,
+        renderer_evidence_supported:0,
+        timer_created:1, bitmap_created:1, layer_created:1, window_created:0,
+        exact_native_class:0, target_equivalent:1,
+        extent_applied:0, flags_applied:0, trans_flag_applied:0,
+        start_tick:RSceneTransitionEffectNow(), render_mode:-1,
+        last_render_error:void, release_error:void,
+        new_band_height:0, new_band_top:0
+    ];
+    if (effect.family == 'index' && effect.handler == 'mosaic')
+    {
+        var workSize = 2;
+        var workW = global.Math.floor(size.w / workSize);
+        var workH = global.Math.floor(size.h / workSize);
+        if (workW < 1) workW = 1;
+        if (workH < 1) workH = 1;
+        var work = RSceneTransitionEffectCreateLayer(oldLayer, workW, workH, 1, 0, ltAlpha);
+        var full = RSceneTransitionEffectCreateLayer(oldLayer, size.w, size.h, 2, 0, ltAlpha);
+        if (RSceneTransitionEffectMissing(work) || RSceneTransitionEffectMissing(full))
+        {
+            RSceneTransitionEffectDropLayer(work, oldLayer);
+            RSceneTransitionEffectDropLayer(full, oldLayer);
+            // Fail closed with the original old frame still visible; the
+            // caller decides whether to present a cut.  Do not hide the old
+            // frame or release its resource from a failed begin.
+            RSceneTransitionEffectReleaseExtras(effect);
+            RSceneTransitionEffectReleaseScratch(effect);
+            try { snapshot.bitmap = void; } catch (eMosaicDrop) { }
+            return RSceneTransitionEffectError('EFFECT_MOSAIC_SCRATCH_CREATE_FAILED');
+        }
+        effect.mosaic_work = work;
+        effect.mosaic_full = full;
+        RSceneTransitionEffectAddExtra(effect, work);
+        RSceneTransitionEffectAddExtra(effect, full);
+    }
+    else if (effect.family == 'index' && effect.handler == 'addsub')
+    {
+        var washType = (effect.index_type == 1) ? ltSubtractive : ltAdditive;
+        var wash = RSceneTransitionEffectCreateLayer(oldLayer, size.w, size.h, 2, 1, washType);
+        if (RSceneTransitionEffectMissing(wash))
+        {
+            // Fail closed with the original old frame still visible.
+            RSceneTransitionEffectReleaseExtras(effect);
+            RSceneTransitionEffectReleaseScratch(effect);
+            try { snapshot.bitmap = void; } catch (eWashDrop) { }
+            return RSceneTransitionEffectError('EFFECT_ADDSUB_WASH_CREATE_FAILED');
+        }
+        try { wash.fillRect(0, 0, size.w, size.h, 0xffffffff); }
+        catch (eWashFill)
+        {
+            RSceneTransitionEffectDropLayer(wash, oldLayer);
+            // Fail closed with the original old frame still visible.
+            RSceneTransitionEffectReleaseExtras(effect);
+            RSceneTransitionEffectReleaseScratch(effect);
+            try { snapshot.bitmap = void; } catch (eWashFillDrop) { }
+            return RSceneTransitionEffectError('EFFECT_ADDSUB_WASH_FILL_FAILED', eWashFill);
+        }
+        try { wash.opacity = 0; } catch (eWashStart) { }
+        effect.wash_layer = wash;
+        RSceneTransitionEffectAddExtra(effect, wash);
+    }
+    this.active = effect;
+    global.RSceneTransitionEffectRegistry.add(effect);
+    global.RSceneTransitionEffectCurrent = effect;
+    global.RSceneTransitionEffectNextId = global.RSceneTransitionEffectNextId + 1;
+    global.RSceneTransitionEffectBegun = global.RSceneTransitionEffectBegun + 1;
+    var started = RSceneTransitionEffectStartTimer(effect);
+    if (started.ok != 1)
+    {
+        RSceneTransitionEffectStopTimer(effect);
+        RSceneTransitionEffectSetVisible(newLayer, 1);
+        RSceneTransitionEffectSetVisible(oldLayer, 0);
+        RSceneTransitionEffectReleaseExtras(effect);
+        RSceneTransitionEffectReleaseScratch(effect);
+        var r = RSceneTransitionEffectReleasePrevious(effect);
+        global.RSceneTransitionEffectFailed = global.RSceneTransitionEffectFailed + 1;
+        global.RSceneTransitionEffectLastError = 'EFFECT_TIMER_START_FAILED';
+        if (r.ok == 1)
+        {
+            RSceneTransitionEffectRemove(effect);
+        }
+        else
+        {
+            // Keep the failed release visible to release() for retry; do not
+            // silently drop the previous resource.
+            effect.state = 'timer-start-release-failed';
+            effect.completion = 'timer-start-release-failed';
+            effect.release_error = r;
+            global.RSceneTransitionEffectRegistry.add(effect);
+            global.RSceneTransitionEffectCurrent = effect;
+            global.RSceneTransitionEffectLastEffect = effect;
+        }
+        this.active = void;
+        return %[ok:0, code:'EFFECT_TIMER_START_FAILED', detail:started.code,
+            release:r, retained:(r.ok == 1 ? 0 : 1)];
+    }
+    global.RSceneTransitionEffectStarted = global.RSceneTransitionEffectStarted + 1;
+    global.RSceneTransitionEffectLastEffect = effect;
+    RSceneTransitionEffectLog('STARTED', 'id=' + effect.id + ' family=' + effect.family
+        + ' handler=' + effect.handler + ' duration=' + effect.duration
+        + ' index=' + effect.transition_index + ' type=' + effect.trans_type
+        + ' zoomflip_type=' + effect.zoomflip_type);
+    return effect;
+}
+function RSceneTransitionEffectCancel()
+{
+    if (RSceneTransitionEffectMissing(this) || RSceneTransitionEffectMissing(this.active))
+        return RSceneTransitionEffectError('EFFECT_DRIVER_NOT_ACTIVE');
+    var effect = this.active;
+    RSceneTransitionEffectStopTimer(effect);
+    RSceneTransitionEffectSetVisible(effect.new_layer, 1);
+    RSceneTransitionEffectSetOpacity(effect.new_layer, 255);
+    RSceneTransitionEffectSetVisible(effect.old_layer, 0);
+    RSceneTransitionEffectSetOpacity(effect.old_layer, 0);
+    RSceneTransitionEffectReleaseExtras(effect);
+    RSceneTransitionEffectReleaseScratch(effect);
+    var release = RSceneTransitionEffectReleasePrevious(effect);
+    effect.state = (release.ok == 1) ? 'cancelled' : 'cancelled-release-failed';
+    effect.completion = (release.ok == 1) ? 'cancelled-not-completed'
+        : 'cancelled-release-failed';
+    effect.release_error = (release.ok == 1) ? void : release;
+    if (!RSceneTransitionEffectMissing(effect.adapter)
+        && effect.adapter.active === effect)
+        effect.adapter.active = void;
+    if (!RSceneTransitionEffectMissing(effect.native)
+        && effect.native.active === effect)
+        effect.native.active = void;
+    if (release.ok == 1)
+    {
+        try { effect.old_bitmap = void; } catch (eDrop) { }
+        RSceneTransitionEffectRemove(effect);
+        global.RSceneTransitionEffectCancelled = global.RSceneTransitionEffectCancelled + 1;
+    }
+    else
+    {
+        global.RSceneTransitionEffectFailed = global.RSceneTransitionEffectFailed + 1;
+    }
+    this.active = void;
+    global.RSceneTransitionEffectLastEffect = effect;
+    return %[ok:(release.ok == 1 ? 1 : 0),
+        code:(release.ok == 1 ? 'EFFECT_CANCELLED_TARGET_EQUIVALENT'
+            : 'EFFECT_CANCEL_RELEASE_FAILED'),
+        id:effect.id, family:effect.family, release:release];
+}
+function RSceneTransitionEffectRelease()
+{
+    if (RSceneTransitionEffectMissing(this))
+        return RSceneTransitionEffectError('EFFECT_DRIVER_NOT_CREATED');
+    var cancelled = 0;
+    if (!RSceneTransitionEffectMissing(this.active))
+    {
+        var cr = this.cancel();
+        if (RSceneTransitionEffectMissing(cr) || cr.ok != 1) return cr;
+        cancelled = 1;
+    }
+    // A completed-release-failed effect is kept in the registry so release()
+    // can retry it; no failed release is silently converted to success.
+    var pending = [];
+    var kept = [];
+    var i = 0;
+    while (i < global.RSceneTransitionEffectRegistry.count)
+    {
+        var effect = global.RSceneTransitionEffectRegistry[i];
+        if (effect.state == 'completed-release-failed'
+            || effect.state == 'cancelled-release-failed'
+            || effect.state == 'render-failed-release-failed'
+            || effect.state == 'timer-start-release-failed')
+        {
+            RSceneTransitionEffectReleaseExtras(effect);
+            RSceneTransitionEffectReleaseScratch(effect);
+            var rr = RSceneTransitionEffectReleasePrevious(effect);
+            if (rr.ok == 1)
+            {
+                try { effect.old_bitmap = void; } catch (eDropRetry) { }
+            }
+            else
+            {
+                kept.add(effect);
+                pending.add(%[id:effect.id, release:rr]);
+            }
+        }
+        i = i + 1;
+    }
+    global.RSceneTransitionEffectRegistry = kept;
+    global.RSceneTransitionEffectTimerDriver = void;
+    global.RSceneTransitionEffectReleased = global.RSceneTransitionEffectReleased + 1;
+    return %[ok:(pending.count == 0 ? 1 : 0),
+        code:(pending.count == 0 ? 'EFFECT_DRIVER_RELEASED'
+            : 'EFFECT_DRIVER_RELEASE_PENDING'),
+        cancelled_effect:cancelled, pending:pending];
+}
+function RSceneTransitionEffectStatus()
+{
+    if (RSceneTransitionEffectMissing(this))
+        return RSceneTransitionEffectError('EFFECT_DRIVER_NOT_CREATED');
+    var active = void;
+    if (!RSceneTransitionEffectMissing(this.active))
+    {
+        var e = this.active;
+        active = %[id:e.id, family:e.family, handler:e.handler,
+            state:e.state, phase:e.phase, completion:e.completion,
+            transition_index:e.transition_index, trans_type:e.trans_type,
+            trans_flag:e.trans_flag, zoomflip_type:e.zoomflip_type,
+            index_type:e.index_type, index_arg3:e.index_arg3,
+            index_arg4:e.index_arg4, index_arg5:e.index_arg5,
+            index_arg6:e.index_arg6,
+            index_arg3_present:e.index_arg3_present,
+            index_arg4_present:e.index_arg4_present,
+            geometry:e.geometry, target_strategy:e.target_strategy,
+            duration:e.duration, layer_created:e.layer_created,
+            extra_layers:e.extra_layers.count,
+            update_source:e.update_source, completion_source:e.completion_source];
+    }
+    return %[ok:1, version:global.RSceneTransitionEffectVersion,
+        begun:global.RSceneTransitionEffectBegun, started:global.RSceneTransitionEffectStarted,
+        completed:global.RSceneTransitionEffectCompleted,
+        cancelled:global.RSceneTransitionEffectCancelled,
+        released:global.RSceneTransitionEffectReleased,
+        failed:global.RSceneTransitionEffectFailed, active_count:global.RSceneTransitionEffectRegistry.count,
+        active:active, last_error:global.RSceneTransitionEffectLastError,
+        update_source:'krkrz-Timer + target Layer.copyRect/stretchCopy/affineCopy/doBoxBlur/operateRect/opacity',
+        completion_source:'target-effect-final-frame-after-real-pixel-update',
+        caller_progress_supported:0, caller_completion_supported:0,
+        renderer_evidence_supported:0,
+        timer_created:1, bitmap_created:1, layer_created:1, window_created:0,
+        exact_native_class:0, target_equivalent:1,
+        index_names:global.RSceneTransitionEffectOriginalIndexNames,
+        index_families:[
+            %[index:0, name:'zoomflip', status:'implemented_target_equivalent', types:[0, 2, 5]],
+            %[index:1, name:'wave', status:'implemented_target_equivalent', types:[0, 1, 2, 3], observed:[0, 1, 3]],
+            %[index:2, name:'mosaic', status:'implemented_target_equivalent', types:[0, 1, 2, 3, 4], observed:[0]],
+            %[index:3, name:'rotaxis', status:'implemented_target_equivalent', types:[0, 1, 2, 3], observed:[0, 1, 2, 3]],
+            %[index:4, name:'rotcenter', status:'implemented_target_equivalent', types:[0, 1, 2], observed:[0, 1, 2]],
+            %[index:5, name:'addsub', status:'implemented_target_equivalent', types:[0, 1], observed:[0, 1]],
+            %[index:6, name:'hblur', status:'implemented_target_equivalent', types:[0, 1], observed:[0, 1]],
+            %[index:7, name:'scroll', status:'implemented_target_equivalent', types:[0, 1, 2, 3], observed:[0, 2, 3]]
+        ],
+        boundaries:%[
+            trans86:'source type 0x56 implemented; other trans types fail closed',
+            index_types:'only the types decoded for each handler are admitted; other source types fail closed',
+            original_pixels:'target-equivalent geometry, not a byte-identical original pixel claim',
+            wave_vertical:'the original wave vertical/color component is not reproduced',
+            mosaic_alignment:'the original five alignment cases are reconstructed, not pixel-identical',
+            rotaxis_projection:'three-point affine edge scale; original four-corner projection is not reproduced',
+            rotcenter_final_fill:'original final fill-color path is not reproduced',
+            addsub_colors:'white add/sub wash; original frame colors are not decoded',
+            hblur_kernel:'target doBoxBlur(x,0); original blur coefficients are not reproduced',
+            scroll_easing:'linear directional push; original mode-2 easing/alpha band is not reproduced'
+        ]];
+}
+function RSceneTransitionEffectCreate(options)
+{
+    var opt = RSceneTransitionEffectMissing(options) ? %[] : options;
+    var driver = %[ok:1, version:global.RSceneTransitionEffectVersion,
+        schema:global.RSceneTransitionEffectSchema, active:void,
+        adapter:void, release_previous:void,
+        update_source:'krkrz-Timer + target Layer.copyRect/stretchCopy/affineCopy/doBoxBlur/operateRect/opacity',
+        completion_source:'target-effect-final-frame-after-real-pixel-update',
+        caller_progress_supported:0, caller_completion_supported:0,
+        renderer_evidence_supported:0,
+        index_names:global.RSceneTransitionEffectOriginalIndexNames,
+        timer_created:1, bitmap_created:1, layer_created:1, window_created:0];
+    driver.begin = RSceneTransitionEffectBegin incontextof driver;
+    driver.cancel = RSceneTransitionEffectCancel incontextof driver;
+    driver.release = RSceneTransitionEffectRelease incontextof driver;
+    driver.status = RSceneTransitionEffectStatus incontextof driver;
+    global.RSceneTransitionEffectCurrent = driver;
+    return driver;
+}
+
+
+
+
+
+

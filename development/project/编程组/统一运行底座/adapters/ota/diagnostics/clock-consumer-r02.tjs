@@ -1,0 +1,195 @@
+// S2904 bounded actual func_lib clock function consumer in the canonical VM.
+// Uses the common host/poll/cleanup; source story world is left untouched.
+Scripts.execStorage(UOTAHost.services.resolve('diagnostics','clock-consumer-data-r01.tjs'));
+var UOTACPCode=0x68000000,UOTACPCaller=0x68010000,UOTACPCtx=0x68020000,UOTACPStack=0x68030000;
+var UOTACPMemory=%[],UOTACPStarted=0,UOTACPDeadline=0,UOTACPFirstTick=0,UOTACPSteps=0,UOTACPYields=0;
+var UOTACPCalls=[],UOTACPChecks=0,UOTACPWorld=void,UOTACPParentCursor=0,UOTACPParentSteps=0;
+var UOTACPAllocationCalls=0,UOTACPAllocationCount=-1,UOTACPShortReads=[];
+var UOTACPShortBytes=[0,0];
+function UOTACPRd(q) {
+    var value=UOTACPMemory['m'+q];
+    if(UOTAMissing(value)) throw new Exception('OTA_CLOCK_FIXTURE_UNKNOWN_READ:'+q);
+    return value;
+}
+function UOTACPWr(q,v) { UOTACPMemory['m'+q]=(0+v)&0xffffffff; }
+function UOTACPByte(offset) {
+    var address=UOTACPStack+offset;
+    return (UOTACPRd(address-(address%4)) >>> ((address%4)*8))&0xff;
+}
+function UOTACPCheck(ok,name) {
+    if(!ok) throw new Exception('OTA_CLOCK_ORACLE_MISMATCH:'+name);
+    UOTACPChecks++;
+}
+function UOTACPConformance() {
+    var count=OTAUiStorySelectorCount,entries=OTAUiStorySelectorEntries,provider=OTAClockNowProvider;
+    var frozenKnown=0;
+    OTAClockNowProvider=OTAClockSelfNow;
+    try {
+        for(var i=0;i<UOTACPOracle.count;i++) {
+            var row=UOTACPOracle[i],address=row.address,result=0;
+            OTAClockTestTick=row.tick;
+            if(address==0x44de00) OTAUiStorySelectorResize(1);
+            else if(address==0x44de50) OTAUiStorySelectorSelect(0);
+            else if(address==0x44de80) result=OTAUiStorySelectorLength(0);
+            else if(address==0x44dec0) OTAUiStorySelectorTrim(0,row.args[0]);
+            else if(address==0x44df10) {
+                if(OTAUiStorySelectorEntries[0].depth==0) frozenKnown=1;
+                OTAUiStorySelectorAddRef(0);
+            } else if(address==0x44df40) OTAUiStorySelectorRelease(0);
+            else throw new Exception('OTA_CLOCK_ORACLE_UNKNOWN_ADDRESS');
+            var expected=row.expected;
+            if(!UOTAMissing(expected.result)) UOTACPCheck(result==expected.result,row.name+':result');
+            if(!UOTAMissing(expected.fields)) {
+                var entry=OTAUiStorySelectorEntries[0];
+                UOTACPCheck(entry.start==expected.fields[1],row.name+':start');
+                UOTACPCheck(entry.depth==expected.fields[3],row.name+':signed-depth');
+                if(frozenKnown) UOTACPCheck(entry.frozen==expected.fields[2],row.name+':frozen');
+            }
+        }
+        OTAClockTestTick=5000;OTAUiStorySelectorResize(4);
+        OTAUiStorySelectorAddRefAll();OTAUiStorySelectorAddRefAll();
+        for(var j=0;j<4;j++) UOTACPCheck(OTAUiStorySelectorEntries[j].depth==2,'pause_all_nested:'+j);
+        OTAUiStorySelectorReleaseAll();OTAClockTestTick=6000;OTAUiStorySelectorReleaseAll();
+        for(var k=0;k<4;k++) UOTACPCheck(OTAUiStorySelectorEntries[k].depth==0,'resume_all:'+k);
+        UOTACPCheck(OTAUiStorySelectorSelect(4)==0,'out_of_range');
+        UOTACPCheck(OTAUiStorySelectorLength(0x10000)==0,'word_index_wrap');
+    } catch(e) {
+        OTAUiStorySelectorCount=count;OTAUiStorySelectorEntries=entries;OTAClockNowProvider=provider;
+        throw e;
+    }
+    OTAUiStorySelectorCount=count;OTAUiStorySelectorEntries=entries;OTAClockNowProvider=provider;
+    UOTALog('CLOCK_ORACLE','checks='+UOTACPChecks+' failed=0 original_machine_code_rows='+UOTACPOracle.count);
+}
+function UOTACPNative(address,frame) {
+    // The original wait routine always queries its skip key, even once the
+    // duration has elapsed. Consume the existing source-owned input service.
+    if(address==0x41a5c0) {
+        var key=OTAInputSkipKeyInvoke(E2706ProductWorld,void);
+        if(key.handled!=1) throw new Exception('OTA_CLOCK_SOURCE_KEY_UNHANDLED');
+        UOTACPCalls.push(%[address:address,frame:frame,value:key.value]);
+        UOTALog('CLOCK_KEY','existing_source_service=1 vk='+key.row.vk+' down='+key.row.down+' value='+key.value);
+        return key.value;
+    }
+    if(address!=0x41a210 && address!=0x41a230 && address!=0x41a250)
+        throw new Exception('OTA_CLOCK_FIXTURE_UNEXPECTED_NATIVE:'+address);
+    var row=OTAUiStorySelectorInvoke(address,UOTACPWorld,frame,void);
+    if(row.handled!=1) throw new Exception('OTA_CLOCK_FIXTURE_NATIVE_UNHANDLED');
+    UOTACPCalls.push(%[address:address,frame:frame,value:row.value]);
+    return row.value;
+}
+function UOTACPFailAllocation(count) {
+    UOTACPAllocationCalls++;UOTACPAllocationCount=count;
+    UOTACPCheck(OTAUiStorySelectorCount==0 && OTAUiStorySelectorEntries.count==0,'clear_before_allocator');
+    return %[schema:'ota-clock-allocation/1',ok:0,code:'allocation_failed',origin:'controlled-source-null-allocation'];
+}
+function UOTACPThrowAllocation(count) { throw new Exception('bad allocation'); }
+function UOTACPMalformedAllocation(count) { return %[schema:'ota-clock-allocation/1',ok:0,code:'programming_error']; }
+function UOTACPThrowClock() { throw new Exception('OTA_CLOCK_CONTROLLED_CLOCK_FAILURE'); }
+function UOTACPShortByte(offset) {
+    UOTACPShortReads.push(offset);
+    if(offset<0 || offset>=2) throw new Exception('OTA_CLOCK_SHORT_FRAME_OVERREAD');
+    return UOTACPShortBytes[offset];
+}
+function UOTACPInvokeResize(count) {
+    UOTACPWr(UOTACPStack+128,count);
+    return OTAUiStorySelectorInvoke(0x41a210,UOTACPWorld,UOTACPStack+128,void);
+}
+function UOTACPAllocationABIProbe() {
+    var provider=OTAClockAllocationProvider,nowProvider=OTAClockNowProvider;
+    var before=UOTACPChecks;
+    try {
+        var positive=UOTACPInvokeResize(2);
+        UOTACPCheck(positive.value==0 && OTAUiStorySelectorCount==2,'normal_allocation');
+        var previousTable=OTAUiStorySelectorEntries;
+        OTAClockAllocationProvider=UOTACPFailAllocation;
+        var failed=UOTACPInvokeResize(4);
+        UOTACPCheck(failed.value==2,'allocation_failure_native_return2');
+        UOTACPCheck(OTAUiStorySelectorCount==0 && OTAUiStorySelectorEntries.count==0,'allocation_failure_empty_count0');
+        UOTACPCheck(OTAUiStorySelectorEntries!==previousTable,'old_table_unpublished');
+        UOTACPCheck(UOTACPAllocationCalls==1 && UOTACPAllocationCount==4,'requested_raw_slot_count');
+        var zero=UOTACPInvokeResize(0);
+        UOTACPCheck(zero.value==1 && UOTACPAllocationCalls==1,'zero_does_not_allocate');
+        OTAClockAllocationProvider=provider;
+        var again=UOTACPInvokeResize(4);
+        UOTACPCheck(again.value==0 && OTAUiStorySelectorCount==4,'reallocate_after_failure');
+
+        // An exception from a custom provider must propagate even if its text
+        // is identical to a standard allocator error. Only the default native
+        // slot-allocation expression classifies that native failure signal.
+        OTAClockAllocationProvider=UOTACPThrowAllocation;
+        var thrown='';
+        try { UOTACPInvokeResize(4); } catch(e1) { thrown=''+e1.message; }
+        UOTACPCheck(thrown=='bad allocation' && OTAUiStorySelectorCount==0,'provider_exception_propagates');
+        OTAClockAllocationProvider=UOTACPMalformedAllocation;thrown='';
+        try { UOTACPInvokeResize(4); } catch(e2) { thrown=''+e2.message; }
+        UOTACPCheck(thrown=='OTA_CLOCK_ALLOCATION_FAILURE_INVALID','malformed_failure_not_swallowed');
+        OTAClockAllocationProvider=provider;OTAClockNowProvider=UOTACPThrowClock;thrown='';
+        try { UOTACPInvokeResize(4); } catch(e3) { thrown=''+e3.message; }
+        UOTACPCheck(thrown=='OTA_CLOCK_CONTROLLED_CLOCK_FAILURE' && OTAUiStorySelectorCount==0,'clock_constructor_error_propagates');
+        OTAClockNowProvider=nowProvider;
+        UOTACPCheck(UOTACPInvokeResize(4).value==0,'normal_after_negative_cases');
+
+        var shortWorld=%[memory:%[canonical:1,dirty:%[],regions:[%[base:UOTACPStack+256,size:2,writable:1,read_byte:UOTACPShortByte]]]];
+        UOTACPShortReads=[];UOTACPShortBytes=[0,0];
+        var indexed=OTAUiStorySelectorInvoke(0x41a250,shortWorld,UOTACPStack+256,void);
+        UOTACPCheck(indexed.handled==1 && UOTACPShortReads.count==2
+            && UOTACPShortReads[0]==0 && UOTACPShortReads[1]==1,'word_index_only_two_bytes');
+        UOTACPShortReads=[];UOTACPShortBytes=[4,0];
+        var sized=OTAUiStorySelectorInvoke(0x41a210,shortWorld,UOTACPStack+256,void);
+        UOTACPCheck(sized.value==0 && OTAUiStorySelectorCount==4 && UOTACPShortReads.count==2,'word_resize_only_two_bytes');
+        shortWorld.memory.regions[0].size=1;thrown='';
+        try { OTAUiStorySelectorInvoke(0x41a250,shortWorld,UOTACPStack+256,void); }
+        catch(e4) { thrown=''+e4.message; }
+        UOTACPCheck(thrown.indexOf('UNMAPPED_MEMORY')>=0,'one_byte_frame_rejected');
+    } catch(e) {
+        OTAClockAllocationProvider=provider;OTAClockNowProvider=nowProvider;
+        throw e;
+    }
+    OTAClockAllocationProvider=provider;OTAClockNowProvider=nowProvider;
+    UOTALog('CLOCK_ALLOCATION_ABI','checks='+(UOTACPChecks-before)
+        +' failed=0 recoverable_failure_return=2 count0_empty=1 old_table_cleared=1 reallocate=1'
+        +' provider_throw_propagated=1 malformed_failure_propagated=1 clock_error_propagated=1 word_reads=2');
+}
+function UOTACPStart() {
+    UOTACPConformance();
+    UOTACPParentCursor=E2706ProductWorld.cursor;UOTACPParentSteps=E2706ProductWorld.steps;
+    for(var i=0;i<UOTACPSourceCells.count;i++) UOTACPWr(UOTACPCode+i*4,UOTACPSourceCells[i]);
+    for(var j=0;j<UOTACPRelocs.count;j++) {
+        var r=UOTACPRelocs[j];UOTACPWr(UOTACPCode+r[0],r[1]==4?UOTACPCode+r[2]:r[2]);
+    }
+    var caller=[8,2000,8,1,4,UOTACPCode+0x98,12,8,1];
+    for(var k=0;k<caller.count;k++) UOTACPWr(UOTACPCaller+k*4,caller[k]);
+    UOTACPWr(UOTACPCtx+12,UOTACPStack);
+    UOTACPWorld=%[memory:%[canonical:1,dirty:%[],regions:[%[base:UOTACPStack,size:4096,writable:1,read_byte:UOTACPByte]]]];
+    UOTACPAllocationABIProbe();
+    // Execute the native initializer with gameinit's actual count argument4.
+    UOTACPWr(UOTACPStack+128,4);UOTACPNative(0x41a210,UOTACPStack+128);
+    RVMEntry(UOTACPRd,UOTACPWr,UOTACPCtx,UOTACPCaller,0);
+    UOTACPStarted=1;UOTACPFirstTick=System.getTickCount();
+    UOTALog('CLOCK_CONSUMER','source=func_lib.sob entry=0x98 caller=eyecatch.sob+0x24D0 duration=2000 flag=1 synthetic_fixture=1 story_progress_claim=0');
+}
+function UOTAClockConsumerPoll(host) {
+    if(UOTACPStarted!=1) UOTACPStart();
+    if(UOTACPDeadline>0 && System.getTickCount()<UOTACPDeadline)
+        return %[state:'waiting',reason:'OTA_CLOCK_SOURCE_FUNCTION_YIELDED'];
+    for(var i=0;i<200;i++) {
+        var row=RVMStep(UOTACPRd,UOTACPWr,UOTACPCtx,UOTACPNative);UOTACPSteps++;
+        if(!UOTAMissing(row[2])) {
+            if(row[2]==1) {
+                UOTACPYields++;
+                if(UOTACPYields!=1) throw new Exception('OTA_CLOCK_FIXTURE_SECOND_YIELD');
+                UOTACPDeadline=System.getTickCount()+2010;
+                UOTALog('CLOCK_CONSUMER','yield=1 pc='+UOTACPRd(UOTACPCtx+8)+' sp='+UOTACPRd(UOTACPCtx+12));
+                return %[state:'waiting',reason:'OTA_CLOCK_SOURCE_FUNCTION_YIELDED'];
+            }
+            if(row[2]!=0) throw new Exception('OTA_CLOCK_FIXTURE_BAD_CONTROL');
+            UOTACPCheck(UOTACPYields==1,'source_yield_then_return');
+            UOTACPCheck(UOTACPRd(UOTACPCtx+12)==UOTACPStack,'caller_stack_restored');
+            UOTACPCheck(UOTACPCalls.count==4 && UOTACPCalls[2].value>=2000,'source_elapsed_reached_duration');
+            UOTACPCheck(E2706ProductWorld.cursor==UOTACPParentCursor && E2706ProductWorld.steps==UOTACPParentSteps,'story_parent_preserved');
+            UOTALog('CLOCK_CONSUMER','complete=1 steps='+UOTACPSteps+' yields='+UOTACPYields+' elapsed='+UOTACPCalls[2].value+' caller_stack_restored=1 parent_preserved=1 checks='+UOTACPChecks+' failed=0');
+            return %[state:'completed',reason:'OTA_CLOCK_SOURCE_FUNCTION_CONSUMED',position:'func_lib+0x98/2000ms/yield-ret',checks:UOTACPChecks,story_progress_claim:0];
+        }
+    }
+    throw new Exception('OTA_CLOCK_FIXTURE_STEP_LIMIT');
+}

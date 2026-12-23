@@ -1,0 +1,418 @@
+// ota_uistorywin_selector_native.tjs
+// -----------------------------------------------------------------------------
+// OTA UIStoryWin selector string-table family.
+//
+// PE evidence (OT_AFTER_CN.EXE sha256 92FCE0231FCBCEEB00D13544DCEA6C7A...):
+//
+//   0x41A210  this = 0x529BC8; count = word[arg]; call 0x4AE980
+//   0x41A230  this = 0x529BC8; index = word[arg]; call 0x4AEAA0
+//   0x41A250  this = 0x529BC8; index = word[arg]; call 0x4AEAD0
+//   0x41A270  this = 0x529BC8; index = word[arg]; value = dword[arg+4];
+//             call 0x4AEB00
+//   0x41A290  this = 0x529BC8; index = word[arg]; call 0x4AEB30
+//   0x41A2B0  this = 0x529BC8; index = word[arg]; call 0x4AEB60
+//   0x41A2D0  this = 0x529BC8; call 0x4AEB90
+//   0x41A2E0  this = 0x529BC8; call 0x4AEBD0
+//
+// The global object at 0x529BC8 is constructed by 0x4AE930:
+//   +0 vtable 0x514150, +4 entry table, +8 u16 count, +0xA byte.
+// Each 16-byte entry is a reference-counted TJS string object:
+//   +0 vtable 0x512670 (0x512688 base), +4 buffer start, +8 buffer end,
+//   +0xC copy/refcount state.
+// The helper methods are:
+//   0x4AEAA0  bounds check -> entry->vtable[+4]  (ensure/allocate buffer)
+//             returns 1 on success, 0 on null/out-of-range.
+//   0x4AEAD0  bounds check -> entry->vtable[+8]  (buffer length)
+//             returns 0 on null/out-of-range.
+//   0x4AEB00  bounds check -> entry->vtable[+0xC](value)
+//             (set buffer start to end - value; a trim), returns 1/0.
+//   0x4AEB30  bounds check -> entry->vtable[+0x10] (addref), returns 1/0.
+//   0x4AEB60  bounds check -> entry->vtable[+0x14] (release), returns 1/0.
+//   0x4AEB90  every entry vtable[+0x10] (addref all), returns 1/0.
+//   0x4AEBD0  every entry vtable[+0x14] (release all), returns 1/0.
+//   0x4AE980  clear table; allocate `count` default entries; set +4/+8.
+//             returns 0 on success, 1 for count 0, 2 on allocation failure.
+//
+// This module models that exact string-table contract.  It is not a UI redraw
+// or a scene action: the PE proves a string table, and the current host table
+// starts empty exactly like the constructor.  A caller that selects an absent
+// index receives the PE's 0, never a fabricated UI success.  The host may
+// populate the table through OTAUiStorySelectorSetTable/SetString when a real
+// owner provides values; this module never invents string content.
+//
+// String unit note: the original buffer lengths are SJIS byte lengths.  TJS
+// strings here are UTF-16 code-unit strings.  Empty entries are exact; a
+// non-empty host value must be supplied as a byte-preserving string (one TJS
+// character per original byte) if byte length is part of the caller contract.
+// -----------------------------------------------------------------------------
+
+var OTAUiStorySelectorVersion = 'ota-uistorywin-selector-native/1';
+var OTAUiStorySelectorHandles = [
+    0x41a210, 0x41a230, 0x41a250, 0x41a270,
+    0x41a290, 0x41a2b0, 0x41a2d0, 0x41a2e0
+];
+var OTAUiStorySelectorCount = 0;
+var OTAUiStorySelectorEntries = [];
+var OTAUiStorySelectorCalls = 0;
+var OTAUiStorySelectorHandled = 0;
+var OTAUiStorySelectorBlocked = 0;
+var OTAUiStorySelectorLast = void;
+var OTAUiStorySelectorLastError = '';
+var OTAUiStorySelectorRows = [];
+var OTAUiStorySelectorSetCalls = 0;
+
+function OTAUiStorySelectorMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAUiStorySelectorIsInteger(v) {
+    return (typeof v == 'Integer') || (typeof v == 'integer');
+}
+
+function OTAUiStorySelectorIsFunction(v) {
+    if (OTAUiStorySelectorMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e0) { }
+    try { if (typeof v == 'Function') return 1; } catch (e1) { }
+    return 0;
+}
+
+function OTAUiStorySelectorGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTAUiStorySelectorLog(line) {
+    try { Debug.message('[OTA][UISTORY-SEL] ' + line); } catch (e0) { }
+}
+
+function OTAUiStorySelectorErrorText(e) {
+    if (OTAUiStorySelectorMissing(e)) return 'void';
+    try { if (!OTAUiStorySelectorMissing(e.message)) return '' + e.message; } catch (e1) { }
+    return '' + e;
+}
+
+function OTAUiStorySelectorRead32(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTAUiStorySelectorMissing(fn)) fn = global.RSourceTextRecordMemRead32;
+    if (OTAUiStorySelectorMissing(fn))
+        throw new global.Exception('OTA_UISTORY_SELECTOR_READ32_MISSING');
+    return fn(world.memory, (0 + address) & 0xffffffff) & 0xffffffff;
+}
+
+function OTAUiStorySelectorFramePointer(paramBase) {
+    try {
+        if (paramBase instanceof 'Array' && paramBase.count > 0)
+            return 0 + paramBase[0];
+        if (OTAUiStorySelectorIsInteger(paramBase))
+            return 0 + paramBase;
+    } catch (e) {
+        return -1;
+    }
+    return -1;
+}
+
+function OTAUiStorySelectorFrameWord(world, frame, offset) {
+    if (frame < 0) return 0;
+    return OTAUiStorySelectorRead32(world, (frame + offset) & 0xffffffff) & 0xffffffff;
+}
+
+function OTAUiStorySelectorClaims(address) {
+    if (!OTAUiStorySelectorIsInteger(address)) return 0;
+    var a = 0 + address;
+    var i = 0;
+    while (i < OTAUiStorySelectorHandles.count) {
+        if ((0 + OTAUiStorySelectorHandles[i]) == a) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+function OTAUiStorySelectorResize(count) {
+    var n = (0 + count) & 0xffff;
+    if (n == 0) {
+        OTAUiStorySelectorEntries = [];
+        OTAUiStorySelectorCount = 0;
+        return 1;
+    }
+    var rows = [];
+    var i = 0;
+    while (i < n) {
+        rows.push('');
+        i = i + 1;
+    }
+    OTAUiStorySelectorEntries = rows;
+    OTAUiStorySelectorCount = n;
+    return 0;
+}
+
+function OTAUiStorySelectorSelect(index) {
+    var i = (0 + index) & 0xffff;
+    if (i >= OTAUiStorySelectorCount) return 0;
+    // The PE vtable+4 call allocates/attaches the string buffer.  A TJS string
+    // entry already owns its (possibly empty) buffer; keep the entry exact.
+    if (OTAUiStorySelectorMissing(OTAUiStorySelectorEntries[i]))
+        OTAUiStorySelectorEntries[i] = '';
+    return 1;
+}
+
+function OTAUiStorySelectorLength(index) {
+    var i = (0 + index) & 0xffff;
+    if (i >= OTAUiStorySelectorCount) return 0;
+    var v = OTAUiStorySelectorEntries[i];
+    if (OTAUiStorySelectorMissing(v)) return 0;
+    return ('' + v).length;
+}
+
+// PE 0x4AEB00 / vtable+0xC: start = end - value.  This trims the string to its
+// last `value` bytes.  The original does not validate value against the buffer
+// start; this host clamps to the empty string and records the raw request.
+function OTAUiStorySelectorTrim(index, value) {
+    var i = (0 + index) & 0xffff;
+    if (i >= OTAUiStorySelectorCount) return 0;
+    var v = OTAUiStorySelectorEntries[i];
+    if (OTAUiStorySelectorMissing(v)) v = '';
+    v = '' + v;
+    var n = (0 + value) & 0xffffffff;
+    if (n >= v.length) OTAUiStorySelectorEntries[i] = '';
+    else OTAUiStorySelectorEntries[i] = v.substring(v.length - n);
+    return 0;
+}
+
+function OTAUiStorySelectorAddRef(index) {
+    var i = (0 + index) & 0xffff;
+    if (i >= OTAUiStorySelectorCount) return 0;
+    return 0;
+}
+
+function OTAUiStorySelectorRelease(index) {
+    var i = (0 + index) & 0xffff;
+    if (i >= OTAUiStorySelectorCount) return 0;
+    return 0;
+}
+
+function OTAUiStorySelectorAddRefAll() {
+    if (OTAUiStorySelectorCount == 0) return 0;
+    return 0;
+}
+
+function OTAUiStorySelectorReleaseAll() {
+    if (OTAUiStorySelectorCount == 0) return 0;
+    return 0;
+}
+
+// Host population entry.  Not called by the adapter; only an owner that has a
+// proven string value may populate the table.  The count is resized first.
+function OTAUiStorySelectorSetTable(values) {
+    if (OTAUiStorySelectorMissing(values) || !(values instanceof 'Array'))
+        throw new global.Exception('OTA_UISTORY_SELECTOR_TABLE_INVALID');
+    var n = 0 + values.count;
+    if (n > 0xffff)
+        throw new global.Exception('OTA_UISTORY_SELECTOR_TABLE_TOO_LARGE');
+    OTAUiStorySelectorResize(n);
+    var i = 0;
+    while (i < n) {
+        OTAUiStorySelectorEntries[i] = ('' + values[i]);
+        i = i + 1;
+    }
+    OTAUiStorySelectorSetCalls = OTAUiStorySelectorSetCalls + 1;
+    return 1;
+}
+
+function OTAUiStorySelectorSetString(index, value) {
+    var i = (0 + index) & 0xffff;
+    if (i >= OTAUiStorySelectorCount)
+        throw new global.Exception('OTA_UISTORY_SELECTOR_INDEX_UNPROVEN:' + i);
+    OTAUiStorySelectorEntries[i] = ('' + value);
+    OTAUiStorySelectorSetCalls = OTAUiStorySelectorSetCalls + 1;
+    return 1;
+}
+
+function OTAUiStorySelectorInvoke(address, world, paramBase, payload) {
+    var a = 0 + address;
+    OTAUiStorySelectorCalls = OTAUiStorySelectorCalls + 1;
+    var frame = OTAUiStorySelectorFramePointer(paramBase);
+    var selector = -1;
+    var extra = -1;
+    if (frame >= 0) {
+        selector = OTAUiStorySelectorFrameWord(world, frame, 0) & 0xffff;
+        extra = OTAUiStorySelectorFrameWord(world, frame, 4) & 0xffffffff;
+    }
+    var row = %[
+        schema:'ota-uistorywin-selector-row/1',
+        address:a, frame:frame, selector:selector, extra:extra,
+        value:0, handled:1, source:'', code:''
+    ];
+    try {
+        if (a == 0x41a210) {
+            row.source = 'pe-0x4AE980-resize';
+            row.value = OTAUiStorySelectorResize(selector);
+        } else if (a == 0x41a230) {
+            row.source = 'pe-0x4AEAA0-select-vtable+4';
+            row.value = OTAUiStorySelectorSelect(selector);
+        } else if (a == 0x41a250) {
+            row.source = 'pe-0x4AEAD0-length-vtable+8';
+            row.value = OTAUiStorySelectorLength(selector);
+        } else if (a == 0x41a270) {
+            row.source = 'pe-0x4AEB00-trim-vtable+0xC';
+            OTAUiStorySelectorTrim(selector, extra);
+            row.value = 0;
+        } else if (a == 0x41a290) {
+            row.source = 'pe-0x4AEB30-addref-vtable+0x10';
+            row.value = 0;
+            OTAUiStorySelectorAddRef(selector);
+        } else if (a == 0x41a2b0) {
+            row.source = 'pe-0x4AEB60-release-vtable+0x14';
+            row.value = 0;
+            OTAUiStorySelectorRelease(selector);
+        } else if (a == 0x41a2d0) {
+            row.source = 'pe-0x4AEB90-addref-all';
+            row.value = 0;
+            OTAUiStorySelectorAddRefAll();
+        } else if (a == 0x41a2e0) {
+            row.source = 'pe-0x4AEBD0-release-all';
+            row.value = 0;
+            OTAUiStorySelectorReleaseAll();
+        } else {
+            row.handled = 0;
+            row.code = 'OTA_UISTORY_SELECTOR_NOT_OWNED:' + a;
+            OTAUiStorySelectorBlocked = OTAUiStorySelectorBlocked + 1;
+            OTAUiStorySelectorLastError = row.code;
+            OTAUiStorySelectorLast = row;
+            OTAUiStorySelectorRows.push(row);
+            OTAUiStorySelectorLog('not_owned address=' + a);
+            return row;
+        }
+        OTAUiStorySelectorHandled = OTAUiStorySelectorHandled + 1;
+        OTAUiStorySelectorLast = row;
+        OTAUiStorySelectorRows.push(row);
+        OTAUiStorySelectorLog('address=' + a + ' selector=' + selector
+            + ' count=' + OTAUiStorySelectorCount + ' value=' + row.value
+            + ' source=' + row.source);
+        return row;
+    } catch (e) {
+        row.handled = 0;
+        row.code = OTAUiStorySelectorErrorText(e);
+        OTAUiStorySelectorBlocked = OTAUiStorySelectorBlocked + 1;
+        OTAUiStorySelectorLastError = row.code;
+        OTAUiStorySelectorLast = row;
+        OTAUiStorySelectorRows.push(row);
+        OTAUiStorySelectorLog('blocked address=' + a + ' code=' + row.code);
+        throw e;
+    }
+}
+
+function OTAUiStorySelectorReset() {
+    OTAUiStorySelectorCount = 0;
+    OTAUiStorySelectorEntries = [];
+    OTAUiStorySelectorCalls = 0;
+    OTAUiStorySelectorHandled = 0;
+    OTAUiStorySelectorBlocked = 0;
+    OTAUiStorySelectorLast = void;
+    OTAUiStorySelectorLastError = '';
+    OTAUiStorySelectorRows = [];
+    OTAUiStorySelectorSetCalls = 0;
+    return 1;
+}
+
+function OTAUiStorySelectorDescribe() {
+    return %[
+        schema:'ota-uistorywin-selector/1',
+        version:OTAUiStorySelectorVersion,
+        handles:OTAUiStorySelectorHandles,
+        count:(0 + OTAUiStorySelectorCount),
+        calls:(0 + OTAUiStorySelectorCalls),
+        handled:(0 + OTAUiStorySelectorHandled),
+        blocked:(0 + OTAUiStorySelectorBlocked),
+        set_calls:(0 + OTAUiStorySelectorSetCalls),
+        last:OTAUiStorySelectorLast,
+        last_error:OTAUiStorySelectorLastError,
+        rows:OTAUiStorySelectorRows,
+        policy:'PE string-table family: 0x41A210 resize, 0x41A230 select/vtable+4, 0x41A250 length/vtable+8, 0x41A270 trim/vtable+0xC, 0x41A290/0x41A2B0 addref/release, 0x41A2D0/0x41A2E0 all; empty host table returns the PE 0; no fabricated string content'
+    ];
+}
+
+function OTAUiStorySelectorSelfCheck() {
+    var checks = [];
+    var savedCount = 0 + OTAUiStorySelectorCount;
+    var savedEntries = OTAUiStorySelectorEntries;
+    var failed = 0;
+    try {
+        OTAUiStorySelectorCount = 0;
+        OTAUiStorySelectorEntries = [];
+        var r0 = OTAUiStorySelectorResize(0);
+        checks.push(%[name:'resize_zero_returns_one', ok:(r0 == 1) ? 1 : 0,
+            detail:'' + r0]);
+        if (r0 != 1) failed = failed + 1;
+        var s0 = OTAUiStorySelectorSelect(0);
+        checks.push(%[name:'select_empty_returns_zero', ok:(s0 == 0) ? 1 : 0,
+            detail:'' + s0]);
+        if (s0 != 0) failed = failed + 1;
+        var r2 = OTAUiStorySelectorResize(2);
+        checks.push(%[name:'resize_two_returns_zero', ok:(r2 == 0) ? 1 : 0,
+            detail:'' + r2]);
+        if (r2 != 0) failed = failed + 1;
+        var s1 = OTAUiStorySelectorSelect(1);
+        checks.push(%[name:'select_present_returns_one', ok:(s1 == 1) ? 1 : 0,
+            detail:'' + s1]);
+        if (s1 != 1) failed = failed + 1;
+        var s2 = OTAUiStorySelectorSelect(2);
+        checks.push(%[name:'select_absent_returns_zero', ok:(s2 == 0) ? 1 : 0,
+            detail:'' + s2]);
+        if (s2 != 0) failed = failed + 1;
+        var l0 = OTAUiStorySelectorLength(0);
+        checks.push(%[name:'length_empty_zero', ok:(l0 == 0) ? 1 : 0,
+            detail:'' + l0]);
+        if (l0 != 0) failed = failed + 1;
+        OTAUiStorySelectorEntries[0] = 'abcd';
+        var l4 = OTAUiStorySelectorLength(0);
+        checks.push(%[name:'length_present', ok:(l4 == 4) ? 1 : 0,
+            detail:'' + l4]);
+        if (l4 != 4) failed = failed + 1;
+        OTAUiStorySelectorTrim(0, 2);
+        var t2 = OTAUiStorySelectorEntries[0];
+        checks.push(%[name:'trim_last_two', ok:(t2 == 'cd') ? 1 : 0,
+            detail:'' + t2]);
+        if (t2 != 'cd') failed = failed + 1;
+        var a0 = OTAUiStorySelectorAddRef(0);
+        var b0 = OTAUiStorySelectorRelease(0);
+        checks.push(%[name:'addref_release', ok:(a0 == 0 && b0 == 0) ? 1 : 0,
+            detail:'' + a0 + '/' + b0]);
+        if (a0 != 0 || b0 != 0) failed = failed + 1;
+    } catch (eSelf) {
+        checks.push(%[name:'selfcheck_exception', ok:0,
+            detail:OTAUiStorySelectorErrorText(eSelf)]);
+        failed = failed + 1;
+    }
+    OTAUiStorySelectorCount = savedCount;
+    OTAUiStorySelectorEntries = savedEntries;
+    var ok = (failed == 0) ? 1 : 0;
+    OTAUiStorySelectorLog('selfcheck ' + ((ok == 1) ? 'PASS' : 'FAIL')
+        + ' checks=' + checks.count + ' failed=' + failed);
+    return %[ok:ok, failed:failed, checks:checks];
+}
+
+function OTAUiStorySelectorInstall() {
+    global.OTAUiStorySelectorInvoke = OTAUiStorySelectorInvoke;
+    global.OTAUiStorySelectorClaims = OTAUiStorySelectorClaims;
+    global.OTAUiStorySelectorResize = OTAUiStorySelectorResize;
+    global.OTAUiStorySelectorSetTable = OTAUiStorySelectorSetTable;
+    global.OTAUiStorySelectorSetString = OTAUiStorySelectorSetString;
+    global.OTAUiStorySelectorDescribe = OTAUiStorySelectorDescribe;
+    global.OTAUiStorySelectorSelfCheck = OTAUiStorySelectorSelfCheck;
+    global.OTAUiStorySelectorReset = OTAUiStorySelectorReset;
+    global.OTAUiStorySelectorVersionValue = OTAUiStorySelectorVersion;
+    return 1;
+}
+
+// Explicit exports: the adapter and boot interface check can read them
+// immediately after Scripts.execStorage.
+global.OTAUiStorySelectorInvoke = OTAUiStorySelectorInvoke;
+global.OTAUiStorySelectorClaims = OTAUiStorySelectorClaims;
+global.OTAUiStorySelectorResize = OTAUiStorySelectorResize;
+global.OTAUiStorySelectorSetTable = OTAUiStorySelectorSetTable;
+global.OTAUiStorySelectorSetString = OTAUiStorySelectorSetString;
+global.OTAUiStorySelectorDescribe = OTAUiStorySelectorDescribe;
+global.OTAUiStorySelectorSelfCheck = OTAUiStorySelectorSelfCheck;
+global.OTAUiStorySelectorReset = OTAUiStorySelectorReset;
+global.OTAUiStorySelectorVersionValue = OTAUiStorySelectorVersion;

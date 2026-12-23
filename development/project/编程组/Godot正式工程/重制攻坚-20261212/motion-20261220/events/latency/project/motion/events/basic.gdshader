@@ -1,0 +1,484 @@
+shader_type canvas_item;
+render_mode unshaded;
+uniform vec4 cg_sheet;
+uniform sampler2D cg_lookup : filter_nearest, repeat_disable;
+uniform int cg_cast_size;
+
+
+
+uniform vec4 cg_gesture[10];
+uniform vec4 cg_pulse[10];
+
+
+uniform int cg_eye_count;
+uniform int cg_steps = 5;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+uniform bool cg_wire;
+const bool cg_has_lid = false;
+uniform sampler2D cg_original_lid : source_color, filter_linear, repeat_disable;
+uniform bool cg_holds_paper;
+varying float cg_affected;
+float field_at(vec2 p, int j) {
+	vec2 q = p - texelFetch(cg_lookup,ivec2(j,3),0).xy;
+	vec2 u = texelFetch(cg_lookup,ivec2(j,4),0).xy;
+	vec2 d = vec2(dot(q,u),dot(q,vec2(-u.y,u.x))) * texelFetch(cg_lookup,ivec2(j,3),0).zw;
+	return texelFetch(cg_lookup,ivec2(j,4),0).z * (1.0 - smoothstep(texelFetch(cg_lookup,ivec2(j,4),0).w,1.0,length(d)));
+}
+vec2 actor_at(vec2 p, int i) {
+	ivec4 a = ivec4(texelFetch(cg_lookup,ivec2(i,1),0));
+	ivec3 b = ivec3(texelFetch(cg_lookup,ivec2(i,2),0).xyz);
+	vec4 weights = vec4(0.0);
+	vec2 hair = vec2(0.0);
+	float loose = 0.0;
+	for(int j=a.x; j<b.x; j++) {
+		float f = field_at(p,j);
+		if(j<a.y) {
+			weights.x = max(weights.x,f);
+		} else if(j<a.z) {
+			weights.y = max(weights.y,f);
+		} else if(j<a.w) {
+			weights.z = max(weights.z,f);
+		} else if(f>loose) {
+			vec2 n = vec2(texelFetch(cg_lookup,ivec2(j,4),0).y,-texelFetch(cg_lookup,ivec2(j,4),0).x);
+			if(n.x < -0.0001) { n *= -1.0; }
+			float delay = clamp(dot(p-texelFetch(cg_lookup,ivec2(j,3),0).xy,texelFetch(cg_lookup,ivec2(j,4),0).xy)*texelFetch(cg_lookup,ivec2(j,3),0).z,-1.0,1.0);
+			hair = n*f*(1.65*cg_gesture[i].y*(1.0+delay*0.28)-0.34*cg_pulse[i].z);
+			loose = f;
+		}
+	}
+	if(weights.x+weights.y+weights.z+loose<=0.00001) { return vec2(0.0); }
+	for(int j=b.x; j<b.y; j++) {
+		weights.w = max(weights.w,field_at(p,j));
+	}
+	float free_weight = 1.0-weights.w;
+	for(int j=b.y; j<b.z; j++) {
+		free_weight *= smoothstep(texelFetch(cg_lookup,ivec2(j,3),0).z,texelFetch(cg_lookup,ivec2(j,3),0).z+texelFetch(cg_lookup,ivec2(j,3),0).w,dot(p,texelFetch(cg_lookup,ivec2(j,3),0).xy));
+	}
+	float h = weights.x;
+	float sleeve = weights.z*(1.0-h);
+	float coat = weights.y*(1.0-h)*(1.0-weights.z);
+	vec2 arm = p-texelFetch(cg_lookup,ivec2(i,0),0).xy;
+	vec2 up = texelFetch(cg_lookup,ivec2(i,0),0).zw;
+	vec2 side = vec2(-up.y,up.x);
+	float bias = texelFetch(cg_lookup,ivec2(i,2),0).w;
+	float roll = cg_gesture[i].x;
+	float spread = clamp(dot(arm,side)/133.0,-1.,1.);
+	vec4 breath = cg_pulse[i];
+	vec2 lift = (up*(3.52+bias*spread)+side*(spread*1.02))*breath.x;
+	vec2 neck = (up*2.65+side*.78*bias)*breath.y;
+	neck += sin(roll)*vec2(-arm.y,arm.x)+(cos(roll)-1.)*arm;
+	vec2 hand = (up*1.86+side*.27*bias)*breath.z;
+	vec2 swing = (-side*1.7-up*1.10)*breath.w;
+	vec2 body = lift*coat+neck*h+hand*sleeve+swing*(h+.73*coat+.52*sleeve);
+	return free_weight*cg_gesture[i].z*(body+hair);
+}
+void vertex() {
+	vec2 p = cg_sheet.xy + UV*cg_sheet.zw;
+	vec2 motion = vec2(0.);
+	for(int i=0; i<cg_cast_size; i++) {
+		motion += actor_at(p,i);
+	}
+	vec2 edge = min(UV,1.-UV)*cg_sheet.zw;
+	motion *= smoothstep(vec2(0.),vec2(63.,65.),edge);
+	VERTEX += motion / cg_sheet.zw;
+	cg_affected = min(1.,length(motion)*.82);
+}
+vec4 contour_at(float x, int i) {
+	vec4 b = texelFetch(cg_lookup,ivec2(i,6),0);
+	float pct = clamp((x-b.x)/(b.y-b.x),0.,1.)*16.;
+	int ix = min(int(pct),15);
+	float within = pct-float(ix);
+	if (texelFetch(cg_lookup,ivec2(i,7),0).w>.5) {
+		int n = i*4;
+		if(x>=texelFetch(cg_lookup,ivec2(n+2,13),0).x) { n+=2; }
+		if(x>=texelFetch(cg_lookup,ivec2(n+1,13),0).x) { n++; }
+		vec4 part = texelFetch(cg_lookup,ivec2(n,13),0);
+		int j = x>=part.z ? 2 : 0;
+		if(x>=part[j+1]) { j++; }
+		ix = (n-4*i)*4+j;
+		float upper = b.y;
+		if(j<3) { upper = part[j+1]; }
+		else if(ix<15) { upper = texelFetch(cg_lookup,ivec2(n+1,13),0).x; }
+		within = clamp((x-part[j])/max(.001,upper-part[j]),0.,1.);
+	}
+	return mix(texelFetch(cg_lookup,ivec2(17*i+ix,12),0),texelFetch(cg_lookup,ivec2(17*i+ix+1,12),0),within);
+}
+vec3 nearby_ink(sampler2D plate, vec2 p, int i) {
+	vec2 u = texelFetch(cg_lookup,ivec2(i,5),0).zw;
+	vec2 page = (u*p.x + vec2(-u.y,u.x)*p.y)/max(.0001,dot(u,u));
+	vec2 uv = (texelFetch(cg_lookup,ivec2(i,5),0).xy+page/texelFetch(cg_lookup,ivec2(i,7),0).xy-cg_sheet.xy)/cg_sheet.zw;
+	return textureLod(plate,uv,0.).rgb;
+}
+vec4 tone_point(sampler2D plate, float x, float v, float w, vec3 skin, int i) {
+    vec3 sample_rgb = nearby_ink(plate,vec2(x,v),i);
+    float quality = 1.-smoothstep(.075,.215,distance(sample_rgb,skin));
+    quality *= 1.-smoothstep(.17,.33,abs((sample_rgb.r-sample_rgb.b)-(skin.r-skin.b)));
+    return vec4(sample_rgb,1.)*(quality*w);
+}
+vec3 cheek_surface(sampler2D plate, vec3 base_col, vec2 point, vec4 curve, float width, int i) {
+    vec4 b = texelFetch(cg_lookup,ivec2(i,6),0);
+    float u = clamp((point.x-b.x)/(b.y-b.x),0.,1.);
+    vec4 sum_tones = vec4(base_col,1.)*.36;
+    for(int j=0; j<cg_steps; j++) {
+        float t = .12+.19*float(j);
+        float x = mix(b.x,b.y,t);
+        float y = contour_at(x,i).z+3.15+.185*width;
+        float d = abs(t-u);
+        float f = 1.-smoothstep(.0,.51,d);
+        sum_tones += tone_point(plate,x,y,f,base_col,i);
+    }
+    vec3 below = sum_tones.rgb/max(.001,sum_tones.a);
+    vec4 lateral = vec4(base_col,1.)*.38;
+    float bias = smoothstep(.08,.92,u);
+    lateral += tone_point(plate,b.x-.68*width,mix((curve.x+curve.z)*.5,point.y,.36),1.-bias,base_col,i);
+    lateral += tone_point(plate,b.y+.68*width,mix((curve.x+curve.z)*.5,point.y,.36),bias,base_col,i);
+    float y01 = smoothstep(curve.x-.3*width,curve.z,point.y);
+    vec3 colour = mix(lateral.rgb/max(.001,lateral.a),below,.19+.81*y01);
+    float wing_d = min(point.x-b.x,b.y-point.x);
+    if(wing_d<2.62*width) {
+        float anchor = u<.5 ? b.x-.49*width : b.y+.49*width;
+        vec4 side_tint = vec4(colour,1.)*.13;
+        side_tint += tone_point(plate,anchor,point.y,.55,colour,i);
+        side_tint += tone_point(plate,anchor,point.y-.41*width,.25,colour,i);
+        side_tint += tone_point(plate,anchor,point.y+.41*width,.25,colour,i);
+        vec3 rim_col = side_tint.rgb/max(.001,side_tint.a);
+        colour = mix(colour,rim_col,1.-smoothstep(-.2*width,2.62*width,wing_d));
+    }
+    return colour;
+}
+float edge_value(float y, vec4 lower_points, vec4 upper_points) {
+    vec2 a=lower_points.xy;
+    vec2 b=lower_points.zw;
+    if (y>b.x && upper_points.x>b.x) {
+        a=b;
+        b=upper_points.xy;
+    }
+    if (y>b.x && upper_points.z>b.x) {
+        a=b;
+        b=upper_points.zw;
+    }
+    return mix(a.y,b.y,clamp((y-a.x)/max(.001,b.x-a.x),0.,1.));
+}
+float corner_profile(vec2 pt, int i) {
+    vec4 rule=texelFetch(cg_lookup,ivec2(i,14),0);
+    float mask=1.;
+    if(rule.y>.5) {
+        float left_bound=edge_value(pt.y,texelFetch(cg_lookup,ivec2(4*i,15),0),texelFetch(cg_lookup,ivec2(4*i+1,15),0));
+        mask*=smoothstep(left_bound-1.23,left_bound+.67,pt.x);
+    }
+    if(rule.z>.5) {
+        float right_bound=edge_value(pt.y,texelFetch(cg_lookup,ivec2(4*i+2,15),0),texelFetch(cg_lookup,ivec2(4*i+3,15),0));
+        mask*=1.-smoothstep(right_bound-.74,right_bound+1.23,pt.x);
+    }
+    if(rule.w>.0) {
+        vec4 ends_a = texelFetch(cg_lookup,ivec2(2*i,16),0);
+        vec4 ends_b = texelFetch(cg_lookup,ivec2(2*i+1,16),0);
+        float brow_y = edge_value(pt.x,ends_a,ends_b);
+        float taper = smoothstep(ends_a.x-.9,ends_a.x+.4,pt.x)*(1.-smoothstep(ends_b.z-.4,ends_b.z+.9,pt.x));
+        mask *= 1.-taper*(1.-smoothstep(rule.w-.52,rule.w+.74,abs(pt.y-brow_y)));
+    }
+    return mask;
+}
+vec3 finish_fringe(sampler2D plate, vec3 skin, vec2 pt, vec4 curve, float width, int i) {
+	float root = pt.y-curve.x;
+	if (root>width*3.8 || root<-.65*width) { return skin; }
+	int count = int(texelFetch(cg_lookup,ivec2(i,7),0).z);
+	for (int j=0; j<count; j++) {
+		vec4 knot = texelFetch(cg_lookup,ivec2(5*i+j,9),0);
+		float extent = min(knot.w*.82,1.58*width);
+		float t = clamp((root+.045*width)/max(.5,extent),0.,1.);
+		if(t>=1.) { continue; }
+		vec2 span = mix(knot.xy,vec2(knot.z),t*(.93+.07*t));
+		float rim = min(pt.x-span.x,span.y-pt.x);
+		if(rim<-.85) { continue; }
+		float u = clamp((pt.x-span.x)/max(1.,span.y-span.x),0.,1.);
+		float sx = mix(knot.x,knot.y,mix(u,.5,.19*t));
+		float top = contour_at(sx,i).x;
+		vec3 pigment = nearby_ink(plate,vec2(sx,top-.27*width),i);
+		vec3 dye = texelFetch(cg_lookup,ivec2(5*i+j,10),0).rgb;
+		vec3 tone = mix(pigment,dye,t*.33*step(.001,dot(dye,dye)));
+		tone *= 1.-.074*(1.-smoothstep(.0,1.25,rim));
+		float f = smoothstep(-1.1,.84,rim)*(1.-smoothstep(.67,1.,t));
+		skin = mix(skin,tone,f);
+	}
+	return skin;
+}
+float cg_ink_width(int eye, int index) {
+    int pos=clamp(index,0,8)+3;
+    return texelFetch(cg_lookup,ivec2(eye*3+pos/4,19),0)[pos%4];
+}
+float cg_pressure(int eye, float u) {
+    float xx=clamp(u*8.,0.,8.);
+    int ix=min(7,int(xx));
+    float t=xx-float(ix);
+    float a=cg_ink_width(eye,ix-1);
+    float b=cg_ink_width(eye,ix);
+    float c=cg_ink_width(eye,ix+1);
+    float d=cg_ink_width(eye,ix+2);
+    float nib=b+.5*t*(c-a+t*(2.*a-5.*b+4.*c-d+t*(3.*(b-c)+d-a)));
+    return clamp(nib,min(b,c),max(b,c));
+}
+vec3 finish_eye(sampler2D plate, vec3 source, vec2 p, int i, float shut) {
+	vec4 b = texelFetch(cg_lookup,ivec2(i,6),0);
+	vec2 diff = (p-texelFetch(cg_lookup,ivec2(i,5),0).xy)*texelFetch(cg_lookup,ivec2(i,7),0).xy;
+	vec2 axis = texelFetch(cg_lookup,ivec2(i,5),0).zw;
+	vec2 point = vec2(dot(diff,axis),dot(diff,vec2(-axis.y,axis.x)));
+	float u = (point.x-b.x)/(b.y-b.x);
+	float border = clamp(b.z*.23,1.1,3.8);
+    vec2 wing_pad = texelFetch(cg_lookup,ivec2(i,17),0).xy;
+	if(point.x<b.x-border-wing_pad.x || point.x>b.y+border+wing_pad.y) { return source; }
+	vec4 curve = contour_at(point.x,i);
+	float y = point.y;
+	float wing = abs(2.*u-1.);
+	float weight = b.z;
+	int finish_code=1;
+    float start_center=(curve.x+curve.y)*.5;
+    float open_depth=curve.y-curve.x;
+    float center = mix(start_center,curve.w,shut);
+	float extra_edge = (.84*weight+1.6)*(1.-smoothstep(.65,.96,wing));
+    if(y<min(curve.x,center-weight)-border || y>max(curve.z,center+weight)+border+extra_edge) { return source; }
+	float side = smoothstep(b.x-border-wing_pad.x,b.x+.3-wing_pad.x,point.x)*(1.-smoothstep(b.y-.3+wing_pad.y,b.y+border+wing_pad.y,point.x));
+	float width = mix(open_depth,weight*(1.-.35*wing*wing),shut);
+	width *= (1.-smoothstep(.82,1.04,wing));
+	float aa = clamp(weight*.09,.70,1.65);
+	float top = 1.-smoothstep(center+width*.5-aa,center+width*.5+aa,y);
+	float base = mix(curve.z,curve.w,smoothstep(.52,.96,shut));
+	float lower_contour=0.;
+    vec4 slit=texelFetch(cg_lookup,ivec2(i,18),0);
+    bool tracked=slit.z<0.;
+    slit.z=abs(slit.z);
+    float bottom = smoothstep(.55,.81,shut)*smoothstep(base-aa,base+aa,y);
+    if(shut>.5 && shut<1.) {
+        float flank=smoothstep(.38,.94,wing);
+        float progress=smoothstep(.502,.866-.038*flank,shut);
+        float feather=clamp(aa*1.12,.78,1.77);
+        float edge = curve.z+border+feather+extra_edge;
+        float meet = center-.85*feather;
+        float distance_down=max(0.,edge-center);
+        float curve_in=flank*progress*(1.-progress)*.44*distance_down;
+        float moving=mix(edge,meet,progress)-curve_in;
+        if (slit.z>0. && shut<.866) {
+            float dx_arc=clamp((point.x-slit.x)/slit.y,-1.,1.);
+            float arch=max(0.,1.-dx_arc*dx_arc);
+            float profile=arch*sqrt(arch);
+            float closing=smoothstep(.49,.836,shut);
+            float rise=smoothstep(.614,.705,shut)*(1.-smoothstep(.82,.866,shut));
+            float lip=center+.46*width+slit.z*profile*(1.-closing);
+            lip-=feather*(.64+2.1*smoothstep(.73,.808,shut));
+            moving=mix(moving,lip,rise);
+            float clearance=moving-center-.46*width;
+            float nib=1.-smoothstep(.22*aa,1.03*aa,abs(y-moving));
+            lower_contour=.77*nib*rise*smoothstep(.11,.61,arch)*smoothstep(1.7*aa,4.2*aa,clearance);
+        }
+        bottom=smoothstep(moving-feather,moving+feather,y);
+        if(shut>.85) { bottom=max(bottom,smoothstep(.85,.868,shut)); }
+    }
+    if (tracked && shut>.065 && shut<.87) {
+        float local_s=clamp((point.x-slit.x)/slit.y,-1.,1.);
+        float cap=max(0.,1.-local_s*local_s);
+        float cap_profile=cap*(.79+.21*sqrt(cap));
+        float inner=center+.475*width;
+        float feather=clamp(aa*1.12,.78,1.77);
+        float available=1.73*slit.z*(1.-smoothstep(.0,.923,shut));
+        float recess=smoothstep(.651,.827,shut)*2.1*feather;
+        float moving_lip=inner+available*cap_profile-recess;
+        float outer=1.-smoothstep(.07,.73,cap);
+        float enter=smoothstep(.107-.03*outer,.467-.04*outer,shut);
+        float arc_lip=mix(curve.z,min(curve.z,moving_lip),enter);
+        if (slit.w>5.5 && slit.w<9.5) {
+            float xfr=u*2.-1.;
+            float home=curve.z;
+            if (slit.w==6.) {
+                home=219.8+5.6*(1.-smoothstep(-.31,-.035,xfr));
+                home+=3.1*smoothstep(.05,.32,xfr)-9.*smoothstep(.31,.55,xfr);
+            } else if (slit.w==7.) {
+                home=315.5+21.6*smoothstep(-.29,.41,xfr);
+                home-=10.*(1.-smoothstep(-.66,-.47,xfr));
+            } else if (slit.w==8.) {
+                home=251.6+4.8*smoothstep(-.62,-.15,xfr)+6.7*smoothstep(-.17,.08,xfr);
+                home-=5.3*smoothstep(.08,.24,xfr);
+            } else {
+                home=336.6+8.7*(1.-smoothstep(-.56,-.23,xfr))+10.3*smoothstep(-.2,.33,xfr);
+            }
+            float depth_rest=min(curve.z,home);
+            float limit_gate=smoothstep(.065,.40,cap);
+            depth_rest=mix(curve.z,depth_rest,limit_gate);
+            arc_lip=mix(depth_rest,min(depth_rest,moving_lip),enter);
+        }
+        float clearance=arc_lip-inner;
+        float begins=smoothstep(.070,.253,shut);
+        bottom=begins*smoothstep(arc_lip-feather,arc_lip+feather,y);
+        if(shut>.842) { bottom=max(bottom,smoothstep(.842,.867,shut)); }
+        float taper=smoothstep(.05,.48,cap)*smoothstep(1.3*aa,3.9*aa,clearance);
+        float nib=1.-smoothstep(.17*aa,1.03*aa,abs(y-arc_lip));
+        float enter_crease=smoothstep(.18,.404,shut);
+        float p_width=cg_pressure(i,u)*weight;
+        float narrow=1.-.962*smoothstep(.179,.755,shut);
+        float pen_width=min(max(1.1*aa,p_width*narrow),.44*max(0.,clearance));
+        if (slit.w>5.5 && slit.w<9.5) {
+            float travel=max(0.,arc_lip-moving_lip);
+            float moved=smoothstep(-.66*aa,max(1.95*aa,.68*pen_width),travel);
+            moved=max(moved,smoothstep(.425,.517,shut));
+            enter_crease*=moved;
+        }
+        float depth=arc_lip-y;
+        float top_ink=smoothstep(-aa,.54*aa,depth);
+        float foot_ink=1.-smoothstep(pen_width-.62*aa,pen_width+aa,depth);
+        float tail_pressure=mix(.23,.91,smoothstep(.0,.61,p_width/max(.01,weight)));
+        float rim=top_ink*foot_ink*tail_pressure;
+        float fine_pen=mix(rim,.47*nib,smoothstep(.58,.751,shut));
+        lower_contour=fine_pen*enter_crease*taper;
+    }
+    if (tracked && shut<.158) {
+        float advance=max(0.,center-start_center);
+        float reach=max(aa,.44*weight);
+        float head=max(0.,y-curve.x+reach)/max(reach+advance,.1);
+        float tail=1.-smoothstep(curve.y+advance,curve.y+advance+reach*1.14,y);
+        float dy=advance*min(1.,head)*tail;
+        if (dy>.003) {
+            vec3 lead=nearby_ink(plate,vec2(point.x,y-dy),i);
+            source=mix(source,lead,side*corner_profile(point,i));
+        }
+        float active_stroke=1.-smoothstep(.38*width,.59*width,abs(y-center));
+        float old_density=1.-smoothstep(.16,.48,source.g);
+        float available_area=(1.-smoothstep(.48,.97,wing))*active_stroke*old_density;
+        top*=1.-available_area;
+    }
+	float cover = max(top,bottom);
+	cover = max(cover,smoothstep(.86,.96,shut));
+	float faded = smoothstep(curve.x-border,curve.x,y)*(1.-smoothstep(curve.z+extra_edge*.11,curve.z+border+extra_edge,y));
+	int style = 0;
+	vec3 skin = texelFetch(cg_lookup,ivec2(i,11),0).rgb+texelFetch(cg_lookup,ivec2(i,8),0).rgb*(smoothstep(.05,.95,u)*2.-1.);
+	if (true) {
+        if (true) {
+            skin = cheek_surface(plate,skin,point,curve,weight,i);
+        }
+        float same = 1.-smoothstep(.022,.12,distance(skin,source));
+        float chroma = skin.r-skin.b;
+        same *= smoothstep(.16,.68,(source.r-source.b)/max(.026,chroma));
+        float depth = (point.y-curve.x)/max(1.,curve.z-curve.x);
+        float lip = smoothstep(.54,.95,wing)*smoothstep(.01,.38,depth);
+        if(y>curve.z+border*.96) {
+            float neighbour = 1.-smoothstep(.18,.45,distance(source,skin));
+            faded *= neighbour;
+        }
+        skin = mix(skin,source,same*lip);
+        		if (texelFetch(cg_lookup,ivec2(i,7),0).z>.5) {
+			skin = finish_fringe(plate,skin,point,curve,weight,i);
+		}
+	}
+    float crease = (1.-smoothstep(.35,1.85,abs(y-center+weight*1.54)))*(1.-smoothstep(.54,.89,wing));
+    skin *= vec3(1.)-vec3(.021,.059,.044)*crease;
+	    if (slit.w>.5 && slit.w<4.) {
+        vec2 tinted;
+        float rim=(y-curve.z)/max(weight,1.);
+        float cheek_depth=(y-curve.x)/max(1.,curve.z-curve.x);
+        float blush=0.;
+        if (slit.w==1.) {
+            if (b.x<300.) {
+                tinted=mix(vec2(245.,218.),vec2(224.,185.),smoothstep(.21,.42,u));
+                tinted=mix(tinted,vec2(216.,173.),smoothstep(.39,.79,u));
+                tinted=mix(tinted,vec2(226.,183.),smoothstep(.81,.97,u));
+            } else {
+                tinted=mix(vec2(206.,161.),vec2(190.,149.),smoothstep(.02,.25,u));
+                tinted=mix(tinted,vec2(183.,144.),smoothstep(.22,.54,u));
+                tinted=mix(tinted,vec2(201.,155.),smoothstep(.55,.89,u));
+            }
+            blush=smoothstep(.46,.95,cheek_depth);
+            blush=max(blush,smoothstep(-1.4,-.32,rim)*.96);
+        } else if (slit.w==2.) {
+            float h=point.x;
+            float bone=smoothstep(41.,103.,y);
+            if (true) {
+                float side_cheek=smoothstep(-59.,41.,h);
+                tinted=mix(vec2(246.,224.),vec2(219.,196.),side_cheek);
+                tinted-=vec2(19.,18.)*smoothstep(38.,97.,y)*(1.-smoothstep(-48.,30.,h));
+                tinted+=vec2(4.,3.8)*smoothstep(27.,67.,y)*smoothstep(-45.,13.,h);
+            }
+            blush=smoothstep(-30.,6.,y);
+        } else {
+            tinted=mix(vec2(245.,223.),vec2(218.,200.),smoothstep(.05,.41,u));
+            tinted=mix(tinted,vec2(212.,188.),smoothstep(.38,.82,u));
+            blush=smoothstep(.42,.94,cheek_depth);
+        }
+        vec3 under=vec3(1.,tinted/255.);
+        float radius=mix(.93,.68,smoothstep(.68,.99,wing));
+        float threshold=slit.w==2.? .34:.40;
+        float wash=1.-smoothstep(.05,.145,distance(source,under));
+        float specular=smoothstep(.952,.99,source.g)*smoothstep(.918,.967,source.b);
+        float start=slit.w==2.? .16:.26;
+        float original=smoothstep(start,radius,rim)*wash;
+        if (slit.w==2.) {
+            original=max(original,smoothstep(75.,81.,y)*specular);
+        }
+        skin=mix(skin,mix(under,source,original),blush);
+        if (rim>-.4) {
+            float edge_fade=1.-smoothstep(.065,.80,rim);
+            float near_cheek=1.-smoothstep(.24,.48,distance(source,under));
+            float done=mix(edge_fade,min(faded,1.-smoothstep(threshold,.72,rim)),1.-near_cheek);
+            faded=mix(faded,done,smoothstep(-.25,.03,rim)*(1.-smoothstep(.74,.98,wing)));
+        }
+    }
+        if (slit.w==5. && point.x< -33.) {
+        float tip=(1.-smoothstep(-43.,-33.,point.x))*(1.-smoothstep(1.,8.,y));
+        cover=max(cover,tip*smoothstep(.45,.71,shut));
+    }
+    float strength = smoothstep(.0,.155,shut)*side*corner_profile(point,i);
+	vec3 out_rgb = mix(source,skin,cover*faded*strength);
+    if (tracked && lower_contour>0.) {
+        vec3 ink_at_rim=texelFetch(cg_lookup,ivec2(3*i,19),0).rgb;
+        float opacity=lower_contour*strength*faded;
+        out_rgb=mix(out_rgb,ink_at_rim,opacity);
+    }
+	if (!tracked && lower_contour>0.) {
+        vec3 lower_ink=nearby_ink(plate,vec2(24.,99.),i);
+        if (slit.z>0.) {
+            vec4 sample_band=contour_at(slit.x,i);
+            vec3 sampled=nearby_ink(plate,vec2(slit.x,mix(sample_band.x,sample_band.y,.62)),i);
+            lower_ink=mix(skin*.41,sampled,1.-smoothstep(.30,.59,sampled.g));
+        }
+        out_rgb=mix(out_rgb,lower_ink,.77*lower_contour*strength*faded);
+    }
+    float lash = (1.-smoothstep(-aa,aa,abs(y-center)-width*.5))*(1.-smoothstep(.90,1.03,wing));
+	vec3 ink = mix(vec3(.067,.035,.066),vec3(.28,.107,.086),smoothstep(.46,.98,wing));
+    if (true) {
+        float x_lid=clamp(point.x,b.x,b.y);
+        float close=smoothstep(.08,.66,shut);
+        float tip=smoothstep(.48,1.,wing);
+        float lip=smoothstep(.4,.98,wing);
+        float core=.5*width*(1.-.22*lip*close);
+        float fine=(1.-smoothstep(-aa,aa,abs(y-center)-core))*(1.-smoothstep(.87,1.02,wing));
+        vec3 line_colour=nearby_ink(plate,vec2(x_lid,mix(curve.x,curve.y,.60)),i);
+        float confidence=1.-smoothstep(.26,.53,max(max(line_colour.r,line_colour.g),line_colour.b));
+        vec3 pigment=mix(ink,line_colour,confidence*(.45+.22*tip));
+        float edge=(y-center)/max(.62,.5*weight);
+        pigment*=1.+.13*tip*smoothstep(-.4,.84,edge);
+        out_rgb=mix(out_rgb,pigment,mix(lash,fine,close)*strength*(1.-.11*tip));
+    }
+	return out_rgb;
+}
+void fragment() {
+	vec4 texel = textureLod(TEXTURE,UV,0.);
+	vec2 p = cg_sheet.xy+UV*cg_sheet.zw;
+	for(int i=0; i<cg_eye_count; i++) {
+		float shut = cg_gesture[int(texelFetch(cg_lookup,ivec2(i,6),0).w)].w;
+		if(shut>.0001) {
+            texel.rgb = finish_eye(TEXTURE,texel.rgb,p,i,shut);
+        }
+	}
+	COLOR = texel;
+}

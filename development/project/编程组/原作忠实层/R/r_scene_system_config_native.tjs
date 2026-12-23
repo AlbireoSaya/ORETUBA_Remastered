@@ -1,0 +1,1152 @@
+// r_scene_system_config_native.tjs
+// -----------------------------------------------------------------------------
+// EyeCatch system-config native handlers:
+//   0x411300 setter, 0x4113D0 getter.
+//
+// This module owns the complete config selector family.  The former
+// SYSTEM_CONFIG_NATIVE_UNSUPPORTED path for selectors 7..11 is replaced by the
+// observed 0x40CFF0 behaviour folded into this file.  The 0x40CFF0 menu logic is
+// native configuration menu state (EnableMenuItem/DrawMenuBar), not a
+// performance effect.
+//
+// Evidence summary:
+//   setter 0x411300: unsigned selector > 11 returns 0 without reading frame+4.
+//     sel 0 -> byte app+0xE47
+//     sel 1 -> bool app+0xEFD and app+0x1A3E (one byte each)
+//     sel 2 -> byte app+0xE4A
+//     sel 3 -> word app+0xE48
+//     sel 4 -> byte app+0xEFF
+//     sel 5 -> byte app+0xF01
+//     sel 6 -> word app+0xF03 then word 0x529E70
+//     sel 7..10 -> 0x40CFF0 cases 0..3: compare app+0xFD0..FD3, only on change
+//       call menu host callbacks (EnableMenuItem 0x9C45/0x9C46, 0x9C47,
+//       0x9C48, 0x9C42; DrawMenuBar app+0x150) when app+0xE6C != 0, then store
+//       the byte.  No UI call is made when the value is unchanged.
+//     sel 11 -> 0x40CFF0 case 4: gate app+0xDDA != 0, compare app+0xFD4, only
+//       on change update main window style WS_TABSTOP 0x10000, menu item
+//       0x9C41, DrawMenuBar, store app+0xFD4.  If app+0xDDA == 2 and
+//       app+0xDDD != 2, update optional secondary window app+0xE54 only when
+//       IsWindow(app+0xE54) is true.  The secondary path has no menu calls.
+//   getter 0x4113D0: unsigned selector > 13 returns 0.  Fields:
+//     0 E47, 1 EFD, 2 E4A, 3 E48 word, 4 EFF, 5 F01, 6 F03 word,
+//     7 FD0, 8 FD1, 9 FD2, 10 FD3, 11 (DDA ? FD4 : 0), 12 FDC, 13 F06.
+//
+// Getter jump table:
+//   The supplied derived disassembly excludes the 14-entry table at 0x411494.
+//   The handler-block order is used only as a provisional default.  The module
+//   exposes InstallGetterOrder for a local metadata loader and
+//   ProbeGetterOrder, which reads the 14 little-endian u32 entries from
+//   world.memory at 0x411494 and maps exact handler VAs.  This is a local,
+//   56-byte metadata read; it does not require the original PE or script to be
+//   sent anywhere.
+//
+// Host adaptation:
+//   * world.memory and app [0x530C94] are reused; no owner/capability layer is
+//     introduced.
+//   * If an existing host binding is present (world.system_config_host,
+//     world.host, world.ui, or global.RSceneSystemConfigNativeHostOverride),
+//     menu/window calls use explicit methods: menu_enable_item,
+//     menu_draw_bar, window_get_style, window_set_style, window_is_window,
+//     config_present (aliases EnableMenuItem, DrawMenuBar, GetWindowLongA,
+//     SetWindowLongA, IsWindow are accepted).
+//   * A missing menu (app+0xE6C == 0), missing host, or failing host callback
+//     never blocks play.  Memory state is still written and a minimal
+//     presentation record is stored in world.system_config_last_presentation.
+//     Missing style/IsWindow coverage is recorded in world.system_config_coverage.
+//   * Menu calls are menu state updates, not a performance effect.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemConfigNativeVersion = 'r-scene-system-config-native/2';
+var RSceneSystemConfigNativeSetterHandler = 0x411300;
+var RSceneSystemConfigNativeGetterHandler = 0x4113d0;
+var RSceneSystemConfigNativeGetterTable = 0x411494;
+var RSceneSystemConfigNativeAppSlot = 0x530c94;
+var RSceneSystemConfigNativeGlobalConfigSlot = 0x529e70;
+var RSceneSystemConfigNativeLegacyCallee = 0x40cff0;
+
+var RSceneSystemConfigNativeAppByteE47 = 0x0e47;
+var RSceneSystemConfigNativeAppWordE48 = 0x0e48;
+var RSceneSystemConfigNativeAppByteE4A = 0x0e4a;
+var RSceneSystemConfigNativeAppBoolEFD = 0x0efd;
+var RSceneSystemConfigNativeAppByteEFF = 0x0eff;
+var RSceneSystemConfigNativeAppByteF01 = 0x0f01;
+var RSceneSystemConfigNativeAppWordF03 = 0x0f03;
+var RSceneSystemConfigNativeAppBool1A3E = 0x1a3e;
+
+var RSceneSystemConfigNativeAppByteFD0 = 0x0fd0;
+var RSceneSystemConfigNativeAppByteFD1 = 0x0fd1;
+var RSceneSystemConfigNativeAppByteFD2 = 0x0fd2;
+var RSceneSystemConfigNativeAppByteFD3 = 0x0fd3;
+var RSceneSystemConfigNativeAppByteFD4 = 0x0fd4;
+var RSceneSystemConfigNativeAppByteFDC = 0x0fdc;
+var RSceneSystemConfigNativeAppByteF06 = 0x0f06;
+
+var RSceneSystemConfigNativeAppByteDDA = 0x0dda;
+var RSceneSystemConfigNativeAppByteDDD = 0x0ddd;
+var RSceneSystemConfigNativeAppMenuHandle = 0x0e6c;
+var RSceneSystemConfigNativeAppMainWindow = 0x0150;
+var RSceneSystemConfigNativeAppSecondaryWindow = 0x0e54;
+
+var RSceneSystemConfigNativeMenuIdFD0A = 0x9c45;
+var RSceneSystemConfigNativeMenuIdFD0B = 0x9c46;
+var RSceneSystemConfigNativeMenuIdFD1 = 0x9c47;
+var RSceneSystemConfigNativeMenuIdFD2 = 0x9c48;
+var RSceneSystemConfigNativeMenuIdFD3 = 0x9c42;
+var RSceneSystemConfigNativeMenuIdFD4 = 0x9c41;
+
+var RSceneSystemConfigNativeGwlStyle = -16;
+var RSceneSystemConfigNativeWsTabStop = 0x00010000;
+
+// Provisional handler-block order.  InstallGetterOrder replaces it with the
+// actual 14-entry table order; ProbeGetterOrder installs a per-world order.
+var RSceneSystemConfigNativeGetterOrder = [
+    'e47', 'efd', 'e4a', 'e48w', 'eff', 'f01', 'f03w',
+    'fd0', 'fd1', 'fd2', 'fd3', 'dda_fd4', 'fdc', 'f06'
+];
+var RSceneSystemConfigNativeGetterOrderSource = 'pe-jump-table:0x411494';
+
+function RSceneSystemConfigNativeMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneSystemConfigNativeIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function RSceneSystemConfigNativeIsFunction(fn)
+{
+    if (RSceneSystemConfigNativeMissing(fn)) return 0;
+    try { return (fn instanceof 'Function') ? 1 : 0; } catch(e) { return 0; }
+}
+
+function RSceneSystemConfigNativeGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RSceneSystemConfigNativeOneLine(v)
+{
+    if (RSceneSystemConfigNativeMissing(v)) return '';
+    var t = '' + v;
+    var n = t.indexOf('\n');
+    if (n >= 0) t = t.substring(0, n);
+    n = t.indexOf('\r');
+    if (n >= 0) t = t.substring(0, n);
+    if (t.length > 240) t = t.substring(0, 240);
+    return t;
+}
+
+function RSceneSystemConfigNativeExceptionText(e)
+{
+    if (RSceneSystemConfigNativeMissing(e)) return 'void';
+    try
+    {
+        if (!RSceneSystemConfigNativeMissing(e.message)) return '' + e.message;
+    }
+    catch(e2) {}
+    return '' + e;
+}
+
+function RSceneSystemConfigNativeRaise(code, detail)
+{
+    var message = '' + code;
+    if (!RSceneSystemConfigNativeMissing(detail))
+        message = message + ':' + RSceneSystemConfigNativeOneLine(detail);
+    throw new global.Exception(message);
+}
+
+function RSceneSystemConfigNativeHasFunction(o, name)
+{
+    if (RSceneSystemConfigNativeMissing(o)) return 0;
+    try { return RSceneSystemConfigNativeIsFunction(o[name]) ? 1 : 0; } catch(e) { return 0; }
+}
+
+function RSceneSystemConfigNativeAddress(base, offset)
+{
+    return (base + offset) & 0xffffffff;
+}
+
+function RSceneSystemConfigNativeRequireMemory(world)
+{
+    if (RSceneSystemConfigNativeMissing(world))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_WORLD_MISSING', 'world is required');
+    var mem = void;
+    try { mem = world.memory; } catch(e) { mem = void; }
+    if (RSceneSystemConfigNativeMissing(mem))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_WORLD_MEMORY_MISSING', 'world.memory is required');
+    return mem;
+}
+
+function RSceneSystemConfigNativeMemoryRead32(mem, address)
+{
+    if (RSceneSystemConfigNativeMissing(mem))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_MISSING', 'memory reader is required');
+    var a = address & 0xffffffff;
+    var v = void;
+
+    if (RSceneSystemConfigNativeHasFunction(mem, 'rnfs_read32'))
+    {
+        var owner = void;
+        try { owner = mem.rnfs_read32_owner; } catch(e0) { owner = void; }
+        if (RSceneSystemConfigNativeMissing(owner))
+            v = mem.rnfs_read32(a);
+        else
+            v = mem.rnfs_read32(owner, a);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'read32'))
+    {
+        v = mem.read32(a);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'read_u32'))
+    {
+        v = mem.read_u32(a);
+    }
+    else
+    {
+        var flagsReader = RSceneSystemConfigNativeGlobal('RSceneNativeFlagsMemoryRead32');
+        if (RSceneSystemConfigNativeIsFunction(flagsReader) == 1)
+            v = flagsReader(mem, a);
+        else
+        {
+            var reader = RSceneSystemConfigNativeGlobal('RMemoryRead32');
+            if (RSceneSystemConfigNativeIsFunction(reader) == 1)
+                v = reader(mem, a);
+            else
+                RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_READ32_MISSING',
+                    'address=' + a);
+        }
+    }
+
+    if (!RSceneSystemConfigNativeIsInteger(v))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_NON_INTEGER',
+            'address=' + a);
+    return v & 0xffffffff;
+}
+
+function RSceneSystemConfigNativeMemoryRead8(mem, address)
+{
+    if (RSceneSystemConfigNativeMissing(mem))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_MISSING', 'memory reader is required');
+    var a = address & 0xffffffff;
+    var v = void;
+
+    if (RSceneSystemConfigNativeHasFunction(mem, 'rnfs_read8'))
+    {
+        var owner = void;
+        try { owner = mem.rnfs_read8_owner; } catch(e0) { owner = void; }
+        if (RSceneSystemConfigNativeMissing(owner))
+            v = mem.rnfs_read8(a);
+        else
+            v = mem.rnfs_read8(owner, a);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'read8'))
+    {
+        v = mem.read8(a);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'read_u8'))
+    {
+        v = mem.read_u8(a);
+    }
+    else
+    {
+        var reader = RSceneSystemConfigNativeGlobal('RMemoryRead8');
+        if (RSceneSystemConfigNativeIsFunction(reader) == 1)
+            v = reader(mem, a);
+        else
+            v = RSceneSystemConfigNativeMemoryRead32(mem, a) & 255;
+    }
+
+    if (!RSceneSystemConfigNativeIsInteger(v))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_NON_INTEGER8',
+            'address=' + a);
+    return v & 255;
+}
+
+function RSceneSystemConfigNativeMemoryRead16(mem, address)
+{
+    if (RSceneSystemConfigNativeMissing(mem))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_MISSING', 'memory reader is required');
+    var a = address & 0xffffffff;
+    var v = void;
+
+    if (RSceneSystemConfigNativeHasFunction(mem, 'rnfs_read16'))
+    {
+        var owner = void;
+        try { owner = mem.rnfs_read16_owner; } catch(e0) { owner = void; }
+        if (RSceneSystemConfigNativeMissing(owner))
+            v = mem.rnfs_read16(a);
+        else
+            v = mem.rnfs_read16(owner, a);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'read16'))
+    {
+        v = mem.read16(a);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'read_u16'))
+    {
+        v = mem.read_u16(a);
+    }
+    else
+    {
+        var reader = RSceneSystemConfigNativeGlobal('RMemoryRead16');
+        if (RSceneSystemConfigNativeIsFunction(reader) == 1)
+            v = reader(mem, a);
+        else
+            v = RSceneSystemConfigNativeMemoryRead32(mem, a) & 0xffff;
+    }
+
+    if (!RSceneSystemConfigNativeIsInteger(v))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_NON_INTEGER16',
+            'address=' + a);
+    return v & 0xffff;
+}
+
+function RSceneSystemConfigNativeWrite8(mem, address, value)
+{
+    if (RSceneSystemConfigNativeMissing(mem))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_MISSING', 'memory writer is required');
+    var a = address & 0xffffffff;
+    var v = (0 + value) & 255;
+    var r = void;
+
+    if (RSceneSystemConfigNativeHasFunction(mem, 'rnfs_write8'))
+    {
+        var owner = void;
+        try { owner = mem.rnfs_write8_owner; } catch(e0) { owner = void; }
+        if (RSceneSystemConfigNativeMissing(owner))
+            r = mem.rnfs_write8(a, v);
+        else
+            r = mem.rnfs_write8(owner, a, v);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'write8'))
+    {
+        r = mem.write8(a, v);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'write_u8'))
+    {
+        r = mem.write_u8(a, v);
+    }
+    else
+    {
+        var writer = RSceneSystemConfigNativeGlobal('RMemoryWrite8');
+        if (RSceneSystemConfigNativeIsFunction(writer) == 1)
+            r = writer(mem, a, v);
+        else
+        {
+            writer = RSceneSystemConfigNativeGlobal('RMemoryWriteByte');
+            if (RSceneSystemConfigNativeIsFunction(writer) == 1)
+                r = writer(mem, a, v);
+            else
+                RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_WRITE8_MISSING',
+                    'address=' + a);
+        }
+    }
+    if (r === false)
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_WRITE8_FAILED',
+            'address=' + a);
+    return 1;
+}
+
+function RSceneSystemConfigNativeWrite16(mem, address, value)
+{
+    if (RSceneSystemConfigNativeMissing(mem))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_MISSING', 'memory writer is required');
+    var a = address & 0xffffffff;
+    var v = (0 + value) & 0xffff;
+    var r = void;
+
+    if (RSceneSystemConfigNativeHasFunction(mem, 'rnfs_write16'))
+    {
+        var owner = void;
+        try { owner = mem.rnfs_write16_owner; } catch(e0) { owner = void; }
+        if (RSceneSystemConfigNativeMissing(owner))
+            r = mem.rnfs_write16(a, v);
+        else
+            r = mem.rnfs_write16(owner, a, v);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'write16'))
+    {
+        r = mem.write16(a, v);
+    }
+    else if (RSceneSystemConfigNativeHasFunction(mem, 'write_u16'))
+    {
+        r = mem.write_u16(a, v);
+    }
+    else
+    {
+        var writer = RSceneSystemConfigNativeGlobal('RMemoryWrite16');
+        if (RSceneSystemConfigNativeIsFunction(writer) == 1)
+            r = writer(mem, a, v);
+        else
+            RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_WRITE16_MISSING',
+                'address=' + a);
+    }
+    if (r === false)
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_MEMORY_WRITE16_FAILED',
+            'address=' + a);
+    return 1;
+}
+
+function RSceneSystemConfigNativeSelectorInRange(selector, maximum)
+{
+    var s = selector & 0xffffffff;
+    // TJS Integer is signed.  A value with bit 31 set is an unsigned selector
+    // above every valid range, and must take the same early return.
+    if (s < 0) return 0;
+    if (s > maximum) return 0;
+    return 1;
+}
+
+function RSceneSystemConfigNativeResolveHost(world)
+{
+    var h = void;
+    try { h = world.system_config_host; } catch(e0) { h = void; }
+    if (!RSceneSystemConfigNativeMissing(h)) return h;
+    try { h = world.host; } catch(e1) { h = void; }
+    if (!RSceneSystemConfigNativeMissing(h)) return h;
+    try { h = world.ui; } catch(e2) { h = void; }
+    if (!RSceneSystemConfigNativeMissing(h)) return h;
+    var g = RSceneSystemConfigNativeGlobal('RSceneSystemConfigNativeHostOverride');
+    if (!RSceneSystemConfigNativeMissing(g)) return g;
+    return void;
+}
+
+function RSceneSystemConfigNativeMarkUncovered(world, item, detail)
+{
+    try
+    {
+        if (RSceneSystemConfigNativeMissing(world.system_config_coverage))
+            world.system_config_coverage = %[];
+        var d = RSceneSystemConfigNativeMissing(detail) ? '' : ('' + detail);
+        world.system_config_coverage['' + item] = %[uncovered:1, detail:d];
+    }
+    catch(e) {}
+}
+
+function RSceneSystemConfigNativePresent(world, kind, selector, value, detail)
+{
+    var d = RSceneSystemConfigNativeMissing(detail) ? '' : ('' + detail);
+    var host = RSceneSystemConfigNativeResolveHost(world);
+    if (!RSceneSystemConfigNativeMissing(host))
+    {
+        try
+        {
+            if (RSceneSystemConfigNativeHasFunction(host, 'config_present') == 1)
+            {
+                host.config_present(kind, selector, value, d);
+                return 1;
+            }
+            if (RSceneSystemConfigNativeHasFunction(host, 'PresentConfig') == 1)
+            {
+                host.PresentConfig(kind, selector, value, d);
+                return 1;
+            }
+        }
+        catch(e) {}
+    }
+    try
+    {
+        world.system_config_last_presentation = %[
+            kind:('' + kind), selector:(0 + selector), value:(0 + value), detail:d
+        ];
+    }
+    catch(e2) {}
+    return 0;
+}
+
+function RSceneSystemConfigNativeHostMenuEnable(world, menu, item, enable, selector, value)
+{
+    var host = RSceneSystemConfigNativeResolveHost(world);
+    if (RSceneSystemConfigNativeMissing(host))
+    {
+        RSceneSystemConfigNativePresent(world, 'menu_enable_uncovered', selector, value,
+            'item=' + item);
+        return 0;
+    }
+    try
+    {
+        if (RSceneSystemConfigNativeHasFunction(host, 'menu_enable_item') == 1)
+        {
+            host.menu_enable_item(menu, item, enable);
+            return 1;
+        }
+        if (RSceneSystemConfigNativeHasFunction(host, 'EnableMenuItem') == 1)
+        {
+            host.EnableMenuItem(menu, item, enable);
+            return 1;
+        }
+    }
+    catch(e)
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, 'menu_enable_item',
+            'host callback failed: ' + RSceneSystemConfigNativeExceptionText(e));
+        return 0;
+    }
+    RSceneSystemConfigNativePresent(world, 'menu_enable_uncovered', selector, value,
+        'item=' + item);
+    return 0;
+}
+
+function RSceneSystemConfigNativeHostMenuDraw(world, hwnd, selector, value)
+{
+    var host = RSceneSystemConfigNativeResolveHost(world);
+    if (RSceneSystemConfigNativeMissing(host))
+    {
+        RSceneSystemConfigNativePresent(world, 'menu_draw_uncovered', selector, value,
+            'hwnd=' + hwnd);
+        return 0;
+    }
+    try
+    {
+        if (RSceneSystemConfigNativeHasFunction(host, 'menu_draw_bar') == 1)
+        {
+            host.menu_draw_bar(hwnd);
+            return 1;
+        }
+        if (RSceneSystemConfigNativeHasFunction(host, 'DrawMenuBar') == 1)
+        {
+            host.DrawMenuBar(hwnd);
+            return 1;
+        }
+    }
+    catch(e)
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, 'menu_draw_bar',
+            'host callback failed: ' + RSceneSystemConfigNativeExceptionText(e));
+        return 0;
+    }
+    RSceneSystemConfigNativePresent(world, 'menu_draw_uncovered', selector, value,
+        'hwnd=' + hwnd);
+    return 0;
+}
+
+function RSceneSystemConfigNativeHostStyleGet(world, hwnd, selector, value)
+{
+    var out = %[available:0, style:0, error:void];
+    var host = RSceneSystemConfigNativeResolveHost(world);
+    if (RSceneSystemConfigNativeMissing(host))
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, 'window_style_get', 'host is absent');
+        return out;
+    }
+    try
+    {
+        var v = void;
+        if (RSceneSystemConfigNativeHasFunction(host, 'window_get_style') == 1)
+            v = host.window_get_style(hwnd);
+        else if (RSceneSystemConfigNativeHasFunction(host, 'GetWindowLongA') == 1)
+            v = host.GetWindowLongA(hwnd, RSceneSystemConfigNativeGwlStyle);
+        else
+        {
+            RSceneSystemConfigNativeMarkUncovered(world, 'window_style_get',
+                'host style getter is absent');
+            return out;
+        }
+        if (!RSceneSystemConfigNativeIsInteger(v))
+        {
+            out.error = 'non-integer';
+            RSceneSystemConfigNativeMarkUncovered(world, 'window_style_get',
+                'host style getter returned non-integer');
+            return out;
+        }
+        out.available = 1;
+        out.style = v & 0xffffffff;
+        return out;
+    }
+    catch(e)
+    {
+        out.error = e;
+        RSceneSystemConfigNativeMarkUncovered(world, 'window_style_get',
+            'host style getter failed: ' + RSceneSystemConfigNativeExceptionText(e));
+        return out;
+    }
+}
+
+function RSceneSystemConfigNativeHostStyleSet(world, hwnd, style, selector, value)
+{
+    var host = RSceneSystemConfigNativeResolveHost(world);
+    if (RSceneSystemConfigNativeMissing(host))
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, 'window_style_set', 'host is absent');
+        return 0;
+    }
+    try
+    {
+        if (RSceneSystemConfigNativeHasFunction(host, 'window_set_style') == 1)
+        {
+            host.window_set_style(hwnd, style & 0xffffffff);
+            return 1;
+        }
+        if (RSceneSystemConfigNativeHasFunction(host, 'SetWindowLongA') == 1)
+        {
+            host.SetWindowLongA(hwnd, RSceneSystemConfigNativeGwlStyle, style & 0xffffffff);
+            return 1;
+        }
+    }
+    catch(e)
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, 'window_style_set',
+            'host style setter failed: ' + RSceneSystemConfigNativeExceptionText(e));
+        return 0;
+    }
+    RSceneSystemConfigNativeMarkUncovered(world, 'window_style_set',
+        'host style setter is absent');
+    return 0;
+}
+
+function RSceneSystemConfigNativeHostIsWindow(world, hwnd, selector, value)
+{
+    var out = %[available:0, value:0, error:void];
+    var host = RSceneSystemConfigNativeResolveHost(world);
+    if (RSceneSystemConfigNativeMissing(host))
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, 'window_is_window', 'host is absent');
+        return out;
+    }
+    try
+    {
+        var v = void;
+        if (RSceneSystemConfigNativeHasFunction(host, 'window_is_window') == 1)
+            v = host.window_is_window(hwnd);
+        else if (RSceneSystemConfigNativeHasFunction(host, 'IsWindow') == 1)
+            v = host.IsWindow(hwnd);
+        else
+        {
+            RSceneSystemConfigNativeMarkUncovered(world, 'window_is_window',
+                'host IsWindow is absent');
+            return out;
+        }
+        out.available = 1;
+        if (RSceneSystemConfigNativeMissing(v))
+            out.value = 0;
+        else
+            out.value = ((0 + v) != 0) ? 1 : 0;
+        return out;
+    }
+    catch(e)
+    {
+        out.error = e;
+        RSceneSystemConfigNativeMarkUncovered(world, 'window_is_window',
+            'host IsWindow failed: ' + RSceneSystemConfigNativeExceptionText(e));
+        return out;
+    }
+}
+
+function RSceneSystemConfigNativeReadOptional32(world, mem, address, label)
+{
+    try
+    {
+        return RSceneSystemConfigNativeMemoryRead32(mem, address) & 0xffffffff;
+    }
+    catch(e)
+    {
+        RSceneSystemConfigNativeMarkUncovered(world, label,
+            'read failed: ' + RSceneSystemConfigNativeExceptionText(e));
+        return 0;
+    }
+}
+
+function RSceneSystemConfigNativeApplyCore(mem, app, selector, frameAddress)
+{
+    if (selector == 0)
+    {
+        var v0 = RSceneSystemConfigNativeMemoryRead8(mem,
+            (frameAddress + 4) & 0xffffffff);
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteE47), v0);
+        return 0;
+    }
+
+    if (selector == 1)
+    {
+        var v1 = RSceneSystemConfigNativeMemoryRead32(mem,
+            (frameAddress + 4) & 0xffffffff);
+        var b1 = (v1 == 0) ? 0 : 1;
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppBoolEFD), b1);
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppBool1A3E), b1);
+        return 0;
+    }
+
+    if (selector == 2)
+    {
+        var v2 = RSceneSystemConfigNativeMemoryRead8(mem,
+            (frameAddress + 4) & 0xffffffff);
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteE4A), v2);
+        return 0;
+    }
+
+    if (selector == 3)
+    {
+        var v3 = RSceneSystemConfigNativeMemoryRead16(mem,
+            (frameAddress + 4) & 0xffffffff);
+        RSceneSystemConfigNativeWrite16(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppWordE48), v3);
+        return 0;
+    }
+
+    if (selector == 4)
+    {
+        var v4 = RSceneSystemConfigNativeMemoryRead8(mem,
+            (frameAddress + 4) & 0xffffffff);
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteEFF), v4);
+        return 0;
+    }
+
+    if (selector == 5)
+    {
+        var v5 = RSceneSystemConfigNativeMemoryRead8(mem,
+            (frameAddress + 4) & 0xffffffff);
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteF01), v5);
+        return 0;
+    }
+
+    if (selector == 6)
+    {
+        var v6 = RSceneSystemConfigNativeMemoryRead16(mem,
+            (frameAddress + 4) & 0xffffffff);
+        RSceneSystemConfigNativeWrite16(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppWordF03), v6);
+        RSceneSystemConfigNativeWrite16(mem,
+            RSceneSystemConfigNativeGlobalConfigSlot, v6);
+        return 0;
+    }
+
+    RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_INTERNAL_SELECTOR', 'selector=' + selector);
+}
+
+function RSceneSystemConfigNativeApplyDownstream(world, mem, app, selector, valueByte)
+{
+    var value = valueByte & 255;
+    // 0x40CFF0 loads app+0xE6C once before case dispatch.  It is a menu handle,
+    // not a presentation/effect handle.  Keep the read optional so a target
+    // without a menu cannot block the story player.
+    var menu = RSceneSystemConfigNativeReadOptional32(world, mem,
+        RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppMenuHandle),
+        'menu_handle');
+
+    if (selector == 7)
+    {
+        var current7 = RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD0));
+        if (current7 == value) return 0;
+        if (menu != 0)
+        {
+            var enable7 = (value == 0) ? 1 : 0;
+            RSceneSystemConfigNativeHostMenuEnable(world, menu,
+                RSceneSystemConfigNativeMenuIdFD0A, enable7, selector, value);
+            RSceneSystemConfigNativeHostMenuEnable(world, menu,
+                RSceneSystemConfigNativeMenuIdFD0B, enable7, selector, value);
+            var main7 = RSceneSystemConfigNativeReadOptional32(world, mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppMainWindow),
+                'main_window');
+            RSceneSystemConfigNativeHostMenuDraw(world, main7, selector, value);
+        }
+        else
+        {
+            RSceneSystemConfigNativePresent(world, 'config_menu_absent', selector, value, 'fd0');
+        }
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD0), value);
+        return 0;
+    }
+
+    if (selector == 8)
+    {
+        var current8 = RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD1));
+        if (current8 == value) return 0;
+        if (menu != 0)
+        {
+            var enable8 = (value == 0) ? 1 : 0;
+            RSceneSystemConfigNativeHostMenuEnable(world, menu,
+                RSceneSystemConfigNativeMenuIdFD1, enable8, selector, value);
+            var main8 = RSceneSystemConfigNativeReadOptional32(world, mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppMainWindow),
+                'main_window');
+            RSceneSystemConfigNativeHostMenuDraw(world, main8, selector, value);
+        }
+        else
+        {
+            RSceneSystemConfigNativePresent(world, 'config_menu_absent', selector, value, 'fd1');
+        }
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD1), value);
+        return 0;
+    }
+
+    if (selector == 9)
+    {
+        var current9 = RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD2));
+        if (current9 == value) return 0;
+        if (menu != 0)
+        {
+            var enable9 = (value == 0) ? 1 : 0;
+            RSceneSystemConfigNativeHostMenuEnable(world, menu,
+                RSceneSystemConfigNativeMenuIdFD2, enable9, selector, value);
+            var main9 = RSceneSystemConfigNativeReadOptional32(world, mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppMainWindow),
+                'main_window');
+            RSceneSystemConfigNativeHostMenuDraw(world, main9, selector, value);
+        }
+        else
+        {
+            RSceneSystemConfigNativePresent(world, 'config_menu_absent', selector, value, 'fd2');
+        }
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD2), value);
+        return 0;
+    }
+
+    if (selector == 10)
+    {
+        var current10 = RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD3));
+        if (current10 == value) return 0;
+        if (menu != 0)
+        {
+            var enable10 = (value == 0) ? 1 : 0;
+            RSceneSystemConfigNativeHostMenuEnable(world, menu,
+                RSceneSystemConfigNativeMenuIdFD3, enable10, selector, value);
+            var main10 = RSceneSystemConfigNativeReadOptional32(world, mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppMainWindow),
+                'main_window');
+            RSceneSystemConfigNativeHostMenuDraw(world, main10, selector, value);
+        }
+        else
+        {
+            RSceneSystemConfigNativePresent(world, 'config_menu_absent', selector, value, 'fd3');
+        }
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD3), value);
+        return 0;
+    }
+
+    if (selector == 11)
+    {
+        if (RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteDDA)) == 0)
+            return 0;
+
+        var current11 = RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD4));
+        if (current11 == value) return 0;
+
+        var main11 = RSceneSystemConfigNativeReadOptional32(world, mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppMainWindow),
+            'main_window');
+        if (main11 != 0)
+        {
+            var styleInfo = RSceneSystemConfigNativeHostStyleGet(world, main11, selector, value);
+            if (styleInfo.available == 1)
+            {
+                var style = styleInfo.style;
+                if (value != 0)
+                    style = style | RSceneSystemConfigNativeWsTabStop;
+                else
+                    style = style & 0xfffeffff;
+                RSceneSystemConfigNativeHostStyleSet(world, main11, style, selector, value);
+            }
+        }
+        else
+        {
+            RSceneSystemConfigNativeMarkUncovered(world, 'main_window_style',
+                'app+0x150 is zero');
+        }
+
+        if (menu != 0)
+        {
+            RSceneSystemConfigNativeHostMenuEnable(world, menu,
+                RSceneSystemConfigNativeMenuIdFD4, (value == 0) ? 1 : 0, selector, value);
+            RSceneSystemConfigNativeHostMenuDraw(world, main11, selector, value);
+        }
+        else
+        {
+            RSceneSystemConfigNativePresent(world, 'config_menu_absent', selector, value, 'fd4');
+        }
+
+        RSceneSystemConfigNativeWrite8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD4), value);
+
+        if (RSceneSystemConfigNativeMemoryRead8(mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteDDA)) == 2
+            && RSceneSystemConfigNativeMemoryRead8(mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteDDD)) != 2)
+        {
+            var secondary = RSceneSystemConfigNativeReadOptional32(world, mem,
+                RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppSecondaryWindow),
+                'secondary_window');
+            if (secondary != 0)
+            {
+                var isWindow = RSceneSystemConfigNativeHostIsWindow(world, secondary, selector, value);
+                if (isWindow.available == 1 && isWindow.value == 1)
+                {
+                    var styleInfo2 = RSceneSystemConfigNativeHostStyleGet(world, secondary,
+                        selector, value);
+                    if (styleInfo2.available == 1)
+                    {
+                        var style2 = styleInfo2.style;
+                        if (value != 0)
+                            style2 = style2 | RSceneSystemConfigNativeWsTabStop;
+                        else
+                            style2 = style2 & 0xfffeffff;
+                        RSceneSystemConfigNativeHostStyleSet(world, secondary, style2, selector, value);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_INTERNAL_DOWNSTREAM', 'selector=' + selector);
+}
+
+function RSceneSystemConfigNativeGetterTagKnown(tag)
+{
+    return (tag == 'e47' || tag == 'efd' || tag == 'e4a' || tag == 'e48w'
+        || tag == 'eff' || tag == 'f01' || tag == 'f03w' || tag == 'fd0'
+        || tag == 'fd1' || tag == 'fd2' || tag == 'fd3' || tag == 'dda_fd4'
+        || tag == 'fdc' || tag == 'f06');
+}
+
+function RSceneSystemConfigNativeValidateGetterOrder(order)
+{
+    if (RSceneSystemConfigNativeMissing(order)) return 0;
+    if (!(order instanceof 'Array')) return 0;
+    if (order.count != 14) return 0;
+    var seen = %[];
+    var i = 0;
+    while (i < 14)
+    {
+        var tag = '' + order[i];
+        if (RSceneSystemConfigNativeGetterTagKnown(tag) != 1) return 0;
+        if (seen[tag] == 1) return 0;
+        seen[tag] = 1;
+        i = i + 1;
+    }
+    return 1;
+}
+
+function RSceneSystemConfigNativeGetterTagForVa(va)
+{
+    var v = va & 0xffffffff;
+    if (v == 0x4113eb) return 'e47';
+    if (v == 0x4113f6) return 'efd';
+    if (v == 0x411401) return 'e4a';
+    if (v == 0x41140c) return 'e48w';
+    if (v == 0x411418) return 'eff';
+    if (v == 0x411423) return 'f01';
+    if (v == 0x41142e) return 'f03w';
+    if (v == 0x41143a) return 'fd0';
+    if (v == 0x411445) return 'fd1';
+    if (v == 0x411450) return 'fd2';
+    if (v == 0x41145b) return 'fd3';
+    if (v == 0x411466) return 'dda_fd4';
+    if (v == 0x41147b) return 'fdc';
+    if (v == 0x411486) return 'f06';
+    return '';
+}
+
+function RSceneSystemConfigNativeProbeGetterOrder(world)
+{
+    var mem = RSceneSystemConfigNativeRequireMemory(world);
+    var order = [];
+    var i = 0;
+    try
+    {
+        while (i < 14)
+        {
+            var va = RSceneSystemConfigNativeMemoryRead32(mem,
+                RSceneSystemConfigNativeGetterTable + i * 4);
+            var tag = RSceneSystemConfigNativeGetterTagForVa(va);
+            if (tag == '') return 0;
+            order.push(tag);
+            i = i + 1;
+        }
+    }
+    catch(e) { return 0; }
+    if (RSceneSystemConfigNativeValidateGetterOrder(order) != 1) return 0;
+    try
+    {
+        world.system_config_getter_order = order;
+        world.system_config_getter_order_source = 'memory:0x411494';
+    }
+    catch(e2) { return 0; }
+    return 1;
+}
+
+function RSceneSystemConfigNativeGetterOrderFor(world)
+{
+    var local = void;
+    try { local = world.system_config_getter_order; } catch(e) { local = void; }
+    if (RSceneSystemConfigNativeValidateGetterOrder(local) == 1)
+        return local;
+
+    if (RSceneSystemConfigNativeGetterOrderSource != 'handler-order-provisional')
+        return RSceneSystemConfigNativeGetterOrder;
+
+    var attempted = 0;
+    try
+    {
+        var probe = world.system_config_getter_probe;
+        if (!RSceneSystemConfigNativeMissing(probe) && (0 + probe.attempted) == 1)
+            attempted = 1;
+    }
+    catch(e2) { attempted = 0; }
+
+    if (attempted != 1)
+    {
+        var ok = 0;
+        try { ok = RSceneSystemConfigNativeProbeGetterOrder(world); } catch(e3) { ok = 0; }
+        try { world.system_config_getter_probe = %[attempted:1, ok:ok]; } catch(e4) {}
+    }
+
+    try { local = world.system_config_getter_order; } catch(e5) { local = void; }
+    if (RSceneSystemConfigNativeValidateGetterOrder(local) == 1)
+        return local;
+    return RSceneSystemConfigNativeGetterOrder;
+}
+
+function RSceneSystemConfigNativeInstallGetterOrder(order, source)
+{
+    if (RSceneSystemConfigNativeValidateGetterOrder(order) != 1)
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_GETTER_ORDER_INVALID',
+            'expected 14 unique getter handler tags');
+    var copy = [];
+    var i = 0;
+    while (i < 14)
+    {
+        copy.push('' + order[i]);
+        i = i + 1;
+    }
+    RSceneSystemConfigNativeGetterOrder = copy;
+    if (RSceneSystemConfigNativeMissing(source))
+        RSceneSystemConfigNativeGetterOrderSource = 'external-metadata';
+    else
+        RSceneSystemConfigNativeGetterOrderSource = '' + source;
+    return 1;
+}
+
+function RSceneSystemConfigNativeResetGetterOrder()
+{
+    RSceneSystemConfigNativeGetterOrder = [
+        'e47', 'efd', 'e4a', 'e48w', 'eff', 'f01', 'f03w',
+        'fd0', 'fd1', 'fd2', 'fd3', 'dda_fd4', 'fdc', 'f06'
+    ];
+    RSceneSystemConfigNativeGetterOrderSource = 'handler-order-provisional';
+    return 1;
+}
+
+function RSceneSystemConfigNativeGetterReadTag(mem, app, tag)
+{
+    if (tag == 'e47')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteE47));
+    if (tag == 'efd')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppBoolEFD));
+    if (tag == 'e4a')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteE4A));
+    if (tag == 'e48w')
+        return RSceneSystemConfigNativeMemoryRead16(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppWordE48));
+    if (tag == 'eff')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteEFF));
+    if (tag == 'f01')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteF01));
+    if (tag == 'f03w')
+        return RSceneSystemConfigNativeMemoryRead16(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppWordF03));
+    if (tag == 'fd0')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD0));
+    if (tag == 'fd1')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD1));
+    if (tag == 'fd2')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD2));
+    if (tag == 'fd3')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD3));
+    if (tag == 'dda_fd4')
+    {
+        if (RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteDDA)) == 0)
+            return 0;
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFD4));
+    }
+    if (tag == 'fdc')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteFDC));
+    if (tag == 'f06')
+        return RSceneSystemConfigNativeMemoryRead8(mem,
+            RSceneSystemConfigNativeAddress(app, RSceneSystemConfigNativeAppByteF06));
+    RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_GETTER_TAG_INVALID', 'tag=' + tag);
+}
+
+// Public setter entry point for the system SOB dispatcher.
+function RSceneSystemConfigNativeInvoke(world, frame)
+{
+    var mem = RSceneSystemConfigNativeRequireMemory(world);
+    if (!RSceneSystemConfigNativeIsInteger(frame))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_FRAME_INVALID',
+            'frame must be an Integer VM argument-frame address');
+    var frameAddress = frame & 0xffffffff;
+
+    // Original order: app slot first, then selector.  The unsigned range test
+    // returns 0 before frame+4 is touched.  app == 0 is only rejected after the
+    // range test, so selectors > 11 keep their early zero return.
+    var app = RSceneSystemConfigNativeMemoryRead32(mem,
+        RSceneSystemConfigNativeAppSlot) & 0xffffffff;
+    var selector = RSceneSystemConfigNativeMemoryRead32(mem, frameAddress) & 0xffffffff;
+    if (RSceneSystemConfigNativeSelectorInRange(selector, 11) != 1)
+        return 0;
+
+    if (app == 0)
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_APP_UNBOUND',
+            'slot=0x530c94:selector=' + selector);
+
+    if (selector <= 6)
+        return RSceneSystemConfigNativeApplyCore(mem, app, selector, frameAddress);
+
+    var valueByte = RSceneSystemConfigNativeMemoryRead8(mem,
+        (frameAddress + 4) & 0xffffffff);
+    return RSceneSystemConfigNativeApplyDownstream(world, mem, app, selector, valueByte);
+}
+
+// Public getter entry point for the dispatcher patch at 0x4113D0.
+function RSceneSystemConfigNativeGetterInvoke(world, frame)
+{
+    var mem = RSceneSystemConfigNativeRequireMemory(world);
+    if (!RSceneSystemConfigNativeIsInteger(frame))
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_GETTER_FRAME_INVALID',
+            'frame must be an Integer VM argument-frame address');
+    var frameAddress = frame & 0xffffffff;
+
+    var app = RSceneSystemConfigNativeMemoryRead32(mem,
+        RSceneSystemConfigNativeAppSlot) & 0xffffffff;
+    var selector = RSceneSystemConfigNativeMemoryRead32(mem, frameAddress) & 0xffffffff;
+    if (RSceneSystemConfigNativeSelectorInRange(selector, 13) != 1)
+        return 0;
+
+    if (app == 0)
+        RSceneSystemConfigNativeRaise('SYSTEM_CONFIG_NATIVE_GETTER_APP_UNBOUND',
+            'slot=0x530c94:selector=' + selector);
+
+    var order = RSceneSystemConfigNativeGetterOrderFor(world);
+    var tag = '' + order[selector];
+    return RSceneSystemConfigNativeGetterReadTag(mem, app, tag);
+}

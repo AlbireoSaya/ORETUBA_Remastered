@@ -1,0 +1,164 @@
+// OTV PSV BGM task service. The ordinary audio owner supplies both buffers.
+var OTV_NATIVE_BGM_LANES = null;
+var OTV_NATIVE_BGM_CURRENT = -1;
+
+function OtvBgmNativeApplies(t)
+{
+    if(OTV_SCENE === null) return false;
+    var scene = "" + OTV_SCENE.id;
+    return (scene.length == 6 && scene.charAt(0) == "M")
+        || (scene == "S01_14J2" && t.name == "Task990");
+}
+
+function OtvBgmNativeStatus(lane)
+{
+    if(lane.buffer === null) return "unload";
+    var status = "" + lane.buffer.status;
+    if(status != "play" && status != "stop" && status != "unload")
+        throw new Exception("unknown BGM buffer status " + status);
+    return status;
+}
+
+function OtvBgmNativeBind()
+{
+    if(OTV_NATIVE_BGM_LANES !== null) return;
+    if(!UIAudioBgmOk || UIAudioBgm === null)
+        throw new Exception("ordinary BGM buffer unavailable");
+    OTV_NATIVE_BGM_LANES = [
+        %[number:4, buffer:UIAudioBgm, path:UIAudioBgmCur, id:-1, fade:null],
+        %[number:5, buffer:UIAudioBgmB, path:"", id:-1, fade:null]
+    ];
+}
+
+function OtvBgmNativeGain()
+{
+    if(OTV_AUDIO_TEST_MUTE || ("" + UISettingGet("mute_vol_bgm")) == "on")
+        return 0;
+    return uiAudioScaleVol(uiAudioVol("vol_bgm"));
+}
+
+function OtvBgmNativeStopLane(lane, reason)
+{
+    if(lane.buffer !== null)
+    {
+        lane.buffer.stopFade();
+        lane.buffer.stop();
+    }
+    if(lane.path != "" && lane.buffer === UIAudioBgm) UIAudioBgmCur = "";
+    lane.path = "";
+    lane.fade = null;
+    lane.id = -1;
+    otvLog("BGM_NATIVE_STOP lane=" + lane.number + " reason=" + reason + " tick=" + OTV_TICK);
+}
+
+function OtvBgmNativeFade(lane, div)
+{
+    var duration = Math.floor(div * 1000 / 60);
+    lane.buffer.stopFade();
+    lane.buffer.fade(0,duration,0);
+    lane.fade = %[started:System.getTickCount(), duration:duration];
+    otvLog("BGM_NATIVE_FADE lane=" + lane.number + " id=" + lane.id + " ms=" + duration
+        + " tick=" + OTV_TICK);
+}
+
+function OtvBgmNativeTick()
+{
+    if(OTV_NATIVE_BGM_LANES === null) return;
+    for(var i = 0; i < 2; i++)
+    {
+        var lane = OTV_NATIVE_BGM_LANES[i];
+        if(lane.fade === null) continue;
+        if(OtvBgmNativeStatus(lane) != "play"
+            || System.getTickCount() - lane.fade.started >= lane.fade.duration)
+            OtvBgmNativeStopLane(lane,"fade_complete");
+    }
+}
+
+function OtvBgmNativePlay(t,id,div)
+{
+    if(id < 0 || id > 999) throw new Exception("invalid BGM archive cue " + id);
+    var digits = "00" + id;
+    var filename = "bgm" + digits.substring(digits.length-3) + ".ogg";
+    // Only routes pinned by the corresponding source media manifest are admitted.
+    var relative = "otv_demand_resource_cache/assets/otv/audio/bgm-native-r01/" + filename;
+    var storage = OtvUPath(relative);
+    if(!Storages.isExistentStorage(storage) || !Storages.isExistentStorage(storage + ".sli"))
+        throw new Exception("paired BGM storage missing for archive cue " + id);
+    var index = OtvBgmNativeStatus(OTV_NATIVE_BGM_LANES[0]) == "play" ? 1 : 0;
+    var incoming = OTV_NATIVE_BGM_LANES[index];
+    var outgoing = OTV_NATIVE_BGM_LANES[1-index];
+    if(incoming.buffer === null) incoming.buffer = uiAudioBgmSecondEnsure();
+    if(incoming.buffer === null)
+        throw new Exception("second ordinary BGM buffer unavailable");
+    var player = incoming.buffer;
+    player.stopFade();
+    player.stop();
+    player.open(storage);
+    player.looping = false; // The ADX loop region is carried by the checked sidecar.
+    player.volume = OtvBgmNativeGain();
+    player.play();
+    if(OtvBgmNativeStatus(incoming) != "play")
+        throw new Exception("BGM buffer did not enter playback for archive cue " + id);
+    incoming.path = relative;
+    incoming.id = id;
+    incoming.fade = null;
+    OTV_NATIVE_BGM_CURRENT = id;
+    UIAudioBgm = player;
+    UIAudioBgmB = outgoing.buffer;
+    UIAudioBgmCur = relative;
+    if(outgoing.fade === null)
+    {
+        if(div > 0 && OtvBgmNativeStatus(outgoing) == "play") OtvBgmNativeFade(outgoing,div);
+        else OtvBgmNativeStopLane(outgoing,"opposite_slot");
+    }
+    otvLog("BGM_NATIVE_PLAY task=" + t.id + " lane=" + incoming.number + " id=" + id
+        + " div=" + div + " gain=" + player.volume + " tick=" + OTV_TICK);
+}
+
+function OtvBgmNativeStop(div)
+{
+    OTV_NATIVE_BGM_CURRENT = -1;
+    for(var i = 0; i < 2; i++)
+    {
+        var lane = OTV_NATIVE_BGM_LANES[i];
+        if(div == 0) OtvBgmNativeStopLane(lane,"immediate");
+        else if(OtvBgmNativeStatus(lane) == "play") OtvBgmNativeFade(lane,div);
+    }
+}
+
+function OtvBgmNativeDispatch(t)
+{
+    if(!OtvBgmNativeApplies(t)) return false;
+    try
+    {
+        OtvBgmNativeBind();
+        // A previous ordinary single-lane fade must not keep controlling the adopted buffer.
+        OTV_BGM_FADE = null;
+        OtvBgmNativeTick();
+        var div = otvInt(t.div,0);
+        var wait = otvInt(otvTaskProp(t,"Wait"),0);
+        if(div < 0 || wait == 1)
+            throw new Exception("unverified route BGM Div or Wait");
+        if(t.task_type == "BgmPlay") OtvBgmNativePlay(t,otvInt(t.bgm_id,-1),div);
+        else OtvBgmNativeStop(div);
+        otvEndTask(t);
+    }
+    catch(e) { otvFail("bgm_native:" + e.message); }
+    return true;
+}
+
+function OtvBgmNativeTransitionActive()
+{
+    return OTV_NATIVE_BGM_LANES !== null
+        && (OTV_NATIVE_BGM_LANES[0].fade !== null || OTV_NATIVE_BGM_LANES[1].fade !== null);
+}
+
+function OtvBgmNativeCancel()
+{
+    if(OTV_NATIVE_BGM_LANES === null) return;
+    for(var i = 0; i < 2; i++)
+        OtvBgmNativeStopLane(OTV_NATIVE_BGM_LANES[i],"cancel");
+    OTV_NATIVE_BGM_LANES = null;
+    OTV_NATIVE_BGM_CURRENT = -1;
+}
+

@@ -1,0 +1,3186 @@
+// K13 portable state checkpoint/restore for the existing R source player and
+// the R product session that owns it.
+//
+// v3 is a versioned, stable-ID state contract:
+//   * source identities and relative offsets, never save-slot numbers;
+//   * per-world memory domains with alias identity and guest dirty writes;
+//   * route/world/view/frame/counter state and guest dirty writes;
+//   * both the committed wait record offset and its resume cursor;
+//   * a pure future source-event plan (next record/segment boundaries);
+//   * a fresh-callback gate and a portable extension section for presentation /
+//     media adapters. Runtime objects, callback closures, host pointers,
+//     Layer/Bitmap handles, allocators and source bytes are never portable;
+//     they are re-created by the restore path.
+//
+// A session restore is fresh-process/fresh-scheduler only unless a future
+// adapter explicitly drains existing callbacks. Old callbacks must not revive.
+
+var RSceneSaveRestoreVersion = 'r-scene-save-restore/3';
+var RSceneSaveRestoreLegacyVersion = 'r-scene-save-restore/1';
+var RSceneSaveRestoreLegacyVersion2 = 'r-scene-save-restore/2';
+var RSceneSaveRestoreStateVersion = 'r-scene-source-state/3';
+var RSceneSaveRestoreSessionSchema = 'r-scene-session-binding/2';
+var RSceneSaveRestoreExtensionSchema = 'r-scene-portable-extension/2';
+var RSSRMemoryWriteTrackerProbeDone = 0;
+
+function RSSRIsFunction(v)
+{
+    if(RSSRMissing(v)) return 0;
+    try { if(v instanceof 'Function') return 1; } catch(e1) { }
+    try { return (typeof v == 'Function') ? 1 : 0; } catch(e2) { }
+    return 0;
+}
+
+function RSSRFormatValid(value)
+{
+    var v = '' + value;
+    return (v == RSceneSaveRestoreVersion || v == RSceneSaveRestoreLegacyVersion2
+        || v == RSceneSaveRestoreLegacyVersion) ? 1 : 0;
+}
+
+function RSSRFormatUsesMemoryDomains(value)
+{
+    return ('' + value) == RSceneSaveRestoreVersion ? 1 : 0;
+}
+
+function RSSRStringArray(value)
+{
+    if(RSSRMissing(value) || RSSRMissing(value.count)) return 0;
+    for(var i = 0; i < value.count; i++)
+        if(typeof value[i] != 'String') return 0;
+    return 1;
+}
+
+function RSSRValidateExtension(ext)
+{
+    if(RSSRMissing(ext)) return %[ok:1, present:0];
+    if(typeof ext != 'Object') return RSSRFailure('R_EXTENSION_INVALID', 'not an object');
+    if(RSSRMissing(ext.schema) || ('' + ext.schema) == '')
+        return RSSRFailure('R_EXTENSION_SCHEMA_MISSING');
+    if(RSSRMissing(ext.version) || ('' + ext.version) == '')
+        return RSSRFailure('R_EXTENSION_VERSION_MISSING');
+    if(!RSSRStringArray(ext.lines))
+        return RSSRFailure('R_EXTENSION_LINES_INVALID', '' + ext.schema);
+    return %[ok:1, present:1, schema:'' + ext.schema, version:'' + ext.version,
+        line_count:0 + ext.lines.count];
+}
+
+function RSSRMissing(v)
+{
+    var t = typeof v;
+    return t == 'void' || t == 'undefined' || t == 'Undefined' || v === null;
+}
+
+function RSSRInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+function RSSRText(v)
+{
+    return RSSRMissing(v) ? '' : ('' + v);
+}
+
+function RSSRFailure(code, detail)
+{
+    var out = %[ok:0, code:'' + code];
+    if(!RSSRMissing(detail)) out.detail = '' + detail;
+    return out;
+}
+
+function RSSRMemoryDirtyTrackerMark(memory, address)
+{
+    if(RSSRMissing(memory) || !RSSRInteger(address) || address < 0
+       || address > 0xffffffff) return -1;
+    if(RSSRMissing(memory.dirty_key_tracking_complete)
+       || memory.dirty_key_tracking_complete != 1) return 0;
+    if(RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_keys.count) || RSSRMissing(memory.dirty_key_index))
+        return -1;
+    var key = '' + address;
+    if(!RSSRMissing(memory.read_sample_overrides)
+       && memory.read_sample_overrides[key] == 1)
+        memory.read_sample_overrides[key] = 0;
+    if(typeof memory.dirty_key_index[key] == 'undefined')
+    {
+        memory.dirty_key_index[key] = 1;
+        memory.dirty_keys.push(0 + address);
+    }
+    return 1;
+}
+
+function RSSRTrackedSceneMemWrite8(memory, address, value)
+{
+    var original = RScenePlayerGlobal('RSSROriginalSceneMemWrite8');
+    if(!RSSRIsFunction(original))
+        throw new global.Exception('R_SAVE_MEMORY_WRITE_TRACKER_ORIGINAL_MISSING');
+    original(memory, address, value);
+    if(RSSRMemoryDirtyTrackerMark(memory, address) < 0)
+        throw new global.Exception('R_SAVE_MEMORY_WRITE_TRACKER_STATE_INVALID');
+    PFRTrackedMemoryWriteAfterTracker(memory, address, memory.dirty['' + address]);
+}
+
+function RSSRTrackedMemoryWrite8(memory, address, value)
+{
+    var original = RScenePlayerGlobal('RSSROriginalMemoryWrite8');
+    if(!RSSRIsFunction(original))
+        throw new global.Exception('R_SAVE_CANONICAL_WRITE8_TRACKER_ORIGINAL_MISSING');
+    original(memory, address, value);
+    if(RSSRMemoryDirtyTrackerMark(memory, address) < 0)
+        throw new global.Exception('R_SAVE_CANONICAL_WRITE8_TRACKER_STATE_INVALID');
+    PFRTrackedMemoryWriteAfterTracker(memory, address, memory.dirty['' + address]);
+}
+
+function RSSRTrackedMemoryWrite32(memory, address, value)
+{
+    var original = RScenePlayerGlobal('RSSROriginalMemoryWrite32');
+    if(!RSSRIsFunction(original))
+        throw new global.Exception('R_SAVE_CANONICAL_WRITE32_TRACKER_ORIGINAL_MISSING');
+    original(memory, address, value);
+    for(var i = 0; i < 4; i++)
+    {
+        var byteAddress = (0 + address) + i;
+        if(RSSRMemoryDirtyTrackerMark(memory, byteAddress) < 0)
+            throw new global.Exception('R_SAVE_CANONICAL_WRITE32_TRACKER_STATE_INVALID');
+        PFRTrackedMemoryWriteAfterTracker(memory, byteAddress,
+            memory.dirty['' + byteAddress]);
+    }
+}
+
+function RSSRInstallMemoryWriteTracking()
+{
+    var sceneWrite = RScenePlayerGlobal('RSceneMemWrite8');
+    if(!RSSRIsFunction(sceneWrite))
+        return RSSRFailure('R_RESTORE_MEMORY_WRITE8_API_MISSING');
+    var sceneWrapper = RScenePlayerGlobal('RSSRTrackedSceneMemWrite8');
+    if(sceneWrite !== sceneWrapper)
+    {
+        global.RSSROriginalSceneMemWrite8 = sceneWrite;
+        global.RSceneMemWrite8 = RSSRTrackedSceneMemWrite8;
+    }
+    else if(!RSSRIsFunction(RScenePlayerGlobal('RSSROriginalSceneMemWrite8')))
+        return RSSRFailure('R_RESTORE_MEMORY_WRITE8_ORIGINAL_MISSING');
+
+    var memoryWrite8 = RScenePlayerGlobal('RMemoryWrite8');
+    if(!RSSRMissing(memoryWrite8))
+    {
+        if(!RSSRIsFunction(memoryWrite8))
+            return RSSRFailure('R_RESTORE_CANONICAL_WRITE8_API_INVALID');
+        var memoryWrite8Wrapper = RScenePlayerGlobal('RSSRTrackedMemoryWrite8');
+        if(memoryWrite8 !== memoryWrite8Wrapper)
+        {
+            global.RSSROriginalMemoryWrite8 = memoryWrite8;
+            global.RMemoryWrite8 = RSSRTrackedMemoryWrite8;
+        }
+        else if(!RSSRIsFunction(RScenePlayerGlobal('RSSROriginalMemoryWrite8')))
+            return RSSRFailure('R_RESTORE_CANONICAL_WRITE8_ORIGINAL_MISSING');
+    }
+
+    var memoryWrite32 = RScenePlayerGlobal('RMemoryWrite32');
+    if(!RSSRMissing(memoryWrite32))
+    {
+        if(!RSSRIsFunction(memoryWrite32))
+            return RSSRFailure('R_RESTORE_CANONICAL_WRITE32_API_INVALID');
+        var memoryWrite32Wrapper = RScenePlayerGlobal('RSSRTrackedMemoryWrite32');
+        if(memoryWrite32 !== memoryWrite32Wrapper)
+        {
+            global.RSSROriginalMemoryWrite32 = memoryWrite32;
+            global.RMemoryWrite32 = RSSRTrackedMemoryWrite32;
+        }
+        else if(!RSSRIsFunction(RScenePlayerGlobal('RSSROriginalMemoryWrite32')))
+            return RSSRFailure('R_RESTORE_CANONICAL_WRITE32_ORIGINAL_MISSING');
+    }
+    return %[ok:1];
+}
+
+function RSSRMemoryWriteTrackingRuntimeProbe()
+{
+    var memory = %[canonical:0,
+        regions:[%[base:4096, size:2, writable:1]], dirty:%[],
+        dirty_keys:[], dirty_key_index:%[], dirty_key_tracking_complete:1];
+    var write = RScenePlayerGlobal('RSceneMemWrite8');
+    if(!RSSRIsFunction(write)) return RSSRFailure('R_SAVE_MEMORY_WRITE8_TRACKER_PROBE_API');
+    try
+    {
+        write(memory, 4096, 17);
+        write(memory, 4096, 18);
+        write(memory, 4097, 29);
+    }
+    catch(eProbe)
+    {
+        return RSSRFailure('R_SAVE_MEMORY_WRITE8_TRACKER_PROBE_EXCEPTION', RSSRText(eProbe));
+    }
+    if(RSSRMissing(memory.dirty['4096']) || memory.dirty['4096'] != 18
+       || RSSRMissing(memory.dirty['4097']) || memory.dirty['4097'] != 29
+       || memory.dirty_keys.count != 2 || memory.dirty_keys[0] != 4096
+       || memory.dirty_keys[1] != 4097
+       || memory.dirty_key_index['4096'] != 1 || memory.dirty_key_index['4097'] != 1)
+        return RSSRFailure('R_SAVE_MEMORY_WRITE8_TRACKER_PROBE_MISMATCH');
+    var canonicalProbe = 0;
+    var canonicalKeys = 0;
+    var makeCanonical = RScenePlayerGlobal('RMemoryCreate');
+    var read8 = RScenePlayerGlobal('RMemoryRead8');
+    var read32 = RScenePlayerGlobal('RMemoryRead32');
+    var write8 = RScenePlayerGlobal('RMemoryWrite8');
+    var write32 = RScenePlayerGlobal('RMemoryWrite32');
+    if(RSSRIsFunction(makeCanonical) && RSSRIsFunction(read8)
+       && RSSRIsFunction(read32) && RSSRIsFunction(write8)
+       && RSSRIsFunction(write32))
+    {
+        var region = %[base:4096, size:6, writable:1,
+            bytes:[0, 0, 0, 0, 0, 0], known:[1, 1, 1, 1, 1, 1]];
+        region.read_byte = RSSRSparseRegionReadByte incontextof region;
+        var canonicalMemory = void;
+        try { canonicalMemory = makeCanonical([region]); }
+        catch(eCanonicalCreate) { return RSSRFailure('R_SAVE_CANONICAL_TRACKER_PROBE_CREATE', RSSRText(eCanonicalCreate)); }
+        if(RSSRMissing(canonicalMemory) || RSSRMissing(canonicalMemory.dirty))
+            return RSSRFailure('R_SAVE_CANONICAL_TRACKER_PROBE_MEMORY_INVALID');
+        canonicalMemory.canonical = 1;
+        canonicalMemory.dirty_keys = [];
+        canonicalMemory.dirty_key_index = %[];
+        canonicalMemory.dirty_key_tracking_complete = 1;
+        try
+        {
+            write(canonicalMemory, 4096, 17);
+            write(canonicalMemory, 4096, 18);
+            write(canonicalMemory, 4097, 29);
+            write32(canonicalMemory, 4098, 16909060);
+        }
+        catch(eCanonicalWrite)
+        {
+            return RSSRFailure('R_SAVE_CANONICAL_TRACKER_PROBE_EXCEPTION', RSSRText(eCanonicalWrite));
+        }
+        if(canonicalMemory.dirty_keys.count != 6
+           || canonicalMemory.dirty['4096'] != 18 || canonicalMemory.dirty['4097'] != 29
+           || canonicalMemory.dirty['4098'] != 4 || canonicalMemory.dirty['4099'] != 3
+           || canonicalMemory.dirty['4100'] != 2 || canonicalMemory.dirty['4101'] != 1)
+            return RSSRFailure('R_SAVE_CANONICAL_TRACKER_PROBE_MISMATCH');
+        for(var ci = 0; ci < 6; ci++)
+        {
+            var address = 4096 + ci;
+            var key = '' + address;
+            if(canonicalMemory.dirty_keys[ci] != address
+               || typeof canonicalMemory.dirty_key_index[key] == 'undefined')
+                return RSSRFailure('R_SAVE_CANONICAL_TRACKER_PROBE_KEY_MISMATCH', 'index=' + ci);
+        }
+        canonicalProbe = 1;
+        canonicalKeys = canonicalMemory.dirty_keys.count;
+    }
+    return %[ok:1, method:'TJS2_dictionary_key_array', unique_keys:2,
+        repeated_address_updates:1, canonical_probe:canonicalProbe,
+        canonical_tracked_keys:canonicalKeys];
+}
+
+function RSSRMemoryReadSampleRuntimeProbe()
+{
+    var makeCanonical = RScenePlayerGlobal('RMemoryCreate');
+    var read8 = RScenePlayerGlobal('RMemoryRead8');
+    var write8 = RScenePlayerGlobal('RMemoryWrite8');
+    if(!RSSRIsFunction(makeCanonical) || !RSSRIsFunction(read8)
+       || !RSSRIsFunction(write8))
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_API_MISSING');
+    var region = %[base:8192, size:3, writable:1,
+        bytes:[11, 22, 33], known:[1, 1, 1]];
+    region.read_byte = RSSRSparseRegionReadByte incontextof region;
+    var memory = void;
+    try { memory = makeCanonical([region]); }
+    catch(eCreate) { return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_CREATE', RSSRText(eCreate)); }
+    if(RSSRMissing(memory) || RSSRMissing(memory.dirty))
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_MEMORY_INVALID');
+    memory.canonical = 1;
+    memory.dirty_keys = [];
+    memory.dirty_key_index = %[];
+    memory.dirty_key_tracking_complete = 1;
+    memory.read_sample_overrides = %[];
+    var ranges = [%[base:8192, size:3]];
+    var clean = RSSRMemoryReadSamplesSnapshot(memory, void, ranges);
+    if(RSSRMissing(clean) || clean.ok != 1 || clean.rows.count != 3
+       || clean.stats.succeeded != 3 || clean.stats.failed != 0
+       || clean.rows[0].byte_value != 11 || clean.rows[1].byte_value != 22
+       || clean.rows[2].byte_value != 33)
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_CLEAN_MISMATCH');
+    try { write8(memory, 8193, 44); }
+    catch(eWrite) { return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_WRITE', RSSRText(eWrite)); }
+    var written = RSSRMemoryReadSamplesSnapshot(memory, void, ranges);
+    if(RSSRMissing(written) || written.ok != 1 || written.rows.count != 2
+       || written.stats.dirty_covered != 1)
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_DIRTY_CLASSIFICATION');
+    memory.read_sample_overrides['8193'] = 1;
+    var restoredSample = RSSRMemoryReadSamplesSnapshot(memory, void, ranges);
+    if(RSSRMissing(restoredSample) || restoredSample.ok != 1
+       || restoredSample.rows.count != 3 || restoredSample.stats.dirty_covered != 0
+       || restoredSample.rows[1].guest_address != 8193
+       || restoredSample.rows[1].byte_value != 44)
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_OVERRIDE_MISMATCH');
+    return %[ok:1, method:'RMemoryRead8_sparse_reader_with_dirty_sample_override',
+        clean_bytes:clean.rows.count, real_write_excluded:1, restored_sample_included:1];
+}
+
+function RSceneSaveRestoreMemoryWriteTrackerPreflight()
+{
+    if(RSSRMemoryWriteTrackerProbeDone == 1)
+        return %[ok:1, already_probed:1, method:'TJS2_dictionary_key_array'];
+    var install = RSSRInstallMemoryWriteTracking();
+    if(RSSRMissing(install) || install.ok != 1)
+        return RSSRFailure('R_SAVE_MEMORY_WRITE_TRACKER_INSTALL_FAILED',
+            RSSRMissing(install) ? 'void' : RSSRText(install.code));
+    var probe = RSSRMemoryWriteTrackingRuntimeProbe();
+    if(RSSRMissing(probe) || probe.ok != 1)
+        return RSSRFailure('R_SAVE_MEMORY_WRITE_TRACKER_PROBE_FAILED',
+            RSSRMissing(probe) ? 'void' : RSSRText(probe.code));
+    var sampleProbe = RSSRMemoryReadSampleRuntimeProbe();
+    if(RSSRMissing(sampleProbe) || sampleProbe.ok != 1)
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_PROBE_FAILED',
+            RSSRMissing(sampleProbe) ? 'void' : RSSRText(sampleProbe.code));
+    RSSRMemoryWriteTrackerProbeDone = 1;
+    try { Debug.message('[RNP][MEM_WRITE_TRACKER_API] ok=1 method=TJS2_dictionary_key_array unique_keys='
+        + probe.unique_keys + ' repeated_address_updates=' + probe.repeated_address_updates
+        + ' canonical_probe=' + probe.canonical_probe
+        + ' canonical_tracked_keys=' + probe.canonical_tracked_keys
+        + ' read_sample_api=1 sample_method=' + sampleProbe.method
+        + ' clean_sample_bytes=' + sampleProbe.clean_bytes
+        + ' real_write_excluded=' + sampleProbe.real_write_excluded
+        + ' restored_sample_included=' + sampleProbe.restored_sample_included); }
+    catch(eTrackerLog) { }
+    return %[ok:1, already_probed:0, method:'TJS2_dictionary_key_array',
+        unique_keys:probe.unique_keys, repeated_address_updates:probe.repeated_address_updates,
+        canonical_probe:probe.canonical_probe,
+        canonical_tracked_keys:probe.canonical_tracked_keys,
+        read_sample_api:1, sample_method:sampleProbe.method,
+        clean_sample_bytes:sampleProbe.clean_bytes,
+        real_write_excluded:sampleProbe.real_write_excluded,
+        restored_sample_included:sampleProbe.restored_sample_included];
+}
+
+function RSSRMemoryDirtyTrackerReset(memory)
+{
+    if(RSSRMissing(memory)) return 0;
+    memory.dirty = %[];
+    memory.dirty_keys = [];
+    memory.dirty_key_index = %[];
+    memory.dirty_key_tracking_complete = 1;
+    memory.read_sample_overrides = %[];
+    PFRResetReferenceRows(memory);
+    return 1;
+}
+
+function RSSRWaitSnapshot(wait, sourceBase, sourceEnd)
+{
+    if(RSSRMissing(wait)) return %[present:0];
+    if(RSSRMissing(wait.tag) || ('' + wait.tag) != 'text') return void;
+    if(!RSSRInteger(wait.resume_cursor) || wait.resume_cursor < sourceBase
+       || wait.resume_cursor > sourceEnd) return void;
+    var ms = 0;
+    if(!RSSRMissing(wait.ms))
+    {
+        if(!RSSRInteger(wait.ms) || wait.ms < 0) return void;
+        ms = 0 + wait.ms;
+    }
+    var resumeOffset = (0 + wait.resume_cursor) - (0 + sourceBase);
+    var sourceOffset = resumeOffset;
+    if(!RSSRMissing(wait.source_offset))
+    {
+        if(!RSSRInteger(wait.source_offset) || wait.source_offset < 0) return void;
+        sourceOffset = 0 + wait.source_offset;
+    }
+    return %[present:1, tag:'text', ms:ms,
+        source_offset:sourceOffset, resume_offset:resumeOffset];
+}
+
+function RSSRViewFindWorld(state, sourceKey)
+{
+    var session = state.cross_source;
+    var row = RSBTFindSourceRow(session, sourceKey);
+    if(RSSRMissing(row) || RSSRMissing(row.world)) return void;
+    return row.world;
+}
+
+function RSSRMemoryRegionSnapshot(memory)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.regions)
+       || RSSRMissing(memory.regions.count)) return void;
+    var rows = [];
+    for(var i = 0; i < memory.regions.count; i++)
+    {
+        var r = memory.regions[i];
+        if(RSSRMissing(r) || !RSSRInteger(r.base) || !RSSRInteger(r.size) || r.size <= 0)
+            return void;
+        rows.push(%[guest_base:0 + r.base, size:0 + r.size,
+            writable:(RSSRInteger(r.writable) ? (0 + r.writable) : -1),
+            kind:RSSRText(r.kind), source_sha256:RSSRText(r.source_original_sha256)]);
+    }
+    return rows;
+}
+
+function R08RSSRTrace(stage, detail)
+{
+    try { Debug.message('[RSSR][CAPTURE_TRACE] stage=' + stage + ' ' + detail); }
+    catch(eTrace) { }
+}
+function RSSRMemoryWritesSnapshot(memory)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.dirty)) return void;
+    var rows = [];
+    if(RSSRMissing(memory.regions) || RSSRMissing(memory.regions.count)) return void;
+    R08RSSRTrace('writes_snapshot_begin', 'keys=' + (RSSRMissing(memory.dirty_keys) ? -1 : memory.dirty_keys.count));
+    if(!RSSRMissing(memory.dirty_key_tracking_complete)
+       && memory.dirty_key_tracking_complete == 1
+       && !RSSRMissing(memory.dirty_keys) && !RSSRMissing(memory.dirty_keys.count)
+       && !RSSRMissing(memory.dirty_key_index))
+    {
+        var regionIndex = [];
+        for(var ri = 0; ri < memory.regions.count; ri++)
+        {
+            var r = memory.regions[ri];
+            if(RSSRMissing(r) || !RSSRInteger(r.base) || !RSSRInteger(r.size)
+               || r.base < 0 || r.size <= 0 || r.base > 0xffffffff
+               || r.size > 0x100000000 - r.base) return void;
+            var item = %[base:0 + r.base, end:(0 + r.base) + (0 + r.size)];
+            var at = regionIndex.count;
+            regionIndex.push(item);
+            while(at > 0 && regionIndex[at - 1].base > item.base)
+            {
+                regionIndex[at] = regionIndex[at - 1];
+                at--;
+            }
+            regionIndex[at] = item;
+        }
+        var prefixEnd = 0;
+        for(var pi = 0; pi < regionIndex.count; pi++)
+        {
+            if(regionIndex[pi].end > prefixEnd) prefixEnd = regionIndex[pi].end;
+            regionIndex[pi].prefix_end = prefixEnd;
+        }
+        var nativeBuildWrites = RScenePlayerGlobal('RSSRNativeBuildMemoryWriteRows');
+        if(RSSRIsFunction(nativeBuildWrites))
+        {
+            var nativeBuildResult = void;
+            try { nativeBuildResult = nativeBuildWrites(memory, void, regionIndex); }
+            catch(eNativeBuildWrites) { nativeBuildResult = void; }
+            if(!RSSRMissing(nativeBuildResult)
+               && nativeBuildResult.supported == 1)
+            {
+                if(nativeBuildResult.ok != 1) return void;
+                if(!RSSRMissing(nativeBuildResult.rows)
+                   && !RSSRMissing(nativeBuildResult.rows.count)
+                   && RSSRInteger(nativeBuildResult.rows_built)
+                   && (0 + nativeBuildResult.rows_built) == memory.dirty_keys.count
+                   && nativeBuildResult.rows.count == memory.dirty_keys.count)
+                {
+                    R08RSSRTrace('writes_snapshot_end', 'rows=' + nativeBuildResult.rows.count
+                        + ' method=v2link_native');
+                    return nativeBuildResult.rows;
+                }
+            }
+        }
+        var seen = %[];
+        for(var ki = 0; ki < memory.dirty_keys.count; ki++)
+        {
+            if(ki == 49999 || ki == 99999 || ki == 149999 || ki == 199999)
+                R08RSSRTrace('writes_snapshot_progress', 'rows=' + (ki + 1) + ' total=' + memory.dirty_keys.count);
+            var address = memory.dirty_keys[ki];
+            if(!RSSRInteger(address) || address < 0 || address > 0xffffffff) return void;
+            var key = '' + address;
+            if(typeof seen[key] != 'undefined'
+               || typeof memory.dirty_key_index[key] == 'undefined'
+               || typeof memory.dirty[key] == 'undefined') return void;
+            var value = memory.dirty[key];
+            if(!RSSRInteger(value) || value < 0 || value > 255) return void;
+            var lo = 0;
+            var hi = regionIndex.count;
+            while(lo < hi)
+            {
+                var mid = Math.floor((lo + hi) / 2);
+                if(regionIndex[mid].base <= address) lo = mid + 1;
+                else hi = mid;
+            }
+            if(lo <= 0 || regionIndex[lo - 1].prefix_end <= address) return void;
+            seen[key] = 1;
+            rows.push(%[guest_address:0 + address, byte_value:0 + value]);
+        }
+        R08RSSRTrace('writes_snapshot_end', 'rows=' + rows.count);
+        return rows;
+    }
+    // TJS2 does not provide JavaScript-style `for ... in` dictionary iteration.
+    // Walk mapped guest addresses and query the dirty dictionary directly. This
+    // preserves every dirty byte without depending on an unsupported iterator.
+    // The address set also prevents duplicate output when region descriptors overlap.
+    var seenFallback = %[];
+    for(var rindex = 0; rindex < memory.regions.count; rindex++)
+    {
+        var region = memory.regions[rindex];
+        if(RSSRMissing(region) || !RSSRInteger(region.base)
+           || !RSSRInteger(region.size) || region.base < 0 || region.size <= 0
+           || region.base > 0xffffffff || region.size > 0x100000000 - region.base)
+            return void;
+        for(var offset = 0; offset < region.size; offset++)
+        {
+            var address = (0 + region.base) + offset;
+            var key = '' + address;
+            if(typeof memory.dirty[key] != 'undefined')
+            {
+                if(!RSSRMissing(memory.read_sample_overrides)
+                   && memory.read_sample_overrides[key] == 1) continue;
+                if(typeof seenFallback[key] != 'undefined') continue;
+                var value = memory.dirty[key];
+                if(!RSSRInteger(value) || value < 0 || value > 255) return void;
+                seenFallback[key] = 1;
+                rows.push(%[guest_address:address, byte_value:0 + value]);
+            }
+        }
+    }
+    return rows;
+}
+
+function RSSRMemoryReadSamplesSnapshot(memory, referenceRows, ranges)
+{
+    var rows = [];
+    var stats = %[requested:0, attempted:0, succeeded:0, failed:0,
+        dirty_covered:0, unmapped:0, reference:(RSSRMissing(referenceRows) ? 0 : 1)];
+    if(RSSRMissing(memory) || RSSRMissing(memory.regions)
+       || RSSRMissing(memory.regions.count))
+        return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_MEMORY_MISSING');
+    R08RSSRTrace('read_samples_begin', 'reference=' + (RSSRMissing(referenceRows) ? 0 : referenceRows.count) + ' ranges=' + (RSSRMissing(ranges) ? 0 : ranges.count));
+    var addresses = [];
+    if(!RSSRMissing(referenceRows))
+    {
+        if(RSSRMissing(referenceRows.count))
+            return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_REFERENCE_INVALID');
+        for(var ri = 0; ri < referenceRows.count; ri++)
+        {
+            var ref = referenceRows[ri];
+            if(RSSRMissing(ref) || !RSSRInteger(ref.guest_address)
+               || !RSSRInteger(ref.byte_value) || ref.guest_address < 0
+               || ref.guest_address > 0xffffffff || ref.byte_value < 0 || ref.byte_value > 255)
+                return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_REFERENCE_ROW_INVALID', 'index=' + ri);
+            addresses.push(0 + ref.guest_address);
+        }
+    }
+    else if(!RSSRMissing(ranges))
+    {
+        if(RSSRMissing(ranges.count))
+            return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_RANGES_INVALID');
+        for(var rg = 0; rg < ranges.count; rg++)
+        {
+            var range = ranges[rg];
+            if(RSSRMissing(range) || !RSSRInteger(range.base) || !RSSRInteger(range.size)
+               || range.base < 0 || range.base > 0xffffffff || range.size <= 0
+               || range.size > 0x100000000 - range.base)
+                return RSSRFailure('R_SAVE_MEMORY_READ_SAMPLE_RANGE_INVALID', 'index=' + rg);
+            for(var off = 0; off < range.size; off++) addresses.push((0 + range.base) + off);
+        }
+    }
+    R08RSSRTrace('read_samples_addresses_ready', 'count=' + addresses.count);
+    var read8 = RScenePlayerGlobal('RMemoryRead8');
+    var seen = %[];
+    for(var ai = 0; ai < addresses.count; ai++)
+    {
+        if(ai == 19999 || ai == 39999 || ai == 59999 || ai == 79999)
+            R08RSSRTrace('read_samples_progress', 'index=' + (ai + 1) + ' total=' + addresses.count
+                + ' attempted=' + stats.attempted + ' succeeded=' + stats.succeeded);
+        var address = addresses[ai];
+        var key = '' + address;
+        if(typeof seen[key] != 'undefined') continue;
+        seen[key] = 1;
+        stats.requested = stats.requested + 1;
+        var mapped = 0;
+        for(var mr = 0; mr < memory.regions.count; mr++)
+        {
+            var region = memory.regions[mr];
+            if(!RSSRMissing(region) && RSSRInteger(region.base) && RSSRInteger(region.size)
+               && address >= region.base && address < region.base + region.size)
+            { mapped = 1; break; }
+        }
+        if(mapped != 1) { stats.unmapped = stats.unmapped + 1; continue; }
+        var dirtyValuePresent = 0;
+        var sampleOverride = 0;
+        if(!RSSRMissing(memory.dirty)
+           && typeof memory.dirty[key] != 'undefined')
+            dirtyValuePresent = 1;
+        if(!RSSRMissing(memory.read_sample_overrides)
+           && memory.read_sample_overrides[key] == 1)
+            sampleOverride = 1;
+        // Current writes have their own complete tracked address set and must
+        // be compared there. A restored sample override remains a sample until
+        // a real write clears its override marker.
+        if(dirtyValuePresent == 1 && sampleOverride != 1)
+        { stats.dirty_covered = stats.dirty_covered + 1; continue; }
+        stats.attempted = stats.attempted + 1;
+        if(!RSSRIsFunction(read8)) { stats.failed = stats.failed + 1; continue; }
+        var value = void;
+        try { value = read8(memory, address); }
+        catch(eReadSample) { stats.failed = stats.failed + 1; continue; }
+        if(!RSSRInteger(value) || value < 0 || value > 255)
+        { stats.failed = stats.failed + 1; continue; }
+        rows.push(%[guest_address:0 + address, byte_value:0 + value]);
+        stats.succeeded = stats.succeeded + 1;
+    }
+    R08RSSRTrace('read_samples_end', 'rows=' + rows.count + ' attempted=' + stats.attempted + ' succeeded=' + stats.succeeded + ' failed=' + stats.failed + ' unmapped=' + stats.unmapped);
+    return %[ok:1, rows:rows, stats:stats];
+}
+
+function RSSRWorldKey(world)
+{
+    if(RSSRMissing(world) || RSSRMissing(world.bundle)) return '';
+    var sid = world.transition_source_id;
+    if(RSSRMissing(sid) || ('' + sid) == '') sid = world.bundle.id;
+    return RSBTSourceKey(world.bundle, sid);
+}
+
+function RSSRMemoryWritesReferenceSnapshot(memory, referenceWrites)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.dirty)
+       || RSSRMissing(memory.regions) || RSSRMissing(memory.regions.count)
+       || RSSRMissing(referenceWrites) || RSSRMissing(referenceWrites.count)
+       || !RSSRInteger(referenceWrites.count))
+        return RSSRFailure('R_SAVE_MEMORY_REFERENCE_WRITES_MISSING');
+    // TJS2 Dictionary has no count or enumeration API. The restore writer
+    // records successful keys in a parallel Array; compare both complete key
+    // sets and then read every byte from the live Dictionary.
+    if(RSSRMissing(memory.dirty_key_tracking_complete)
+       || memory.dirty_key_tracking_complete != 1
+       || RSSRMissing(memory.dirty_keys) || RSSRMissing(memory.dirty_keys.count)
+       || RSSRMissing(memory.dirty_key_index))
+        return RSSRFailure('R_SAVE_MEMORY_REFERENCE_KEY_TRACKING_UNAVAILABLE');
+    var expectedCount = 0 + referenceWrites.count;
+    var actualCount = 0 + memory.dirty_keys.count;
+    if(expectedCount < 0 || expectedCount > 1000000 || actualCount > 1000000)
+        return RSSRFailure('R_SAVE_MEMORY_REFERENCE_WRITE_COUNT_INVALID',
+            'expected=' + expectedCount + ' actual=' + actualCount);
+    Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=begin expected='
+        + expectedCount + ' actual=' + actualCount
+        + ' regions=' + memory.regions.count);
+    var pfrReferenceRows = PFRFastSnapshotReferenceRows(memory, referenceWrites);
+    if(!RSSRMissing(pfrReferenceRows))
+    {
+        Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=pfr_fast_return rows='
+            + pfrReferenceRows.count + ' expected=' + expectedCount + ' actual=' + actualCount
+            + ' key_source=pfr_live_reference_tracker');
+        return %[ok:1, rows:pfrReferenceRows, actual_count:actualCount,
+            reference_count:expectedCount, exact_reference_rows:1,
+            key_source:'pfr_live_reference_tracker'];
+    }
+    var referenceWasApplied = 0;
+    if(!RSSRMissing(memory.rssr_reference_write_state)
+       && memory.rssr_reference_write_state === referenceWrites)
+        referenceWasApplied = 1;
+    var fastPathCandidate = (referenceWasApplied == 1 && expectedCount == actualCount) ? 1 : 0;
+    Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=fast_gate candidate='
+        + fastPathCandidate + ' reference_applied=' + referenceWasApplied
+        + ' expected=' + expectedCount + ' actual=' + actualCount);
+    var appliedMismatchIndex = -1;
+    var appliedMismatchReason = 'none';
+    if(referenceWasApplied == 1 && expectedCount == actualCount)
+    {
+        var appliedRowsExact = 1;
+        var fastProgressAt = 50000;
+        for(var fi = 0; fi < actualCount; fi++)
+        {
+            var appliedAddress = memory.dirty_keys[fi];
+            if(!RSSRInteger(appliedAddress) || appliedAddress < 0
+               || appliedAddress > 0xffffffff)
+            { appliedRowsExact = 0; appliedMismatchIndex = fi;
+                appliedMismatchReason = 'invalid_address'; break; }
+            var appliedKey = '' + appliedAddress;
+            if(typeof memory.dirty_key_index[appliedKey] == 'undefined'
+               || typeof memory.dirty[appliedKey] == 'undefined')
+            { appliedRowsExact = 0; appliedMismatchIndex = fi;
+                appliedMismatchReason = 'tracked_key_or_value_missing'; break; }
+            var appliedValue = memory.dirty[appliedKey];
+            var appliedReference = referenceWrites[fi];
+            if(!RSSRInteger(appliedValue) || appliedValue < 0 || appliedValue > 255
+               || RSSRMissing(appliedReference)
+               || !RSSRInteger(appliedReference.guest_address)
+               || !RSSRInteger(appliedReference.byte_value)
+               || appliedReference.byte_value < 0 || appliedReference.byte_value > 255
+               || appliedReference.guest_address != appliedAddress
+               || appliedReference.byte_value != appliedValue)
+            { appliedRowsExact = 0; appliedMismatchIndex = fi;
+                appliedMismatchReason = 'live_row_differs_from_reference'; break; }
+            if(fi + 1 == fastProgressAt)
+            {
+                Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=fast_progress rows='
+                    + (fi + 1) + ' total=' + actualCount);
+                fastProgressAt = fastProgressAt + 50000;
+            }
+        }
+        if(appliedRowsExact == 1)
+        {
+            Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=fast_match rows='
+                + actualCount);
+            // This exact reference array was applied during restore through
+            // RSSRRestoreMemoryDomainWriteByte, which checked each address against writable
+            // mapped regions. Recheck live key/value identity, then reuse the
+            // rows instead of rebuilding one Dictionary per byte.
+            Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=return rows='
+                + referenceWrites.count + ' expected=' + expectedCount
+                + ' actual=' + actualCount + ' exact_reference=1');
+            return %[ok:1, rows:referenceWrites, actual_count:actualCount,
+                reference_count:expectedCount, exact_reference_rows:1,
+                key_source:'restored_reference_identity'];
+        }
+        Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=fast_reject index='
+            + appliedMismatchIndex + ' reason=' + appliedMismatchReason);
+    }
+    Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=fallback_begin reason='
+        + ((fastPathCandidate == 1) ? 'live_reference_mismatch' : 'fast_gate_rejected'));
+    var regionIndex = [];
+    for(var ri = 0; ri < memory.regions.count; ri++)
+    {
+        var region = memory.regions[ri];
+        if(RSSRMissing(region) || !RSSRInteger(region.base) || !RSSRInteger(region.size)
+           || region.base < 0 || region.size <= 0 || region.base > 0xffffffff
+           || region.size > 0x100000000 - region.base)
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_REGION_INVALID', 'index=' + ri);
+        var indexed = %[base:0 + region.base, end:(0 + region.base) + (0 + region.size)];
+        var insertAt = regionIndex.count;
+        regionIndex.push(indexed);
+        while(insertAt > 0 && regionIndex[insertAt - 1].base > indexed.base)
+        {
+            regionIndex[insertAt] = regionIndex[insertAt - 1];
+            insertAt--;
+        }
+        regionIndex[insertAt] = indexed;
+    }
+    // Region descriptors are preserved as-is; distinct descriptors can
+    // overlap. Writes are keyed by guest address and emitted once. Prefix
+    // maxima let membership checks accept any overlapping interval in O(log n).
+    var prefixEnd = 0;
+    for(var oi = 0; oi < regionIndex.count; oi++)
+    {
+        if(regionIndex[oi].end > prefixEnd) prefixEnd = regionIndex[oi].end;
+        regionIndex[oi].prefix_end = prefixEnd;
+    }
+    var nativeBuildReferenceWrites = RScenePlayerGlobal('RSSRNativeBuildMemoryWriteRows');
+    if(RSSRIsFunction(nativeBuildReferenceWrites))
+    {
+        var nativeReferenceResult = void;
+        try { nativeReferenceResult = nativeBuildReferenceWrites(
+            memory, referenceWrites, regionIndex); }
+        catch(eNativeReferenceRows) { nativeReferenceResult = void; }
+        if(!RSSRMissing(nativeReferenceResult)
+           && nativeReferenceResult.supported == 1)
+        {
+            var nativeReferenceCode = RSSRInteger(nativeReferenceResult.code_id)
+                ? (0 + nativeReferenceResult.code_id) : -1;
+            var nativeReferenceIndex = RSSRInteger(nativeReferenceResult.index)
+                ? (0 + nativeReferenceResult.index) : -1;
+            if(nativeReferenceResult.ok != 1
+               && RSSRInteger(nativeReferenceIndex) && nativeReferenceIndex >= 0
+               && nativeReferenceIndex < actualCount)
+            {
+                if(nativeReferenceCode == 1)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_ADDRESS_INVALID',
+                        'index=' + nativeReferenceIndex);
+                if(nativeReferenceCode == 2)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_DUPLICATE',
+                        'index=' + nativeReferenceIndex);
+                if(nativeReferenceCode == 3)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_TRACKED_WRITE_MISSING',
+                        'index=' + nativeReferenceIndex);
+                if(nativeReferenceCode == 4)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_VALUE_INVALID',
+                        'index=' + nativeReferenceIndex);
+                if(nativeReferenceCode == 5)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_REGION_MISSING',
+                        'index=' + nativeReferenceIndex);
+            }
+            var nativeReferenceExact = RSSRInteger(nativeReferenceResult.exact_reference_rows)
+                ? (0 + nativeReferenceResult.exact_reference_rows) : -1;
+            if(nativeReferenceResult.ok == 1
+               && RSSRInteger(nativeReferenceResult.actual_count)
+               && (0 + nativeReferenceResult.actual_count) == actualCount
+               && RSSRInteger(nativeReferenceResult.reference_count)
+               && (0 + nativeReferenceResult.reference_count) == expectedCount
+               && RSSRInteger(nativeReferenceResult.rows_built)
+               && (0 + nativeReferenceResult.rows_built) == actualCount
+               && !RSSRMissing(nativeReferenceResult.rows)
+               && !RSSRMissing(nativeReferenceResult.rows.count)
+               && nativeReferenceResult.rows.count == actualCount
+               && (nativeReferenceExact == 0 || nativeReferenceExact == 1)
+               && (nativeReferenceExact != 1
+                   || nativeReferenceResult.rows === referenceWrites))
+            {
+                var nativeReferenceRows = nativeReferenceExact == 1
+                    ? referenceWrites : nativeReferenceResult.rows;
+                Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=return'
+                    + ' rows=' + nativeReferenceRows.count
+                    + ' expected=' + expectedCount + ' actual=' + actualCount
+                    + ' exact_reference=' + nativeReferenceExact
+                    + ' method=v2link_native');
+                return %[ok:1, rows:nativeReferenceRows, actual_count:actualCount,
+                    reference_count:expectedCount,
+                    exact_reference_rows:nativeReferenceExact,
+                    key_source:(nativeReferenceExact == 1
+                        ? 'restored_reference_identity' : 'tracked_dictionary_writes')];
+            }
+        }
+    }
+    var actualSet = %[];
+    var exactReferenceRows = (expectedCount == actualCount) ? 1 : 0;
+    for(var ai = 0; ai < actualCount; ai++)
+    {
+        var actualAddress = memory.dirty_keys[ai];
+        if(!RSSRInteger(actualAddress) || actualAddress < 0 || actualAddress > 0xffffffff)
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_ADDRESS_INVALID',
+                'index=' + ai);
+        var actualKey = '' + actualAddress;
+        if(typeof actualSet[actualKey] != 'undefined')
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_DUPLICATE',
+                'index=' + ai);
+        if(typeof memory.dirty_key_index[actualKey] == 'undefined'
+           || typeof memory.dirty[actualKey] == 'undefined')
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_TRACKED_WRITE_MISSING',
+                'index=' + ai);
+        var actualValue = memory.dirty[actualKey];
+        if(!RSSRInteger(actualValue) || actualValue < 0 || actualValue > 255)
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_VALUE_INVALID',
+                'index=' + ai);
+        var lo = 0;
+        var hi = regionIndex.count;
+        while(lo < hi)
+        {
+            var mid = Math.floor((lo + hi) / 2);
+            if(regionIndex[mid].base <= actualAddress) lo = mid + 1;
+            else hi = mid;
+        }
+        var mapped = (lo > 0 && regionIndex[lo - 1].prefix_end > actualAddress) ? 1 : 0;
+        if(mapped != 1)
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ACTUAL_WRITE_REGION_MISSING',
+                'index=' + ai);
+        actualSet[actualKey] = 1;
+        if(exactReferenceRows == 1)
+        {
+            var referenceRow = referenceWrites[ai];
+            if(RSSRMissing(referenceRow) || !RSSRInteger(referenceRow.guest_address)
+               || !RSSRInteger(referenceRow.byte_value)
+               || referenceRow.byte_value < 0 || referenceRow.byte_value > 255
+               || referenceRow.guest_address != actualAddress
+               || referenceRow.byte_value != actualValue)
+                exactReferenceRows = 0;
+        }
+    }
+    if(exactReferenceRows == 1)
+    {
+        // The restored writer already applied every referenced address through
+        // RSSRRestoreMemoryDomainWriteByte, which validates its mapped writable region. Preserve
+        // the saved rows only after verifying every live tracked key and byte.
+        // The caller can then compare this identity-marked set without creating
+        // a second 182k-row object array.
+        Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=return rows='
+            + referenceWrites.count + ' expected=' + expectedCount
+            + ' actual=' + actualCount + ' exact_reference=1');
+        return %[ok:1, rows:referenceWrites, actual_count:actualCount,
+            reference_count:expectedCount, exact_reference_rows:1,
+            key_source:'tracked_dictionary_writes'];
+    }
+    var rows = [];
+    for(var ri2 = 0; ri2 < actualCount; ri2++)
+    {
+        var rowAddress = memory.dirty_keys[ri2];
+        rows.push(%[guest_address:0 + rowAddress,
+            byte_value:0 + memory.dirty['' + rowAddress]]);
+    }
+    Debug.message('[RNP][MEM_WRITE_REFERENCE_SNAPSHOT] phase=return rows='
+        + rows.count + ' expected=' + expectedCount + ' actual=' + actualCount);
+    return %[ok:1, rows:rows, actual_count:actualCount,
+        reference_count:expectedCount, exact_reference_rows:0,
+        key_source:'tracked_dictionary_writes'];
+}
+
+function RSSRMemoryDomainSnapshot(memory, referenceWrites, useReference,
+    referenceSamples, sampleRanges)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.regions)
+       || RSSRMissing(memory.dirty)) return void;
+    var regions = RSSRMemoryRegionSnapshot(memory);
+    var writes = void;
+    var writesReferenceExact = 0;
+    if(useReference == 1)
+    {
+        var writeResult = RSSRMemoryWritesReferenceSnapshot(memory, referenceWrites);
+        if(RSSRMissing(writeResult) || writeResult.ok != 1) return writeResult;
+        writes = writeResult.rows;
+        if(!RSSRMissing(writeResult.exact_reference_rows)
+           && writeResult.exact_reference_rows == 1)
+            writesReferenceExact = 1;
+    }
+    else writes = RSSRMemoryWritesSnapshot(memory);
+    var readSampleResult = RSSRMemoryReadSamplesSnapshot(memory, referenceSamples, sampleRanges);
+    if(RSSRMissing(regions) || RSSRMissing(writes)
+       || RSSRMissing(readSampleResult) || readSampleResult.ok != 1) return void;
+    if(regions.count <= 0 || regions.count > 4096) return void;
+    if(writes.count > 1000000) return void;
+    return %[canonical:(RSSRInteger(memory.canonical) ? (0 + memory.canonical) : 0),
+        regions:regions, writes:writes, read_samples:readSampleResult.rows,
+        read_sample_stats:readSampleResult.stats, aliases:[],
+        writes_reference_exact:writesReferenceExact];
+}
+
+function RSSRMemoryDomainsSnapshot(state, referenceMemory, sampleRanges)
+{
+    if(RSSRMissing(state) || RSSRMissing(state.memory)
+       || RSSRMissing(state.worlds)) return RSSRFailure('R_SAVE_STATE_MEMORY_MISSING');
+    var useReference = RSSRMissing(referenceMemory) ? 0 : 1;
+    var referenceDomains = void;
+    if(useReference == 1)
+    {
+        referenceDomains = referenceMemory.domains;
+        if(RSSRMissing(referenceDomains) || RSSRMissing(referenceDomains.count)
+           || referenceDomains.count <= 0)
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAINS_MISSING');
+    }
+    var domains = [];
+    var worldRows = [];
+    var stateWrites = void;
+    var stateSamples = void;
+    if(useReference == 1)
+    {
+        if(RSSRMissing(referenceDomains[0]) || RSSRMissing(referenceDomains[0].writes))
+            return RSSRFailure('R_SAVE_MEMORY_REFERENCE_STATE_WRITES_MISSING');
+        stateWrites = referenceDomains[0].writes;
+        stateSamples = referenceDomains[0].read_samples;
+    }
+    var stateDomain = RSSRMemoryDomainSnapshot(state.memory, stateWrites, useReference,
+        stateSamples, sampleRanges);
+    if(RSSRMissing(stateDomain)) return RSSRFailure('R_SAVE_STATE_MEMORY_NOT_PORTABLE');
+    if(!RSSRMissing(stateDomain.ok) && stateDomain.ok != 1)
+        return RSSRFailure('R_SAVE_STATE_MEMORY_NOT_PORTABLE',
+            '' + stateDomain.code + ':' + stateDomain.detail);
+    stateDomain.id = 'd0';
+    domains.push(stateDomain);
+    for(var i = 0; i < state.worlds.count; i++)
+    {
+        var w = state.worlds[i];
+        if(RSSRMissing(w) || RSSRMissing(w.memory))
+            return RSSRFailure('R_SAVE_WORLD_MEMORY_MISSING', '' + i);
+        var found = -1;
+        for(var d = 0; d < domains.count; d++)
+            if(domains[d].memory === w.memory) { found = d; break; }
+        if(found < 0)
+        {
+            if(domains.count >= 8) return RSSRFailure('R_SAVE_MEMORY_DOMAIN_LIMIT');
+            var worldWrites = void;
+            var worldSamples = void;
+            if(useReference == 1)
+            {
+                if(domains.count >= referenceDomains.count)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAIN_COUNT_MISMATCH',
+                        'expected=' + referenceDomains.count + ' actual_more_than=' + domains.count);
+                var referenceDomain = referenceDomains[domains.count];
+                if(RSSRMissing(referenceDomain) || RSSRMissing(referenceDomain.writes))
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAIN_WRITES_MISSING',
+                        'index=' + domains.count);
+                worldWrites = referenceDomain.writes;
+                worldSamples = referenceDomain.read_samples;
+            }
+            var dom = RSSRMemoryDomainSnapshot(w.memory, worldWrites, useReference,
+                worldSamples, sampleRanges);
+            if(RSSRMissing(dom)) return RSSRFailure('R_SAVE_WORLD_MEMORY_NOT_PORTABLE', '' + i);
+            if(!RSSRMissing(dom.ok) && dom.ok != 1)
+                return RSSRFailure('R_SAVE_WORLD_MEMORY_NOT_PORTABLE',
+                    '' + dom.code + ':' + dom.detail);
+            dom.id = 'd' + (0 + domains.count);
+            domains.push(dom);
+            found = domains.count - 1;
+        }
+        var key = RSSRWorldKey(w);
+        var row = %[world_id:'' + w.id, world_index:0 + w.index,
+            source_key:key, domain:'' + domains[found].id];
+        worldRows.push(row);
+        domains[found].aliases.push(row);
+    }
+    if(useReference == 1 && domains.count != referenceDomains.count)
+        return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAIN_COUNT_MISMATCH',
+            'expected=' + referenceDomains.count + ' actual=' + domains.count);
+    return %[ok:1, domains:domains, world_domains:worldRows,
+        state_domain:'d0'];
+}
+
+function RSSRWaitPoint(state)
+{
+    if(RSSRMissing(state) || RSSRMissing(state.cross_source))
+        return RSSRFailure('R_SAVE_TRANSITION_NOT_ATTACHED');
+    var session = state.cross_source;
+    if(!RSSRMissing(session.pending_load)) return RSSRFailure('R_SAVE_LOAD_TRANSITION_PENDING');
+    if(!RSSRMissing(session.suppress_route_events))
+        if((0 + session.suppress_route_events) != 0) return RSSRFailure('R_SAVE_TRANSITION_REBUILDING');
+    var active = RSBTActiveWorld(state);
+    if(RSSRMissing(active) || active.terminal != 'waiting' || active.waiting != 1)
+        return RSSRFailure('R_SAVE_REQUIRES_COMMITTED_TEXT_WAIT');
+    if(RSSRMissing(active.pending_wait) || RSSRMissing(active.pending_wait.tag)
+       || ('' + active.pending_wait.tag) != 'text')
+        return RSSRFailure('R_SAVE_REQUIRES_COMMITTED_TEXT_WAIT');
+    if(!RSSRMissing(active.pending_standalone)) return RSSRFailure('R_SAVE_NATIVE_CONTINUATION_UNSUPPORTED');
+    for(var i = 0; i < state.worlds.count; i++)
+    {
+        var w = state.worlds[i];
+        if(RSSRMissing(w) || RSSRMissing(w.bundle) || RSSRMissing(w.bundle.source)
+           || RSSRMissing(w.memory) || !RSSRInteger(w.source_base) || !RSSRInteger(w.source_end))
+            return RSSRFailure('R_SAVE_WORLD_STATE_INCOMPLETE', '' + i);
+        if(RSSRMissing(w.exec_depth) || !RSSRInteger(w.exec_depth) || w.exec_depth != 0)
+            return RSSRFailure('R_SAVE_EXECUTION_NOT_QUIESCENT', '' + w.id);
+        if(!RSSRMissing(w.pending_standalone))
+            return RSSRFailure('R_SAVE_NATIVE_CONTINUATION_UNSUPPORTED', '' + w.id);
+        if(!RSSRMissing(w.pending_wait))
+        {
+            var wait = RSSRWaitSnapshot(w.pending_wait, w.source_base, w.source_end);
+            if(RSSRMissing(wait)) return RSSRFailure('R_SAVE_WAIT_KIND_UNSUPPORTED', '' + w.id);
+        }
+    }
+    return %[ok:1, active_world_id:'' + active.id,
+        active_source_key:'' + session.active_view_key,
+        active_offset:(0 + active.cursor) - (0 + active.source_base)];
+}
+
+function RSSRWorldSnapshot(world)
+{
+    var sid = world.transition_source_id;
+    if(RSSRMissing(sid) || ('' + sid) == '') sid = world.bundle.id;
+    if(RSSRMissing(world.bundle.source.sha256)) return void;
+    var key = RSBTSourceKey(world.bundle, sid);
+    return %[world_id:'' + world.id, world_index:0 + world.index,
+        source_key:key, source_id:'' + sid, bundle_id:'' + world.bundle.id,
+        source_sha256:'' + world.bundle.source.sha256,
+        source_offset:(0 + world.cursor) - (0 + world.source_base),
+        terminal:RSSRText(world.terminal), steps:0 + world.steps,
+        texts:0 + world.texts, dispatched:0 + world.dispatched,
+        wait_seq:0 + world.wait_seq, standalone_seq:0 + world.standalone_seq,
+        init_origin:RSSRText(world.init_origin), init_source_match:0 + world.init_source_match];
+}
+
+function RSSRViewSnapshot(session, view)
+{
+    if(RSSRMissing(view) || RSSRMissing(view.bundle) || RSSRMissing(view.bundle.source)) return void;
+    if(RSSRMissing(view.bundle.source.sha256) || RSSRMissing(view.source_base)
+       || RSSRMissing(view.source_end) || !RSSRInteger(view.source_base)
+       || !RSSRInteger(view.source_end)) return void;
+    if(!RSSRMissing(view.pending_standalone)) return void;
+    var row = RSBTFindSourceRow(session, view.source_key);
+    if(RSSRMissing(row)) return void;
+    if(('' + row.source_key) != ('' + view.source_key)
+       || ('' + row.source_id) != ('' + view.source_id)
+       || ('' + row.bundle_id) != ('' + view.bundle_id)
+       || ('' + row.sha256).toLowerCase() != ('' + view.sha).toLowerCase()
+       || ('' + view.bundle.id) != ('' + row.bundle_id)
+       || ('' + view.bundle.source.sha256).toLowerCase() != ('' + row.sha256).toLowerCase())
+        return void;
+    var size = (0 + view.source_end) - (0 + view.source_base);
+    var cursorOffset = (0 + view.cursor) - (0 + view.source_base);
+    if(cursorOffset < 0 || cursorOffset > size) return void;
+    var entryOffset = 0;
+    if(RSSRInteger(view.entry_offset)) entryOffset = 0 + view.entry_offset;
+    else if(RSSRInteger(view.entry)) entryOffset = (0 + view.entry) - (0 + view.source_base);
+    else return void;
+    if(entryOffset < 0 || entryOffset > size) return void;
+    var flags = ['completed', 'blocked', 'waiting', 'partial'];
+    for(var f = 0; f < flags.count; f++)
+    {
+        var flag = flags[f];
+        if(!RSSRInteger(view[flag]) || (0 + view[flag]) < 0 || (0 + view[flag]) > 1) return void;
+    }
+    var counters = ['steps', 'texts', 'dispatched', 'wait_seq', 'standalone_seq'];
+    for(var c = 0; c < counters.count; c++)
+    {
+        var counter = counters[c];
+        if(!RSSRInteger(view[counter]) || (0 + view[counter]) < 0) return void;
+    }
+    var pending = RSSRWaitSnapshot(view.pending_wait, view.source_base, view.source_end);
+    if(RSSRMissing(pending)) return void;
+    return %[source_key:'' + view.source_key, source_id:'' + view.source_id,
+        bundle_id:'' + view.bundle_id, source_sha256:'' + view.sha,
+        cursor_offset:cursorOffset,
+        entry_offset:entryOffset, terminal:RSSRText(view.terminal),
+        completed:0 + view.completed, blocked:0 + view.blocked,
+        waiting:0 + view.waiting, partial:0 + view.partial,
+        steps:0 + view.steps, texts:0 + view.texts,
+        dispatched:0 + view.dispatched, wait_seq:0 + view.wait_seq,
+        standalone_seq:0 + view.standalone_seq,
+        init_origin:RSSRText(view.init_origin), init_source_match:0 + view.init_source_match,
+        pending_wait:pending];
+}
+
+function RSSRBindActiveViewCapture(views, legal, activeWorld, waitBinding)
+{
+    // The root view object can still be at its entry cursor while the active
+    // world/session has advanced to the real wait.  The saved view row must
+    // describe the same active state as snapshot.active/world; this is a real
+    // reference binding, not an expected-value overwrite.  The non-active view
+    // rows keep their own captured state.
+    if(RSSRMissing(views) || RSSRMissing(legal) || RSSRMissing(activeWorld)
+       || RSSRMissing(waitBinding)) return 1;
+    var key = '' + legal.active_source_key;
+    for(var i = 0; i < views.count; i++)
+    {
+        var row = views[i];
+        if(RSSRMissing(row) || ('' + row.source_key) != key) continue;
+        row.cursor_offset = 0 + legal.active_offset;
+        row.terminal = RSSRText(activeWorld.terminal);
+        row.completed = 0;
+        row.blocked = 0;
+        row.waiting = (row.terminal == 'waiting') ? 1 : 0;
+        row.partial = 0;
+        row.steps = 0 + activeWorld.steps;
+        row.texts = 0 + activeWorld.texts;
+        row.dispatched = 0 + activeWorld.dispatched;
+        row.wait_seq = 0 + activeWorld.wait_seq;
+        row.standalone_seq = 0 + activeWorld.standalone_seq;
+        row.init_origin = RSSRText(activeWorld.init_origin);
+        row.init_source_match = 0 + activeWorld.init_source_match;
+        row.pending_wait = %[present:1, tag:RSSRText(waitBinding.tag),
+            ms:0 + waitBinding.ms, source_offset:0 + waitBinding.source_offset,
+            resume_offset:0 + waitBinding.resume_offset];
+        return 1;
+    }
+    return 1;
+}
+
+function RSSRFrameSnapshot(session, frame)
+{
+    var callerKey = frame.caller_source_key;
+    var calleeKey = frame.callee_source_key;
+    if(RSSRMissing(callerKey) || RSSRMissing(calleeKey)) return void;
+    var caller = RSBTFindSourceRow(session, callerKey);
+    var callee = RSBTFindSourceRow(session, calleeKey);
+    if(RSSRMissing(caller) || RSSRMissing(callee)) return void;
+    if(RSSRMissing(frame.caller_cursor) || !RSSRInteger(frame.caller_cursor)) return void;
+    var callerCursorOffset = (0 + frame.caller_cursor) - (0 + caller.source_base);
+    if(callerCursorOffset < 0 || callerCursorOffset > caller.size) return void;
+    var hasReturn = 0;
+    var returnOffset = -1;
+    if(!RSSRMissing(frame.return_target) && RSSRInteger(frame.return_target))
+    {
+        hasReturn = 1;
+        returnOffset = (0 + frame.return_target) - (0 + caller.source_base);
+        if(returnOffset < 0 || returnOffset > caller.size) return void;
+    }
+    else if(!RSSRMissing(frame.return_target)) return void;
+    if(('' + frame.kind) != 'call') return void;
+    return %[caller_world_id:'' + frame.caller_world_id,
+        caller_source_key:'' + callerKey,
+        caller_bundle_id:'' + caller.bundle_id, caller_sha256:'' + caller.sha256,
+        caller_cursor_offset:callerCursorOffset,
+        callee_world_id:'' + frame.callee_world_id,
+        callee_source_key:'' + calleeKey,
+        callee_bundle_id:'' + callee.bundle_id, callee_sha256:'' + callee.sha256,
+        has_return_target:hasReturn, return_target_offset:returnOffset,
+        kind:RSSRText(frame.kind)];
+}
+
+function RSSRFuturePlan(bundle, offset, count)
+{
+    if(RSSRMissing(bundle) || RSSRMissing(bundle.records))
+        return RSSRFailure('R_FUTURE_BUNDLE_MISSING');
+    if(!RSSRInteger(offset) || offset < 0)
+        return RSSRFailure('R_FUTURE_OFFSET_INVALID', '' + offset);
+    var recordFn = RScenePlayerGlobal('RScenePlayerRecordAt');
+    var coverageFn = RScenePlayerGlobal('RScenePlayerCoverageAt');
+    var literalFn = RScenePlayerGlobal('RScenePlayerLiteralAt');
+    if(!RSSRIsFunction(recordFn) || !RSSRIsFunction(coverageFn))
+        return RSSRFailure('R_FUTURE_PLAN_HELPER_MISSING');
+    var rows = [];
+    var rel = 0 + offset;
+    var n = (RSSRMissing(count) || !RSSRInteger(count) || count <= 0) ? 8 : (0 + count);
+    for(var i = 0; i < n; i++)
+    {
+        var rec = recordFn(bundle, rel);
+        var start = rel;
+        var end = rel;
+        var kind = '';
+        var opcode = -1;
+        var rawSha = '';
+        var payloadSha = '';
+        var textLen = 0;
+        if(!RSSRMissing(rec) && RSSRInteger(rec.start) && (0 + rec.start) == rel
+           && RSSRInteger(rec.end) && rec.end > rel)
+        {
+            start = 0 + rec.start;
+            end = 0 + rec.end;
+            kind = 'record';
+            opcode = RSSRInteger(rec.opcode) ? (0 + rec.opcode) : -1;
+            rawSha = RSSRText(rec.raw_sha256);
+        }
+        else
+        {
+            var seg = coverageFn(bundle, rel);
+            if(RSSRMissing(seg) || !RSSRInteger(seg.start) || !RSSRInteger(seg.end)
+               || seg.end <= rel) break;
+            start = 0 + seg.start;
+            end = 0 + seg.end;
+            kind = RSSRText(seg.kind);
+            if(RSSRIsFunction(literalFn))
+            {
+                var lit = literalFn(bundle, start);
+                if(!RSSRMissing(lit))
+                {
+                    payloadSha = RSSRText(lit.payload_sha256);
+                    if(!RSSRMissing(lit.text)) textLen = ('' + lit.text).length;
+                }}}
+        rows.push(%[offset:start, start:start, end:end, kind:kind, opcode:opcode,
+            raw_sha256:rawSha, payload_sha256:payloadSha, text_len:textLen]);
+        if(end <= rel || end > (0 + bundle.source.size)) break;
+        rel = end;
+    }
+    return %[ok:1, start_offset:0 + offset, rows:rows];
+}
+
+function RSSRPlanEquivalent(a, b)
+{
+    if(RSSRMissing(a) || RSSRMissing(b)
+       || RSSRMissing(a.rows) || RSSRMissing(b.rows)
+       || a.rows.count != b.rows.count) return 0;
+    for(var i = 0; i < a.rows.count; i++)
+    {
+        var x = a.rows[i];
+        var y = b.rows[i];
+        if(RSSRMissing(x) || RSSRMissing(y)
+           || x.offset != y.offset || x.end != y.end
+           || RSSRText(x.kind) != RSSRText(y.kind)
+           || x.opcode != y.opcode
+           || RSSRText(x.raw_sha256).toLowerCase() != RSSRText(y.raw_sha256).toLowerCase()
+           || RSSRText(x.payload_sha256).toLowerCase() != RSSRText(y.payload_sha256).toLowerCase()
+           || x.text_len != y.text_len) return 0;
+    }
+    return 1;
+}
+
+function RSceneSaveRestorePlan(bundle, offset, count)
+{
+    return RSSRFuturePlan(bundle, offset, count);
+}
+
+function RSceneSaveRestoreCanSave(state)
+{
+    return RSSRWaitPoint(state);
+}
+
+function RSceneSaveRestoreCapture(state, options)
+{
+    R08RSSRTrace('capture_begin', 'worlds=' + state.worlds.count);
+    var legal = RSSRWaitPoint(state);
+    if(legal.ok != 1) return legal;
+    R08RSSRTrace('wait_point_return', 'ok=' + legal.ok);
+    var session = state.cross_source;
+    var rootBundle = state.bundle;
+    if(RSSRMissing(rootBundle) || RSSRMissing(rootBundle.source)
+       || RSSRMissing(rootBundle.source.sha256)) return RSSRFailure('R_SAVE_ROOT_IDENTITY_MISSING');
+    R08RSSRTrace('route_state_begin', '');
+    var routeState = RSceneRouteStateSnapshot(state);
+    R08RSSRTrace('route_state_return', 'ok=' + (RSSRMissing(routeState) ? -1 : routeState.ok));
+    if(RSSRMissing(routeState) || routeState.ok != 1)
+        return RSSRFailure('R_SAVE_ROUTE_STATE_INVALID', routeState.code);
+    R08RSSRTrace('world_snapshots_begin', 'count=' + state.worlds.count);
+    var worlds = [];
+    for(var i = 0; i < state.worlds.count; i++)
+    {
+        var world = RSSRWorldSnapshot(state.worlds[i]);
+        if(RSSRMissing(world)) return RSSRFailure('R_SAVE_WORLD_NOT_PORTABLE', '' + i);
+        worlds.push(world);
+    }
+    R08RSSRTrace('world_snapshots_end', 'count=' + worlds.count);
+    var views = [];
+    for(var v = 0; v < session.views.count; v++)
+    {
+        var view = RSSRViewSnapshot(session, session.views[v]);
+        if(RSSRMissing(view)) return RSSRFailure('R_SAVE_VIEW_NOT_PORTABLE', '' + v);
+        views.push(view);
+    }
+    R08RSSRTrace('view_snapshots_end', 'count=' + views.count);
+    var frames = [];
+    for(var f = 0; f < session.frames.count; f++)
+    {
+        var frame = RSSRFrameSnapshot(session, session.frames[f]);
+        if(RSSRMissing(frame)) return RSSRFailure('R_SAVE_FRAME_NOT_PORTABLE', '' + f);
+        frames.push(frame);
+    }
+    var memoryReference = void;
+    var memoryReadSampleRanges = void;
+    if(!RSSRMissing(options))
+    {
+        memoryReference = options.memory_write_reference;
+        if(RSSRMissing(memoryReference)) memoryReference = options.memory_read_reference;
+        memoryReadSampleRanges = options.memory_read_sample_ranges;
+    }
+    R08RSSRTrace('frame_snapshots_end', 'count=' + frames.count);
+    R08RSSRTrace('memory_domains_begin', 'worlds=' + state.worlds.count + ' ranges=' + (RSSRMissing(memoryReadSampleRanges) ? 0 : memoryReadSampleRanges.count));
+    var memoryDomains = RSSRMemoryDomainsSnapshot(state, memoryReference,
+        memoryReadSampleRanges);
+    R08RSSRTrace('memory_domains_return', 'ok=' + (RSSRMissing(memoryDomains) ? -1 : memoryDomains.ok) + ' domains=' + (RSSRMissing(memoryDomains) || RSSRMissing(memoryDomains.domains) ? -1 : memoryDomains.domains.count));
+    if(RSSRMissing(memoryDomains) || memoryDomains.ok != 1)
+        return RSSRFailure('R_SAVE_MEMORY_NOT_PORTABLE',
+            RSSRMissing(memoryDomains) ? 'void' : ('' + memoryDomains.code + ':' + memoryDomains.detail));
+    var activeRow = RSBTFindSourceRow(session, session.active_view_key);
+    if(RSSRMissing(activeRow)) return RSSRFailure('R_SAVE_ACTIVE_SOURCE_MISSING');
+    var getWorldFn = RScenePlayerGlobal('RScenePlayerGetWorld');
+    var activeWorld = void;
+    if(RSSRIsFunction(getWorldFn))
+        activeWorld = getWorldFn(state, legal.active_world_id);
+    if(RSSRMissing(activeWorld) || RSSRMissing(activeWorld.pending_wait))
+        return RSSRFailure('R_SAVE_ACTIVE_WAIT_MISSING');
+    var waitBinding = RSSRWaitSnapshot(activeWorld.pending_wait,
+        activeWorld.source_base, activeWorld.source_end);
+    if(RSSRMissing(waitBinding)) return RSSRFailure('R_SAVE_ACTIVE_WAIT_NOT_PORTABLE');
+    var future = RSSRFuturePlan(activeWorld.bundle, waitBinding.resume_offset, 8);
+    if(RSSRMissing(future) || future.ok != 1)
+        return RSSRFailure('R_SAVE_FUTURE_PLAN_FAILED',
+            RSSRMissing(future) ? 'void' : ('' + future.code));
+    RSSRBindActiveViewCapture(views, legal, activeWorld, waitBinding);
+    var extension = void;
+    var opt = RSSRMissing(options) ? %[] : options;
+    var captureExt = RSSRMissing(opt) ? void : opt.capture_extensions;
+    if(!RSSRMissing(captureExt))
+    {
+        if(!RSSRIsFunction(captureExt))
+            return RSSRFailure('R_SAVE_EXTENSION_CALLBACK_INVALID');
+        R08RSSRTrace('extension_begin', '');
+        try { extension = captureExt(state, %[wait:waitBinding, future:future]); }
+        catch(eExt)
+        {
+            return RSSRFailure('R_SAVE_EXTENSION_EXCEPTION', '' + eExt);
+        }
+        R08RSSRTrace('extension_return', 'missing=' + (RSSRMissing(extension) ? 1 : 0));
+        var extValid = RSSRValidateExtension(extension);
+        if(extValid.ok != 1) return extValid;
+    }
+    R08RSSRTrace('capture_snapshot_complete', 'worlds=' + worlds.count + ' views=' + views.count + ' frames=' + frames.count + ' domains=' + memoryDomains.domains.count);
+    return %[ok:1, format:RSceneSaveRestoreVersion,
+        schema_version:RSceneSaveRestoreVersion,
+        state_version:RSceneSaveRestoreStateVersion,
+        source_player_version:RSSRText(RScenePlayerGlobal('RScenePlayerVersion')),
+        transition_version:RSceneBundleTransitionVersion,
+        root:%[bundle_id:'' + rootBundle.id, source_sha256:'' + rootBundle.source.sha256,
+            source_key:'' + session.root_view_key],
+        active:%[world_id:'' + legal.active_world_id,
+            source_key:'' + legal.active_source_key,
+            source_id:'' + activeRow.source_id, bundle_id:'' + activeRow.bundle_id,
+            source_sha256:'' + activeRow.sha256, cursor_offset:0 + legal.active_offset],
+        wait:%[present:waitBinding.present, tag:waitBinding.tag, ms:waitBinding.ms,
+            source_offset:waitBinding.source_offset,
+            resume_offset:waitBinding.resume_offset,
+            source_key:'' + legal.active_source_key],
+        future:future, extensions:extension,
+        route:routeState, worlds:worlds, views:views, frames:frames,
+        memory:memoryDomains];
+}
+
+function RSSRValidateMemoryDomains(snapshot)
+{
+    if(RSSRMissing(snapshot.memory) || RSSRMissing(snapshot.memory.domains)
+       || RSSRMissing(snapshot.memory.world_domains)
+       || RSSRMissing(snapshot.memory.state_domain))
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAINS_MISSING');
+    var domains = snapshot.memory.domains;
+    var worldRows = snapshot.memory.world_domains;
+    if(domains.count <= 0 || domains.count > 8)
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_COUNT_INVALID');
+    if(worldRows.count != snapshot.worlds.count)
+        return RSSRFailure('R_RESTORE_MEMORY_WORLD_MAP_COUNT_MISMATCH');
+    var ids = %[];
+    for(var d = 0; d < domains.count; d++)
+    {
+        var dom = domains[d];
+        if(RSSRMissing(dom) || RSSRMissing(dom.id) || ('' + dom.id) == '')
+            return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_INVALID', '' + d);
+        var id = '' + dom.id;
+        if(typeof ids[id] != 'undefined') return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_DUPLICATE', id);
+        ids[id] = 1;
+        if(RSSRMissing(dom.regions) || RSSRMissing(dom.writes)
+           || dom.regions.count <= 0 || dom.regions.count > 4096)
+            return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_REGIONS_INVALID', id);
+        for(var r = 0; r < dom.regions.count; r++)
+        {
+            var reg = dom.regions[r];
+            if(RSSRMissing(reg) || !RSSRInteger(reg.guest_base)
+               || !RSSRInteger(reg.size) || reg.guest_base < 0
+               || reg.guest_base > 0xffffffff || reg.size <= 0
+               || reg.size > 0x100000000 - reg.guest_base)
+                return RSSRFailure('R_RESTORE_MEMORY_REGION_INVALID', id + ':' + r);
+            if(!RSSRInteger(reg.writable) || (reg.writable != 0 && reg.writable != 1))
+                return RSSRFailure('R_RESTORE_MEMORY_REGION_WRITABLE_INVALID', id + ':' + r);
+        }
+        var nativeValidate = RScenePlayerGlobal('RSSRNativeValidateMemoryDomainContent');
+        var nativeValidateResult = void;
+        try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_begin id=' + id
+            + ' writes=' + dom.writes.count
+            + ' samples=' + (RSSRMissing(dom.read_samples) ? -1
+                : (RSSRMissing(dom.read_samples.count) ? -1 : dom.read_samples.count))); }
+        catch(eNativeValidateBeginLog) { }
+        if(RSSRIsFunction(nativeValidate))
+        {
+            try { nativeValidateResult = nativeValidate(dom); }
+            catch(eNativeValidate) { nativeValidateResult = void; }
+        }
+        var nativeValidateUsed = 0;
+        if(!RSSRMissing(nativeValidateResult)
+           && nativeValidateResult.supported == 1)
+        {
+            var nativeCode = RSSRInteger(nativeValidateResult.code_id)
+                ? (0 + nativeValidateResult.code_id) : -1;
+            var nativeIndex = RSSRInteger(nativeValidateResult.index)
+                ? (0 + nativeValidateResult.index) : -1;
+            if(nativeValidateResult.ok == 1
+               && !RSSRMissing(dom.read_samples) && !RSSRMissing(dom.read_samples.count)
+               && RSSRInteger(nativeValidateResult.writes_checked)
+               && (0 + nativeValidateResult.writes_checked) == dom.writes.count
+               && RSSRInteger(nativeValidateResult.samples_checked)
+               && (0 + nativeValidateResult.samples_checked) == dom.read_samples.count)
+            {
+                nativeValidateUsed = 1;
+                try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_return'
+                    + ' id=' + id + ' method=v2link_native writes=' + dom.writes.count
+                    + ' samples=' + dom.read_samples.count); }
+                catch(eNativeValidateReturnLog) { }
+            }
+            else if(nativeValidateResult.ok != 1 && nativeCode == 1
+               && RSSRInteger(nativeIndex) && nativeIndex >= 0
+               && nativeIndex < dom.writes.count)
+            {
+                try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_fail'
+                    + ' id=' + id + ' method=v2link_native code=WRITE_INVALID'
+                    + ' index=' + nativeIndex); } catch(eNativeValidateWriteLog) { }
+                return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_INVALID', id + ':' + nativeIndex);
+            }
+            else if(nativeValidateResult.ok != 1 && nativeCode == 5
+               && RSSRInteger(nativeValidateResult.writes_checked)
+               && (0 + nativeValidateResult.writes_checked) == dom.writes.count)
+            {
+                try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_fail'
+                    + ' id=' + id + ' method=v2link_native code=READ_SAMPLES_MISSING'); }
+                catch(eNativeValidateMissingLog) { }
+                return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_READ_SAMPLES_MISSING', id);
+            }
+            else if(nativeValidateResult.ok != 1 && nativeCode == 2
+               && RSSRInteger(nativeIndex) && nativeIndex >= 0
+               && !RSSRMissing(dom.read_samples) && !RSSRMissing(dom.read_samples.count)
+               && nativeIndex < dom.read_samples.count
+               && !RSSRMissing(dom.read_samples[nativeIndex])
+               && RSSRInteger(dom.read_samples[nativeIndex].guest_address))
+            {
+                try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_fail'
+                    + ' id=' + id + ' method=v2link_native code=SAMPLE_INVALID'
+                    + ' index=' + nativeIndex); } catch(eNativeValidateSampleLog) { }
+                return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_INVALID', id + ':' + nativeIndex);
+            }
+            else if(nativeValidateResult.ok != 1 && nativeCode == 3
+               && RSSRInteger(nativeIndex) && nativeIndex >= 0
+               && !RSSRMissing(dom.read_samples) && !RSSRMissing(dom.read_samples.count)
+               && nativeIndex < dom.read_samples.count
+               && !RSSRMissing(dom.read_samples[nativeIndex])
+               && RSSRInteger(dom.read_samples[nativeIndex].guest_address))
+            {
+                try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_fail'
+                    + ' id=' + id + ' method=v2link_native code=SAMPLE_DUPLICATE'
+                    + ' index=' + nativeIndex); } catch(eNativeValidateDuplicateLog) { }
+                return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_DUPLICATE_ADDRESS',
+                    id + ':' + dom.read_samples[nativeIndex].guest_address);
+            }
+            else if(nativeValidateResult.ok != 1 && nativeCode == 4
+               && RSSRInteger(nativeIndex) && nativeIndex >= 0
+               && !RSSRMissing(dom.read_samples) && !RSSRMissing(dom.read_samples.count)
+               && nativeIndex < dom.read_samples.count
+               && !RSSRMissing(dom.read_samples[nativeIndex])
+               && RSSRInteger(dom.read_samples[nativeIndex].guest_address))
+            {
+                try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_fail'
+                    + ' id=' + id + ' method=v2link_native code=SAMPLE_REGION_MISSING'
+                    + ' index=' + nativeIndex); } catch(eNativeValidateRegionLog) { }
+                return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_REGION_MISSING',
+                    id + ':' + dom.read_samples[nativeIndex].guest_address);
+            }
+        }
+        if(nativeValidateUsed != 1)
+        {
+            try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_executor'
+                + ' id=' + id + ' method=tjs_compat writes=' + dom.writes.count
+                + ' samples=' + (RSSRMissing(dom.read_samples) ? -1
+                    : (RSSRMissing(dom.read_samples.count) ? -1 : dom.read_samples.count))); }
+            catch(eTjsValidateBeginLog) { }
+            for(var w = 0; w < dom.writes.count; w++)
+            {
+                var wr = dom.writes[w];
+                if(RSSRMissing(wr) || !RSSRInteger(wr.guest_address)
+                   || wr.guest_address < 0 || wr.guest_address > 0xffffffff
+                   || !RSSRInteger(wr.byte_value) || wr.byte_value < 0 || wr.byte_value > 255)
+                    return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_INVALID', id + ':' + w);
+            }
+            if(RSSRMissing(dom.read_samples) || RSSRMissing(dom.read_samples.count))
+                return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_READ_SAMPLES_MISSING', id);
+            var savedByteAddresses = %[];
+            for(var w2 = 0; w2 < dom.writes.count; w2++)
+                savedByteAddresses['' + dom.writes[w2].guest_address] = 1;
+            for(var s = 0; s < dom.read_samples.count; s++)
+            {
+                var sample = dom.read_samples[s];
+                if(RSSRMissing(sample) || !RSSRInteger(sample.guest_address)
+                   || sample.guest_address < 0 || sample.guest_address > 0xffffffff
+                   || !RSSRInteger(sample.byte_value) || sample.byte_value < 0 || sample.byte_value > 255)
+                    return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_INVALID', id + ':' + s);
+                var sampleKey = '' + sample.guest_address;
+                if(typeof savedByteAddresses[sampleKey] != 'undefined')
+                    return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_DUPLICATE_ADDRESS', id + ':' + sampleKey);
+                var sampleMapped = 0;
+                for(var sr = 0; sr < dom.regions.count; sr++)
+                {
+                    var savedRegion = dom.regions[sr];
+                    if(sample.guest_address >= savedRegion.guest_base
+                       && sample.guest_address < savedRegion.guest_base + savedRegion.size)
+                    { sampleMapped = 1; break; }
+                }
+                if(sampleMapped != 1)
+                    return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_REGION_MISSING', id + ':' + sampleKey);
+                savedByteAddresses[sampleKey] = 1;
+            }
+            try { Debug.message('[RNP][MEMORY_VALIDATE] phase=content_return'
+                + ' id=' + id + ' method=tjs_compat writes=' + dom.writes.count
+                + ' samples=' + dom.read_samples.count); }
+            catch(eTjsValidateReturnLog) { }
+        }
+    }
+    if(typeof ids['' + snapshot.memory.state_domain] == 'undefined')
+        return RSSRFailure('R_RESTORE_MEMORY_STATE_DOMAIN_MISSING');
+    for(var m = 0; m < worldRows.count; m++)
+    {
+        var row = worldRows[m];
+        if(RSSRMissing(row) || !RSSRInteger(row.world_index)
+           || row.world_index < 0 || row.world_index >= snapshot.worlds.count
+           || RSSRMissing(row.source_key)
+           || typeof ids['' + row.domain] == 'undefined')
+            return RSSRFailure('R_RESTORE_MEMORY_WORLD_MAP_INVALID', '' + m);
+        var wkey = '' + row.source_key;
+        if(('' + snapshot.worlds[row.world_index].source_key) != wkey)
+            return RSSRFailure('R_RESTORE_MEMORY_WORLD_KEY_MISMATCH', '' + m);
+    }
+    return %[ok:1];
+}
+
+function RSSRValidateSnapshot(snapshot)
+{
+    if(RSSRMissing(snapshot) || RSSRFormatValid(snapshot.format) != 1)
+        return RSSRFailure('R_RESTORE_FORMAT_MISMATCH');
+    var format = '' + snapshot.format;
+    if(format == RSceneSaveRestoreVersion)
+    {
+        if(RSSRMissing(snapshot.state_version)
+           || ('' + snapshot.state_version) != RSceneSaveRestoreStateVersion)
+            return RSSRFailure('R_RESTORE_STATE_VERSION_MISMATCH',
+                RSSRText(snapshot.state_version));
+        if(RSSRMissing(snapshot.future) || snapshot.future.ok != 1
+           || RSSRMissing(snapshot.future.rows)
+           || snapshot.future.rows.count <= 0)
+            return RSSRFailure('R_RESTORE_FUTURE_PLAN_MISSING');
+        var extValid = RSSRValidateExtension(snapshot.extensions);
+        if(extValid.ok != 1) return extValid;
+    }
+    if(RSSRMissing(snapshot.transition_version)
+       || ('' + snapshot.transition_version) != ('' + RSceneBundleTransitionVersion))
+        return RSSRFailure('R_RESTORE_TRANSITION_VERSION_MISMATCH');
+    if(RSSRMissing(snapshot.root) || RSSRMissing(snapshot.active)
+       || RSSRMissing(snapshot.route) || RSSRMissing(snapshot.worlds)
+       || RSSRMissing(snapshot.views) || RSSRMissing(snapshot.frames)
+       || RSSRMissing(snapshot.memory)) return RSSRFailure('R_RESTORE_SNAPSHOT_INCOMPLETE');
+    if(snapshot.worlds.count <= 0 || snapshot.views.count <= 0)
+        return RSSRFailure('R_RESTORE_SNAPSHOT_INCOMPLETE');
+    if(format == RSceneSaveRestoreVersion)
+    {
+        var domainValid = RSSRValidateMemoryDomains(snapshot);
+        if(domainValid.ok != 1) return domainValid;
+    }
+    else if(RSSRMissing(snapshot.memory.regions) || RSSRMissing(snapshot.memory.writes))
+        return RSSRFailure('R_RESTORE_SNAPSHOT_INCOMPLETE');
+    if(RSSRMissing(snapshot.root.bundle_id) || RSSRMissing(snapshot.root.source_sha256)
+       || RSSRMissing(snapshot.root.source_key) || RSSRMissing(snapshot.active.source_key)
+       || !RSSRInteger(snapshot.active.cursor_offset) || snapshot.active.cursor_offset < 0)
+        return RSSRFailure('R_RESTORE_ROOT_OR_ACTIVE_INVALID');
+    if(('' + snapshot.root.source_key) != ('' + snapshot.route.root_view_key)
+       || ('' + snapshot.active.source_key) != ('' + snapshot.route.active_view_key))
+        return RSSRFailure('R_RESTORE_ROUTE_IDENTITY_MISMATCH');
+    var seenViews = %[];
+    for(var v = 0; v < snapshot.views.count; v++)
+    {
+        var view = snapshot.views[v];
+        if(RSSRMissing(view) || RSSRMissing(view.source_key)
+           || RSSRMissing(view.bundle_id) || RSSRMissing(view.source_id)
+           || RSSRMissing(view.source_sha256) || !RSSRInteger(view.cursor_offset)
+           || !RSSRInteger(view.entry_offset) || view.cursor_offset < 0 || view.entry_offset < 0)
+            return RSSRFailure('R_RESTORE_VIEW_INVALID', '' + v);
+        var flags = ['completed', 'blocked', 'waiting', 'partial'];
+        for(var f = 0; f < flags.count; f++)
+        {
+            var flag = flags[f];
+            if(!RSSRInteger(view[flag]) || view[flag] < 0 || view[flag] > 1)
+                return RSSRFailure('R_RESTORE_VIEW_FLAG_INVALID', '' + v + ':' + flag);
+        }
+        var counters = ['steps', 'texts', 'dispatched', 'wait_seq', 'standalone_seq'];
+        for(var c = 0; c < counters.count; c++)
+        {
+            var counter = counters[c];
+            if(!RSSRInteger(view[counter]) || view[counter] < 0)
+                return RSSRFailure('R_RESTORE_VIEW_COUNTER_INVALID', '' + v + ':' + counter);
+        }
+        if(RSSRMissing(view.pending_wait) || !RSSRInteger(view.pending_wait.present)
+           || (view.pending_wait.present != 0 && view.pending_wait.present != 1))
+            return RSSRFailure('R_RESTORE_VIEW_WAIT_INVALID', '' + v);
+        if(view.pending_wait.present == 1
+           && (('' + view.pending_wait.tag) != 'text'
+               || !RSSRInteger(view.pending_wait.ms) || view.pending_wait.ms < 0
+               || !RSSRInteger(view.pending_wait.resume_offset)
+               || view.pending_wait.resume_offset < 0))
+            return RSSRFailure('R_RESTORE_VIEW_WAIT_INVALID', '' + v);
+        if(format == RSceneSaveRestoreVersion && view.pending_wait.present == 1
+           && (!RSSRInteger(view.pending_wait.source_offset)
+               || view.pending_wait.source_offset < 0))
+            return RSSRFailure('R_RESTORE_VIEW_WAIT_SOURCE_OFFSET_INVALID', '' + v);
+        var viewKey = '' + view.source_key;
+        if(typeof seenViews[viewKey] != 'undefined')
+            return RSSRFailure('R_RESTORE_DUPLICATE_VIEW', viewKey);
+        seenViews[viewKey] = 1;
+    }
+    var activeFound = 0;
+    for(var a = 0; a < snapshot.views.count; a++)
+        if(('' + snapshot.views[a].source_key) == ('' + snapshot.active.source_key)) activeFound = 1;
+    if(activeFound != 1) return RSSRFailure('R_RESTORE_ACTIVE_VIEW_MISSING');
+    for(var f = 0; f < snapshot.frames.count; f++)
+    {
+        var frame = snapshot.frames[f];
+        if(RSSRMissing(frame) || ('' + frame.kind) != 'call'
+           || RSSRMissing(frame.caller_source_key) || RSSRMissing(frame.callee_source_key)
+           || !RSSRInteger(frame.caller_cursor_offset) || frame.caller_cursor_offset < 0
+           || !RSSRInteger(frame.has_return_target)
+           || (frame.has_return_target != 0 && frame.has_return_target != 1))
+            return RSSRFailure('R_RESTORE_FRAME_INVALID', '' + f);
+        if(frame.has_return_target == 1
+           && (!RSSRInteger(frame.return_target_offset) || frame.return_target_offset < 0))
+            return RSSRFailure('R_RESTORE_FRAME_INVALID', '' + f);
+        if(frame.has_return_target == 0
+           && (!RSSRInteger(frame.return_target_offset) || frame.return_target_offset != -1))
+            return RSSRFailure('R_RESTORE_FRAME_INVALID', '' + f);
+    }
+    if(format != RSceneSaveRestoreVersion)
+    {
+        for(var m = 0; m < snapshot.memory.writes.count; m++)
+        {
+            var write = snapshot.memory.writes[m];
+            if(RSSRMissing(write) || !RSSRInteger(write.guest_address)
+               || write.guest_address < 0 || write.guest_address > 0xffffffff
+               || !RSSRInteger(write.byte_value) || write.byte_value < 0 || write.byte_value > 255)
+                return RSSRFailure('R_RESTORE_MEMORY_WRITE_INVALID', '' + m);
+        }
+    }
+    if(format == RSceneSaveRestoreVersion)
+    {
+        for(var p = 0; p < snapshot.future.rows.count; p++)
+        {
+            var row = snapshot.future.rows[p];
+            if(RSSRMissing(row) || !RSSRInteger(row.offset) || row.offset < 0
+               || !RSSRInteger(row.end) || row.end <= row.offset
+               || RSSRMissing(row.kind)
+               || !RSSRInteger(row.opcode)
+               || !RSSRInteger(row.text_len) || row.text_len < 0)
+                return RSSRFailure('R_RESTORE_FUTURE_ROW_INVALID', '' + p);
+        }
+    }
+    return %[ok:1];
+}
+
+function RSSRCompareMemoryRegions(memory, rows)
+{
+    // Region identity is the real guest base/size.  Canonical RMemoryCreate
+    // copies intentionally drop kind/source provenance, and cross-source
+    // materialization may append/reorder regions; align the live region array
+    // to the saved order after materialization instead of comparing by index.
+    // No region is invented and read_byte closures stay bound to their region.
+    if(RSSRMissing(memory) || RSSRMissing(memory.regions)
+       || RSSRMissing(rows) || RSSRMissing(rows.count)
+       || memory.regions.count != rows.count) return 0;
+    var aligned = [];
+    for(var i = 0; i < rows.count; i++)
+    {
+        var expected = rows[i];
+        var found = void;
+        for(var j = 0; j < memory.regions.count; j++)
+        {
+            var actual = memory.regions[j];
+            if(actual.base == expected.guest_base && actual.size == expected.size)
+            {
+                found = actual;
+                break;
+            }
+        }
+        if(RSSRMissing(found)) return 0;
+        aligned.push(found);
+    }
+    memory.regions = aligned;
+    return 1;
+}
+
+function RSSRRestoreWait(saved, world, sourceBase, sourceEnd, waitSeq)
+{
+    if(RSSRMissing(saved) || (0 + saved.present) == 0) return void;
+    if(('' + saved.tag) != 'text' || !RSSRInteger(saved.resume_offset)
+       || saved.resume_offset < 0 || sourceBase + saved.resume_offset > sourceEnd)
+        return void;
+    var sourceOffset = saved.resume_offset;
+    if(!RSSRMissing(saved.source_offset))
+    {
+        if(!RSSRInteger(saved.source_offset) || saved.source_offset < 0
+           || sourceBase + saved.source_offset > sourceEnd) return void;
+        sourceOffset = 0 + saved.source_offset;
+    }
+    var seq = RSSRInteger(waitSeq) ? (0 + waitSeq) : 0;
+    var token = '' + world.id + ':wait:' + seq;
+    return %[token:token, ms:0 + saved.ms, tag:'text',
+        resume_cursor:sourceBase + saved.resume_offset,
+        created_tick:0, source_offset:0 + sourceOffset,
+        bundle_id:'' + world.bundle.id, world_id:'' + world.id,
+        schedule_requested:0, schedule_ok:0, restored:1];
+}
+
+function RSSRFindSavedWorld(snapshot, worldId)
+{
+    if(RSSRMissing(snapshot) || RSSRMissing(snapshot.worlds)) return void;
+    for(var i = 0; i < snapshot.worlds.count; i++)
+    {
+        var w = snapshot.worlds[i];
+        if(!RSSRMissing(w) && ('' + w.world_id) == ('' + worldId)) return w;
+    }
+    return void;
+}
+function RSSRActiveViewOverride(snapshot, saved)
+{
+    // The captured root view row can still be at its entry cursor (258) while
+    // the active world/session has advanced to the real wait (6371).  The
+    // active line and the active world row are authoritative for the active
+    // view; this binds them before RSSRApplyView without inventing a cursor or
+    // changing the saved checkpoint.  It also carries the real session wait
+    // (6371/6383) into the active view, which the view row may not contain.
+    if(RSSRMissing(snapshot) || RSSRMissing(saved)
+       || ('' + saved.source_key) != ('' + snapshot.active.source_key)) return saved;
+    var world = RSSRFindSavedWorld(snapshot, snapshot.active.world_id);
+    if(RSSRMissing(world)) return saved;
+    saved.cursor_offset = 0 + snapshot.active.cursor_offset;
+    saved.terminal = RSSRText(world.terminal);
+    saved.completed = 0;
+    saved.blocked = 0;
+    saved.waiting = (RSSRText(world.terminal) == 'waiting') ? 1 : 0;
+    saved.partial = 0;
+    saved.steps = 0 + world.steps;
+    saved.texts = 0 + world.texts;
+    saved.dispatched = 0 + world.dispatched;
+    saved.wait_seq = 0 + world.wait_seq;
+    saved.standalone_seq = 0 + world.standalone_seq;
+    saved.init_origin = RSSRText(world.init_origin);
+    saved.init_source_match = 0 + world.init_source_match;
+    var sw = snapshot.session.wait;
+    if(!RSSRMissing(sw))
+        saved.pending_wait = %[present:1, tag:RSSRText(sw.tag), ms:0 + sw.ms,
+            source_offset:0 + sw.source_offset, resume_offset:0 + sw.resume_offset];
+    return saved;
+}
+function RSSRApplyView(session, saved)
+{
+    var row = RSBTFindSourceRow(session, saved.source_key);
+    if(!RSSRMissing(row) && RSSRMissing(row.world)
+       && ('' + saved.source_key) == ('' + session.active_view_key)
+       && !RSSRMissing(session.state) && !RSSRMissing(session.state.worlds))
+    {
+        for(var rw = 0; rw < session.state.worlds.count; rw++)
+        {
+            var aw = session.state.worlds[rw];
+            if(!RSSRMissing(aw) && ('' + aw.id) == ('' + session.active_world_id))
+            {
+                row.world = aw;
+                try { Debug.message('[RNP][VIEW_BIND_WORLD] key=' + saved.source_key
+                    + ' world=' + aw.id); } catch(eVW) { }
+                break;
+            }
+        }
+    }
+    var view = RSBTFindView(session, saved.source_key);
+    if(RSSRMissing(row) || RSSRMissing(row.world) || RSSRMissing(view))
+    {
+        try { Debug.message('[RNP][VIEW_FAIL] reason=missing row=' + (RSSRMissing(row) ? 0 : 1)
+            + ' world=' + (RSSRMissing(row) || RSSRMissing(row.world) ? 0 : 1)
+            + ' view=' + (RSSRMissing(view) ? 0 : 1)
+            + ' key=' + saved.source_key); } catch(eVF0) { }
+        return void;
+    }
+    if(('' + row.bundle_id) != ('' + saved.bundle_id)
+       || ('' + row.sha256).toLowerCase() != ('' + saved.source_sha256).toLowerCase()
+       || ('' + row.source_id) != ('' + saved.source_id))
+    {
+        try { Debug.message('[RNP][VIEW_FAIL] reason=identity row_bundle=' + row.bundle_id
+            + ' saved_bundle=' + saved.bundle_id + ' row_sha=' + row.sha256
+            + ' saved_sha=' + saved.source_sha256 + ' row_sid=' + row.source_id
+            + ' saved_sid=' + saved.source_id); } catch(eVF1) { }
+        return void;
+    }
+    var base = 0 + row.source_base;
+    var end = 0 + row.source_end;
+    var size = end - base;
+    if(saved.cursor_offset < 0 || saved.cursor_offset > size
+       || saved.entry_offset < 0 || saved.entry_offset > size)
+    {
+        try { Debug.message('[RNP][VIEW_FAIL] reason=bounds cursor=' + saved.cursor_offset
+            + ' entry=' + saved.entry_offset + ' size=' + size); } catch(eVF2) { }
+        return void;
+    }
+    view.source_base = base;
+    view.source_end = end;
+    view.cursor = base + saved.cursor_offset;
+    view.entry = base + saved.entry_offset;
+    view.entry_offset = 0 + saved.entry_offset;
+    view.source_load_base = base;
+    var bundle = RSceneBundleRegistryRequireIdentity(saved.bundle_id, saved.source_sha256);
+    if(RSSRMissing(bundle))
+    {
+        try { Debug.message('[RNP][VIEW_FAIL] reason=registry bundle=' + saved.bundle_id
+            + ' sha=' + saved.source_sha256); } catch(eVF3) { }
+        return void;
+    }
+    view.bundle = bundle;
+    view.bundle_id = row.bundle_id;
+    view.sha = row.sha256;
+    view.source_id = row.source_id;
+    view.source_key = saved.source_key;
+    view.terminal = '' + saved.terminal;
+    view.completed = 0 + saved.completed;
+    view.blocked = 0 + saved.blocked;
+    view.waiting = 0 + saved.waiting;
+    view.partial = 0 + saved.partial;
+    view.steps = 0 + saved.steps;
+    view.texts = 0 + saved.texts;
+    view.dispatched = 0 + saved.dispatched;
+    view.wait_seq = 0 + saved.wait_seq;
+    view.standalone_seq = 0 + saved.standalone_seq;
+    view.init_origin = '' + saved.init_origin;
+    view.init_source_match = 0 + saved.init_source_match;
+    view.pending_standalone = void;
+    view.standalone_bindings = [];
+    view.pending_wait = RSSRRestoreWait(saved.pending_wait, row.world, base, end,
+        saved.wait_seq);
+    view.first_block = void;
+    view.block = void;
+    view.current_record = void;
+    view.current_desc = void;
+    view.completion_kind = void;
+    view.last_error = void;
+    return view;
+}
+
+function RSSRValidateWorlds(state, savedWorlds)
+{
+    if(RSSRMissing(state) || RSSRMissing(state.worlds)
+       || state.worlds.count != savedWorlds.count) return 0;
+    var session = state.cross_source;
+    for(var i = 0; i < savedWorlds.count; i++)
+    {
+        var saved = savedWorlds[i];
+        var row = RSBTFindSourceRow(session, saved.source_key);
+        if(RSSRMissing(row) || RSSRMissing(row.world)
+           || ('' + row.bundle_id) != ('' + saved.bundle_id)
+           || ('' + row.source_id) != ('' + saved.source_id)
+           || ('' + row.sha256).toLowerCase() != ('' + saved.source_sha256).toLowerCase()) return 0;
+    }
+    return 1;
+}
+
+function RSSRRestoreFrames(session, savedFrames)
+{
+    var frames = [];
+    for(var i = 0; i < savedFrames.count; i++)
+    {
+        var f = savedFrames[i];
+        var caller = RSBTFindSourceRow(session, f.caller_source_key);
+        var callee = RSBTFindSourceRow(session, f.callee_source_key);
+        if(RSSRMissing(caller) || RSSRMissing(caller.world)
+           || RSSRMissing(callee) || RSSRMissing(callee.world)) return 0;
+        if(('' + caller.bundle_id) != ('' + f.caller_bundle_id)
+           || ('' + caller.sha256).toLowerCase() != ('' + f.caller_sha256).toLowerCase()
+           || ('' + callee.bundle_id) != ('' + f.callee_bundle_id)
+           || ('' + callee.sha256).toLowerCase() != ('' + f.callee_sha256).toLowerCase()) return 0;
+        if(!RSSRInteger(f.has_return_target)
+           || ((0 + f.has_return_target) != 0 && (0 + f.has_return_target) != 1))
+            return 0;
+        if(!RSSRInteger(f.caller_cursor_offset) || f.caller_cursor_offset < 0
+           || f.caller_cursor_offset > caller.size) return 0;
+        var target = void;
+        if((0 + f.has_return_target) == 1)
+        {
+            if(!RSSRInteger(f.return_target_offset) || f.return_target_offset < 0
+               || f.return_target_offset > caller.size) return 0;
+            target = (0 + caller.source_base) + (0 + f.return_target_offset);
+        }
+        else if(!RSSRInteger(f.return_target_offset) || f.return_target_offset != -1) return 0;
+        if(('' + f.kind) != 'call') return 0;
+        var cursor = (0 + caller.source_base) + (0 + f.caller_cursor_offset);
+        frames.push(%[caller_world_id:caller.world.id, caller_index:caller.world.index,
+            caller_bundle_id:caller.bundle_id, caller_sha:caller.sha256,
+            caller_source_key:'' + f.caller_source_key, caller_cursor:cursor,
+            callee_world_id:callee.world.id, callee_index:callee.world.index,
+            callee_source_key:'' + f.callee_source_key,
+            return_target:target, kind:RSSRText(f.kind)]);
+    }
+    session.frames = frames;
+    return 1;
+}
+
+function RSSRAlignMemoryDomain(memory, rows)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.regions)
+       || RSSRMissing(rows) || RSSRMissing(rows.count))
+        return 0;
+    if(memory.regions.count != rows.count)
+    {
+        try
+        {
+            var miss = '';
+            for(var mi = 0; mi < rows.count; mi++)
+            {
+                var er = rows[mi];
+                var hit = 0;
+                for(var mj = 0; mj < memory.regions.count; mj++)
+                    if(memory.regions[mj].base == er.guest_base
+                       && memory.regions[mj].size == er.size) { hit = 1; break; }
+                if(hit != 1)
+                    miss = miss + er.guest_base + ':' + er.size + ':' + er.kind + '|';
+            }
+            var cur = '';
+            for(var mk = 0; mk < memory.regions.count; mk++)
+                cur = cur + memory.regions[mk].base + ':' + memory.regions[mk].size + '|';
+            Debug.message('[RNP][MEM_LAYOUT_DIFF] saved=' + rows.count
+                + ' current=' + memory.regions.count + ' missing=' + miss
+                + ' current_list=' + cur);
+        } catch(eLayout) { }
+        return 0;
+    }
+    var aligned = [];
+    for(var i = 0; i < rows.count; i++)
+    {
+        var expected = rows[i];
+        var found = void;
+        for(var j = 0; j < memory.regions.count; j++)
+        {
+            var actual = memory.regions[j];
+            if(actual.base == expected.guest_base && actual.size == expected.size)
+            {
+                if(RSSRInteger(expected.writable) && expected.writable >= 0
+                   && RSSRInteger(actual.writable) && (0 + actual.writable) != (0 + expected.writable))
+                    return 0;
+                found = actual;
+                break;
+            }
+        }
+        if(RSSRMissing(found))
+        {
+            try { Debug.message('[RNP][MEM_LAYOUT_MISS] base=' + expected.guest_base
+                + ' size=' + expected.size + ' writable=' + expected.writable); } catch(eMiss) { }
+            return 0;
+        }
+        aligned.push(found);
+    }
+    memory.regions = aligned;
+    return 1;
+}
+
+function RSSRDomainTargetWorld(state, session, row)
+{
+    if(RSSRMissing(row)) return void;
+    var sourceRow = RSBTFindSourceRow(session, row.source_key);
+    if(!RSSRMissing(sourceRow) && !RSSRMissing(sourceRow.world))
+        return sourceRow.world;
+    if(RSSRInteger(row.world_index) && row.world_index >= 0
+       && row.world_index < state.worlds.count)
+    {
+        var w = state.worlds[row.world_index];
+        if(!RSSRMissing(w) && ('' + RSSRWorldKey(w)) == ('' + row.source_key))
+            return w;
+    }
+    return void;
+}
+
+function RSSRBindWorldMemory(world, memory)
+{
+    if(RSSRMissing(world)) return 0;
+    world.memory = memory;
+    if(!RSSRMissing(world.init))
+    {
+        world.init.shared_memory = memory;
+        if(!RSSRMissing(world.init.low_control_service))
+            world.init.low_control_service.memory = memory;
+    }
+    if(!RSSRMissing(world.low_control_service))
+        world.low_control_service.memory = memory;
+    return 1;
+}
+
+function RSSRSparseRegionReadByte(off)
+{
+    if(RSSRMissing(this.known) || this.known[off] != 1)
+    {
+        if(RSSRMissing(this.unknown_reads)) this.unknown_reads = 0;
+        this.unknown_reads = this.unknown_reads + 1;
+        if(this.unknown_reads == 1)
+            try { Debug.message('[RNP][MEM_SPARSE_UNKNOWN_READ] base=' + this.base
+                + ' size=' + this.size + ' offset=' + off); } catch(eUnknownRead) { }
+        throw new global.Exception('R_RESTORE_UNKNOWN_SPARSE_BYTE');
+    }
+    return this.bytes[off];
+}
+
+function RSSRRestoreMissingSparseRegions(target, dom, id)
+{
+    if(RSSRMissing(target) || RSSRMissing(target.regions)
+       || RSSRMissing(dom) || RSSRMissing(dom.regions)
+       || RSSRMissing(dom.writes))
+        return RSSRFailure('R_RESTORE_SPARSE_INPUT_MISSING', id);
+    var added = 0;
+    var unknownTotal = 0;
+    for(var r = 0; r < dom.regions.count; r++)
+    {
+        var saved = dom.regions[r];
+        var found = 0;
+        for(var c = 0; c < target.regions.count; c++)
+            if(target.regions[c].base == saved.guest_base
+               && target.regions[c].size == saved.size) { found = 1; break; }
+        if(found == 1) continue;
+        if(!RSSRInteger(saved.writable) || (0 + saved.writable) != 1)
+            return RSSRFailure('R_RESTORE_MEMORY_REGION_UNRECONSTRUCTABLE',
+                id + ':' + saved.guest_base + ':' + saved.size);
+        var n = 0 + saved.size;
+        var bytes = [];
+        var known = [];
+        for(var i = 0; i < n; i++) { bytes.push(0); known.push(0); }
+        for(var w = 0; w < dom.writes.count; w++)
+        {
+            var wr = dom.writes[w];
+            var addr = 0 + wr.guest_address;
+            if(addr < (0 + saved.guest_base) || addr >= ((0 + saved.guest_base) + n)) continue;
+            var off = addr - (0 + saved.guest_base);
+            bytes[off] = 0 + wr.byte_value;
+            known[off] = 1;
+        }
+        for(var rs = 0; rs < dom.read_samples.count; rs++)
+        {
+            var sample = dom.read_samples[rs];
+            var sampleAddress = 0 + sample.guest_address;
+            if(sampleAddress < (0 + saved.guest_base)
+               || sampleAddress >= ((0 + saved.guest_base) + n)) continue;
+            var sampleOffset = sampleAddress - (0 + saved.guest_base);
+            bytes[sampleOffset] = 0 + sample.byte_value;
+            known[sampleOffset] = 1;
+        }
+        var unknown = 0;
+        for(var k = 0; k < n; k++) if(known[k] != 1) unknown = unknown + 1;
+        var reg = %[
+            base:(0 + saved.guest_base), size:n, writable:1,
+            bytes:bytes, known:known, kind:'restored_sparse_region',
+            restored_sparse:1, known_bytes:(n - unknown), unknown_bytes:unknown,
+            unknown_reads:0
+        ];
+        reg.read_byte = RSSRSparseRegionReadByte incontextof reg;
+        target.regions.push(reg);
+        added = added + 1;
+        unknownTotal = unknownTotal + unknown;
+        try { Debug.message('[RNP][MEM_SPARSE] id=' + id + ' base=' + saved.guest_base
+            + ' size=' + n + ' known=' + (n - unknown) + ' unknown=' + unknown); } catch(eSparseLog) { }
+    }
+    if(added > 0)
+        try { Debug.message('[RNP][MEM_SPARSE_TOTAL] id=' + id + ' added=' + added
+            + ' unknown=' + unknownTotal); } catch(eSparseTotal) { }
+    return %[ok:1, added:added, unknown:unknownTotal];
+}
+
+function RSSRMemoryRegionLookupBuild(regions)
+{
+    if(RSSRMissing(regions) || RSSRMissing(regions.count)) return void;
+    var index = [];
+    for(var i = 0; i < regions.count; i++)
+    {
+        var region = regions[i];
+        if(RSSRMissing(region) || !RSSRInteger(region.base)
+           || !RSSRInteger(region.size) || region.base < 0
+           || region.size <= 0 || region.base > 0xffffffff
+           || region.size > 0x100000000 - region.base)
+            return void;
+        var row = %[base:0 + region.base,
+            end:(0 + region.base) + (0 + region.size),
+            region_index:i, region:region];
+        var at = index.count;
+        index.push(row);
+        while(at > 0 && (index[at - 1].base > row.base
+            || (index[at - 1].base == row.base
+                && index[at - 1].region_index > row.region_index)))
+        {
+            index[at] = index[at - 1];
+            at--;
+        }
+        index[at] = row;
+    }
+    var prefixEnd = 0;
+    for(var pi = 0; pi < index.count; pi++)
+    {
+        if(index[pi].end > prefixEnd) prefixEnd = index[pi].end;
+        index[pi].prefix_end = prefixEnd;
+    }
+    return index;
+}
+
+function RSSRMemoryRegionLookupFirst(index, address)
+{
+    if(RSSRMissing(index) || RSSRMissing(index.count)
+       || !RSSRInteger(address) || address < 0 || address > 0xffffffff)
+        return void;
+    var lo = 0;
+    var hi = index.count;
+    while(lo < hi)
+    {
+        var mid = Math.floor((lo + hi) / 2);
+        if(index[mid].base <= address) lo = mid + 1;
+        else hi = mid;
+    }
+    var best = void;
+    var bestIndex = index.count + 1;
+    for(var ri = lo - 1; ri >= 0 && index[ri].prefix_end > address; ri--)
+    {
+        var row = index[ri];
+        if(row.base <= address && row.end > address
+           && row.region_index < bestIndex)
+        {
+            best = row;
+            bestIndex = row.region_index;
+        }
+    }
+    return best;
+}
+
+function RSSRRestoreMemoryDomainWriteByte(target, writeRow, regionIndex, id)
+{
+    if(RSSRMissing(target) || RSSRMissing(writeRow)
+       || !RSSRInteger(writeRow.guest_address)
+       || !RSSRInteger(writeRow.byte_value)
+       || writeRow.guest_address < 0 || writeRow.guest_address > 0xffffffff
+       || writeRow.byte_value < 0 || writeRow.byte_value > 255)
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_FAILED', id + ':invalid_row');
+    var address = 0 + writeRow.guest_address;
+    var value = 0 + writeRow.byte_value;
+    if(RSSRMissing(target.canonical) || target.canonical != 1)
+    {
+        try { RSceneMemWrite8(target, address, value); }
+        catch(eFallbackWrite)
+        {
+            return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_FAILED',
+                id + ':' + address);
+        }
+        return %[ok:1, method:'scene_write_api'];
+    }
+    var accessCheck = RScenePlayerGlobal('RMemoryAccessCheck');
+    if(!RSSRIsFunction(accessCheck))
+        return RSSRFailure('R_RESTORE_MEMORY_ACCESS_CHECK_MISSING', id);
+    try { accessCheck(address, 1, 1); }
+    catch(eAccess)
+    {
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_FAILED',
+            id + ':' + address);
+    }
+    var indexedRegion = RSSRMemoryRegionLookupFirst(regionIndex, address);
+    if(RSSRMissing(indexedRegion) || RSSRMissing(indexedRegion.region)
+       || !indexedRegion.region.writable || RSSRMissing(target.dirty))
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_FAILED', id + ':' + address);
+    target.dirty['' + address] = value & 255;
+    if(RSSRMemoryDirtyTrackerMark(target, address) < 0)
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_FAILED', id + ':' + address);
+    return %[ok:1, method:'indexed_canonical_write8'];
+}
+
+function RSSRRestoreMemoryDomainWrites(target, writeRows, regionIndex, id)
+{
+    if(RSSRMissing(target) || RSSRMissing(writeRows) || RSSRMissing(writeRows.count)
+       || RSSRMissing(regionIndex) || RSSRMissing(regionIndex.count))
+        return %[ok:0, index:-1];
+
+    var accessCheck = RScenePlayerGlobal('RMemoryAccessCheck');
+    var inlineCanonical = target.canonical == 1
+        && target.dirty_key_tracking_complete == 1
+        && !RSSRMissing(target.dirty) && !RSSRMissing(target.dirty_keys)
+        && target.dirty_keys.count == 0
+        && !RSSRMissing(target.dirty_key_index)
+        && RSSRIsFunction(accessCheck);
+
+    if(!inlineCanonical)
+    {
+        try { Debug.message('[RNP][MEMORY_RESTORE] phase=write_executor'
+            + ' method=exact_tracked_fallback rows=' + writeRows.count); }
+        catch(eWriteFallback) { }
+        for(var slow = 0; slow < writeRows.count; slow++)
+        {
+            var slowRow = writeRows[slow];
+            var slowResult = RSSRRestoreMemoryDomainWriteByte(
+                target, slowRow, regionIndex, id);
+            if(RSSRMissing(slowResult) || slowResult.ok != 1)
+                return %[ok:0, index:slow];
+            PFRObserveRestoreTrackerMark(target, slow, slowRow.guest_address);
+        }
+        return %[ok:1, method:'indexed_canonical_write8_fallback', rows:writeRows.count];
+    }
+
+    var pfrReady = target.rssr_reference_restore_active == 1
+        && !RSSRMissing(target.rssr_reference_write_state)
+        && target.rssr_reference_write_state === writeRows
+        && target.regions === target.rssr_reference_write_regions;
+    if(target.rssr_reference_restore_active == 1 && !pfrReady)
+        PFRDisableLiveReference(target, 'bulk_restore_reference_mismatch');
+
+    var nativeApplyWrites = RScenePlayerGlobal('RSSRNativeApplyMemoryWrites');
+    if(RSSRIsFunction(nativeApplyWrites))
+    {
+        var nativeWriteResult = void;
+        try { nativeWriteResult = nativeApplyWrites(target, writeRows, regionIndex); }
+        catch(eNativeWrites) { return %[ok:0, index:-1]; }
+        if(!RSSRMissing(nativeWriteResult) && nativeWriteResult.supported == 1)
+        {
+            var nativeWriteIndex = (!RSSRMissing(nativeWriteResult.index)
+                && RSSRInteger(nativeWriteResult.index)) ? (0 + nativeWriteResult.index) : -1;
+            if(nativeWriteResult.ok != 1
+               || RSSRMissing(nativeWriteResult.rows_applied)
+               || !RSSRInteger(nativeWriteResult.rows_applied)
+               || (0 + nativeWriteResult.rows_applied) != writeRows.count)
+                return %[ok:0, index:nativeWriteIndex];
+            if(pfrReady)
+                target.rssr_reference_restore_row_count = writeRows.count;
+            try { Debug.message('[RNP][MEMORY_RESTORE] phase=write_executor'
+                + ' method=v2link_native_dirty_map rows=' + writeRows.count
+                + ' pfr=' + (pfrReady ? 1 : 0)); } catch(eNativeWriteLog) { }
+            return %[ok:1, method:'v2link_native_dirty_map', rows:writeRows.count];
+        }
+        if(RSSRMissing(nativeWriteResult) || nativeWriteResult.supported != 0)
+            return %[ok:0, index:-1];
+    }
+
+    try { Debug.message('[RNP][MEMORY_RESTORE] phase=write_executor'
+        + ' method=inline_canonical_dirty_map rows=' + writeRows.count
+        + ' pfr=' + (pfrReady ? 1 : 0)); } catch(eWriteExecutor) { }
+    var writeProgressAt = 50000;
+    for(var w = 0; w < writeRows.count; w++)
+    {
+        var writeRow = writeRows[w];
+        if(RSSRMissing(writeRow) || !RSSRInteger(writeRow.guest_address)
+           || !RSSRInteger(writeRow.byte_value)
+           || writeRow.guest_address < 0 || writeRow.guest_address > 0xffffffff
+           || writeRow.byte_value < 0 || writeRow.byte_value > 255)
+            return %[ok:0, index:w];
+
+        var address = 0 + writeRow.guest_address;
+        var indexedRegion = RSSRMemoryRegionLookupFirst(regionIndex, address);
+        if(RSSRMissing(indexedRegion) || RSSRMissing(indexedRegion.region)
+           || !indexedRegion.region.writable)
+            return %[ok:0, index:w];
+
+        var key = '' + address;
+        target.dirty[key] = (0 + writeRow.byte_value) & 255;
+        if(typeof target.dirty_key_index[key] == 'undefined')
+        {
+            // Preserve the public presence-sentinel contract: values are always 1.
+            target.dirty_key_index[key] = 1;
+            target.dirty_keys.push(address);
+        }
+
+        if(w + 1 == writeProgressAt)
+        {
+            try { Debug.message('[RNP][MEMORY_RESTORE] phase=write_progress id=' + id
+                + ' rows=' + (w + 1) + ' total=' + writeRows.count); }
+            catch(eWriteProgress) { }
+            writeProgressAt = writeProgressAt + 50000;
+        }
+    }
+
+    if(pfrReady)
+        target.rssr_reference_restore_row_count = writeRows.count;
+    return %[ok:1, method:'inline_canonical_dirty_map', rows:writeRows.count];
+}
+
+function RSSRRestoreMemoryReadSamples(target, dom, id, regionIndex)
+{
+    if(RSSRMissing(target) || RSSRMissing(target.dirty)
+       || RSSRMissing(target.regions) || RSSRMissing(dom)
+       || RSSRMissing(dom.read_samples) || RSSRMissing(dom.read_samples.count))
+        return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_INPUT_MISSING', id);
+    if(RSSRMissing(regionIndex)) regionIndex = RSSRMemoryRegionLookupBuild(target.regions);
+    if(RSSRMissing(regionIndex) || RSSRMissing(regionIndex.count))
+        return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_REGION_INDEX_INVALID', id);
+    if(RSSRMissing(target.read_sample_overrides)) target.read_sample_overrides = %[];
+    var nativeApplySamples = RScenePlayerGlobal('RSSRNativeApplyMemorySamples');
+    if(RSSRIsFunction(nativeApplySamples))
+    {
+        var nativeSampleResult = void;
+        try { nativeSampleResult = nativeApplySamples(
+            target, dom.read_samples, regionIndex); }
+        catch(eNativeSamples)
+        {
+            return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_NATIVE_APPLY_FAILED',
+                id + ':exception=' + eNativeSamples);
+        }
+        if(!RSSRMissing(nativeSampleResult) && nativeSampleResult.supported == 1)
+        {
+            var nativeSampleIndex = (!RSSRMissing(nativeSampleResult.index)
+                && RSSRInteger(nativeSampleResult.index)) ? (0 + nativeSampleResult.index) : -1;
+            if(nativeSampleResult.ok != 1
+               || RSSRMissing(nativeSampleResult.rows_applied)
+               || !RSSRInteger(nativeSampleResult.rows_applied)
+               || (0 + nativeSampleResult.rows_applied) != dom.read_samples.count)
+            {
+                var nativeSampleAddress = nativeSampleIndex >= 0
+                    && nativeSampleIndex < dom.read_samples.count
+                    ? dom.read_samples[nativeSampleIndex].guest_address : 'unknown';
+                if(nativeSampleResult.ok != 1
+                   && RSSRInteger(nativeSampleResult.code_id)
+                   && (0 + nativeSampleResult.code_id) == 4
+                   && nativeSampleIndex >= 0
+                   && nativeSampleIndex < dom.read_samples.count)
+                    return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_TARGET_REGION_MISSING',
+                        id + ':' + nativeSampleAddress);
+                return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_NATIVE_APPLY_FAILED',
+                    id + ':index=' + nativeSampleIndex
+                    + ' code=' + (RSSRInteger(nativeSampleResult.code_id)
+                        ? (0 + nativeSampleResult.code_id) : 'unknown'));
+            }
+            try { Debug.message('[RNP][MEMORY_RESTORE] phase=sample_executor'
+                + ' method=v2link_native_override rows=' + dom.read_samples.count); }
+            catch(eNativeSampleLog) { }
+            return %[ok:1, sample_count:dom.read_samples.count];
+        }
+        if(RSSRMissing(nativeSampleResult) || nativeSampleResult.supported != 0)
+            return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_NATIVE_APPLY_FAILED', id + ':unsupported_result');
+    }
+    var sampleProgressAt = 25000;
+    for(var i = 0; i < dom.read_samples.count; i++)
+    {
+        var sample = dom.read_samples[i];
+        var address = 0 + sample.guest_address;
+        var key = '' + address;
+        var mapped = 0;
+        var lo = 0;
+        var hi = regionIndex.count;
+        while(lo < hi)
+        {
+            var mid = Math.floor((lo + hi) / 2);
+            if(regionIndex[mid].base <= address) lo = mid + 1;
+            else hi = mid;
+        }
+        for(var ri = lo - 1; ri >= 0 && regionIndex[ri].prefix_end > address; ri--)
+        {
+            var indexedRegion = regionIndex[ri];
+            if(address < indexedRegion.base || address >= indexedRegion.end) continue;
+            var region = indexedRegion.region;
+            mapped = 1;
+            if(!RSSRMissing(region.known) && !RSSRMissing(region.bytes))
+            {
+                var offset = address - region.base;
+                if(region.known[offset] != 1)
+                {
+                    region.known[offset] = 1;
+                    if(RSSRInteger(region.known_bytes))
+                        region.known_bytes = region.known_bytes + 1;
+                    if(RSSRInteger(region.unknown_bytes) && region.unknown_bytes > 0)
+                        region.unknown_bytes = region.unknown_bytes - 1;
+                }
+                region.bytes[offset] = 0 + sample.byte_value;
+            }
+        }
+        if(mapped != 1)
+            return RSSRFailure('R_RESTORE_MEMORY_READ_SAMPLE_TARGET_REGION_MISSING', id + ':' + key);
+        target.dirty[key] = 0 + sample.byte_value;
+        target.read_sample_overrides[key] = 1;
+        if(i + 1 == sampleProgressAt)
+        {
+            try { Debug.message('[RNP][MEMORY_RESTORE] phase=sample_progress id=' + id
+                + ' rows=' + (i + 1) + ' total=' + dom.read_samples.count); }
+            catch(eSampleProgress) { }
+            sampleProgressAt = sampleProgressAt + 25000;
+        }
+    }
+    return %[ok:1, sample_count:dom.read_samples.count];
+}
+
+function RSSRRestoreMemoryDomains(state, snapshot, session)
+{
+    if(RSSRMissing(state) || RSSRMissing(session) || RSSRMissing(snapshot.memory)
+       || RSSRMissing(snapshot.memory.domains)
+       || RSSRMissing(snapshot.memory.world_domains)
+       || RSSRMissing(snapshot.memory.state_domain))
+        return RSSRFailure('R_RESTORE_MEMORY_DOMAINS_MISSING');
+    var domains = snapshot.memory.domains;
+    var worldRows = snapshot.memory.world_domains;
+    var stateDomainId = '' + snapshot.memory.state_domain;
+    var targetById = %[];
+    var assignedTargets = [];
+    var stateTarget = void;
+    for(var d = 0; d < domains.count; d++)
+    {
+        var dom = domains[d];
+        var id = '' + dom.id;
+        try { Debug.message('[RNP][MEMORY_RESTORE] phase=domain_begin id=' + id
+            + ' regions=' + dom.regions.count + ' writes=' + dom.writes.count
+            + ' samples=' + dom.read_samples.count); } catch(eDomainBegin) { }
+        var target = void;
+        var targetWorld = void;
+        for(var m = 0; m < worldRows.count; m++)
+        {
+            if(('' + worldRows[m].domain) != id) continue;
+            var w = RSSRDomainTargetWorld(state, session, worldRows[m]);
+            if(RSSRMissing(w)) return RSSRFailure('R_RESTORE_MEMORY_WORLD_MISSING',
+                id + ':' + worldRows[m].source_key);
+            if(RSSRMissing(target)) { target = w.memory; targetWorld = w; }
+            else if(w.memory !== target)
+            {
+                var aliasRepair = RSSRRestoreMissingSparseRegions(w.memory, dom, id);
+                if(aliasRepair.ok != 1) return aliasRepair;
+                if(!RSSRAlignMemoryDomain(w.memory, dom.regions))
+                    return RSSRFailure('R_RESTORE_MEMORY_ALIAS_LAYOUT_MISMATCH',
+                        id + ':' + worldRows[m].source_key);
+                if(!RSSRMemoryDirtyTrackerReset(w.memory))
+                    return RSSRFailure('R_RESTORE_MEMORY_ALIAS_TRACKER_RESET_FAILED', id);
+                PFRBeginReferenceRestore(w.memory, dom.writes);
+                var aliasWriteIndex = RSSRMemoryRegionLookupBuild(w.memory.regions);
+                if(RSSRMissing(aliasWriteIndex))
+                    return RSSRFailure('R_RESTORE_MEMORY_ALIAS_REGION_INDEX_INVALID', id);
+                var aliasWrite = RSSRRestoreMemoryDomainWrites(
+                    w.memory, dom.writes, aliasWriteIndex, id);
+                if(RSSRMissing(aliasWrite) || aliasWrite.ok != 1)
+                {
+                    var aliasFailedIndex = (!RSSRMissing(aliasWrite)
+                        && RSSRInteger(aliasWrite.index)) ? (0 + aliasWrite.index) : -1;
+                    var aliasFailedAddress = aliasFailedIndex >= 0
+                        && aliasFailedIndex < dom.writes.count
+                        ? dom.writes[aliasFailedIndex].guest_address : 'unknown';
+                    return RSSRFailure('R_RESTORE_MEMORY_ALIAS_WRITE_FAILED',
+                        id + ':' + aliasFailedAddress);
+                }
+                PFRCompleteReferenceRestore(w.memory);
+                var aliasSamples = RSSRRestoreMemoryReadSamples(
+                    w.memory, dom, id, aliasWriteIndex);
+                if(RSSRMissing(aliasSamples) || aliasSamples.ok != 1) return aliasSamples;
+                w.memory.rssr_reference_write_state = dom.writes;
+            }
+        }
+        if(RSSRMissing(target) && id == stateDomainId) target = state.memory;
+        if(RSSRMissing(target)) return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_UNBOUND', id);
+        for(var at = 0; at < assignedTargets.count; at++)
+            if(assignedTargets[at] === target)
+                return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_COLLISION', id);
+        assignedTargets.push(target);
+        var domainRepair = RSSRRestoreMissingSparseRegions(target, dom, id);
+        if(domainRepair.ok != 1) return domainRepair;
+        if(!RSSRAlignMemoryDomain(target, dom.regions))
+            return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_LAYOUT_MISMATCH', id);
+        if(!RSSRMemoryDirtyTrackerReset(target))
+            return RSSRFailure('R_RESTORE_MEMORY_DIRTY_TRACKER_RESET_FAILED', id);
+        PFRBeginReferenceRestore(target, dom.writes);
+        var restoreWriteIndex = RSSRMemoryRegionLookupBuild(target.regions);
+        if(RSSRMissing(restoreWriteIndex))
+            return RSSRFailure('R_RESTORE_MEMORY_REGION_INDEX_INVALID', id);
+        try { Debug.message('[RNP][MEMORY_RESTORE] phase=write_begin id=' + id
+            + ' rows=' + dom.writes.count + ' regions=' + restoreWriteIndex.count
+            + ' method=indexed_lookup'); }
+        catch(eWriteBegin) { }
+        var writeResult = RSSRRestoreMemoryDomainWrites(
+            target, dom.writes, restoreWriteIndex, id);
+        if(RSSRMissing(writeResult) || writeResult.ok != 1)
+        {
+            var failedWriteIndex = (!RSSRMissing(writeResult)
+                && RSSRInteger(writeResult.index)) ? (0 + writeResult.index) : -1;
+            var failedWriteAddress = failedWriteIndex >= 0
+                && failedWriteIndex < dom.writes.count
+                ? dom.writes[failedWriteIndex].guest_address : 'unknown';
+            return RSSRFailure('R_RESTORE_MEMORY_DOMAIN_WRITE_FAILED',
+                id + ':' + failedWriteAddress);
+        }
+        PFRCompleteReferenceRestore(target);
+        try { Debug.message('[RNP][MEMORY_RESTORE] phase=write_return id=' + id
+            + ' rows=' + dom.writes.count); } catch(eWriteReturn) { }
+        try { Debug.message('[RNP][MEMORY_RESTORE] phase=sample_begin id=' + id
+            + ' rows=' + dom.read_samples.count + ' method=indexed_interval'); }
+        catch(eSampleBegin) { }
+        var sampleRestore = RSSRRestoreMemoryReadSamples(
+            target, dom, id, restoreWriteIndex);
+        if(RSSRMissing(sampleRestore) || sampleRestore.ok != 1) return sampleRestore;
+        try { Debug.message('[RNP][MEMORY_RESTORE] phase=sample_return id=' + id
+            + ' rows=' + sampleRestore.sample_count); } catch(eSampleReturn) { }
+        target.rssr_reference_write_state = dom.writes;
+        for(var m2 = 0; m2 < worldRows.count; m2++)
+        {
+            if(('' + worldRows[m2].domain) != id) continue;
+            var world2 = RSSRDomainTargetWorld(state, session, worldRows[m2]);
+            if(RSSRMissing(world2)) return RSSRFailure('R_RESTORE_MEMORY_WORLD_MISSING',
+                id + ':' + worldRows[m2].source_key);
+            if(!RSSRBindWorldMemory(world2, target))
+                return RSSRFailure('R_RESTORE_MEMORY_BIND_FAILED', id);
+        }
+        if(id == stateDomainId) stateTarget = target;
+        targetById[id] = target;
+    }
+    if(RSSRMissing(stateTarget)) return RSSRFailure('R_RESTORE_MEMORY_STATE_DOMAIN_MISSING');
+    state.memory = stateTarget;
+    return %[ok:1, domain_count:domains.count, state_domain:stateDomainId];
+}
+
+function RSceneSaveRestoreRestore(state, snapshot, options)
+{
+    var valid = RSSRValidateSnapshot(snapshot);
+    if(valid.ok != 1) return valid;
+    if(RSSRMissing(state) || RSSRMissing(state.worlds) || RSSRMissing(state.bundle)
+       || RSSRMissing(state.memory)) return RSSRFailure('R_RESTORE_FRESH_PLAYER_REQUIRED');
+    var rootBundle = state.bundle;
+    if(('' + rootBundle.id) != ('' + snapshot.root.bundle_id)
+       || RSSRMissing(rootBundle.source)
+       || ('' + rootBundle.source.sha256).toLowerCase() != ('' + snapshot.root.source_sha256).toLowerCase())
+        return RSSRFailure('R_RESTORE_ROOT_IDENTITY_MISMATCH');
+    var trackerPreflight = RSceneSaveRestoreMemoryWriteTrackerPreflight();
+    if(RSSRMissing(trackerPreflight) || trackerPreflight.ok != 1)
+        return RSSRFailure('R_RESTORE_MEMORY_WRITE_TRACKER_PREFLIGHT_FAILED',
+            RSSRMissing(trackerPreflight) ? 'void' : RSSRText(trackerPreflight.code));
+    var registryIdentity = RSceneBundleRegistryRequireIdentity(snapshot.root.bundle_id,
+        snapshot.root.source_sha256);
+    if(RSSRMissing(registryIdentity)) return RSSRFailure('R_RESTORE_ROOT_NOT_REGISTERED');
+    for(var pre = 0; pre < snapshot.views.count; pre++)
+    {
+        var savedView = snapshot.views[pre];
+        var registered = RSceneBundleRegistryRequireIdentity(savedView.bundle_id,
+            savedView.source_sha256);
+        if(RSSRMissing(registered)) return RSSRFailure('R_RESTORE_SOURCE_NOT_REGISTERED', savedView.source_key);
+        if(RSSRMissing(registered.source.size) || !RSSRInteger(registered.source.size)
+           || registered.source.size <= 0 || savedView.cursor_offset > registered.source.size
+           || savedView.entry_offset > registered.source.size)
+            return RSSRFailure('R_RESTORE_VIEW_OFFSET_INVALID', savedView.source_key);
+        if(savedView.pending_wait.present == 1
+           && savedView.pending_wait.resume_offset > registered.source.size)
+            return RSSRFailure('R_RESTORE_VIEW_WAIT_OFFSET_INVALID', savedView.source_key);
+    }
+    if(RSSRMissing(state.cross_source))
+    {
+        try { RSceneBundleTransitionAttach(state, options); }
+        catch(eAttach) { return RSSRFailure('R_RESTORE_TRANSITION_ATTACH_FAILED', '' + eAttach); }
+    }
+    var session = state.cross_source;
+    if(RSSRMissing(session) || session.frames.count != 0
+       || session.views.count != 1 || session.sources.count != 1)
+        return RSSRFailure('R_RESTORE_REQUIRES_FRESH_TRANSITION');
+    if(('' + session.root_view_key) != ('' + snapshot.root.source_key))
+        return RSSRFailure('R_RESTORE_ROOT_VIEW_MISMATCH');
+    session.suppress_route_events = 1;
+    try
+    {
+        for(var i = 0; i < snapshot.views.count; i++)
+        {
+            var saved = snapshot.views[i];
+            if(('' + saved.source_key) == ('' + session.root_view_key)) continue;
+            var enter = RSceneBundleTransitionEnterSource(state, saved.source_id,
+                saved.entry_offset, 'jump');
+            if(RSSRMissing(enter) || RSSRMissing(enter.handled) || (0 + enter.handled) != 1)
+                throw new global.Exception('R_RESTORE_SOURCE_MATERIALIZE_FAILED:' + saved.source_key);
+            if(('' + session.active_view_key) != ('' + saved.source_key))
+                throw new global.Exception('R_RESTORE_SOURCE_KEY_MISMATCH:' + saved.source_key);
+        }
+    }
+    catch(eSource)
+    {
+        session.suppress_route_events = 0;
+        return RSSRFailure('R_RESTORE_SOURCE_MATERIALIZE_FAILED', '' + eSource);
+    }
+    session.suppress_route_events = 0;
+    // The real cross-source transition materializes the new world but does not
+    // necessarily install the native source-control target regions that the
+    // saved domain contains.  Re-run the existing source-control installer on
+    // the materialized worlds before the memory-domain alignment; it creates
+    // source-owned target regions only (never saved-byte zeros).
+    var scEnsure = RScenePlayerGlobal('K09SCEnsureWorld');
+    if(RSSRIsFunction(scEnsure) && !RSSRMissing(state.worlds))
+    {
+        for(var sw = 0; sw < state.worlds.count; sw++)
+        {
+            try { scEnsure(state.worlds[sw], 'save_restore_materialized'); }
+            catch(eSc) { }
+        }
+    }
+    var domainRestore = void;
+    if(RSSRFormatUsesMemoryDomains(snapshot.format) == 1)
+    {
+        domainRestore = RSSRRestoreMemoryDomains(state, snapshot, session);
+        if(RSSRMissing(domainRestore) || domainRestore.ok != 1) return domainRestore;
+    }
+    else
+    {
+        if(!RSSRCompareMemoryRegions(state.memory, snapshot.memory.regions))
+            return RSSRFailure('R_RESTORE_MEMORY_LAYOUT_MISMATCH');
+    }
+    for(var v = 0; v < snapshot.views.count; v++)
+    {
+        var activeSavedView = RSSRActiveViewOverride(snapshot, snapshot.views[v]);
+        var restoredView = RSSRApplyView(session, activeSavedView);
+        if(RSSRMissing(restoredView)) return RSSRFailure('R_RESTORE_VIEW_MISMATCH', snapshot.views[v].source_key);
+    }
+    if(!RSSRValidateWorlds(state, snapshot.worlds))
+        return RSSRFailure('R_RESTORE_WORLD_IDENTITY_MISMATCH');
+    if(RSSRFormatUsesMemoryDomains(snapshot.format) != 1)
+    {
+        if(state.memory.canonical == 1)
+        {
+            if(RSSRMissing(RScenePlayerGlobal('RMemoryCreate')))
+                return RSSRFailure('R_RESTORE_MEMORY_API_MISSING');
+            if(!RSSRMemoryDirtyTrackerReset(state.memory))
+                return RSSRFailure('R_RESTORE_MEMORY_DIRTY_TRACKER_RESET_FAILED', 'state');
+        }
+        else if(!RSSRMemoryDirtyTrackerReset(state.memory))
+            return RSSRFailure('R_RESTORE_MEMORY_DIRTY_TRACKER_RESET_FAILED', 'state');
+        for(var m = 0; m < snapshot.memory.writes.count; m++)
+        {
+            var write = snapshot.memory.writes[m];
+            try { RSceneMemWrite8(state.memory, write.guest_address, write.byte_value); }
+            catch(eWrite) { return RSSRFailure('R_RESTORE_MEMORY_WRITE_FAILED', '' + eWrite); }
+        }
+    }
+    if(!RSSRRestoreFrames(session, snapshot.frames)) return RSSRFailure('R_RESTORE_CALL_FRAME_MISMATCH');
+    var routeRestored = RSceneRouteStateRestore(session, snapshot.route);
+    if(RSSRMissing(routeRestored) || routeRestored.ok != 1)
+        return RSSRFailure('R_RESTORE_ROUTE_STATE_INVALID', routeRestored.code);
+    if(('' + session.active_view_key) != ('' + snapshot.active.source_key))
+        return RSSRFailure('R_RESTORE_ACTIVE_SOURCE_MISMATCH');
+    var activeRow = RSBTFindSourceRow(session, snapshot.active.source_key);
+    var activeView = RSBTFindView(session, snapshot.active.source_key);
+    if(RSSRMissing(activeRow) || RSSRMissing(activeRow.world) || RSSRMissing(activeView))
+        return RSSRFailure('R_RESTORE_ACTIVE_SOURCE_MISSING');
+    if(('' + activeRow.source_id) != ('' + snapshot.active.source_id)
+       || ('' + activeRow.bundle_id) != ('' + snapshot.active.bundle_id)
+       || ('' + activeRow.sha256).toLowerCase() != ('' + snapshot.active.source_sha256).toLowerCase()
+       || (activeView.cursor - activeRow.source_base) != snapshot.active.cursor_offset)
+        return RSSRFailure('R_RESTORE_ACTIVE_CURSOR_MISMATCH');
+    RSBTApplyView(session, activeRow.world, activeView);
+    state.active_world = activeRow.world.index;
+    session.active_world_id = activeRow.world.id;
+    session.active_view_key = '' + snapshot.active.source_key;
+    session.pending_load = void;
+    session.last_control = '';
+    session.intent_hint = '';
+    session.load_context = '';
+    session.last_error = void;
+    session.service.source_base = activeRow.world.source_base;
+    session.service.source_end = activeRow.world.source_end;
+    session.service.world = activeRow.world;
+    session.service.memory = activeRow.world.memory;
+    global.RSceneActiveMemory = activeRow.world.memory;
+    var waitToken = void;
+    var futureRows = 0;
+    if(!RSSRMissing(activeView.pending_wait))
+    {
+        waitToken = activeView.pending_wait.token;
+        var planOffset = activeView.pending_wait.resume_cursor - activeRow.source_base;
+        if(('' + snapshot.format) == RSceneSaveRestoreVersion)
+        {
+            var planNow = RSSRFuturePlan(activeRow.world.bundle, planOffset,
+                snapshot.future.rows.count);
+            if(RSSRMissing(planNow) || planNow.ok != 1)
+                return RSSRFailure('R_RESTORE_FUTURE_PLAN_FAILED',
+                    RSSRMissing(planNow) ? 'void' : ('' + planNow.code));
+            if(!RSSRPlanEquivalent(snapshot.future, planNow))
+                return RSSRFailure('R_RESTORE_FUTURE_PLAN_MISMATCH',
+                    'offset=' + planOffset);
+            futureRows = planNow.rows.count;
+        }
+        var callback = RSSRMissing(options) ? void : options.on_restore_wait;
+        if(!RSSRMissing(callback) && RSBTIsFunction(callback) == 1)
+        {
+            try { callback(state, activeRow.world, waitToken, activeView.pending_wait); }
+            catch(eWait) { return RSSRFailure('R_RESTORE_WAIT_BIND_FAILED', '' + eWait); }
+        }
+    }
+    var extension = %[ok:1, present:0];
+    var optRestore = RSSRMissing(options) ? %[] : options;
+    if(optRestore.defer_extensions != 1)
+    {
+        extension = RSceneSaveRestoreApplyExtensions(state, snapshot, options);
+        if(extension.ok != 1) return extension;
+    }
+    return %[ok:1, code:'R_ROUTE_STATE_RESTORED',
+        active_world_id:'' + activeRow.world.id,
+        active_source_key:'' + session.active_view_key,
+        cursor_offset:activeView.cursor - activeRow.source_base,
+        wait_source_offset:activeView.pending_wait.source_offset,
+        wait_resume_offset:activeView.pending_wait.resume_cursor - activeRow.source_base,
+        wait_token:waitToken, route_event_count:routeRestored.event_count,
+        future_rows:futureRows,
+        memory_domains:(RSSRMissing(domainRestore) ? 0 : domainRestore.domain_count),
+        memory_state_domain:(RSSRMissing(domainRestore) ? '' : RSSRText(domainRestore.state_domain)),
+        memory_world_count:(RSSRMissing(snapshot.memory) || RSSRMissing(snapshot.memory.world_domains)
+            ? 0 : snapshot.memory.world_domains.count),
+        world_count:state.worlds.count, view_count:session.views.count,
+        frame_count:session.frames.count, extension:extension];
+}
+
+function RSceneSaveRestoreApplyExtensions(state, snapshot, options)
+{
+    if(RSSRMissing(snapshot) || RSSRMissing(snapshot.extensions))
+        return %[ok:1, present:0];
+    var valid = RSSRValidateExtension(snapshot.extensions);
+    if(valid.ok != 1) return valid;
+    var opt = RSSRMissing(options) ? %[] : options;
+    var callback = RSSRMissing(opt) ? void : opt.restore_extensions;
+    if(!RSSRIsFunction(callback))
+        return RSSRFailure('R_RESTORE_EXTENSION_HANDLER_REQUIRED',
+            '' + snapshot.extensions.schema);
+    var result = void;
+    try { result = callback(state, snapshot.extensions, options); }
+    catch(eExt) { return RSSRFailure('R_RESTORE_EXTENSION_EXCEPTION', '' + eExt); }
+    if(RSSRMissing(result) || result.ok != 1)
+        return RSSRFailure('R_RESTORE_EXTENSION_FAILED',
+            RSSRMissing(result) ? 'void' : ('' + result.code));
+    return %[ok:1, present:1, schema:'' + snapshot.extensions.schema,
+        result:result];
+}
+
+function RSSRCallbackGuard(session, waitToken)
+{
+    if(RSSRMissing(session) || RSSRMissing(session.scheduler))
+        return RSSRFailure('R_CALLBACK_SCHEDULER_MISSING');
+    var s = session.scheduler;
+    var tokens = s.tokens;
+    var events = s.events;
+    if(RSSRMissing(tokens) || RSSRMissing(tokens.count)
+       || RSSRMissing(events) || RSSRMissing(events.count))
+        return RSSRFailure('R_CALLBACK_SCHEDULER_SHAPE_INVALID');
+    var tokensTotal = tokens.count;
+    var tokensActive = 0;
+    var nonWaitActive = 0;
+    var activeIds = [];
+    var wt = RSSRText(waitToken);
+    for(var i = 0; i < tokens.count; i++)
+    {
+        var t = tokens[i];
+        if(RSSRMissing(t) || ('' + t.status) != 'active') continue;
+        tokensActive = tokensActive + 1;
+        activeIds.push('' + t.token_id);
+        if(wt == '' || ('' + t.token_id) != wt) nonWaitActive = nonWaitActive + 1;
+    }
+    var eventsPending = 0;
+    for(var e = 0; e < events.count; e++)
+    {
+        var ev = events[e];
+        if(!RSSRMissing(ev) && ('' + ev.status) == 'pending') eventsPending = eventsPending + 1;
+    }
+    var visualPending = 0;
+    if(!RSSRMissing(session.visual_pending) && RSSRInteger(session.visual_pending))
+        visualPending = 0 + session.visual_pending;
+    var mediaPending = 0;
+    var mediaTokens = 0;
+    var mediaFades = 0;
+    var mediaCallbacks = 0;
+    var mediaFn = RScenePlayerGlobal('RSceneMediaEventsSnapshot');
+    if(RSSRIsFunction(mediaFn) && !RSSRMissing(session.media_state))
+    {
+        var ms = void;
+        try { ms = mediaFn(session.media_state); } catch(eMedia) { ms = void; }
+        if(!RSSRMissing(ms) && ms.ok == 1)
+        {
+            if(!RSSRMissing(ms.tokens) && !RSSRMissing(ms.tokens.count))
+                for(var mt = 0; mt < ms.tokens.count; mt++)
+                    if(!RSSRMissing(ms.tokens[mt])
+                       && ('' + ms.tokens[mt].state) == 'pending')
+                    {
+                        mediaTokens = mediaTokens + 1;
+                        mediaPending = mediaPending + 1;
+                    }
+            if(!RSSRMissing(ms.fades) && !RSSRMissing(ms.fades.count))
+            {
+                mediaFades = ms.fades.count;
+                mediaPending = mediaPending + mediaFades;
+            }
+            if(!RSSRMissing(ms.callback_owners) && !RSSRMissing(ms.callback_owners.count))
+            {
+                mediaCallbacks = ms.callback_owners.count;
+                mediaPending = mediaPending + mediaCallbacks;
+            }
+        }
+    }
+    return %[ok:1, tokens_total:tokensTotal, tokens_active:tokensActive,
+        non_wait_active:nonWaitActive, active_token_ids:activeIds,
+        events_pending:eventsPending, visual_pending:visualPending,
+        media_pending:mediaPending, media_tokens_pending:mediaTokens,
+        media_fades_active:mediaFades, media_callbacks_active:mediaCallbacks];
+}
+
+function RSSRSessionWaitBinding(session)
+{
+    if(RSSRMissing(session) || RSSRMissing(session.player_state)
+       || RSSRMissing(session.world_id)) return void;
+    var getWorldFn = RScenePlayerGlobal('RScenePlayerGetWorld');
+    if(!RSSRIsFunction(getWorldFn)) return void;
+    var world = void;
+    try { world = getWorldFn(session.player_state, session.world_id); } catch(eW) { world = void; }
+    if(RSSRMissing(world) || RSSRMissing(world.pending_wait)) return void;
+    var wait = world.pending_wait;
+    return %[tag:RSSRText(wait.tag), ms:(RSSRInteger(wait.ms) ? (0 + wait.ms) : 0),
+        source_offset:(RSSRInteger(wait.source_offset) ? (0 + wait.source_offset) : -1),
+        resume_offset:(RSSRInteger(wait.resume_cursor)
+            ? ((0 + wait.resume_cursor) - (0 + world.source_base)) : -1),
+        token_id:RSSRText(wait.token), world_id:RSSRText(world.id),
+        bundle_id:RSSRText(world.bundle.id),
+        source_sha256:RSSRText(world.bundle.source.sha256)];
+}
+
+function RSceneSaveRestoreCaptureSession(session, options)
+{
+    if(RSSRMissing(session) || RSSRMissing(session.player_state))
+        return RSSRFailure('R_SAVE_SESSION_REQUIRED');
+    if(session.started != 1) return RSSRFailure('R_SAVE_SESSION_NOT_STARTED');
+    if(session.waiting != 1) return RSSRFailure('R_SAVE_SESSION_NOT_WAITING',
+        '' + session.pending_wait_offset);
+    var snap = RSceneSaveRestoreCapture(session.player_state, options);
+    if(RSSRMissing(snap) || snap.ok != 1) return snap;
+    var wait = RSSRSessionWaitBinding(session);
+    if(RSSRMissing(wait) || wait.source_offset < 0 || wait.resume_offset < 0)
+        return RSSRFailure('R_SAVE_SESSION_WAIT_BINDING_INVALID');
+    var guard = RSSRCallbackGuard(session, wait.token_id);
+    if(RSSRMissing(guard) || guard.ok != 1) return guard;
+    if(guard.non_wait_active != 0 || guard.events_pending != 0
+       || guard.visual_pending != 0 || guard.media_pending != 0)
+        return RSSRFailure('R_SAVE_PENDING_CALLBACKS_UNSUPPORTED',
+            'non_wait=' + guard.non_wait_active
+            + ' events=' + guard.events_pending
+            + ' visual=' + guard.visual_pending
+            + ' media=' + guard.media_pending);
+    snap.session = %[schema:RSceneSaveRestoreSessionSchema, version:'2',
+        source_profile:RSSRText(session.source_profile),
+        task_id:RSSRText(session.task_id),
+        generation:(RSSRInteger(session.generation) ? (0 + session.generation) : -1),
+        bundle_sha256:RSSRText(session.bundle_sha256),
+        active_world_id:RSSRText(session.world_id),
+        active_source_key:RSSRText(session.active_view_key),
+        wait:wait, callback_guard:guard];
+    // The product session's active_view_key can be empty while the player state
+    // has the real active source.  Bind the session row to the already-captured
+    // active source; this is the same real reference used by active/view/world.
+    if(!RSSRMissing(snap.active) && !RSSRMissing(snap.active.source_key)
+       && ('' + snap.active.source_key) != '')
+        snap.session.active_source_key = '' + snap.active.source_key;
+    return snap;
+}
+
+function RSceneSaveRestoreRestoreSession(session, snapshot, options)
+{
+    if(RSSRMissing(session) || RSSRMissing(session.player_state))
+        return RSSRFailure('R_RESTORE_SESSION_REQUIRED');
+    if(RSSRMissing(snapshot) || RSSRMissing(snapshot.session))
+        return RSSRFailure('R_RESTORE_SESSION_SNAPSHOT_MISSING');
+    var saved = snapshot.session;
+    if(RSSRMissing(saved.schema)
+       || ('' + saved.schema) != RSceneSaveRestoreSessionSchema)
+        return RSSRFailure('R_RESTORE_SESSION_SCHEMA_MISMATCH');
+    if(session.started != 1) return RSSRFailure('R_RESTORE_SESSION_NOT_STARTED');
+    if(RSSRText(session.source_profile) != RSSRText(saved.source_profile))
+        return RSSRFailure('R_RESTORE_SESSION_PROFILE_MISMATCH');
+    if(RSSRText(session.bundle_sha256).toLowerCase()
+       != RSSRText(saved.bundle_sha256).toLowerCase())
+        return RSSRFailure('R_RESTORE_SESSION_BUNDLE_MISMATCH');
+    if(!RSSRInteger(session.generation) || !RSSRInteger(saved.generation)
+       || (0 + session.generation) != (0 + saved.generation))
+        return RSSRFailure('R_RESTORE_SESSION_GENERATION_MISMATCH',
+            '' + session.generation + ':' + saved.generation);
+    var pre = RSSRCallbackGuard(session, '');
+    if(RSSRMissing(pre) || pre.ok != 1) return pre;
+    if(pre.tokens_total != 0 || pre.events_pending != 0
+       || pre.visual_pending != 0 || pre.media_pending != 0)
+        return RSSRFailure('R_RESTORE_CALLBACKS_NOT_QUIESCENT',
+            'tokens=' + pre.tokens_total + ' events=' + pre.events_pending
+            + ' visual=' + pre.visual_pending + ' media=' + pre.media_pending);
+    var opt = RSSRMissing(options) ? %[] : options;
+    var restoreOpt = %[defer_extensions:1, on_restore_wait:opt.on_restore_wait];
+    var restored = RSceneSaveRestoreRestore(session.player_state, snapshot, restoreOpt);
+    if(RSSRMissing(restored) || restored.ok != 1) return restored;
+    var getWorldFn = RScenePlayerGlobal('RScenePlayerGetWorld');
+    var world = void;
+    if(RSSRIsFunction(getWorldFn)) world = getWorldFn(session.player_state,
+        restored.active_world_id);
+    if(RSSRMissing(world) || RSSRMissing(world.pending_wait))
+        return RSSRFailure('R_RESTORE_SESSION_WAIT_MISSING');
+    var wait = world.pending_wait;
+    if(!RSSRInteger(wait.source_offset)
+       || (0 + wait.source_offset) != (0 + saved.wait.source_offset)
+       || !RSSRInteger(wait.resume_cursor)
+       || (0 + wait.resume_cursor) - (0 + world.source_base)
+          != (0 + saved.wait.resume_offset))
+        return RSSRFailure('R_RESTORE_WAIT_BINDING_MISMATCH',
+            'source=' + wait.source_offset + ' resume='
+            + ((0 + wait.resume_cursor) - (0 + world.source_base)));
+    session.world_id = '' + world.id;
+    session.active_world_id = '' + world.id;
+    session.started = 1;
+    session.stopping = 0;
+    session.stopped = 0;
+    session.stopped_reason = void;
+    session.blocked = 0;
+    session.blocked_code = void;
+    session.blocked_detail = void;
+    session.first_block = void;
+    session.last_block = void;
+    session.exception_count = 0;
+    session.block_count = 0;
+    session.terminal = 'waiting';
+    session.waiting = 1;
+    session.pending_load = void;
+    session.natural_eof = 0;
+    session.scene_complete = 0;
+    session.budget_exhausted = 0;
+    session.suppress_route_events = 0;
+    session.consumed = %[];
+    session.submitted = %[];
+    session.visual_by_k05 = %[];
+    session.visual_by_k06 = %[];
+    session.visual_pending = 0;
+    session.choice_pending = 0;
+    session.last_input = void;
+    session.last_submitted_token = '';
+    session.last_completed_token = '';
+    session.last_scheduler_sync = void;
+    var refreshFn = RScenePlayerGlobal('RSceneProductSessionRefreshDerived');
+    if(!RSSRIsFunction(refreshFn))
+        return RSSRFailure('R_RESTORE_SESSION_REFRESH_MISSING');
+    try { refreshFn(session, 0); }
+    catch(eRefresh) { return RSSRFailure('R_RESTORE_SESSION_REFRESH_FAILED',
+        '' + eRefresh); }
+    var prepareClockFn = RScenePlayerGlobal('RSceneProductSessionPrepareRestoreClock');
+    if(!RSSRIsFunction(prepareClockFn))
+        return RSSRFailure('R_RESTORE_SESSION_CLOCK_PREPARE_MISSING');
+    var clockRebase = void;
+    try { clockRebase = prepareClockFn(session); }
+    catch(eClockRebase) { return RSSRFailure('R_RESTORE_SESSION_CLOCK_PREPARE_FAILED',
+        '' + eClockRebase); }
+    if(RSSRMissing(clockRebase) || clockRebase.ok != 1)
+        return RSSRFailure('R_RESTORE_SESSION_CLOCK_PREPARE_FAILED',
+            RSSRMissing(clockRebase) ? 'void' : RSSRText(clockRebase.code));
+    var ensureFn = RScenePlayerGlobal('RSceneProductSessionEnsureWaitRegistered');
+    if(!RSSRIsFunction(ensureFn))
+        return RSSRFailure('R_RESTORE_SESSION_ENSURE_WAIT_MISSING');
+    var token = void;
+    try { token = ensureFn(session); }
+    catch(eEnsure) { return RSSRFailure('R_RESTORE_SESSION_ENSURE_WAIT_FAILED',
+        '' + eEnsure); }
+    if(RSSRMissing(token) || ('' + token) == '')
+        return RSSRFailure('R_RESTORE_SESSION_WAIT_TOKEN_MISSING',
+            RSSRText(session.blocked_code));
+    var statusFn = RScenePlayerGlobal('RSceneProductSessionStatus');
+    var st = void;
+    if(RSSRIsFunction(statusFn)) st = statusFn(session);
+    if(RSSRMissing(st) || st.waiting != 1
+       || st.pending_wait_offset != saved.wait.source_offset
+       || st.source_offset != snapshot.active.cursor_offset)
+        return RSSRFailure('R_RESTORE_SESSION_STATUS_MISMATCH',
+            'waiting=' + (RSSRMissing(st) ? 'void' : st.waiting)
+            + ' pending=' + (RSSRMissing(st) ? -1 : st.pending_wait_offset)
+            + ' source=' + (RSSRMissing(st) ? -1 : st.source_offset));
+    var post = RSSRCallbackGuard(session, token);
+    if(RSSRMissing(post) || post.ok != 1) return post;
+    if(post.tokens_active != 1 || post.non_wait_active != 0
+       || post.events_pending != 0 || post.visual_pending != 0
+       || post.media_pending != 0)
+        return RSSRFailure('R_RESTORE_CALLBACK_BINDING_INVALID',
+            'active=' + post.tokens_active + ' nonwait=' + post.non_wait_active
+            + ' events=' + post.events_pending + ' visual=' + post.visual_pending
+            + ' media=' + post.media_pending);
+    var extension = RSceneSaveRestoreApplyExtensions(session.player_state, snapshot, options);
+    if(extension.ok != 1) return extension;
+    var postExt = RSSRCallbackGuard(session, token);
+    if(RSSRMissing(postExt) || postExt.ok != 1) return postExt;
+    if(postExt.non_wait_active != 0 || postExt.events_pending != 0
+       || postExt.visual_pending != 0 || postExt.media_pending != 0)
+        return RSSRFailure('R_RESTORE_EXTENSION_ADDED_CALLBACKS',
+            'nonwait=' + postExt.non_wait_active + ' events=' + postExt.events_pending);
+    return %[ok:1, status:st, wait_token:token,
+        wait_source_offset:0 + wait.source_offset,
+        wait_resume_offset:(0 + wait.resume_cursor) - (0 + world.source_base),
+        future_rows:(RSSRMissing(restored.future_rows) ? 0 : restored.future_rows),
+        memory_domains:(RSSRMissing(restored.memory_domains) ? 0 : restored.memory_domains),
+        memory_state_domain:RSSRText(restored.memory_state_domain),
+        memory_world_count:(RSSRMissing(restored.memory_world_count) ? 0 : restored.memory_world_count),
+        callback_guard:postExt, extension:extension,
+        active_world_id:'' + world.id, active_source_key:RSSRText(session.active_view_key),
+        clock_rebase:clockRebase];
+}
+
+// PFR r03e: validated sparse live reference-row maintenance.
+function PFRDisableLiveReference(memory, reason)
+{
+    if(!RSSRMissing(memory))
+    {
+        memory.rssr_reference_write_rows_live = 0;
+        memory.rssr_reference_write_rows_invalid_reason = '' + reason;
+    }
+    return 0;
+}
+
+function PFRBeginReferenceRestore(memory, rows)
+{
+    if(RSSRMissing(memory) || RSSRMissing(rows) || RSSRMissing(rows.count)
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_key_index)
+       || RSSRMissing(memory.regions) || RSSRMissing(memory.regions.count)
+       || memory.dirty_key_tracking_complete != 1
+       || memory.dirty_keys.count != 0)
+        return PFRDisableLiveReference(memory, 'restore_begin_invalid');
+    memory.rssr_reference_write_state = rows;
+    memory.rssr_reference_write_regions = memory.regions;
+    memory.rssr_reference_write_row_index = %[];
+    memory.rssr_reference_write_row_index_count = 0;
+    memory.rssr_reference_write_row_count = 0;
+    memory.rssr_reference_write_rows_live = 0;
+    memory.rssr_reference_restore_active = 1;
+    memory.rssr_reference_restore_row_count = 0;
+    memory.rssr_reference_write_lookup_misses = 0;
+    return 1;
+}
+
+// Call after the existing dirty-key tracker adds the key during checkpoint restore.
+// This validates canonical row order without constructing a second full address map.
+function PFRObserveRestoreTrackerMark(memory, restoreIndex, address)
+{
+    if(RSSRMissing(memory) || memory.rssr_reference_restore_active != 1
+       || memory.dirty_key_tracking_complete != 1
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_key_index)
+       || RSSRMissing(memory.rssr_reference_write_state))
+        return PFRDisableLiveReference(memory, 'restore_tracker_unavailable');
+    var rows = memory.rssr_reference_write_state;
+    if(!RSSRInteger(restoreIndex) || restoreIndex != memory.rssr_reference_restore_row_count
+       || restoreIndex < 0 || restoreIndex >= rows.count
+       || memory.dirty_keys.count != restoreIndex + 1)
+        return PFRDisableLiveReference(memory, 'restore_order_mismatch');
+    var key = '' + address;
+    var row = rows[restoreIndex];
+    if(RSSRMissing(row) || row.guest_address != address
+       || row.byte_value != memory.dirty[key]
+       || memory.dirty_keys[restoreIndex] != address
+       || memory.dirty_key_index[key] != 1
+       || typeof memory.rssr_reference_write_row_index[key] != 'undefined')
+        return PFRDisableLiveReference(memory, 'restore_reference_mismatch');
+    memory.rssr_reference_restore_row_count = restoreIndex + 1;
+    return 1;
+}
+
+function PFRCompleteReferenceRestore(memory)
+{
+    if(RSSRMissing(memory) || RSSRMissing(memory.rssr_reference_write_state)
+       || RSSRMissing(memory.dirty_keys) || memory.dirty_key_tracking_complete != 1)
+        return PFRDisableLiveReference(memory, 'restore_completion_unavailable');
+    var rows = memory.rssr_reference_write_state;
+    if(memory.rssr_reference_restore_active != 1
+       || memory.rssr_reference_restore_row_count != rows.count
+       || memory.dirty_keys.count != rows.count
+       || memory.regions !== memory.rssr_reference_write_regions)
+        return PFRDisableLiveReference(memory, 'restore_completion_count_mismatch');
+    memory.rssr_reference_restore_active = 0;
+    memory.rssr_reference_write_row_count = rows.count;
+    memory.rssr_reference_write_rows_live = 1;
+    return 1;
+}
+
+// Call after the original memory write and RSSRMemoryDirtyTrackerMark.
+// Existing addresses are located only when first changed, then cached; new rows append.
+function PFRTrackedMemoryWriteAfterTracker(memory, address, value)
+{
+    if(RSSRMissing(memory) || !RSSRInteger(address) || address < 0
+       || address > 0xffffffff || !RSSRInteger(value) || value < 0 || value > 255
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_keys)
+       || RSSRMissing(memory.dirty_key_index))
+        return -1;
+    var key = '' + address;
+    if(memory.dirty[key] != value || memory.dirty_key_index[key] != 1)
+        return PFRDisableLiveReference(memory, 'tracked_write_state_mismatch');
+    if(RSSRMissing(memory.dirty_key_tracking_complete)
+       || memory.dirty_key_tracking_complete != 1)
+        return 0;
+    if(memory.rssr_reference_write_rows_live != 1
+       || memory.rssr_reference_restore_active != 0)
+        return 1;
+    var rows = memory.rssr_reference_write_state;
+    var positions = memory.rssr_reference_write_row_index;
+    if(RSSRMissing(rows) || RSSRMissing(rows.count) || RSSRMissing(positions)
+       || RSSRMissing(memory.rssr_reference_write_row_count))
+        return PFRDisableLiveReference(memory, 'tracked_write_reference_unavailable');
+
+    var position = positions[key];
+    if(RSSRMissing(position))
+    {
+        if(memory.dirty_keys.count == memory.rssr_reference_write_row_count + 1
+           && memory.dirty_keys[memory.dirty_keys.count - 1] == address
+           && rows.count == memory.rssr_reference_write_row_count)
+        {
+            rows.push(%[guest_address:0 + address, byte_value:0 + value]);
+            positions[key] = rows.count;
+            memory.rssr_reference_write_row_index_count++;
+            memory.rssr_reference_write_row_count = rows.count;
+            return 1;
+        }
+        if(memory.dirty_keys.count != memory.rssr_reference_write_row_count
+           || rows.count != memory.rssr_reference_write_row_count)
+            return PFRDisableLiveReference(memory, 'tracked_write_count_mismatch');
+        if(memory.rssr_reference_write_lookup_misses >= 8)
+            return PFRDisableLiveReference(memory, 'sparse_index_lookup_budget_exceeded');
+        memory.rssr_reference_write_lookup_misses++;
+        var found = 0;
+        for(var i = 0; i < rows.count; i++)
+        {
+            var row = rows[i];
+            if(!RSSRMissing(row) && row.guest_address == address)
+            {
+                position = i + 1;
+                found = 1;
+                break;
+            }
+        }
+        if(found != 1) return PFRDisableLiveReference(memory, 'tracked_write_row_missing');
+        positions[key] = position;
+        memory.rssr_reference_write_row_index_count++;
+    }
+
+    if(!RSSRInteger(position) || position <= 0 || position > rows.count
+       || position > memory.dirty_keys.count
+       || memory.dirty_keys[position - 1] != address)
+        return PFRDisableLiveReference(memory, 'tracked_write_position_mismatch');
+    var existing = rows[position - 1];
+    if(RSSRMissing(existing) || existing.guest_address != address)
+        return PFRDisableLiveReference(memory, 'tracked_write_row_mismatch');
+    existing.byte_value = 0 + value;
+    return 1;
+}
+
+function PFRFastSnapshotReferenceRows(memory, expectedRows)
+{
+    if(RSSRMissing(memory) || memory.rssr_reference_write_rows_live != 1
+       || memory.rssr_reference_restore_active != 0
+       || memory.dirty_key_tracking_complete != 1
+       || RSSRMissing(memory.dirty_keys) || RSSRMissing(memory.dirty_keys.count)
+       || RSSRMissing(memory.dirty) || RSSRMissing(memory.dirty_key_index)
+       || RSSRMissing(memory.rssr_reference_write_state)
+       || RSSRMissing(memory.rssr_reference_write_row_index)
+       || RSSRMissing(memory.rssr_reference_write_regions)
+       || memory.regions !== memory.rssr_reference_write_regions
+       || memory.rssr_reference_write_state !== expectedRows)
+        return void;
+    var rows = memory.rssr_reference_write_state;
+    if(rows.count != memory.dirty_keys.count
+       || rows.count != memory.rssr_reference_write_row_count)
+        return void;
+    return rows;
+}
+
+function PFRResetReferenceRows(memory)
+{
+    if(RSSRMissing(memory)) return 0;
+    memory.rssr_reference_write_state = void;
+    memory.rssr_reference_write_regions = void;
+    memory.rssr_reference_write_row_index = void;
+    memory.rssr_reference_write_row_index_count = 0;
+    memory.rssr_reference_write_row_count = 0;
+    memory.rssr_reference_write_rows_live = 0;
+    memory.rssr_reference_restore_active = 0;
+    memory.rssr_reference_restore_row_count = 0;
+    memory.rssr_reference_write_lookup_misses = 0;
+    return 1;
+}

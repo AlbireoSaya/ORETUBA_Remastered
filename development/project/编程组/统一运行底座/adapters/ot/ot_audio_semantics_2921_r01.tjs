@@ -1,0 +1,222 @@
+// S2921 isolated candidate. Install after the existing source-SE, manager,
+// family658 and H672 host modules. Formal loader belongs to 2803.
+// This preserves per-source-channel buffers; common audioPlay('se') has only
+// one slot and cannot represent simultaneous original channels 6 and 8.
+var OTAudio2921Version = "ot-audio-semantics/2921-r01";
+var OTAudio2921Host = void;
+var OTAudio2921Installed = 0;
+var OTAudio2921Owned = [];
+var OTAudio2921OldBufferAt = void;
+var OTAudio2921OldView = void;
+var OTAudio2921OldSetVolume = void;
+
+function OTAudio2921Missing(value) { return value === void || value === null; }
+function OTAudio2921Signed(value) { return value >= 2147483648 ? value - 4294967296 : value; }
+function OTAudio2921Manager()
+{
+    var manager = OTK10SourceAudioManagerState;
+    if (OTAudio2921Missing(manager) || manager.provider_kind != "ot-source-audio-manager-native/1")
+        throw new Exception("OT_AUDIO_2921_MANAGER_UNBOUND");
+    if (manager.destroyed == 1) throw new Exception("OT_AUDIO_2921_MANAGER_DESTROYED");
+    return manager;
+}
+function OTAudio2921Slot(index)
+{
+    var manager = OTAudio2921Manager();
+    if (index < 0 || index >= manager.channels.count) return null;
+    var slot = manager.channels[index];
+    if (OTAudio2921Missing(slot) || slot.released == 1)
+        throw new Exception("OT_AUDIO_2921_SLOT_UNBOUND:" + index);
+    return slot;
+}
+function OTAudio2921Active(slot, value)
+{
+    slot.active = value; slot.flag_140 = value;
+    OTK10Write8(slot.native_address + 0x140, value);
+}
+function OTAudio2921Own(buffer)
+{
+    for (var i = 0; i < OTAudio2921Owned.count; i++)
+        if (OTAudio2921Owned[i] == buffer) return;
+    OTAudio2921Host.services.own(buffer, "audio");
+    OTAudio2921Owned.push(buffer);
+}
+function OTAudio2921State(index)
+{
+    var state = OTK10SeSourceChannels["" + index];
+    return OTAudio2921Missing(state) ? null : state;
+}
+function OTAudio2921Cancel(slot, index)
+{
+    // Reuse the proven H672 controller close operation. Foreign controller
+    // objects remain typed gaps; no blanket null/success cancellation.
+    var record = slot.controller_object;
+    if (!OTAudio2921Missing(record))
+    {
+        if (record.kind != "ot.source.audio-fade-controller")
+            throw new Exception("OT_AUDIO_2921_FOREIGN_CONTROLLER:" + index);
+        OTK10SourceCharacterStop(record, "source-channel-replaced-or-restarted");
+        slot.controller_object = null;
+        OTK10AudioChannelControllers["" + index] = null;
+    }
+    if (slot.raw_144 !== void && slot.raw_144 !== null && slot.raw_144 != 0)
+        throw new Exception("OT_AUDIO_2921_NATIVE_CONTROLLER_GAP:" + index);
+}
+function OTAudio2921ApplyVolume(index, volume100, scale256)
+{
+    var slot = OTAudio2921Slot(index), state = OTAudio2921State(index);
+    if (slot === null) throw new Exception("OT_AUDIO_2921_VOLUME_RANGE:" + index);
+    if (volume100 < 0 || volume100 > 100 || scale256 < 0 || scale256 > 256)
+        throw new Exception("OT_AUDIO_2921_VOLUME_DOMAIN");
+    slot.volume_134 = volume100; slot.scale_138 = scale256;
+    OTK10Write32(slot.native_address + 0x134, volume100);
+    OTK10Write32(slot.native_address + 0x138, scale256);
+    if (state !== null && !OTAudio2921Missing(state.buffer))
+    {
+        // Original 453440 quantizes to an integer 0..256 before either
+        // child's SetVolume. Preserve that order for odd values as well.
+        var gain = ((volume100 * scale256) / 100) | 0;
+        var output = ((gain * 100000) / 256) | 0;
+        if (OTK10AudioMuted == 1 || OTK10AutoMode == 1) output = 0;
+        state.buffer.volume = output;
+    }
+    return 1;
+}
+function OTAudio2921Open(frame, variant)
+{
+    var index = OTAudio2921Signed(OTK10Read32(frame));
+    var slot = OTAudio2921Slot(index), source = OTK10Read32(frame + 4);
+    if (slot === null || source == 0) return 1;
+    var manager = OTAudio2921Manager();
+    var kind = OTK10Read8(slot.native_address + 0x142);
+    var volume = slot.volume_134, scale = slot.scale_138;
+    var selected = OTAudio2921Signed(OTK10Read32(manager.native_pointer + 0x1F4));
+    if (kind == 2 || kind == 4)
+    {
+        var overrideValue = OTAudio2921Signed(OTK10Read32(manager.native_pointer + (kind == 2 ? 0x1F8 : 0x1FC)));
+        if (overrideValue != -1) selected = overrideValue;
+    }
+    if (selected >= 0) { volume = 100; scale = selected; }
+    OTAudio2921Cancel(slot, index);
+    OTAudio2921Active(slot, 0);
+    slot.primary = 0; slot.primary_object = void;
+    OTK10Write32(slot.native_address, 0);
+    // Existing open owns lookup, resource identity and per-channel buffer.
+    // Its legacy return2 means opened; use actual state rather than copying
+    // that inverted return value into the native ABI.
+    OTK10SeSourceOpen(index, source, variant);
+    var state = OTAudio2921State(index);
+    if (state !== null && !OTAudio2921Missing(state.buffer)) OTAudio2921Own(state.buffer);
+    OTK10Write8(slot.native_address + 0x142, kind); slot.flag_142 = kind;
+    if (state === null || state.resource_opened != 1 || OTAudio2921Missing(state.buffer))
+    {
+        slot.primary = 0; slot.primary_object = void;
+        OTK10Write32(slot.native_address, 0);
+        OTAudio2921Active(slot, 0);
+        return 2;
+    }
+    // Existing H672 binder creates the host methods. Publish the original
+    // embedded-object guest address instead of a host object as native EAX.
+    if (OTAudio2921Missing(slot.primary_object))
+        throw new Exception("OT_AUDIO_2921_PRIMARY_BINDER_MISSING:" + index);
+    slot.primary = slot.native_address + (variant == 1 ? 4 : 0xE0);
+    OTK10Write32(slot.native_address, slot.primary);
+    OTAudio2921Active(slot, 0);
+    OTAudio2921ApplyVolume(index, volume, scale);
+    return 0;
+}
+function OTAudio2921H665(frame) { return OTAudio2921Open(frame, 0); }
+function OTAudio2921H666(frame) { return OTAudio2921Open(frame, 1); }
+function OTAudio2921StopResourceOnly(index)
+{
+    var slot = OTAudio2921Slot(index);
+    if (slot === null) return 1;
+    var state = OTAudio2921State(index);
+    if (slot.primary != 0)
+    {
+        if (state === null || state.resource_opened != 1 || OTAudio2921Missing(state.buffer))
+            throw new Exception("OT_AUDIO_2921_STOP_RESOURCE_GAP:" + index);
+        state.buffer.stop(); state.status = "stopped";
+        // A stop retains opened resource/primary for the next H668 restart.
+    }
+    OTAudio2921Active(slot, 0);
+    return 0;
+}
+function OTAudio2921H669(frame)
+{
+    var index = OTAudio2921Signed(OTK10Read32(frame)), slot = OTAudio2921Slot(index);
+    if (slot === null) return 1;
+    OTAudio2921Cancel(slot, index);
+    return OTAudio2921StopResourceOnly(index);
+}
+function OTAudio2921H668(frame)
+{
+    var index = OTAudio2921Signed(OTK10Read32(frame));
+    var loop = OTK10Read32(frame + 4) != 0 ? 1 : 0;
+    var slot = OTAudio2921Slot(index);
+    if (slot === null) return 1;
+    var manager = OTAudio2921Manager(), kind = OTK10Read8(slot.native_address + 0x142);
+    if (kind != 1 && kind != 2 && kind != 4)
+        throw new Exception("OT_AUDIO_2921_CONTROL_KIND_GAP:" + kind);
+    OTAudio2921Cancel(slot, index);
+    OTAudio2921Active(slot, 0);
+    var enabled = OTK10Read8(manager.native_pointer + (kind == 1 ? 0x201 : (kind == 2 ? 0x202 : 0x203)));
+    if (enabled == 0) { OTAudio2921Active(slot, loop + 1); return -1; }
+    var state = OTAudio2921State(index);
+    if (slot.primary != 0)
+    {
+        if (state === null || state.resource_opened != 1 || OTAudio2921Missing(state.buffer))
+            throw new Exception("OT_AUDIO_2921_PLAY_RESOURCE_GAP:" + index);
+        state.buffer.stop(); state.buffer.position = 0;
+        state.buffer.looping = loop == 1;
+        state.buffer.play();
+        state.control_boolean = loop; state.control_slot = loop == 1 ? 0x18 : 0x14;
+        state.status = "playing";
+    }
+    OTAudio2921Active(slot, loop + 1);
+    return 0;
+}
+function OTAudio2921BufferAt(index)
+{
+    var state = OTAudio2921State(index);
+    if (state !== null) return state.resource_opened == 1 ? state.buffer : null;
+    return OTAudio2921OldBufferAt(index);
+}
+function OTAudio2921View(index)
+{
+    var state = OTAudio2921State(index);
+    if (state === null) return OTAudio2921OldView(index);
+    var slot = OTAudio2921Slot(index);
+    if (slot === null || state.resource_opened != 1) return null;
+    return %[primary:state.buffer, volume:slot.volume_134, volume255:slot.scale_138, controller:slot.controller_object];
+}
+function OTAudio2921SetVolume(index, volume, scale)
+{
+    if (OTAudio2921State(index) === null) return OTAudio2921OldSetVolume(index, volume, scale);
+    return OTAudio2921ApplyVolume(index, volume, scale);
+}
+function OTAudio2921Install(host)
+{
+    if (OTAudio2921Installed == 1) return 1;
+    if (OTAudio2921Missing(host) || OTK10IsFunction(host.services.own) != 1)
+        throw new Exception("OT_AUDIO_2921_COMMON_OWNERSHIP_MISSING");
+    var indices = [665,666,668,669], vas = [0x431AC0,0x431AE0,0x431B20,0x431B40];
+    for (var i = 0; i < indices.count; i++)
+        if (OTK10Bundle.native.vector[indices[i]] != vas[i])
+            throw new Exception("OT_AUDIO_2921_BUILD_MISMATCH:" + indices[i]);
+    OTAudio2921Manager(); OTAudio2921Host = host;
+    OTAudio2921OldBufferAt = OTK10AudioChannelBufferAt;
+    OTAudio2921OldView = OTK10AudioChannelView;
+    OTAudio2921OldSetVolume = OTK10AudioChannelSetVolume;
+    OTK10NativeHandlers["" + 0x431AC0] = OTAudio2921H665;
+    OTK10NativeHandlers["" + 0x431AE0] = OTAudio2921H666;
+    OTK10NativeHandlers["" + 0x431B20] = OTAudio2921H668;
+    OTK10NativeHandlers["" + 0x431B40] = OTAudio2921H669;
+    OTK10SeSourceStopChannel = OTAudio2921StopResourceOnly;
+    OTK10AudioChannelBufferAt = OTAudio2921BufferAt;
+    OTK10AudioChannelView = OTAudio2921View;
+    OTK10AudioChannelSetVolume = OTAudio2921SetVolume;
+    OTAudio2921Installed = 1;
+    host.services.log("OT_AUDIO_2921_INSTALLED", OTAudio2921Version + " indices=665,666,668,669");
+    return 1;
+}

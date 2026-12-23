@@ -1,0 +1,139 @@
+func _score_pack()->void:
+	var cat=load("res://formal/prelude_audio_admitted_catalog.gd")
+	var root:String=setup.game.path_join("formal_data")
+	var txt:=FileAccess.get_file_as_bytes(root.path_join(cat.FILE))
+	if not _check(txt.size()==cat.CATALOG_BYTES and load("res://fast/data.gd").sha(txt)==cat.CATALOG_SHA,"input"):return
+	var raw:=Marshalls.base64_to_raw(txt.get_string_from_ascii()).decompress(cat.DECODED_BYTES,FileAccess.COMPRESSION_ZSTD)
+	var old:Dictionary=bytes_to_var(raw)
+	if not _check(var_to_bytes(old)==raw and old.keys()==["proof","tables"],"top layout"):return
+	var places:={}
+	var at:=8
+	for key:String in old:
+		if not _check(raw.decode_var(at,false)==key,"header "+key):return
+		at+=var_to_bytes(key).size()
+		places[key]=at
+		if key=="proof":at+=var_to_bytes(old.proof).size()
+	if not _check(raw.decode_u32(at)==TYPE_DICTIONARY and raw.decode_u32(at+4)==4,"four sections"):return
+	at+=8
+	var bins:=PackedByteArray()
+	const SLOTS:=16384
+	bins.resize(2*SLOTS*4)
+	bins.fill(0)
+	var starts:=[]
+	var peak:=0
+	var total:=0
+	var probes:=0
+	for part:String in old.tables:
+		if not _check(raw.decode_var(at,false)==part,"section "+part):return
+		at+=var_to_bytes(part).size()
+		places[part]=at
+		var entries:Dictionary=old.tables[part]
+		if not part in ["rows","bindings"]:
+			at+=var_to_bytes(entries).size()
+			continue
+		if not _check(raw.decode_u32(at)==TYPE_DICTIONARY and raw.decode_u32(at+4)==entries.size(),"rows "+part):return
+		starts.append(at)
+		at+=8
+		var base:=0 if part=="rows" else SLOTS*4
+		for key:String in entries:
+			if raw.decode_var(at,false)!=key or key.length()!=key.to_utf8_buffer().size():
+				_check(false,"non-ascii key "+str(at))
+				return
+			var pos:=key.hash()&(SLOTS-1)
+			var count:=1
+			while bins.decode_u32(base+pos*4)>0:
+				pos=(pos+1)&(SLOTS-1)
+				count+=1
+			peak=maxi(peak,count)
+			total+=1
+			probes+=count
+			bins.encode_u32(base+pos*4,at)
+			at+=var_to_bytes(key).size()
+			var row:=var_to_bytes(entries[key])
+			if raw.slice(at,at+row.size())!=row:
+				_check(false,"noncanonical "+str(at))
+				return
+			at+=row.size()
+	if not _check(at==raw.size() and total==10631 and peak<=128,"layout "+str([at,raw.size(),total,peak])):return
+	var file:=FileAccess.open(output.path_join("score.bin"),FileAccess.WRITE)
+	file.store_buffer(bins)
+	file.close()
+	result.positions=places
+	result.score={"count":total,"peak":peak,"comparisons":probes,"bytes":bins.size(),"raw":load("res://fast/data.gd").sha(raw)}
+
+
+func _score_compare()->void:
+	var root:String=setup.game.path_join("formal_data")
+	var table:=root.path_join("audio-program.jsonl")
+	var roles:=root.path_join("voice-roles.json")
+	var bind:=root.path_join("prelude-chapter-finish/prelude-chapter-audio-bindings-r01.json")
+	var old=load("res://old_admission.gd")
+	var live=load("res://formal/prelude_audio_admitted_catalog.gd")
+	var runtime=load("res://formal/prelude_audio_runtime.gd").new()
+	var t:=Time.get_ticks_usec()
+	var ram:=OS.get_static_memory_usage()
+	var loaded:bool=runtime.configure_and_bind_formal(table,roles,bind,live.BINDING_SHA,root.path_join("media"),Callable(),true)
+	var elapsed:=Time.get_ticks_usec()-t
+	var newer:=OS.get_static_memory_usage()-ram
+	if not _check(loaded and runtime.admitted_catalog_used and runtime._reader!=null and live._accepted.is_empty(),"indexed"):return
+	var quick=runtime._reader
+	ram=OS.get_static_memory_usage()
+	t=Time.get_ticks_usec()
+	var expected:Dictionary=old.load_current(table,roles,bind)
+	var prior:=Time.get_ticks_usec()-t
+	var older:=OS.get_static_memory_usage()-ram
+	if not _check(expected.get("rows",{}).size()==6024 and expected.get("bindings",{}).size()==4607,"full admission"):return
+	if not _check(runtime.scene_shas==expected.scene_shas and runtime.roles==expected.roles,"metadata"):return
+	if not _check(live.load_current(table,roles,table,true).is_empty() and live.load_current(table,table,bind,true).is_empty() and live.load_current(bind,roles,bind,true).is_empty(),"must check inputs"):return
+	var mutated:=FileAccess.get_file_as_bytes(bind)
+	mutated[mutated.size()/2]^=1
+	var changed:=output.path_join("art-check/prelude-audio.json")
+	_scratch_bytes(changed,mutated)
+	_check(live.load_current(table,roles,changed,true).is_empty(),"same length audio input")
+	_check(quick.lookup(false,159).is_empty() and quick.lookup(true,null).is_empty(),"bad types")
+	var misses:=0
+	var records:=0
+	var bindings:=0
+	var collisions:=0
+	var verified_media:=0
+	var start:=Time.get_ticks_usec()
+	for kind:String in ["rows","bindings"]:
+		var uses:={}
+		var map:Dictionary=expected[kind]
+		for key:String in map:
+			var bucket:=key.hash()&16383
+			if uses.has(bucket):collisions+=1
+			uses[bucket]=true
+			var got:Dictionary
+			if kind=="rows":
+				var pair:=key.rsplit(":",true,1)
+				got=runtime.lookup(pair[0],int(pair[1]))
+				records+=1
+			else:
+				got=quick.lookup(true,key)
+				bindings+=1
+				if bindings%113==1:
+					var resolved:Dictionary=runtime.formal_bindings.resolve({"sha256":key})
+					if not _check(not resolved.is_empty() and resolved.catalog_byte_sha256==map[key].catalog_byte_sha256,"mapped audio "+str(bindings)):return
+					verified_media+=1
+			if not _check(not got.is_empty() and got==map[key] and var_to_bytes(got)==var_to_bytes(map[key]),"index "+str(records+bindings)):return
+			got["scratch-mutation"]=true
+			if not _check(quick.lookup(kind=="bindings",key)==map[key],"immutable "+str(records+bindings)):return
+			if not _check(quick.lookup(kind=="bindings",key+"!").is_empty(),"foreign "+str(records+bindings)):return
+			misses+=1
+	var all_us:=Time.get_ticks_usec()-start
+	_check(collisions>500 and quick._full.is_empty() and live._accepted.is_empty(),"no eager construction")
+	_check(runtime.rows.is_read_only() and var_to_bytes(runtime.rows)==var_to_bytes(expected.rows),"runtime rows")
+	_check(runtime.formal_bindings.bindings.is_read_only() and var_to_bytes(runtime.formal_bindings.bindings)==var_to_bytes(expected.bindings),"runtime bindings")
+	runtime.rows={}
+	runtime.formal_bindings.bindings={}
+	_check(runtime._reader==null and runtime.rows.is_empty() and runtime.formal_bindings._reader==null and runtime.formal_bindings.bindings.is_empty(),"reset")
+	var peek:=PackedByteArray()
+	peek=quick._bytes.duplicate()
+	peek[34129]^=64
+	var score=load("res://fast/score.gd")
+	var proof:Dictionary=quick._bytes.decode_var(24,false)
+	_check(score.open(peek,proof).is_empty(),"altered compressed result")
+	proof["engine"]="other"
+	_check(score.open(quick._bytes,proof).is_empty(),"foreign validator identity")
+	result.score={"records":records,"bindings":bindings,"collisions":collisions,"misses":misses,"media":verified_media,"baseline":[prior,older],"indexed":[elapsed,newer],"traversal_us":all_us}

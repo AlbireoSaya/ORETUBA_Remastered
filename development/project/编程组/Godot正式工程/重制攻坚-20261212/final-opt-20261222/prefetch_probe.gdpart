@@ -1,0 +1,127 @@
+func _scratch_bytes(path:String,bytes:PackedByteArray)->void:
+	if not _check(path.begins_with(output+"/art-check/") and path.simplify_path()==path,"private mutation"):return
+	var status:=DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	if not _check(status==OK,"directory"):return
+	var f:=FileAccess.open(path,FileAccess.WRITE)
+	if not _check(f!=null,"write fixture"):return
+	f.store_buffer(bytes)
+	f.close()
+
+
+func _test_prefetch()->void:
+	var store_class=load("res://formal/unified_picture_store.gd")
+	var store=store_class.new()
+	store._root=output.path_join("art-check/image-library")
+	var list:=[]
+	var files:={}
+	var pairs:={}
+	for key:String in setup.files:
+		var stem:String=setup.files[key]
+		var path:String=setup.game.path_join(stem)
+		var info:Array=art.info(path)
+		if info[8]!=0 or info[4]<24576 or info[4]>700000:continue
+		var count:=0
+		for p:Dictionary in list:
+			if p.patch==(info[6]!=""):count+=1
+		if count>=7:continue
+		var relative:="objects/%s/%s.png"%[key.left(2),key]
+		var piece:={"sha256":key,"bytes":int(info[0]),"raster_size":[int(info[1]),int(info[2])],"path":relative,"role":"main"}
+		store._parts[key]=piece
+		list.append({"path":path,"patch":info[6]!="","key":key,"request":{"source":"OT"},"gate_policy":{"kind":"exact_original_dispatch"},
+			"rendition":{"binding_provider":"r09","operation":"file","parts":[piece]}})
+		for id:String in ([key] if info[6]=="" else [key,info[6]]):
+			var physical:String=art._packed(store._root.path_join("objects/%s/%s.png"%[id.left(2),id]))
+			if not files.has(physical):
+				var actual:String=art._packed(setup.game.path_join(setup.files[id]))
+				files[physical]=FileAccess.get_file_as_bytes(actual)
+				_scratch_bytes(physical,files[physical])
+			if not pairs.has(key):pairs[key]=[]
+			pairs[key].append(physical)
+		if list.size()==14:break
+	if not _check(list.size()==14,"sample count"):return
+	if mode=="checks":
+		_verify_reads(store,list,pairs,files)
+		return
+	var hints=store_class.RestoreHints.new()
+	for row:Dictionary in list:store._note_parts(row,hints,false)
+	hints.start()
+	if not _check(hints.owned.size()>=1,"queued"):return
+	var volume:int=art._budget
+	var mutations:=0
+	var checks:=0
+	for row:Dictionary in list:
+		var piece:Dictionary=row.rendition.parts[0]
+		var path:String=store._root.path_join(piece.path)
+		var passed:={}
+		if not _check(store.preflight_ot_selection(row,passed) and passed.get(path)==row.key,"first visit"):return
+		if mode=="paint" and not _check(not store._textures.has("sha256:"+row.key),"no preflight texture"):return
+		if not _check(store.preflight_ot_selection(row,{}) and store.texture_for(row)!=null,"revisit"):return
+		if mode=="paint" and not _check(store._textures.has("sha256:"+row.key),"visible texture published"):return
+		for file:String in pairs[row.key]:
+			var raw:PackedByteArray=files[file].duplicate()
+			raw[raw.size()-3]^=64
+			_scratch_bytes(file,raw)
+			if not _check(not store.preflight_ot_selection(row,{}),"same-length change rejected"):return
+			mutations+=1
+			_scratch_bytes(file,files[file])
+			if not _check(store.preflight_ot_selection(row,{}),"recover"):return
+		var wrong:Dictionary=row.duplicate(true)
+		wrong.rendition.parts[0].raster_size[0]+=1
+		if not _check(not store.preflight_ot_selection(wrong,{}),"wrong dimensions"):return
+		checks+=1
+		store._note_parts(row,hints,true)
+		hints.pump()
+		volume=maxi(art._budget,volume)
+	hints.finish()
+	art.release()
+	_check(art._budget==0 and art._running.is_empty(),"all workers released")
+	if mode=="paint":
+		_paint_check(store,list,files,pairs)
+		art.release()
+	if mode=="prime":
+		var pending=load("res://fast/checkpoint.gd").new()
+		var key:String=list[0].key
+		var lookup:Dictionary=store._parts[key]
+		# New checkpoint owner has no textures from the preceding validation.
+		store=store_class.new()
+		store._root=output.path_join("art-check/image-library")
+		store._parts[key]=lookup
+		store._configured=true
+		var input:={"request":{"source":"Prelude","asset_key":"absent","role":"actor","site":{},"scene":"sample"},
+			"parts":{"base":lookup},"admission_index_sha256":"private"}
+		var pages:=[{"actors":{"0":{"source":input}}},{"actors":{}}]
+		var checkpoint:={"stage":{"front":0,"pages":pages}}
+		pending.begin(store,"stale",checkpoint)
+		_check(art._guards.is_empty() and art._running.is_empty(),"wrong checkpoint")
+		pending.begin(store,"private",checkpoint)
+		var path:String=store._root.path_join(lookup.path)
+		if not _check(art._guards.has(path) and art._running.has(path),"actor submitted"):
+			print("checkpoint ",store.status()," plan ",pending.plan!=null," guarded ",art._guards.size()," running ",art._running.size())
+			pending.close()
+			return
+		var value:Image=art.decode(path)
+		if not _check(value!=null and art._resident.has(path),"actor promoted"):return
+		for file:String in pairs[key]:
+			var damaged:PackedByteArray=files[file].duplicate()
+			damaged[damaged.size()-4]^=1
+			_scratch_bytes(file,damaged)
+			_check(not art.verified(path,art.info(path)),"actor read-through on a changed file")
+			_scratch_bytes(file,files[file])
+			_check(art.verified(path,art.info(path)),"actor restored")
+		pending.close()
+		art.release()
+		pending.begin(store,"private",checkpoint)
+		pending.close()
+		pending.close()
+		_check(art._guards.is_empty() and art._running.is_empty() and art._budget==0,"restore cancellation")
+	store=store_class.new()
+	store._root=output.path_join("art-check/image-library")
+	var cancel=store_class.RestoreHints.new()
+	for row:Dictionary in list:
+		store._parts[row.key]=row.rendition.parts[0]
+		store._note_parts(row,cancel,false)
+	cancel.start()
+	_check(not cancel.owned.is_empty(),"queue for cancellation")
+	cancel.finish()
+	_check(art._budget==0 and art._running.is_empty(),"interrupted scope released")
+	result.preflight={"mutations":mutations,"visits":checks,"volume":volume,"workers":art._stats}

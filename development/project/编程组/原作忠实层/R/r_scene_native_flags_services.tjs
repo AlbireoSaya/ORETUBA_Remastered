@@ -1,0 +1,1535 @@
+// r_scene_native_flags_services.tjs
+// -----------------------------------------------------------------------------
+// Known-system-state query service for the proven flags family.
+//
+// Proven handlers:
+//   0x411C40 (native9): pure getter semantics
+//       rd(frame) == 0, rb(frame + 4) == 13, return one Integer byte.
+//   0x418650 (slot58): conditional flags semantics
+//       rd(frame) == 9, rd(frame + 4) == 3, return one Integer byte.
+//
+// This module does not read original App/Windows object addresses.  It does not
+// contain a captured-return lookup table.  Config byte 13 is a logical live
+// state cell and must be installed by an explicit, source-bearing setter.  The
+// service never substitutes a newgame/default 0 or 1 for missing state.
+//
+// Unknown handlers are delegated to the original native_invoke guard captured
+// at install time.  The guard is not removed globally, fallback objects are
+// returned unchanged, and fallback exceptions are rethrown unchanged.
+//
+// Canonical RSceneCbInvoke caller shape:
+//   init.native_invoke(addr, ctx, args, payload)
+//   payload.args == args and args[0] is the native argument-frame address.
+// For native9/slot58 the frame is normalized from args[0] and/or explicit
+// payload frame fields.  No synthetic caller-only flag is required.  Missing,
+// non-Integer or disagreeing frame shapes block explicitly and are never
+// guessed.
+//
+// Owner/context contract: TJS functions are Object values and a function stored
+// in a dictionary does not itself carry a reliable callable owner.  Each service
+// therefore creates a small class instance (RSceneNativeFlagsServiceHost) and
+// exposes its bound `invoke` method as the provider.  The method resolves the
+// owning service explicitly from its own host field, from a service passed as
+// `this`, from an installed init `native_flags_service`, or from an explicit
+// payload owner.  No `incontextof` guess and no global current-service value is
+// used for dispatch.  Schema probing is restricted to non-primitive values so a
+// primitive context or payload cannot cause property-access exception dumps.
+//
+// Frame reads always use the world memory object supplied in payload.world.
+// Synthetic hosts may implement rnfs_read8/rnfs_read32 together with an
+// explicit rnfs_*_owner cell; that owner is passed as the first argument, so
+// the fixture adapter does not depend on call-site `this` binding either.
+// -----------------------------------------------------------------------------
+
+var RSceneNativeFlagsServicesVersion = 'r-scene-native-flags-services/3';
+var RSceneNativeFlagsServiceSchema = 'r-scene-native-flags-service/1';
+var RSceneNativeFlagsHandlerN9 = 0x411C40;
+var RSceneNativeFlagsHandlerN58 = 0x418650;
+var RSceneNativeFlagsHandlerSet = 0x4116f0;
+var RSceneNativeFlagsN9Arg0 = 0;
+var RSceneNativeFlagsN9Selector = 13;
+var RSceneNativeFlagsN58Arg0 = 9;
+var RSceneNativeFlagsN58Arg1 = 3;
+var RSceneNativeFlagsConfigByte13 = 'system_flags_byte13';
+// Full 0x411C40 getter / 0x4116F0 setter domain.  The app constructor
+// at 0x40A11B..0x40A476 initializes every scalar cell below; values are
+// initial state, not captured returns.  (0,13) is app+0xF1F, not a wire type.
+var RSceneNativeFlagsAppFieldSpecs = [
+    %[sel:0, sub:0, off:0xf13, width:1, init:0, kind:'byte'],
+    %[sel:0, sub:1, off:0xf14, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:2, off:0xf15, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:3, off:0xf16, width:1, init:0, kind:'byte'],
+    %[sel:0, sub:4, off:0xf17, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:5, off:0xf18, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:6, off:0xf19, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:8, off:0xf1a, width:1, init:0, kind:'byte'],
+    %[sel:0, sub:9, off:0xf1b, width:1, init:0, kind:'byte'],
+    %[sel:0, sub:10, off:0xf1c, width:1, init:0, kind:'byte'],
+    %[sel:0, sub:11, off:0xf1d, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:12, off:0xf1e, width:1, init:0, kind:'byte'],
+    %[sel:0, sub:13, off:0xf1f, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:14, off:0xf20, width:1, init:1, kind:'byte'],
+    %[sel:0, sub:15, off:0xf24, width:4, init:750, kind:'dword'],
+    %[sel:1, sub:0, off:0xf28, width:1, init:0, kind:'byte'],
+    %[sel:1, sub:1, off:0xf29, width:1, init:30, kind:'byte'],
+    %[sel:1, sub:2, off:0xf2a, width:1, init:1, kind:'byte'],
+    %[sel:1, sub:3, off:0xf2b, width:1, init:30, kind:'byte'],
+    %[sel:1, sub:4, off:0xf2c, width:1, init:0, kind:'byte'],
+    %[sel:1, sub:5, off:0xf2d, width:1, init:100, kind:'byte'],
+    %[sel:1, sub:6, off:0xf2e, width:1, init:1, kind:'byte'],
+    %[sel:1, sub:7, off:0xf30, width:4, init:1000, kind:'dword'],
+    %[sel:2, sub:0, off:0xf34, width:4, init:void, kind:'pointer'],
+    %[sel:2, sub:1, off:0xf54, width:1, init:1, kind:'byte'],
+    %[sel:2, sub:2, off:0xf55, width:1, init:0, kind:'byte'],
+    %[sel:2, sub:3, off:0xf56, width:1, init:2, kind:'byte'],
+    %[sel:2, sub:4, off:0xf57, width:1, init:0, kind:'byte'],
+    %[sel:2, sub:5, off:0xf58, width:1, init:0, kind:'byte'],
+    %[sel:2, sub:6, off:0xf59, width:1, init:1, kind:'byte'],
+    %[sel:2, sub:7, off:0xf5a, width:1, init:140, kind:'byte'],
+    %[sel:2, sub:8, off:0xf5c, width:4, init:0, kind:'dword'],
+    %[sel:3, sub:0, off:0xf60, width:1, init:0, kind:'byte'],
+    %[sel:3, sub:1, off:0xf62, width:1, init:1, kind:'byte'],
+    %[sel:3, sub:2, off:0xf63, width:1, init:1, kind:'byte'],
+    %[sel:3, sub:3, off:0xf64, width:1, init:1, kind:'byte'],
+    %[sel:3, sub:4, off:0xf65, width:1, init:1, kind:'byte'],
+    %[sel:3, sub:9, off:0xf7c, width:1, init:1, kind:'byte'],
+    %[sel:3, sub:10, off:0xf7d, width:1, init:0, kind:'byte'],
+    %[sel:3, sub:11, off:0xf7e, width:1, init:0, kind:'byte'],
+    %[sel:3, sub:12, off:0xf7f, width:1, init:0, kind:'byte'],
+    %[sel:3, sub:13, off:0xf80, width:1, init:0, kind:'byte'],
+    %[sel:3, sub:14, off:0xf81, width:1, init:65, kind:'byte'],
+    %[sel:3, sub:15, off:0xf66, width:1, init:0, kind:'byte'],
+    %[sel:3, sub:16, off:0xf61, width:1, init:1, kind:'byte'],
+    %[sel:3, sub:5, off:0xf6c, width:4, init:150, kind:'dword'],
+    %[sel:3, sub:6, off:0xf70, width:4, init:256, kind:'dword'],
+    %[sel:3, sub:7, off:0xf74, width:4, init:200, kind:'dword'],
+    %[sel:3, sub:8, off:0xf78, width:4, init:256, kind:'dword'],
+    %[sel:3, sub:17, off:0xf68, width:4, init:256, kind:'dword'],
+    %[sel:4, sub:0, off:0xf92, width:1, init:1, kind:'byte'],
+    %[sel:4, sub:1, off:0xf93, width:1, init:0, kind:'byte'],
+    %[sel:4, sub:2, off:0xf82, width:1, init:44, kind:'byte'],
+    %[sel:4, sub:3, off:0xf83, width:1, init:45, kind:'byte'],
+    %[sel:4, sub:4, off:0xf84, width:1, init:30, kind:'byte'],
+    %[sel:4, sub:5, off:0xf85, width:1, init:65, kind:'byte'],
+    %[sel:4, sub:6, off:0xf86, width:1, init:66, kind:'byte'],
+    %[sel:4, sub:7, off:0xf87, width:1, init:67, kind:'byte'],
+    %[sel:4, sub:8, off:0xf88, width:1, init:68, kind:'byte'],
+    %[sel:4, sub:9, off:0xf89, width:1, init:57, kind:'byte'],
+    %[sel:4, sub:10, off:0xf8a, width:1, init:50, kind:'byte'],
+    %[sel:4, sub:11, off:0xf8b, width:1, init:46, kind:'byte'],
+    %[sel:4, sub:12, off:0xf8c, width:1, init:210, kind:'byte'],
+    %[sel:4, sub:13, off:0xf8d, width:1, init:31, kind:'byte'],
+    %[sel:4, sub:14, off:0xf8e, width:1, init:14, kind:'byte'],
+    %[sel:4, sub:15, off:0xf8f, width:1, init:20, kind:'byte'],
+    %[sel:4, sub:16, off:0xf90, width:1, init:201, kind:'byte'],
+    %[sel:4, sub:17, off:0xf91, width:1, init:209, kind:'byte'],
+    %[sel:5, sub:0, off:0xf94, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:1, off:0xfa5, width:1, init:1, kind:'byte'],
+    %[sel:5, sub:2, off:0xfa6, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:3, off:0xfa7, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:4, off:0xfa8, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:5, off:0xfa9, width:1, init:1, kind:'byte'],
+    %[sel:5, sub:6, off:0xf95, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:7, off:0xf96, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:8, off:0xf97, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:9, off:0xf98, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:10, off:0xf99, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:11, off:0xf9a, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:12, off:0xf9b, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:13, off:0xf9c, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:14, off:0xf9d, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:15, off:0xf9e, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:16, off:0xf9f, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:17, off:0xfa0, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:18, off:0xfa1, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:19, off:0xfa2, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:20, off:0xfa3, width:1, init:0, kind:'byte'],
+    %[sel:5, sub:21, off:0xfa4, width:1, init:0, kind:'byte'],
+    %[sel:6, sub:0, off:0xfbc, width:1, init:1, kind:'byte'],
+    %[sel:6, sub:1, off:0xfbd, width:1, init:1, kind:'byte'],
+    %[sel:6, sub:2, off:0xfae, width:1, init:0, kind:'byte'],
+    %[sel:6, sub:3, off:0xfaf, width:1, init:1, kind:'byte'],
+    %[sel:6, sub:4, off:0xfb5, width:1, init:1, kind:'byte'],
+    %[sel:6, sub:6, off:0xfb6, width:1, init:1, kind:'byte'],
+    %[sel:6, sub:5, off:0xfb8, width:4, init:256, kind:'dword'],
+    %[sel:7, sub:0, off:0xfca, width:1, init:0, kind:'byte'],
+    %[sel:8, sub:0, off:0xfcb, width:1, init:0, kind:'byte'],
+    %[sel:8, sub:1, off:0xfcc, width:1, init:0, kind:'byte'],
+    %[sel:8, sub:2, off:0xfcd, width:1, init:0, kind:'byte'],
+    %[sel:8, sub:3, off:0xfce, width:1, init:1, kind:'byte'],
+    %[sel:8, sub:4, off:0xfcf, width:1, init:0, kind:'byte']
+];
+
+function RSceneNativeFlagsAppFieldKey(sel, sub) { return '' + (0 + sel) + ':' + ((0 + sub) & 255); }
+function RSceneNativeFlagsAppFieldSpec(sel, sub)
+{
+    var s = 0 + sel; var b = (0 + sub) & 255; var i = 0;
+    while (i < RSceneNativeFlagsAppFieldSpecs.count)
+    {
+        var x = RSceneNativeFlagsAppFieldSpecs[i];
+        if (x.sel == s && x.sub == b) return x;
+        i = i + 1;
+    }
+    return void;
+}
+
+function RSceneNativeFlagsAppFieldsInit(service)
+{
+    service.app_fields = %[];
+    service.app_field_count = RSceneNativeFlagsAppFieldSpecs.count;
+    service.app_field_seq = 0;
+    service.app_base = void;
+    service.setter_handled = 0;
+    service.getter_default = 0;
+    var i = 0;
+    while (i < RSceneNativeFlagsAppFieldSpecs.count)
+    {
+        var sp = RSceneNativeFlagsAppFieldSpecs[i];
+        var key = RSceneNativeFlagsAppFieldKey(sp.sel, sp.sub);
+        var src = %[origin:'native-app-constructor', handler_va:0x40a11b,
+            field_selector:sp.sel, field_sub:sp.sub, field_offset:sp.off,
+            initializer_va:0x40a11b];
+        src = RSceneNativeFlagsSourceText(src);
+        service.app_fields[key] = %[sel:sp.sel, sub:sp.sub, off:sp.off,
+            width:sp.width, kind:sp.kind, known:1,
+            value:(sp.kind == 'pointer') ? void : sp.init,
+            source:src, update_seq:0];
+        i = i + 1;
+    }
+    return service.app_fields.count;
+}
+
+function RSceneNativeFlagsAppBase(service, world)
+{
+    if (!RSceneNativeFlagsMissing(service.app_base)) return 0 + service.app_base;
+    var mem = RSceneNativeFlagsMissing(world) ? void : world.memory;
+    if (RSceneNativeFlagsMissing(mem)) return void;
+    var p = void;
+    try { p = RSceneNativeFlagsMemoryRead32(mem, 0x530c94); }
+    catch (e) { return void; }
+    if (!RSceneNativeFlagsIsInteger(p) || p == 0) return void;
+    service.app_base = p & 0xffffffff;
+    return service.app_base;
+}
+
+
+function RSceneNativeFlagsMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneNativeFlagsIsInteger(v)
+{
+    return (typeof v) == 'Integer';
+}
+
+// Primitive values are not safe schema-probe targets.  Only object-like values
+// (dictionaries, arrays, class instances and functions) may be inspected.
+function RSceneNativeFlagsCanProbe(v)
+{
+    if (RSceneNativeFlagsMissing(v)) return 0;
+    var t = typeof v;
+    if (t == 'Integer' || t == 'Real' || t == 'String' || t == 'Octet' || t == 'Boolean') return 0;
+    if (t == 'void' || t == 'undefined' || t == 'Undefined') return 0;
+    return 1;
+}
+
+function RSceneNativeFlagsGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RSceneNativeFlagsOneLine(v)
+{
+    if (RSceneNativeFlagsMissing(v)) return '';
+    var t = '' + v;
+    var n = t.indexOf('\n');
+    if (n >= 0) t = t.substring(0, n);
+    n = t.indexOf('\r');
+    if (n >= 0) t = t.substring(0, n);
+    if (t.length > 240) t = t.substring(0, 240);
+    return t;
+}
+
+function RSceneNativeFlagsExceptionText(e)
+{
+    if (RSceneNativeFlagsMissing(e)) return 'void';
+    try
+    {
+        if (!RSceneNativeFlagsMissing(e.message)) return '' + e.message;
+    }
+    catch(e2) {}
+    return '' + e;
+}
+
+function RSceneNativeFlagsRaise(msg)
+{
+    throw new global.Exception('' + msg);
+}
+
+function RSceneNativeFlagsHas(o, name)
+{
+    if (!RSceneNativeFlagsCanProbe(o)) return 0;
+    try
+    {
+        var v = o[name];
+        return RSceneNativeFlagsMissing(v) ? 0 : 1;
+    }
+    catch(e) { return 0; }
+}
+
+// Provenance is sanitized.  Raw payload text, dialogue and arbitrary caller
+// strings are never copied into service state or the query ledger.
+function RSceneNativeFlagsSourceText(source)
+{
+    if (RSceneNativeFlagsMissing(source))
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_CONFIG_SOURCE_REQUIRED');
+    if (typeof source == 'String')
+    {
+        if (('' + source) == '') RSceneNativeFlagsRaise('NATIVE_FLAGS_CONFIG_SOURCE_REQUIRED');
+        return %[origin:'explicit', source_kind:'string', source_text_length:('' + source).length];
+    }
+    if (typeof source != 'Object') RSceneNativeFlagsRaise('NATIVE_FLAGS_CONFIG_SOURCE_REQUIRED');
+    var origin = 'explicit';
+    if (!RSceneNativeFlagsMissing(source.origin) && ('' + source.origin) != '')
+        origin = '' + source.origin;
+    var out = %[origin:origin, source_kind:'object'];
+    var fields = ['capture','native_rva','handler_va','arg0','selector_byte','config_byte13','pair_ok','call_pc','call_seq','return_seq','basis','tag','label','field_selector','field_sub','field_offset','initializer_va'];
+    var i = 0;
+    while (i < fields.count)
+    {
+        var n = fields[i];
+        if (!RSceneNativeFlagsMissing(source[n])) out[n] = source[n];
+        i = i + 1;
+    }
+    return out;
+}
+
+function RSceneNativeFlagsByteValue(value, code)
+{
+    if (!RSceneNativeFlagsIsInteger(value) || value < 0 || value > 255)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_' + code + '_BYTE');
+    return value & 255;
+}
+
+function RSceneNativeFlagsHandlerName(addr)
+{
+    if (addr == RSceneNativeFlagsHandlerN9) return 'native9_flags_getter';
+    if (addr == RSceneNativeFlagsHandlerN58) return 'slot58_flags_conditional';
+    if (addr == RSceneNativeFlagsHandlerSet) return 'native6f0_flags_setter';
+    return 'unknown_handler';
+}
+
+function RSceneNativeFlagsAppendLedger(service, entry)
+{
+    if (RSceneNativeFlagsMissing(service.ledger)) service.ledger = [];
+    service.ledger.push(entry);
+    var max = 1024;
+    if (!RSceneNativeFlagsMissing(service.ledger_max) && RSceneNativeFlagsIsInteger(service.ledger_max))
+        max = 0 + service.ledger_max;
+    if (max < 1) max = 1;
+    if (service.ledger.count > max)
+    {
+        var keep = [];
+        var start = service.ledger.count - max;
+        var i = start;
+        while (i < service.ledger.count)
+        {
+            keep.push(service.ledger[i]);
+            i = i + 1;
+        }
+        service.ledger = keep;
+    }
+}
+
+function RSceneNativeFlagsFrameFailure(code, detail)
+{
+    return %[ok:0, frame:void, code:('' + code), detail:('' + detail), origin:'none'];
+}
+
+function RSceneNativeFlagsFrameSuccess(frame, origin)
+{
+    return %[ok:1, frame:(0 + frame), code:'', detail:'', origin:('' + origin)];
+}
+
+function RSceneNativeFlagsFrameAccepted(info)
+{
+    if (RSceneNativeFlagsMissing(info)) return 0;
+    if (RSceneNativeFlagsMissing(info.ok) || !RSceneNativeFlagsIsInteger(info.ok)) return 0;
+    if ((0 + info.ok) != 1) return 0;
+    if (RSceneNativeFlagsMissing(info.frame) || !RSceneNativeFlagsIsInteger(info.frame)) return 0;
+    return 1;
+}
+
+// Explicit payload frame fields remain supported.  The canonical player does
+// not set them, so an Integer args[0] is accepted directly.  A synthetic-only
+// caller flag is intentionally not consulted.  Multiple candidates must agree;
+// otherwise the call is blocked instead of guessing one of them.
+function RSceneNativeFlagsResolveFrame(args, payload)
+{
+    var explicitFrame = void;
+    var explicitOrigin = '';
+    if (RSceneNativeFlagsCanProbe(payload))
+    {
+        var names = ['frame', 'frame_addr', 'argument_frame'];
+        var i = 0;
+        while (i < names.count)
+        {
+            var name = names[i];
+            var raw = void;
+            try { raw = payload[name]; } catch(e) { raw = void; }
+            if (!RSceneNativeFlagsMissing(raw))
+            {
+                if (!RSceneNativeFlagsIsInteger(raw))
+                    return RSceneNativeFlagsFrameFailure('FRAME_INVALID',
+                        'payload.' + name + ' must be an Integer frame address');
+                var value = 0 + raw;
+                if (RSceneNativeFlagsMissing(explicitFrame))
+                {
+                    explicitFrame = value;
+                    explicitOrigin = 'payload.' + name;
+                }
+                else if ((0 + explicitFrame) != value)
+                {
+                    return RSceneNativeFlagsFrameFailure('FRAME_CONFLICT',
+                        'payload.' + name + ' disagrees with ' + explicitOrigin);
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    var argsFrame = void;
+    var argsFrameSeen = 0;
+    if (!RSceneNativeFlagsMissing(args))
+    {
+        if (!RSceneNativeFlagsCanProbe(args))
+            return RSceneNativeFlagsFrameFailure('FRAME_ARGS_INVALID',
+                'args must be an array/object with Integer count');
+        var count = void;
+        try { count = args.count; } catch(e2) { count = void; }
+        if (!RSceneNativeFlagsIsInteger(count) || (0 + count) < 0)
+            return RSceneNativeFlagsFrameFailure('FRAME_ARGS_INVALID',
+                'args.count must be a non-negative Integer');
+        if ((0 + count) > 0)
+        {
+            var a0 = void;
+            try { a0 = args[0]; } catch(e3) { a0 = void; }
+            if (!RSceneNativeFlagsMissing(a0))
+            {
+                if (!RSceneNativeFlagsIsInteger(a0))
+                    return RSceneNativeFlagsFrameFailure('FRAME_NON_INTEGER',
+                        'args[0] must be an Integer frame address');
+                argsFrame = 0 + a0;
+                argsFrameSeen = 1;
+            }
+        }
+    }
+
+    if (argsFrameSeen)
+    {
+        if (RSceneNativeFlagsMissing(explicitFrame))
+            return RSceneNativeFlagsFrameSuccess(argsFrame, 'args[0]');
+        if ((0 + explicitFrame) != argsFrame)
+            return RSceneNativeFlagsFrameFailure('FRAME_CONFLICT',
+                'payload explicit frame disagrees with args[0]');
+        return RSceneNativeFlagsFrameSuccess(explicitFrame, explicitOrigin + '+args[0]');
+    }
+    if (!RSceneNativeFlagsMissing(explicitFrame))
+        return RSceneNativeFlagsFrameSuccess(explicitFrame, explicitOrigin);
+    return RSceneNativeFlagsFrameFailure('FRAME_MISSING',
+        'Integer args[0] or explicit payload frame is required');
+}
+
+// The world memory adapter is authoritative.  A canonical RMemory object is
+// used when present; the explicit rnfs_* adapter is for synthetic fixtures and
+// for hosts that do not expose the canonical memory module.  When the synthetic
+// host provides rnfs_*_owner, the owner is passed explicitly instead of relying
+// on call-site this binding.
+function RSceneNativeFlagsMemoryRead8(mem, q)
+{
+    if (RSceneNativeFlagsMissing(mem)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_MISSING');
+    if (!RSceneNativeFlagsMissing(mem.rnfs_read8))
+    {
+        var v = void;
+        if (!RSceneNativeFlagsMissing(mem.rnfs_read8_owner))
+            v = mem.rnfs_read8(mem.rnfs_read8_owner, q);
+        else
+            v = mem.rnfs_read8(q);
+        if (!RSceneNativeFlagsIsInteger(v)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_NON_INTEGER');
+        return v & 255;
+    }
+    var fn = RSceneNativeFlagsGlobal('RMemoryRead8');
+    if (!RSceneNativeFlagsMissing(fn))
+    {
+        var v2 = fn(mem, q);
+        if (!RSceneNativeFlagsIsInteger(v2)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_NON_INTEGER');
+        return v2 & 255;
+    }
+    if (!RSceneNativeFlagsMissing(mem.regions) && RSceneNativeFlagsIsInteger(mem.regions.count))
+    {
+        var i = 0;
+        while (i < mem.regions.count)
+        {
+            var r = mem.regions[i];
+            if (!RSceneNativeFlagsMissing(r) && RSceneNativeFlagsIsInteger(r.base) &&
+                RSceneNativeFlagsIsInteger(r.size) && q >= r.base && q < r.base + r.size)
+            {
+                if (!RSceneNativeFlagsMissing(r.read_byte)) return (r.read_byte(q - r.base) & 255);
+                if (!RSceneNativeFlagsMissing(r.bytes)) return (r.bytes[q - r.base] & 255);
+            }
+            i = i + 1;
+        }
+    }
+    RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_UNMAPPED:' + q);
+}
+
+function RSceneNativeFlagsMemoryRead32(mem, q)
+{
+    if (RSceneNativeFlagsMissing(mem)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_MISSING');
+    if (!RSceneNativeFlagsMissing(mem.rnfs_read32))
+    {
+        var v = void;
+        if (!RSceneNativeFlagsMissing(mem.rnfs_read32_owner))
+            v = mem.rnfs_read32(mem.rnfs_read32_owner, q);
+        else
+            v = mem.rnfs_read32(q);
+        if (!RSceneNativeFlagsIsInteger(v)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_NON_INTEGER');
+        return v & 0xffffffff;
+    }
+    var fn = RSceneNativeFlagsGlobal('RMemoryRead32');
+    if (!RSceneNativeFlagsMissing(fn))
+    {
+        var v2 = fn(mem, q);
+        if (!RSceneNativeFlagsIsInteger(v2)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_NON_INTEGER');
+        return v2 & 0xffffffff;
+    }
+    var b0 = RSceneNativeFlagsMemoryRead8(mem, q);
+    var b1 = RSceneNativeFlagsMemoryRead8(mem, q + 1);
+    var b2 = RSceneNativeFlagsMemoryRead8(mem, q + 2);
+    var b3 = RSceneNativeFlagsMemoryRead8(mem, q + 3);
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & 0xffffffff;
+}
+
+
+function RSceneNativeFlagsMemoryWrite8(mem, q, value)
+{
+    if (RSceneNativeFlagsMissing(mem)) RSceneNativeFlagsRaise('NATIVE_FLAGS_MEMORY_MISSING');
+    if (!RSceneNativeFlagsMissing(mem.rnfs_write8))
+    {
+        var v = void;
+        if (!RSceneNativeFlagsMissing(mem.rnfs_write8_owner))
+            v = mem.rnfs_write8(mem.rnfs_write8_owner, q, value & 255);
+        else
+            v = mem.rnfs_write8(q, value & 255);
+        return v;
+    }
+    var fn = RSceneNativeFlagsGlobal('RMemoryWrite8');
+    if (!RSceneNativeFlagsMissing(fn)) return fn(mem, q, value & 255);
+    throw new global.Exception('NATIVE_FLAGS_MEMORY_WRITE_MISSING');
+}
+
+function RSceneNativeFlagsCopyStringSlot(world, dst, src)
+{
+    var i = 0;
+    try
+    {
+        while (i < 32)
+        {
+            var b = RSceneNativeFlagsMemoryRead8(world.memory, src + i);
+            RSceneNativeFlagsMemoryWrite8(world.memory, dst + i, b);
+            i = i + 1;
+        }
+        return 1;
+    }
+    catch (e) { return 0; }
+}
+
+// A service is owned by this contract only when its schema matches.  The check
+// is deliberately narrow: a host object, an init object, a function object or
+// void never qualifies as the service itself.  Primitive values are rejected
+// before any property lookup.
+function RSceneNativeFlagsServiceIsOwned(o)
+{
+    if (!RSceneNativeFlagsCanProbe(o)) return 0;
+    try
+    {
+        if (RSceneNativeFlagsMissing(o.schema)) return 0;
+        if (o.schema != RSceneNativeFlagsServiceSchema) return 0;
+        return 1;
+    }
+    catch(e)
+    {
+        return 0;
+    }
+}
+
+// Explicit owner resolution.  Order is intentional: the direct service wins,
+// then a host instance's `service` field, then an installed init object's
+// `native_flags_service`/`native_flags_owner`, then an explicitly supplied
+// payload owner.  Nothing is guessed from global mutable state.  Primitive
+// contexts and primitive payloads are skipped without probing their fields.
+function RSceneNativeFlagsServiceResolveOwner(t, payload)
+{
+    if (RSceneNativeFlagsCanProbe(t))
+    {
+        if (RSceneNativeFlagsServiceIsOwned(t)) return t;
+        try
+        {
+            if (RSceneNativeFlagsServiceIsOwned(t.service)) return t.service;
+            if (RSceneNativeFlagsServiceIsOwned(t.native_flags_service)) return t.native_flags_service;
+            if (RSceneNativeFlagsServiceIsOwned(t.native_flags_owner)) return t.native_flags_owner;
+            if (RSceneNativeFlagsServiceIsOwned(t.owner)) return t.owner;
+        }
+        catch(e) {}
+    }
+    if (RSceneNativeFlagsCanProbe(payload))
+    {
+        try
+        {
+            if (RSceneNativeFlagsServiceIsOwned(payload.native_flags_service)) return payload.native_flags_service;
+            if (RSceneNativeFlagsServiceIsOwned(payload.owner)) return payload.owner;
+            if (RSceneNativeFlagsServiceIsOwned(payload.service)) return payload.service;
+        }
+        catch(e2) {}
+    }
+    return void;
+}
+
+function RSceneNativeFlagsServiceSetConfigByte(service, configId, value, source)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    if (RSceneNativeFlagsMissing(configId) || typeof configId != 'String' || configId == '')
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_CONFIG_ID_REQUIRED');
+    var v = RSceneNativeFlagsByteValue(value, 'CONFIG');
+    var src = RSceneNativeFlagsSourceText(source);
+    var prev = service.configs[configId];
+    var prevValue = RSceneNativeFlagsMissing(prev) ? void : prev.value;
+    var seq = (0 + service.config_seq) + 1;
+    service.config_seq = seq;
+    if (RSceneNativeFlagsMissing(prev)) service.config_keys.push(configId);
+    var state = %[
+        config_id:configId,
+        known:1,
+        value:v,
+        source:src,
+        origin:src.origin,
+        observed_partial:(src.origin == 'observed_partial') ? 1 : 0,
+        newgame_validated:0,
+        real_audio_visual:0,
+        update_seq:seq,
+        updated_tick:0
+    ];
+    try { state.updated_tick = 0 + System.getTickCount(); } catch(e) { state.updated_tick = 0; }
+    service.configs[configId] = state;
+    if (configId == RSceneNativeFlagsConfigByte13)
+    {
+        var fkey = RSceneNativeFlagsAppFieldKey(0, 13);
+        var f = service.app_fields[fkey];
+        if (!RSceneNativeFlagsMissing(f))
+        {
+            f.value = v & 255; f.source = src; f.update_seq = seq; f.known = 1;
+            if (!RSceneNativeFlagsMissing(service.app_shared_seeded)
+                && (0 + service.app_shared_seeded) == 1
+                && !RSceneNativeFlagsMissing(service.app_base)
+                && !RSceneNativeFlagsMissing(service.world))
+            {
+                var sp13 = RSceneNativeFlagsAppFieldSpec(0, 13);
+                try
+                {
+                    RSceneNativeFlagsAppFieldWrite(service, service.world, sp13,
+                        service.app_base, v & 255);
+                }
+                catch (eCfgWrite)
+                {
+                    RSceneNativeFlagsRaise('NATIVE_FLAGS_CONFIG_APP_WRITE_FAILED:'
+                        + RSceneNativeFlagsExceptionText(eCfgWrite));
+                }
+            }
+        }
+    }
+    return %[
+        ok:1,
+        config_id:configId,
+        value:v,
+        previous_value:prevValue,
+        origin:src.origin,
+        source:src,
+        observed_partial:state.observed_partial,
+        newgame_validated:0,
+        real_audio_visual:0,
+        update_seq:seq
+    ];
+}
+
+function RSceneNativeFlagsServiceGetConfig(service, configId)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    if (RSceneNativeFlagsMissing(configId) || typeof configId != 'String')
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_CONFIG_ID_REQUIRED');
+    var c = service.configs[configId];
+    if (RSceneNativeFlagsMissing(c))
+        return %[ok:0, known:0, config_id:configId, code:'CONFIG_STATE_MISSING'];
+    return %[
+        ok:1,
+        known:1,
+        config_id:configId,
+        value:c.value,
+        origin:c.origin,
+        source:c.source,
+        observed_partial:c.observed_partial,
+        newgame_validated:0,
+        real_audio_visual:0,
+        update_seq:c.update_seq
+    ];
+}
+
+function RSceneNativeFlagsServiceSetConditionalParent(service, kind, high, low, source)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    var k = RSceneNativeFlagsMissing(kind) ? '' : ('' + kind);
+    var src = RSceneNativeFlagsSourceText(source);
+    var seq = (0 + service.parent_seq) + 1;
+    service.parent_seq = seq;
+    var st = void;
+    if (k == 'null')
+    {
+        st = %[known:1, kind:'null', high:void, low:void, result:0, source:src,
+               origin:src.origin, observed_partial:(src.origin == 'observed_partial') ? 1 : 0,
+               newgame_validated:0, real_audio_visual:0, update_seq:seq];
+    }
+    else if (k == 'flags')
+    {
+        var h = RSceneNativeFlagsByteValue(high, 'PARENT_HIGH');
+        var l = RSceneNativeFlagsByteValue(low, 'PARENT_LOW');
+        st = %[known:1, kind:'flags', high:h, low:l, result:((h | l) & 255), source:src,
+               origin:src.origin, observed_partial:(src.origin == 'observed_partial') ? 1 : 0,
+               newgame_validated:0, real_audio_visual:0, update_seq:seq];
+    }
+    else
+    {
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_PARENT_KIND');
+    }
+    service.parent_state = st;
+    return %[ok:1, kind:st.kind, high:st.high, low:st.low, result:st.result,
+             origin:st.origin, source:st.source, observed_partial:st.observed_partial,
+             newgame_validated:0, real_audio_visual:0, update_seq:seq];
+}
+
+function RSceneNativeFlagsServiceClearConditionalParent(service)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    service.parent_state = void;
+    service.parent_seq = (0 + service.parent_seq) + 1;
+    return %[ok:1, cleared:1, update_seq:service.parent_seq];
+}
+
+function RSceneNativeFlagsServiceState(service)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    var configs = [];
+    var i = 0;
+    while (i < service.config_keys.count)
+    {
+        var id = service.config_keys[i];
+        var c = service.configs[id];
+        if (!RSceneNativeFlagsMissing(c))
+        {
+            configs.push(%[config_id:id, value:c.value, origin:c.origin, source:c.source,
+                           observed_partial:c.observed_partial, newgame_validated:0,
+                           real_audio_visual:0, update_seq:c.update_seq]);
+        }
+        i = i + 1;
+    }
+    var parent = void;
+    if (!RSceneNativeFlagsMissing(service.parent_state))
+    {
+        var p = service.parent_state;
+        parent = %[known:p.known, kind:p.kind, high:p.high, low:p.low, result:p.result,
+                   origin:p.origin, source:p.source, observed_partial:p.observed_partial,
+                   newgame_validated:0, real_audio_visual:0, update_seq:p.update_seq];
+    }
+    return %[
+        ok:1,
+        schema:service.schema,
+        label:service.label,
+        calls:service.calls,
+        blocked:service.blocked,
+        handled9:service.handled9,
+        handled58:service.handled58,
+        delegated:service.delegated,
+        ledger_count:service.ledger.count,
+        configs:configs,
+        config_count:configs.count,
+        app_fields:service.app_field_count,
+        app_shared_seeded:service.app_shared_seeded,
+        app_shared_seed_writes:service.app_shared_seed_writes,
+        app_shared_preexisting:service.app_shared_preexisting,
+        string_slot_initial:service.string_slot_initial,
+        app_field_seq:service.app_field_seq,
+        setter_handled:service.setter_handled,
+        getter_default:service.getter_default,
+        app_base:service.app_base,
+        last_error:service.last_error,
+        parent_state:parent,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0,
+        provider_owner:service.provider_owner,
+        origin:'observed_partial'
+    ];
+}
+
+function RSceneNativeFlagsServiceLedger(service)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    var entries = [];
+    var i = 0;
+    while (i < service.ledger.count)
+    {
+        entries.push(service.ledger[i]);
+        i = i + 1;
+    }
+    return %[
+        ok:1,
+        count:entries.count,
+        entries:entries,
+        calls:service.calls,
+        blocked:service.blocked,
+        handled9:service.handled9,
+        handled58:service.handled58,
+        delegated:service.delegated,
+        last_error:service.last_error,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+}
+
+function RSceneNativeFlagsServiceResetLedger(service)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    service.ledger = [];
+    return %[ok:1, count:0];
+}
+
+function RSceneNativeFlagsServiceBlock(service, code, detail, addr, ctx, args, payload, frame, configId)
+{
+    service.blocked = (0 + service.blocked) + 1;
+    service.last_error = '' + code;
+    var worldId = void;
+    if (!RSceneNativeFlagsMissing(payload) && !RSceneNativeFlagsMissing(payload.world) &&
+        !RSceneNativeFlagsMissing(payload.world.id)) worldId = payload.world.id;
+    var entry = %[
+        seq:service.calls,
+        state:'blocked',
+        code:'' + code,
+        handler:addr,
+        handler_name:RSceneNativeFlagsHandlerName(addr),
+        frame:RSceneNativeFlagsMissing(frame) ? void : frame,
+        ctx:ctx,
+        world_id:worldId,
+        config_id:RSceneNativeFlagsMissing(configId) ? void : configId,
+        detail:RSceneNativeFlagsOneLine(detail),
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    if (!RSceneNativeFlagsMissing(args) && RSceneNativeFlagsIsInteger(args.count))
+        entry.arg_count = 0 + args.count;
+    RSceneNativeFlagsAppendLedger(service, entry);
+    throw new global.Exception('NATIVE_FLAGS_SERVICE_BLOCKED:' + code + ':' + RSceneNativeFlagsOneLine(detail));
+}
+
+// 0x411C40: exactly the RVMNFlags validation shape.  The returned value is a
+// live config read; it is never a value copied from a capture record.
+
+function RSceneNativeFlagsMemoryWrite32(mem, q, value)
+{
+    var i = 0;
+    var v = value & 0xffffffff;
+    while (i < 4)
+    {
+        RSceneNativeFlagsMemoryWrite8(mem, q + i, (v >> (i * 8)) & 255);
+        i = i + 1;
+    }
+}
+
+function RSceneNativeFlagsAppFieldRead(service, world, spec, appBase)
+{
+    var addr = (appBase + (0 + spec.off)) & 0xffffffff;
+    if (spec.width == 1) return RSceneNativeFlagsMemoryRead8(world.memory, addr) & 255;
+    return RSceneNativeFlagsMemoryRead32(world.memory, addr) & 0xffffffff;
+}
+
+function RSceneNativeFlagsAppFieldWrite(service, world, spec, appBase, value)
+{
+    var addr = (appBase + (0 + spec.off)) & 0xffffffff;
+    if (spec.width == 1) RSceneNativeFlagsMemoryWrite8(world.memory, addr, value & 255);
+    else RSceneNativeFlagsMemoryWrite32(world.memory, addr, value & 0xffffffff);
+}
+
+// Called by the app-config installer after the target app region exists, and
+// lazily on first getter if a host did not call it.  It materialises only the
+// 0x411C40/0x4116F0 scalar window from constructor/observed state.  Existing
+// readable/dirty bytes win; unreadable cells are written through RMemoryWrite8.
+function RSceneNativeFlagsSeedShared(service, world, appBase)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(world)
+        || RSceneNativeFlagsMissing(world.memory) || RSceneNativeFlagsMissing(appBase))
+        return 0;
+    service.app_base = appBase & 0xffffffff;
+    service.world = world;
+    if (!RSceneNativeFlagsMissing(service.app_shared_seeded) && (0 + service.app_shared_seeded) == 1)
+        return 1;
+    var i = 0;
+    var writes = 0;
+    var existing = 0;
+    while (i < RSceneNativeFlagsAppFieldSpecs.count)
+    {
+        var sp = RSceneNativeFlagsAppFieldSpecs[i];
+        if (sp.kind != 'pointer')
+        {
+            var key = RSceneNativeFlagsAppFieldKey(sp.sel, sp.sub);
+            var cell = service.app_fields[key];
+            var expected = sp.init;
+            if (!RSceneNativeFlagsMissing(cell) && !RSceneNativeFlagsMissing(cell.value))
+                expected = cell.value;
+            var current = void;
+            var readable = 0;
+            try
+            {
+                current = RSceneNativeFlagsAppFieldRead(service, world, sp, service.app_base);
+                readable = 1;
+            }
+            catch (eRead) { readable = 0; }
+            if (readable)
+            {
+                existing = existing + 1;
+                if (!RSceneNativeFlagsMissing(cell))
+                {
+                    cell.value = current;
+                    cell.shared_external = (current == expected) ? 0 : 1;
+                }
+            }
+            else
+            {
+                try
+                {
+                    RSceneNativeFlagsAppFieldWrite(service, world, sp, service.app_base, expected);
+                    writes = writes + 1;
+                }
+                catch (eWrite)
+                {
+                    RSceneNativeFlagsRaise('NATIVE_FLAGS_APP_SHARED_SEED_WRITE_FAILED:'
+                        + sp.sel + ':' + sp.sub + ':' + RSceneNativeFlagsExceptionText(eWrite));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    service.app_shared_seeded = 1;
+    service.app_shared_seed_writes = writes;
+    service.app_shared_preexisting = existing;
+    service.string_slot_initial = 0;
+    return 1;
+}
+
+function RSceneNativeFlagsSeedAppShared(world, mem, appBase)
+{
+    if (RSceneNativeFlagsMissing(world) || RSceneNativeFlagsMissing(appBase)) return 0;
+    var service = void;
+    if (!RSceneNativeFlagsMissing(world.init))
+        service = world.init.native_flags_service;
+    if (RSceneNativeFlagsMissing(service)) return 0;
+    return RSceneNativeFlagsSeedShared(service, world, appBase);
+}
+
+function RSceneNativeFlagsServiceHandle9(service, world, addr, ctx, args, payload, frame, frameOrigin)
+{
+    var mem = world.memory;
+    var a0 = void;
+    try { a0 = RSceneNativeFlagsMemoryRead32(mem, frame); }
+    catch(e) {
+        RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'arg0:' + RSceneNativeFlagsExceptionText(e),
+            addr, ctx, args, payload, frame, '0:?');
+    }
+    var selector = (0 + a0) & 0xffffffff;
+    var sub = void;
+    try { sub = RSceneNativeFlagsMemoryRead8(mem, frame + 4); }
+    catch(e2) {
+        RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'sub:' + RSceneNativeFlagsExceptionText(e2),
+            addr, ctx, args, payload, frame, '0:?');
+    }
+    var key = RSceneNativeFlagsAppFieldKey(selector, sub);
+    var spec = RSceneNativeFlagsAppFieldSpec(selector, sub);
+    var entry = %[
+        seq:service.calls,
+        state:'handled',
+        handler:addr,
+        handler_name:'native9_flags_getter',
+        frame:frame,
+        frame_origin:RSceneNativeFlagsMissing(frameOrigin) ? void : ('' + frameOrigin),
+        ctx:ctx,
+        world_id:world.id,
+        arg0:a0,
+        selector:selector,
+        sub:sub,
+        field_key:key,
+        config_id:key,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    if (!RSceneNativeFlagsMissing(args) && RSceneNativeFlagsIsInteger(args.count))
+        entry.arg_count = 0 + args.count;
+
+    // 0x411C40 returns zero for an out-of-domain selector/sub-selector; this is
+    // the original getter default, not an "invalid frame" error.
+    if (RSceneNativeFlagsMissing(spec))
+    {
+        service.getter_default = (0 + service.getter_default) + 1;
+        entry.state = 'handled-default';
+        entry.result = 0;
+        entry.return_width = 'default-zero';
+        RSceneNativeFlagsAppendLedger(service, entry);
+        service.last_error = void;
+        return 0;
+    }
+
+    if (spec.kind == 'pointer')
+    {
+        var appBase = RSceneNativeFlagsAppBase(service, world);
+        if (RSceneNativeFlagsMissing(appBase))
+            RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_ADDRESS_MISSING',
+                'app pointer at 0x530C94 missing for selector ' + selector + '/' + sub,
+                addr, ctx, args, payload, frame, key);
+        var ptr = (appBase + (0 + spec.off)) & 0xffffffff;
+        service.handled9 = (0 + service.handled9) + 1;
+        service.last_error = void;
+        entry.state = 'handled-address';
+        entry.field_offset = spec.off;
+        entry.result = ptr;
+        entry.return_width = 'address';
+        RSceneNativeFlagsAppendLedger(service, entry);
+        return ptr;
+    }
+
+    var cell = service.app_fields[key];
+    if (RSceneNativeFlagsMissing(cell))
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_STATE_MISSING',
+            'selector ' + selector + '/' + sub + ' has no app field state',
+            addr, ctx, args, payload, frame, key);
+    var appBase = RSceneNativeFlagsAppBase(service, world);
+    service.world = world;
+    if (RSceneNativeFlagsMissing(appBase))
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_ADDRESS_MISSING',
+            'app pointer at 0x530C94 missing for scalar field',
+            addr, ctx, args, payload, frame, key);
+    if (RSceneNativeFlagsMissing(service.app_shared_seeded) || (0 + service.app_shared_seeded) != 1)
+        RSceneNativeFlagsSeedShared(service, world, appBase);
+    var value = void;
+    try { value = RSceneNativeFlagsAppFieldRead(service, world, spec, appBase); }
+    catch (eReadField)
+    {
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_NOT_READABLE',
+            'app field ' + key + ' is not readable: ' + RSceneNativeFlagsExceptionText(eReadField),
+            addr, ctx, args, payload, frame, key);
+    }
+    cell.value = value;
+    if (!RSceneNativeFlagsIsInteger(value))
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_VALUE_INVALID',
+            'selector ' + selector + '/' + sub + ' is not an Integer',
+            addr, ctx, args, payload, frame, key);
+    if (spec.width == 1 && (value < 0 || value > 255))
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_VALUE_RANGE',
+            'byte field out of range', addr, ctx, args, payload, frame, key);
+    var result = (spec.width == 1) ? ((0 + value) & 255) : ((0 + value) & 0xffffffff);
+    service.handled9 = (0 + service.handled9) + 1;
+    service.last_error = void;
+    entry.state = 'handled';
+    entry.field_offset = spec.off;
+    entry.field_width = spec.width;
+    entry.field_kind = spec.kind;
+    entry.config_value = result;
+    entry.config_origin = cell.source.origin;
+    entry.config_source = cell.source;
+    entry.config_update_seq = cell.update_seq;
+    entry.result = result;
+    entry.return_width = (spec.width == 1) ? 'byte' : 'dword';
+    RSceneNativeFlagsAppendLedger(service, entry);
+    return result;
+}
+
+// 0x4116F0: same selector/sub domain, third dword is the value.  (2,0) is the
+// only non-scalar slot: the original copies 32 bytes into app+0xF34.
+function RSceneNativeFlagsServiceHandleSet(service, world, addr, ctx, args, payload, frame, frameOrigin)
+{
+    var mem = world.memory;
+    var selector = void;
+    var sub = void;
+    var value = void;
+    try { selector = RSceneNativeFlagsMemoryRead32(mem, frame); }
+    catch(e) { RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'selector:' + RSceneNativeFlagsExceptionText(e), addr, ctx, args, payload, frame, '?'); }
+    try { sub = RSceneNativeFlagsMemoryRead8(mem, frame + 4); }
+    catch(e2) { RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'sub:' + RSceneNativeFlagsExceptionText(e2), addr, ctx, args, payload, frame, '?'); }
+    try { value = RSceneNativeFlagsMemoryRead32(mem, frame + 8); }
+    catch(e3) { RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'value:' + RSceneNativeFlagsExceptionText(e3), addr, ctx, args, payload, frame, '?'); }
+    selector = (0 + selector) & 0xffffffff;
+    sub = (0 + sub) & 255;
+    value = (0 + value) & 0xffffffff;
+    var key = RSceneNativeFlagsAppFieldKey(selector, sub);
+    var spec = RSceneNativeFlagsAppFieldSpec(selector, sub);
+    var entry = %[
+        seq:service.calls, state:'handled-set', handler:addr,
+        handler_name:'native6f0_flags_setter', frame:frame,
+        frame_origin:RSceneNativeFlagsMissing(frameOrigin) ? void : ('' + frameOrigin),
+        ctx:ctx, world_id:world.id, selector:selector, sub:sub,
+        field_key:key, config_id:key, value:value,
+        observed_partial:1, newgame_validated:0, real_audio_visual:0
+    ];
+    if (!RSceneNativeFlagsMissing(args) && RSceneNativeFlagsIsInteger(args.count))
+        entry.arg_count = 0 + args.count;
+    if (RSceneNativeFlagsMissing(spec))
+    {
+        // The original 0x4116F0 returns 1 for selector 0/sub 7 and -1 for other
+        // out-of-domain pairs.  It does not write an unknown cell.
+        var code = ((selector == 0) && (sub == 7)) ? 1 : 0xffffffff;
+        entry.state = 'handled-set-rejected';
+        entry.result = code;
+        RSceneNativeFlagsAppendLedger(service, entry);
+        service.last_error = void;
+        return code;
+    }
+    var src = %[origin:'native-setter', handler_va:0x4116f0,
+        field_selector:selector, field_sub:sub, field_offset:spec.off,
+        basis:'0x4116F0 stores frame[8] to app+offset; selector/sub from frame[0]/frame+4'];
+    src = RSceneNativeFlagsSourceText(src);
+    if (spec.kind == 'pointer')
+    {
+        var appBase = RSceneNativeFlagsAppBase(service, world);
+        if (RSceneNativeFlagsMissing(appBase))
+            RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_ADDRESS_MISSING',
+                'app pointer at 0x530C94 missing for string slot', addr, ctx, args, payload, frame, key);
+        // The target has no writable observed buffer for app+0xF34 unless the
+        // host mapped it.  Do not invent a destination; copy only if writable.
+        var wrote = RSceneNativeFlagsCopyStringSlot(world, (appBase + (0 + spec.off)) & 0xffffffff, value);
+        if (wrote != 1)
+            RSceneNativeFlagsServiceBlock(service, 'APP_STRING_SLOT_UNMAPPED',
+                'app+0xF34 string slot is not writable in the target memory',
+                addr, ctx, args, payload, frame, key);
+        service.setter_handled = (0 + service.setter_handled) + 1;
+        entry.state = 'handled-set-string';
+        entry.result = 0;
+        RSceneNativeFlagsAppendLedger(service, entry);
+        return 0;
+    }
+    var cell = service.app_fields[key];
+    if (RSceneNativeFlagsMissing(cell))
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_STATE_MISSING',
+            'selector ' + selector + '/' + sub + ' has no app field state',
+            addr, ctx, args, payload, frame, key);
+    var mask = (spec.width == 1) ? 255 : 0xffffffff;
+    var v = value & mask;
+    var appBase = RSceneNativeFlagsAppBase(service, world);
+    service.world = world;
+    if (RSceneNativeFlagsMissing(appBase))
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_ADDRESS_MISSING',
+            'app pointer at 0x530C94 missing for scalar write',
+            addr, ctx, args, payload, frame, key);
+    try { RSceneNativeFlagsAppFieldWrite(service, world, spec, appBase, v); }
+    catch (eWriteField)
+    {
+        RSceneNativeFlagsServiceBlock(service, 'APP_FIELD_WRITE_FAILED',
+            'app field ' + key + ' write failed: ' + RSceneNativeFlagsExceptionText(eWriteField),
+            addr, ctx, args, payload, frame, key);
+    }
+    cell.value = v;
+    cell.source = src;
+    cell.known = 1;
+    service.app_field_seq = (0 + service.app_field_seq) + 1;
+    cell.update_seq = service.app_field_seq;
+    if (key == '0:13' && !RSceneNativeFlagsMissing(service.configs[RSceneNativeFlagsConfigByte13]))
+    {
+        var c = service.configs[RSceneNativeFlagsConfigByte13];
+        c.value = v; c.source = src; c.update_seq = cell.update_seq;
+    }
+    service.setter_handled = (0 + service.setter_handled) + 1;
+    service.last_error = void;
+    entry.state = 'handled-set';
+    entry.field_offset = spec.off;
+    entry.field_width = spec.width;
+    entry.result = 0;
+    RSceneNativeFlagsAppendLedger(service, entry);
+    return 0;
+}
+
+// 0x418650: explicit null-parent OR explicit two flags.  Missing parent state
+// is blocked; it is never inferred as null.
+function RSceneNativeFlagsServiceHandle58(service, world, addr, ctx, args, payload, frame, frameOrigin)
+{
+    var mem = world.memory;
+    var a0 = void;
+    try { a0 = RSceneNativeFlagsMemoryRead32(mem, frame); }
+    catch(e) {
+        RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'arg0:' + RSceneNativeFlagsExceptionText(e),
+            addr, ctx, args, payload, frame, void);
+    }
+    if (a0 != RSceneNativeFlagsN58Arg0)
+        RSceneNativeFlagsServiceBlock(service, 'INVALID_FLAGS58_ARG0',
+            'expected rd(frame)==9 got ' + a0, addr, ctx, args, payload, frame, void);
+    var a1 = void;
+    try { a1 = RSceneNativeFlagsMemoryRead32(mem, frame + 4); }
+    catch(e2) {
+        RSceneNativeFlagsServiceBlock(service, 'FRAME_UNREADABLE', 'arg1:' + RSceneNativeFlagsExceptionText(e2),
+            addr, ctx, args, payload, frame, void);
+    }
+    if (a1 != RSceneNativeFlagsN58Arg1)
+        RSceneNativeFlagsServiceBlock(service, 'INVALID_FLAGS58_ARG1',
+            'expected rd(frame+4)==3 got ' + a1, addr, ctx, args, payload, frame, void);
+    var parent = void;
+    if (!RSceneNativeFlagsMissing(payload) && RSceneNativeFlagsHas(payload, 'parent_state'))
+        parent = payload.parent_state;
+    else
+        parent = service.parent_state;
+    if (RSceneNativeFlagsMissing(parent))
+        RSceneNativeFlagsServiceBlock(service, 'CONDITIONAL_PARENT_MISSING',
+            'explicit null-parent or known two-flags required; null not guessed',
+            addr, ctx, args, payload, frame, void);
+    if (RSceneNativeFlagsMissing(parent.known) || (0 + parent.known) != 1)
+        RSceneNativeFlagsServiceBlock(service, 'CONDITIONAL_PARENT_UNKNOWN',
+            'parent state is not marked known', addr, ctx, args, payload, frame, void);
+    var kind = RSceneNativeFlagsMissing(parent.kind) ? '' : ('' + parent.kind);
+    var result = 0;
+    if (kind == 'null')
+    {
+        result = 0;
+    }
+    else if (kind == 'flags')
+    {
+        if (!RSceneNativeFlagsIsInteger(parent.high) || parent.high < 0 || parent.high > 255)
+            RSceneNativeFlagsServiceBlock(service, 'CONDITIONAL_PARENT_HIGH_INVALID',
+                'high flag is not an Integer byte', addr, ctx, args, payload, frame, void);
+        if (!RSceneNativeFlagsIsInteger(parent.low) || parent.low < 0 || parent.low > 255)
+            RSceneNativeFlagsServiceBlock(service, 'CONDITIONAL_PARENT_LOW_INVALID',
+                'low flag is not an Integer byte', addr, ctx, args, payload, frame, void);
+        result = ((0 + parent.high) | (0 + parent.low)) & 255;
+    }
+    else
+    {
+        RSceneNativeFlagsServiceBlock(service, 'CONDITIONAL_PARENT_KIND',
+            'parent kind must be null or flags', addr, ctx, args, payload, frame, void);
+    }
+    service.handled58 = (0 + service.handled58) + 1;
+    service.last_error = void;
+    var entry = %[
+        seq:service.calls,
+        state:'handled',
+        handler:addr,
+        handler_name:'slot58_flags_conditional',
+        frame:frame,
+        frame_origin:RSceneNativeFlagsMissing(frameOrigin) ? void : ('' + frameOrigin),
+        ctx:ctx,
+        world_id:world.id,
+        arg0:a0,
+        arg1:a1,
+        parent_kind:kind,
+        parent_high:parent.high,
+        parent_low:parent.low,
+        parent_source:parent.source,
+        result:result,
+        return_width:'byte',
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    if (!RSceneNativeFlagsMissing(args) && RSceneNativeFlagsIsInteger(args.count))
+        entry.arg_count = 0 + args.count;
+    RSceneNativeFlagsAppendLedger(service, entry);
+    return result;
+}
+
+function RSceneNativeFlagsServiceDelegate(service, addr, ctx, args, payload)
+{
+    service.delegated = (0 + service.delegated) + 1;
+    var frameInfo = RSceneNativeFlagsResolveFrame(args, payload);
+    var frame = void;
+    var frameOrigin = 'none';
+    var frameCode = '';
+    if (!RSceneNativeFlagsMissing(frameInfo))
+    {
+        if (!RSceneNativeFlagsMissing(frameInfo.frame)) frame = frameInfo.frame;
+        if (!RSceneNativeFlagsMissing(frameInfo.origin)) frameOrigin = '' + frameInfo.origin;
+        if (!RSceneNativeFlagsFrameAccepted(frameInfo) && !RSceneNativeFlagsMissing(frameInfo.code))
+            frameCode = '' + frameInfo.code;
+    }
+    var worldId = void;
+    if (!RSceneNativeFlagsMissing(payload) && !RSceneNativeFlagsMissing(payload.world) &&
+        !RSceneNativeFlagsMissing(payload.world.id)) worldId = payload.world.id;
+    var entry = %[
+        seq:service.calls,
+        state:'delegated',
+        handler:addr,
+        handler_name:RSceneNativeFlagsHandlerName(addr),
+        frame:RSceneNativeFlagsMissing(frame) ? void : frame,
+        frame_origin:frameOrigin,
+        ctx:ctx,
+        world_id:worldId,
+        fallback_present:RSceneNativeFlagsMissing(service.fallback) ? 0 : 1,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    if (frameCode != '') entry.frame_code = frameCode;
+    RSceneNativeFlagsAppendLedger(service, entry);
+    if (RSceneNativeFlagsMissing(service.fallback))
+    {
+        service.blocked = (0 + service.blocked) + 1;
+        service.last_error = 'UNSUPPORTED_HANDLER';
+        entry.state = 'blocked';
+        entry.code = 'UNSUPPORTED_HANDLER';
+        throw new global.Exception('NATIVE_FLAGS_SERVICE_BLOCKED:UNSUPPORTED_HANDLER:' + addr);
+    }
+    try
+    {
+        // Stored function ref: the captured fallback keeps its own owner when
+        // the host supports bound closures, and is never rebound to this
+        // service by a dictionary member call.
+        var fb = service.fallback;
+        var r = fb(addr, ctx, args, payload);
+        entry.state = 'delegated_returned';
+        entry.result_type = typeof r;
+        return r;
+    }
+    catch(e)
+    {
+        entry.state = 'delegated_exception';
+        entry.error = RSceneNativeFlagsOneLine(RSceneNativeFlagsExceptionText(e));
+        throw e;
+    }
+}
+
+// Core dispatch receives the service explicitly.  It never relies on `this`,
+// so both a host method call and an installed native_invoke delegate reach the
+// same contract.
+function RSceneNativeFlagsServiceInvokeCore(service, addr, ctx, args, payload)
+{
+    if (!RSceneNativeFlagsServiceIsOwned(service))
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_CONTEXT_LOST');
+    service.calls = (0 + service.calls) + 1;
+    if (addr == RSceneNativeFlagsHandlerN9)
+    {
+        var world9 = void;
+        if (!RSceneNativeFlagsMissing(payload) && !RSceneNativeFlagsMissing(payload.world))
+            world9 = payload.world;
+        if (RSceneNativeFlagsMissing(world9) || RSceneNativeFlagsMissing(world9.memory))
+            RSceneNativeFlagsServiceBlock(service, 'WORLD_MEMORY_MISSING',
+                'payload.world.memory required', addr, ctx, args, payload, void, RSceneNativeFlagsConfigByte13);
+        var frameInfo9 = RSceneNativeFlagsResolveFrame(args, payload);
+        if (!RSceneNativeFlagsFrameAccepted(frameInfo9))
+        {
+            var code9 = 'FRAME_MISSING';
+            var detail9 = 'Integer args[0] or explicit payload frame is required';
+            if (!RSceneNativeFlagsMissing(frameInfo9) && !RSceneNativeFlagsMissing(frameInfo9.code))
+                code9 = '' + frameInfo9.code;
+            if (!RSceneNativeFlagsMissing(frameInfo9) && !RSceneNativeFlagsMissing(frameInfo9.detail))
+                detail9 = '' + frameInfo9.detail;
+            RSceneNativeFlagsServiceBlock(service, code9, detail9,
+                addr, ctx, args, payload, void, RSceneNativeFlagsConfigByte13);
+        }
+        return RSceneNativeFlagsServiceHandle9(service, world9, addr, ctx, args, payload,
+            frameInfo9.frame, frameInfo9.origin);
+    }
+    if (addr == RSceneNativeFlagsHandlerN58)
+    {
+        var world58 = void;
+        if (!RSceneNativeFlagsMissing(payload) && !RSceneNativeFlagsMissing(payload.world))
+            world58 = payload.world;
+        if (RSceneNativeFlagsMissing(world58) || RSceneNativeFlagsMissing(world58.memory))
+            RSceneNativeFlagsServiceBlock(service, 'WORLD_MEMORY_MISSING',
+                'payload.world.memory required', addr, ctx, args, payload, void, void);
+        var frameInfo58 = RSceneNativeFlagsResolveFrame(args, payload);
+        if (!RSceneNativeFlagsFrameAccepted(frameInfo58))
+        {
+            var code58 = 'FRAME_MISSING';
+            var detail58 = 'Integer args[0] or explicit payload frame is required';
+            if (!RSceneNativeFlagsMissing(frameInfo58) && !RSceneNativeFlagsMissing(frameInfo58.code))
+                code58 = '' + frameInfo58.code;
+            if (!RSceneNativeFlagsMissing(frameInfo58) && !RSceneNativeFlagsMissing(frameInfo58.detail))
+                detail58 = '' + frameInfo58.detail;
+            RSceneNativeFlagsServiceBlock(service, code58, detail58,
+                addr, ctx, args, payload, void, void);
+        }
+        return RSceneNativeFlagsServiceHandle58(service, world58, addr, ctx, args, payload,
+            frameInfo58.frame, frameInfo58.origin);
+    }
+    if (addr == RSceneNativeFlagsHandlerSet)
+    {
+        var worldSet = void;
+        if (!RSceneNativeFlagsMissing(payload) && !RSceneNativeFlagsMissing(payload.world))
+            worldSet = payload.world;
+        if (RSceneNativeFlagsMissing(worldSet) || RSceneNativeFlagsMissing(worldSet.memory))
+            RSceneNativeFlagsServiceBlock(service, 'WORLD_MEMORY_MISSING',
+                'payload.world.memory required', addr, ctx, args, payload, void, void);
+        var frameInfoSet = RSceneNativeFlagsResolveFrame(args, payload);
+        if (!RSceneNativeFlagsFrameAccepted(frameInfoSet))
+        {
+            var codeSet = 'FRAME_MISSING';
+            var detailSet = 'Integer args[0] or explicit payload frame is required';
+            if (!RSceneNativeFlagsMissing(frameInfoSet) && !RSceneNativeFlagsMissing(frameInfoSet.code))
+                codeSet = '' + frameInfoSet.code;
+            if (!RSceneNativeFlagsMissing(frameInfoSet) && !RSceneNativeFlagsMissing(frameInfoSet.detail))
+                detailSet = '' + frameInfoSet.detail;
+            RSceneNativeFlagsServiceBlock(service, codeSet, detailSet,
+                addr, ctx, args, payload, void, void);
+        }
+        return RSceneNativeFlagsServiceHandleSet(service, worldSet, addr, ctx, args, payload,
+            frameInfoSet.frame, frameInfoSet.origin);
+    }
+    return RSceneNativeFlagsServiceDelegate(service, addr, ctx, args, payload);
+}
+
+// Per-service owner object.  `invoke` is exposed as a stored function ref and
+// is the installed provider.  When TJS binds a class method, `this` is the host
+// and `service` resolves through the host field; when a host passes the
+// dictionary or init object as `this`, the same resolver finds the service via
+// the service schema or the installed native_flags_service cell.
+class RSceneNativeFlagsServiceHost
+{
+    var service;
+    var tag;
+
+    function RSceneNativeFlagsServiceHost(owner, label)
+    {
+        service = owner;
+        tag = label;
+    }
+
+    function invoke(addr, ctx, args, payload)
+    {
+        var owner = RSceneNativeFlagsServiceResolveOwner(this, payload);
+        if (RSceneNativeFlagsMissing(owner))
+            RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_CONTEXT_LOST');
+        return RSceneNativeFlagsServiceInvokeCore(owner, addr, ctx, args, payload);
+    }
+}
+
+// Compatibility entry point for hosts that already held a reference to the
+// global invoke function before install.  It uses the same explicit owner
+// resolver; it is not the provider stored by create().
+function RSceneNativeFlagsServiceInvoke(addr, ctx, args, payload)
+{
+    var owner = RSceneNativeFlagsServiceResolveOwner(this, payload);
+    if (RSceneNativeFlagsMissing(owner))
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_CONTEXT_LOST');
+    return RSceneNativeFlagsServiceInvokeCore(owner, addr, ctx, args, payload);
+}
+
+function RSceneNativeFlagsServicesCreate(options)
+{
+    var opt = RSceneNativeFlagsMissing(options) ? %[] : options;
+    var svc = %[
+        schema:RSceneNativeFlagsServiceSchema,
+        version:RSceneNativeFlagsServicesVersion,
+        label:RSceneNativeFlagsMissing(opt.label) ? 'native-flags-service' : ('' + opt.label),
+        fallback:RSceneNativeFlagsMissing(opt.fallback) ? void : opt.fallback,
+        fallback_owner:RSceneNativeFlagsMissing(opt.fallback_owner) ? void : opt.fallback_owner,
+        configs:%[],
+        config_keys:[],
+        config_seq:0,
+        app_fields:%[],
+        app_base:void,
+        app_shared_seeded:0,
+        app_shared_seed_writes:0,
+        app_shared_preexisting:0,
+        string_slot_initial:0,
+        app_field_seq:0,
+        setter_handled:0,
+        getter_default:0,
+        parent_state:void,
+        parent_seq:0,
+        calls:0,
+        blocked:0,
+        handled9:0,
+        handled58:0,
+        delegated:0,
+        ledger:[],
+        ledger_max:RSceneNativeFlagsMissing(opt.ledger_max) ? 1024 : (0 + opt.ledger_max),
+        last_error:void,
+        provider:void,
+        provider_owner:'explicit_service_host',
+        provider_host:void,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+    RSceneNativeFlagsAppFieldsInit(svc);
+    var host = new RSceneNativeFlagsServiceHost(svc, svc.label);
+    var providerRef = host.invoke;
+    svc.provider_host = host;
+    svc.provider = providerRef;
+    return svc;
+}
+
+function RSceneNativeFlagsServiceCreate(options)
+{
+    return RSceneNativeFlagsServicesCreate(options);
+}
+
+function RSceneNativeFlagsServiceInstall(service, init)
+{
+    if (RSceneNativeFlagsMissing(service) || RSceneNativeFlagsMissing(service.schema) ||
+        service.schema != RSceneNativeFlagsServiceSchema)
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_REQUIRED');
+    if (RSceneNativeFlagsMissing(init)) RSceneNativeFlagsRaise('NATIVE_FLAGS_INIT_REQUIRED');
+    var original = void;
+    if (!RSceneNativeFlagsMissing(init.native_invoke_original))
+        original = init.native_invoke_original;
+    else if (!RSceneNativeFlagsMissing(init.native_invoke))
+    {
+        var current = init.native_invoke;
+        var alreadyOurs = 0;
+        if (!RSceneNativeFlagsMissing(init.native_flags_service) &&
+            init.native_flags_service === service)
+            alreadyOurs = 1;
+        if (!alreadyOurs && current !== service.provider) original = current;
+    }
+    if (!RSceneNativeFlagsMissing(original))
+    {
+        service.fallback = original;
+        init.native_invoke_original = original;
+    }
+    var providerRef = service.provider;
+    if (RSceneNativeFlagsMissing(providerRef))
+        RSceneNativeFlagsRaise('NATIVE_FLAGS_SERVICE_PROVIDER_MISSING');
+    init.native_invoke = providerRef;
+    init.native_flags_service = service;
+    init.native_flags_owner = service;
+    if (!RSceneNativeFlagsMissing(service.provider_host))
+        init.native_flags_host = service.provider_host;
+    return %[
+        ok:1,
+        installed:1,
+        fallback_preserved:RSceneNativeFlagsMissing(original) ? 0 : 1,
+        fallback_same_as_service:(!RSceneNativeFlagsMissing(service.fallback) && service.fallback === original) ? 1 : 0,
+        provider_owner:service.provider_owner,
+        observed_partial:1,
+        newgame_validated:0,
+        real_audio_visual:0
+    ];
+}

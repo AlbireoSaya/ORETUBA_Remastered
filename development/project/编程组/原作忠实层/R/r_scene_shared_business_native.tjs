@@ -1,0 +1,575 @@
+// Original-layout reader and sparse constructor for the 73/81/85 business family.
+// Constructor bytes below are limited to values written by the pinned PE ctor;
+// dynamic fields remain unmapped until an operation supplies their real value.
+var RSceneSharedBusinessNativeVersion = 'r-scene-shared-business-native/3';
+var RSceneSharedBusinessNativeLayouts = %[
+    kind1:%[count:3, array_offset:0x4D64, bank_step:12, record_offset:0x49D4, depth_base:0x2710],
+    kind2:%[count:3, array_offset:0x585C, bank_step:12, record_offset:0x54CC, depth_base:0x7530],
+    other:%[count:6, array_offset:0x549C, bank_step:24, record_offset:0x4D7C, depth_base:0x4E20]
+];
+
+function RSceneSharedBusinessNativeMissing(v)
+{
+    var t = typeof v;
+    return t == 'void' || t == 'undefined' || t == 'Undefined' || v === null;
+}
+
+function RSceneSharedBusinessNativeU32(v)
+{
+    return v & 0xffffffff;
+}
+
+function RSceneSharedBusinessNativeS32(v)
+{
+    var u = RSceneSharedBusinessNativeU32(v);
+    if ((u & 0x80000000) != 0) return u - 0x100000000;
+    return u;
+}
+
+function RSceneSharedBusinessNativeFail(code, detail)
+{
+    return %[ok:0, blocked:1, code:'' + code, detail:'' + detail];
+}
+
+function RSceneSharedBusinessNativeLayout(kind)
+{
+    var k = RSceneSharedBusinessNativeU32(kind);
+    if (k == 1) return RSceneSharedBusinessNativeLayouts.kind1;
+    if (k == 2) return RSceneSharedBusinessNativeLayouts.kind2;
+    return RSceneSharedBusinessNativeLayouts.other;
+}
+
+function RSceneSharedBusinessNativeSeedRegionReadByte(offset)
+{
+    return this.seed_bytes[offset] & 0xff;
+}
+
+function RSceneSharedBusinessNativeAddressMapped(memory, address)
+{
+    if (RSceneSharedBusinessNativeMissing(memory) || RSceneSharedBusinessNativeMissing(memory.regions)
+        || typeof memory.regions.count != 'Integer')
+        return -1;
+    var i = 0;
+    while (i < memory.regions.count)
+    {
+        var region = memory.regions[i];
+        if (typeof region.base == 'Integer' && typeof region.size == 'Integer'
+            && region.base <= address && address < region.base + region.size)
+            return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Add only missing bytes.  Each byte is explicitly supplied by a native
+// constructor or by the operation that writes it; existing mapped state is
+// never replaced.  Consecutive missing bytes share one tiny canonical region.
+function RSceneSharedBusinessNativeSeedKnownBytes(memory, address, bytes, label)
+{
+    if (RSceneSharedBusinessNativeMissing(memory) || RSceneSharedBusinessNativeMissing(memory.regions)
+        || typeof memory.regions.count != 'Integer' || RSceneSharedBusinessNativeMissing(bytes)
+        || typeof bytes.count != 'Integer' || typeof address != 'Integer' || address < 0
+        || address > 0xffffffff - bytes.count)
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_SEED_ARGUMENT_INVALID', '' + label);
+    var seeded = 0;
+    var i = 0;
+    while (i < bytes.count)
+    {
+        var mapped = RSceneSharedBusinessNativeAddressMapped(memory, address + i);
+        if (mapped < 0)
+            return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_REGIONS_INVALID', '' + label);
+        if (mapped == 1)
+        {
+            i = i + 1;
+            continue;
+        }
+        var start = i;
+        var run = [];
+        while (i < bytes.count && RSceneSharedBusinessNativeAddressMapped(memory, address + i) == 0)
+        {
+            run.push(bytes[i] & 0xff);
+            i = i + 1;
+        }
+        var region = %[base:address + start, size:run.count, writable:1,
+            seed_bytes:run, region_name:'r_business_native_' + label];
+        region.read_byte = RSceneSharedBusinessNativeSeedRegionReadByte incontextof region;
+        memory.regions.push(region);
+        seeded = seeded + run.count;
+    }
+    return %[ok:1, seeded:seeded, address:address, size:bytes.count, label:'' + label];
+}
+
+function RSceneSharedBusinessNativeSeedKnownWord(memory, address, value, label)
+{
+    var u = RSceneSharedBusinessNativeU32(value);
+    return RSceneSharedBusinessNativeSeedKnownBytes(memory, address,
+        [(u & 0xff), ((u >>> 8) & 0xff), ((u >>> 16) & 0xff), ((u >>> 24) & 0xff)], label);
+}
+
+// Native constructor 0x430920 lays out these inline records.  We materialize
+// only its explicit pointer/depth words and the two nested-base pointers; the
+// image path, resource, flags and task pointers are deliberately left unknown.
+function RSceneSharedBusinessNativeEnsureContextLayout(world)
+{
+    if (RSceneSharedBusinessNativeMissing(world) || RSceneSharedBusinessNativeMissing(world.memory)
+        || typeof world.ctx != 'Integer' || world.ctx <= 0)
+        return RSceneSharedBusinessNativeFail('BUSINESS_CONTEXT_INVALID', 'world.ctx/world.memory');
+    if (RSceneSharedBusinessNativeMissing(world.memory.regions)
+        || typeof world.memory.regions.count != 'Integer')
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_REGIONS_INVALID', 'world.memory.regions');
+    if (!RSceneSharedBusinessNativeMissing(world.business_native_layout_ready)
+        && (0 + world.business_native_layout_ready) == 1)
+        return %[ok:1, status:'native_constructor_layout_already_ready', seeded:0, ctx:world.ctx];
+
+    var nestedA = RSceneSharedBusinessNativeReadOptional32(world.memory, world.ctx + 0x49cc);
+    var nestedB = RSceneSharedBusinessNativeReadOptional32(world.memory, world.ctx + 0x49d0);
+    var nonzeroSlotSeen = 0;
+    var names = ['kind1', 'kind2', 'other'];
+    var n = 0;
+    while (n < names.count)
+    {
+        var name = names[n];
+        var layout = RSceneSharedBusinessNativeLayouts[name];
+        var bank = 0;
+        while (bank < 2)
+        {
+            var id = 0;
+            while (id < layout.count)
+            {
+                var slotAddress = world.ctx + layout.array_offset + bank * layout.bank_step + id * 4;
+                var slotValue = RSceneSharedBusinessNativeReadOptional32(world.memory, slotAddress);
+                if (!RSceneSharedBusinessNativeMissing(slotValue)
+                    && RSceneSharedBusinessNativeU32(slotValue) != 0)
+                    nonzeroSlotSeen = 1;
+                id = id + 1;
+            }
+            bank = bank + 1;
+        }
+        n = n + 1;
+    }
+    var nestedInitialized = (!RSceneSharedBusinessNativeMissing(nestedA)
+        && !RSceneSharedBusinessNativeMissing(nestedB)
+        && RSceneSharedBusinessNativeU32(nestedA) == RSceneSharedBusinessNativeU32(world.ctx + 0x4704)
+        && RSceneSharedBusinessNativeU32(nestedB) == RSceneSharedBusinessNativeU32(world.ctx + 0x4868));
+    var nestedEmpty = (RSceneSharedBusinessNativeMissing(nestedA)
+            || RSceneSharedBusinessNativeU32(nestedA) == 0)
+        && (RSceneSharedBusinessNativeMissing(nestedB)
+            || RSceneSharedBusinessNativeU32(nestedB) == 0);
+    if (nestedInitialized)
+    {
+        // These slot words are immutable constructor pointers: the selected
+        // family path reads them but does not reassign them.  Recover an
+        // unmapped slot from the ctor layout while preserving mapped nulls.
+        var pointerSeedCount = 0;
+        n = 0;
+        while (n < names.count)
+        {
+            var pointerName = names[n];
+            var pointerLayout = RSceneSharedBusinessNativeLayouts[pointerName];
+            var pointerBank = 0;
+            while (pointerBank < 2)
+            {
+                var pointerId = 0;
+                while (pointerId < pointerLayout.count)
+                {
+                    var pointerAddress = world.ctx + pointerLayout.array_offset
+                        + pointerBank * pointerLayout.bank_step + pointerId * 4;
+                    var mapped = RSceneSharedBusinessNativeAddressMapped(world.memory, pointerAddress);
+                    if (mapped < 0)
+                        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_REGIONS_INVALID', '' + pointerName);
+                    if (mapped == 0)
+                    {
+                        var ordinal = pointerBank * pointerLayout.count + pointerId;
+                        var objectAddress = world.ctx + pointerLayout.record_offset + ordinal * 0x98;
+                        var pointerSeed = RSceneSharedBusinessNativeSeedKnownWord(world.memory,
+                            pointerAddress, objectAddress,
+                            'existing_ctor_' + pointerName + '_slot_' + pointerBank + '_' + pointerId);
+                        if (pointerSeed.ok != 1) return pointerSeed;
+                        pointerSeedCount = pointerSeedCount + pointerSeed.seeded;
+                    }
+                    pointerId = pointerId + 1;
+                }
+                pointerBank = pointerBank + 1;
+            }
+            n = n + 1;
+        }
+        world.business_native_layout_ready = 1;
+        return %[ok:1, status:'native_constructor_layout_present', seeded:pointerSeedCount,
+            ctx:world.ctx, dynamic_fields:'record fields not present in memory remain typed unknown'];
+    }
+    if (nonzeroSlotSeen == 1 || !nestedEmpty)
+    {
+        world.business_native_layout_ready = 1;
+        return %[ok:1, status:'native_constructor_layout_present_or_partial', seeded:0,
+            ctx:world.ctx, dynamic_fields:'unmapped and existing fields are preserved as observed'];
+    }
+
+    // A fully empty inline table with both constructor base pointers absent/zero
+    // is the uninitialized context. Replay only values explicitly written by
+    // 0x430920 and its 0x42ed2d base initializer.
+    var seeded = 0;
+    var nested = RSceneSharedBusinessNativeWriteKnownWord(world.memory, world.ctx + 0x49cc,
+        world.ctx + 0x4704, 'ctor_ctx_49cc');
+    if (nested.ok != 1) return nested;
+    seeded = seeded + nested.seeded;
+    nested = RSceneSharedBusinessNativeWriteKnownWord(world.memory, world.ctx + 0x49d0,
+        world.ctx + 0x4868, 'ctor_ctx_49d0');
+    if (nested.ok != 1) return nested;
+    seeded = seeded + nested.seeded;
+    n = 0;
+    while (n < names.count)
+    {
+        var ctorName = names[n];
+        var ctorLayout = RSceneSharedBusinessNativeLayouts[ctorName];
+        var ctorBank = 0;
+        while (ctorBank < 2)
+        {
+            var ctorId = 0;
+            while (ctorId < ctorLayout.count)
+            {
+                var ordinal = ctorBank * ctorLayout.count + ctorId;
+                var slotAddress = world.ctx + ctorLayout.array_offset
+                    + ctorBank * ctorLayout.bank_step + ctorId * 4;
+                var objectAddress = world.ctx + ctorLayout.record_offset + ordinal * 0x98;
+                var slotWrite = RSceneSharedBusinessNativeWriteKnownWord(world.memory, slotAddress,
+                    objectAddress, 'ctor_' + ctorName + '_slot_' + ctorBank + '_' + ctorId);
+                if (slotWrite.ok != 1) return slotWrite;
+                seeded = seeded + slotWrite.seeded;
+                var depthWrite = RSceneSharedBusinessNativeWriteKnownWord(world.memory,
+                    objectAddress + 0x34, ctorLayout.depth_base + ordinal * 0x64,
+                    'ctor_' + ctorName + '_depth_' + ctorBank + '_' + ctorId);
+                if (depthWrite.ok != 1) return depthWrite;
+                seeded = seeded + depthWrite.seeded;
+                ctorId = ctorId + 1;
+            }
+            ctorBank = ctorBank + 1;
+        }
+        n = n + 1;
+    }
+    var activeWrite = RSceneSharedBusinessNativeWriteKnownWord(world.memory,
+        world.ctx + 0x755c, 0, 'ctor_ctx_755c');
+    if (activeWrite.ok != 1) return activeWrite;
+    seeded = seeded + activeWrite.seeded;
+    var activeByte = RSceneSharedBusinessNativeWriteKnownByte(world.memory,
+        world.ctx + 0x4671, 0, 'ctor_ctx_4671');
+    if (activeByte.ok != 1) return activeByte;
+    seeded = seeded + activeByte.seeded;
+    world.business_native_layout_ready = 1;
+    return %[ok:1, status:'native_constructor_sparse_layout_initialized', seeded:seeded,
+        ctx:world.ctx, dynamic_fields:'path/resource/flags/tasks remain unknown until source operations write them'];
+}
+
+function RSceneSharedBusinessNativeReadOptional8(memory, address)
+{
+    var read8 = global.RMemoryRead8;
+    if (!(read8 instanceof 'Function')) return void;
+    try { return read8(memory, address); }
+    catch (e) { return void; }
+}
+
+function RSceneSharedBusinessNativeReadOptional32(memory, address)
+{
+    var read32 = global.RMemoryRead32;
+    if (!(read32 instanceof 'Function')) return void;
+    try { return read32(memory, address); }
+    catch (e) { return void; }
+}
+
+function RSceneSharedBusinessNativeReadFixedPath(memory, address)
+{
+    var read8 = global.RMemoryRead8;
+    if (!(read8 instanceof 'Function'))
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_READ8_MISSING', 'RMemoryRead8');
+    var value = '';
+    var length = 0;
+    var terminated = 0;
+    try
+    {
+        while (length < 32)
+        {
+            var b = read8(memory, address + length);
+            if (b == 0)
+            {
+                terminated = 1;
+                break;
+            }
+            if (b < 0x20 || b > 0x7e)
+                return RSceneSharedBusinessNativeFail('BUSINESS_OBJECT_PATH_ENCODING_UNSUPPORTED', '' + (address + length));
+            value += $(b);
+            length = length + 1;
+        }
+    }
+    catch (e)
+    {
+        return RSceneSharedBusinessNativeFail('BUSINESS_OBJECT_PATH_UNMAPPED', '' + address);
+    }
+    return %[ok:1, value:value, length:length, terminated:terminated];
+}
+
+function RSceneSharedBusinessNativeReadCString(memory, address, maxBytes)
+{
+    if (typeof address != 'Integer' || address <= 0)
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_POINTER_INVALID', '' + address);
+    var limit = (typeof maxBytes == 'Integer' && maxBytes > 0) ? maxBytes : 0x100;
+    var read8 = global.RMemoryRead8;
+    if (!(read8 instanceof 'Function'))
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_READ8_MISSING', 'RMemoryRead8');
+    var value = '';
+    var length = 0;
+    try
+    {
+        while (length < limit)
+        {
+            var b = read8(memory, address + length);
+            if (b == 0)
+                return %[ok:1, value:value, length:length, terminated:1];
+            if (b < 0x20 || b > 0x7e)
+                return RSceneSharedBusinessNativeFail('BUSINESS_ARGUMENT_PATH_ENCODING_UNSUPPORTED', '' + (address + length));
+            value += $(b);
+            length = length + 1;
+        }
+    }
+    catch (e)
+    {
+        return RSceneSharedBusinessNativeFail('BUSINESS_ARGUMENT_STRING_UNMAPPED', '' + address);
+    }
+    return %[ok:1, value:value, length:length, terminated:0];
+}
+
+function RSceneSharedBusinessNativeHydrate(world, idRaw, bankRaw, kindRaw)
+{
+    if (RSceneSharedBusinessNativeMissing(world) || RSceneSharedBusinessNativeMissing(world.memory))
+        return RSceneSharedBusinessNativeFail('BUSINESS_WORLD_MEMORY_REQUIRED', 'world.memory');
+    if (typeof world.ctx != 'Integer' || world.ctx <= 0)
+        return RSceneSharedBusinessNativeFail('BUSINESS_CONTEXT_INVALID', '' + world.ctx);
+    if (typeof idRaw != 'Integer' || typeof bankRaw != 'Integer' || typeof kindRaw != 'Integer')
+        return RSceneSharedBusinessNativeFail('BUSINESS_SELECTOR_INTEGER_REQUIRED', 'id/bank/kind');
+    var read32 = global.RMemoryRead32;
+    var read8 = global.RMemoryRead8;
+    if (!(read32 instanceof 'Function') || !(read8 instanceof 'Function'))
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_READER_MISSING', 'RMemoryRead32/RMemoryRead8');
+
+    var contextLayout = RSceneSharedBusinessNativeEnsureContextLayout(world);
+    if (contextLayout.ok != 1) return contextLayout;
+
+    var layout = RSceneSharedBusinessNativeLayout(kindRaw);
+    var id = RSceneSharedBusinessNativeU32(idRaw);
+    var bank = ((RSceneSharedBusinessNativeU32(bankRaw) & 0xff) != 0) ? 1 : 0;
+    var kind = RSceneSharedBusinessNativeU32(kindRaw);
+    if ((id & 0x80000000) != 0 || id >= layout.count)
+        return %[ok:1, exists:0, status:'selector_out_of_range', id:id, bank:bank, kind:kind,
+            count:layout.count, ctx:world.ctx];
+
+    var slotAddress = world.ctx + layout.array_offset + bank * layout.bank_step + id * 4;
+    if (slotAddress < 0 || slotAddress > 0x7ffffffc)
+        return RSceneSharedBusinessNativeFail('BUSINESS_SLOT_ADDRESS_INVALID', '' + slotAddress);
+    var objectAddress = 0;
+    try { objectAddress = RSceneSharedBusinessNativeU32(read32(world.memory, slotAddress)); }
+    catch (eSlot) { return RSceneSharedBusinessNativeFail('BUSINESS_SLOT_POINTER_UNMAPPED', '' + slotAddress); }
+    if (objectAddress == 0)
+        return %[ok:1, exists:0, status:'native_null_object_slot', id:id, bank:bank, kind:kind,
+            slot_address:slotAddress, ctx:world.ctx];
+    if (objectAddress < 0 || objectAddress > 0x7fffff67)
+        return RSceneSharedBusinessNativeFail('BUSINESS_OBJECT_ADDRESS_INVALID', '' + objectAddress);
+
+    var path = RSceneSharedBusinessNativeReadFixedPath(world.memory, objectAddress);
+    if (path.ok != 1 && path.code != 'BUSINESS_OBJECT_PATH_UNMAPPED') return path;
+    var pathKnown = (path.ok == 1) ? 1 : 0;
+    var unknown = [];
+    if (pathKnown != 1) unknown.push('inline_path');
+    var byte0 = RSceneSharedBusinessNativeReadOptional8(world.memory, objectAddress + 0x00);
+    var field20 = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x20);
+    var targetX = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x24);
+    var targetY = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x28);
+    var field2C = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x2c);
+    var field30 = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x30);
+    var depth = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x34);
+    var byte38 = RSceneSharedBusinessNativeReadOptional8(world.memory, objectAddress + 0x38);
+    var field3C = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x3c);
+    var byte40 = RSceneSharedBusinessNativeReadOptional8(world.memory, objectAddress + 0x40);
+    var field44 = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x44);
+    var field54 = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x54);
+    var resource = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x8c);
+    var moveObject = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x90);
+    var token = RSceneSharedBusinessNativeReadOptional32(world.memory, objectAddress + 0x94);
+    if (RSceneSharedBusinessNativeMissing(byte0)) unknown.push('byte0');
+    if (RSceneSharedBusinessNativeMissing(field20)) unknown.push('field20');
+    if (RSceneSharedBusinessNativeMissing(targetX)) unknown.push('targetX');
+    if (RSceneSharedBusinessNativeMissing(targetY)) unknown.push('targetY');
+    if (RSceneSharedBusinessNativeMissing(field2C)) unknown.push('field2C');
+    if (RSceneSharedBusinessNativeMissing(field30)) unknown.push('field30');
+    if (RSceneSharedBusinessNativeMissing(depth)) unknown.push('depth');
+    if (RSceneSharedBusinessNativeMissing(byte38)) unknown.push('byte38');
+    if (RSceneSharedBusinessNativeMissing(field3C)) unknown.push('field3C');
+    if (RSceneSharedBusinessNativeMissing(byte40)) unknown.push('byte40');
+    if (RSceneSharedBusinessNativeMissing(field44)) unknown.push('field44');
+    if (RSceneSharedBusinessNativeMissing(field54)) unknown.push('field54');
+    if (RSceneSharedBusinessNativeMissing(resource)) unknown.push('resource');
+    if (RSceneSharedBusinessNativeMissing(moveObject)) unknown.push('moveObject');
+    if (RSceneSharedBusinessNativeMissing(token)) unknown.push('token');
+    return %[ok:1, exists:1,
+        status:(unknown.count == 0) ? 'hydrated_from_world_memory' : 'hydrated_with_typed_unknown_fields',
+        origin:'world.ctx/world.memory', ctx:world.ctx, id:id, bank:bank, kind:kind,
+        count:layout.count, array_offset:layout.array_offset, bank_step:layout.bank_step,
+        slot_address:slotAddress, object_address:objectAddress,
+        inline_path:(pathKnown == 1) ? path.value : void,
+        inline_path_length:(pathKnown == 1) ? path.length : void,
+        inline_path_terminated:(pathKnown == 1) ? path.terminated : void,
+        inline_path_known:pathKnown, byte0:byte0, field20:field20,
+        targetX:targetX, targetY:targetY, field2C:field2C, field30:field30,
+        depth:depth, byte38:byte38, field3C:field3C, byte40:byte40, field44:field44,
+        field54:field54, resource:resource, moveObject:moveObject, token:token,
+        unknown_fields:unknown, constructor_layout:contextLayout];
+}
+
+function RSceneSharedBusinessNativeCanWrite(memory, address, size)
+{
+    var find = global.RMemoryFind;
+    if (!(find instanceof 'Function')) return 0;
+    if (typeof address != 'Integer' || typeof size != 'Integer' || address < 0 || size <= 0)
+        return 0;
+    try
+    {
+        var i = 0;
+        while (i < size)
+        {
+            if (!find(memory, address + i, 1, true)) return 0;
+            i = i + 1;
+        }
+    }
+    catch (e)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+// TJS2 has no String.charCodeAt.  The table below maps every printable 7-bit
+// byte to its ASCII code through String.indexOf; native slot strings read by
+// RSceneSharedBusinessNativeReadCString are already restricted to this range.
+var RSceneSharedBusinessNativeAsciiTable =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+function RSceneSharedBusinessNativeAsciiCode(ch)
+{
+    var index = RSceneSharedBusinessNativeAsciiTable.indexOf(ch);
+    if (index < 0) return -1;
+    return 0x20 + index;
+}
+
+function RSceneSharedBusinessNativeWriteKnownByte(memory, address, value, label)
+{
+    var write8 = global.RMemoryWrite8;
+    var read8 = global.RMemoryRead8;
+    if (!(write8 instanceof 'Function') || !(read8 instanceof 'Function'))
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_WRITER_MISSING', 'RMemoryWrite8/RMemoryRead8');
+    var v = value & 0xff;
+    var seeded = RSceneSharedBusinessNativeSeedKnownBytes(memory, address, [v], label);
+    if (seeded.ok != 1) return seeded;
+    if (RSceneSharedBusinessNativeCanWrite(memory, address, 1) != 1)
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_NOT_WRITABLE', '' + address);
+    try { write8(memory, address, v); }
+    catch (eWrite) { return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_WRITE_FAILED', '' + address); }
+    try
+    {
+        var actual = read8(memory, address) & 0xff;
+        if (actual != v)
+            return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_READBACK_MISMATCH', '' + address);
+    }
+    catch (eRead) { return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_READBACK_FAILED', '' + address); }
+    return %[ok:1, value:v, address:address, label:'' + label, seeded:seeded.seeded];
+}
+
+function RSceneSharedBusinessNativeWriteKnownWord(memory, address, value, label)
+{
+    var write32 = global.RMemoryWrite32;
+    var read32 = global.RMemoryRead32;
+    if (!(write32 instanceof 'Function') || !(read32 instanceof 'Function'))
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_WRITER_MISSING', 'RMemoryWrite32/RMemoryRead32');
+    var u = RSceneSharedBusinessNativeU32(value);
+    var seeded = RSceneSharedBusinessNativeSeedKnownWord(memory, address, u, label);
+    if (seeded.ok != 1) return seeded;
+    if (RSceneSharedBusinessNativeCanWrite(memory, address, 4) != 1)
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_NOT_WRITABLE', '' + address);
+    try { write32(memory, address, u); }
+    catch (eWrite) { return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_WRITE_FAILED', '' + address); }
+    try
+    {
+        var actual = RSceneSharedBusinessNativeU32(read32(memory, address));
+        if (actual != u)
+            return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_READBACK_MISMATCH', '' + address);
+    }
+    catch (eRead) { return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_FIELD_READBACK_FAILED', '' + address); }
+    return %[ok:1, value:u, address:address, label:'' + label, seeded:seeded.seeded];
+}
+
+// Write the real argument bytes into a fixed native character buffer.  This is
+// used for the evidenced 81 relative branch (object+0x5c, capacity 0x30,
+// +0x58 length, +0x54=1).  No byte is invented and the result is read back.
+function RSceneSharedBusinessNativeWriteAsciiCString(memory, address, value, capacity)
+{
+    var write8 = global.RMemoryWrite8;
+    var read8 = global.RMemoryRead8;
+    if (!(write8 instanceof 'Function') || !(read8 instanceof 'Function'))
+        return RSceneSharedBusinessNativeFail('BUSINESS_MEMORY_WRITER_MISSING',
+            'RMemoryWrite8/RMemoryRead8');
+    if (typeof address != 'Integer' || address <= 0)
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_ADDRESS_INVALID', '' + address);
+    if (typeof capacity != 'Integer' || capacity <= 0)
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_CAPACITY_INVALID', '' + capacity);
+    var text = '' + value;
+    if (text.length >= capacity)
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_TOO_LONG', '' + text.length);
+    var bytes = [];
+    var b = 0;
+    while (b < text.length)
+    {
+        var byteValue = RSceneSharedBusinessNativeAsciiCode(text.charAt(b));
+        if (byteValue < 0)
+            return RSceneSharedBusinessNativeFail('BUSINESS_STRING_ENCODING_UNSUPPORTED', '' + (address + b));
+        bytes.push(byteValue);
+        b = b + 1;
+    }
+    bytes.push(0);
+    var seeded = RSceneSharedBusinessNativeSeedKnownBytes(memory, address, bytes, 'argument_cstring');
+    if (seeded.ok != 1) return seeded;
+    if (RSceneSharedBusinessNativeCanWrite(memory, address, text.length + 1) != 1)
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_NOT_WRITABLE', '' + address);
+    try
+    {
+        var i = 0;
+        while (i < text.length)
+        {
+            var code = RSceneSharedBusinessNativeAsciiCode(text.charAt(i));
+            if (code < 0)
+                return RSceneSharedBusinessNativeFail('BUSINESS_STRING_ENCODING_UNSUPPORTED',
+                    '' + (address + i));
+            write8(memory, address + i, code);
+            i = i + 1;
+        }
+        write8(memory, address + text.length, 0);
+    }
+    catch (eWrite)
+    {
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_WRITE_FAILED', '' + address);
+    }
+    try
+    {
+        var j = 0;
+        while (j <= text.length)
+        {
+            var expected = (j < text.length)
+                ? RSceneSharedBusinessNativeAsciiCode(text.charAt(j)) : 0;
+            var actual = read8(memory, address + j) & 0xff;
+            if (actual != expected)
+                return RSceneSharedBusinessNativeFail('BUSINESS_STRING_READBACK_MISMATCH',
+                    '' + (address + j));
+            j = j + 1;
+        }
+    }
+    catch (eRead)
+    {
+        return RSceneSharedBusinessNativeFail('BUSINESS_STRING_READBACK_FAILED', '' + address);
+    }
+    return %[ok:1, value:text, length:text.length, address:address, capacity:capacity];
+}

@@ -1,0 +1,404 @@
+// H39B OTA background-object frame/effect/completion consumer.
+//
+// Native anchors (OT_AFTER_CN.EXE, image base 0x400000):
+//   * object draw consumer 0x438050 reads object+0x50 (x), +0x54 (y),
+//     +0x58 (source-rect index; <0 means no source rect), +0x68 (float alpha)
+//     and calls the renderer at 0x44FA40 / 0x44FC50 / 0x450040.
+//   * op48 0x440880 -> 0x435FE0 sets +0x50/+0x54 from the bg_panime effect,
+//     +0x58=-1, +0x68=0, then returns 0.
+//   * bg_panime effect object 0x4A3D00 / parse 0x4A41B0 uses timeline defaults
+//     +0xA4=25 and +0xA8=50 (0x4A4437 / 0x4A4441); the draw rect is 800x600
+//     (0x438131/0x438137).
+//   * op91 0x441160 -> 0x438280 is a renderer-transition completion query;
+//     this module maps that boolean shape to the active background-effect
+//     completion query and records the native distinction explicitly.
+//
+// The background image is 1200x600 and the native draw rect is 800x600, so a
+// right pan has 400px of travel.  The consumer's geometry policy is:
+//   "r": x 0 -> -400 (view moves right), "l": x -400 -> 0.
+// This is an explicit target-equivalent policy, not a native raw-field guess.
+//
+// The timer is a real KiriKiri Timer (25 ms, native frame default).  It is
+// independent of the source player so it continues while the player is blocked
+// at the next unimplemented opcode.
+
+var OTAEffectVersion = 'ota-object-effect-native/1';
+var OTAEffectScreenW = 800;          // 0x438132/0x438137 push 0x320/0x258
+var OTAEffectScreenH = 600;
+var OTAEffectFrameMs = 25;           // 0x4A4437: effect+0xA4 = 0x19
+var OTAEffectFrameCount = 50;        // 0x4A4441: effect+0xA8 = 0x32
+var OTAEffectDurationMs = OTAEffectFrameMs * OTAEffectFrameCount;
+var OTAEffectAlphaOneBits = 0x3F800000; // IEEE-754 1.0
+var OTAEffectTimer = void;
+var OTAEffectCurrentManager = void;
+var OTAEffectStates = [];
+var OTAEffectStartCount = 0;
+var OTAEffectCompleteCount = 0;
+var OTAEffectLastFrame = -1;
+var OTAEffectLastCapture = '';
+var OTAEffectCaptureCount = 0;
+var OTAEffectViewport = void;
+var OTAEffectViewportMode = '';
+
+function OTAEffMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAEffText(v) {
+    if (OTAEffMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAEffErrorText(e) {
+    if (OTAEffMissing(e)) return 'void';
+    try { if (!OTAEffMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAEffLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTAEffNow() {
+    try { return 0 + System.getTickCount(); } catch (e) { return 0; }
+}
+
+function OTAEffFloat1Bits() {
+    return OTAEffectAlphaOneBits;
+}
+
+function OTAEffStateFor(manager, index) {
+    for (var i = 0; i < OTAEffectStates.count; i = i + 1) {
+        var s = OTAEffectStates[i];
+        if (s.manager == manager && s.index == (0 + index)) return s;
+    }
+    return void;
+}
+
+function OTAEffEnsureViewport(win, host) {
+    if (!OTAEffMissing(OTAEffectViewport)) return OTAEffectViewport;
+    try {
+        OTAEffectViewport = new Layer(win, host);
+        OTAEffectViewport.visible = false;
+        OTAEffectViewport.type = ltAlpha;
+        OTAEffectViewport.setImageSize(OTAEffectScreenW, OTAEffectScreenH);
+        OTAEffectViewport.setSizeToImageSize();
+        OTAEffLog('[OTA][EFFECT] viewport create ' + OTAEffectScreenW +
+            'x' + OTAEffectScreenH);
+        return OTAEffectViewport;
+    } catch (e) {
+        OTAEffectViewport = void;
+        OTAEffLog('[OTA][EFFECT] viewport_fail detail=' + OTAEffErrorText(e));
+        return void;
+    }
+}
+
+// Capture the real object layer into an 800x600 viewport with the layer's
+// current x/y.  copyRect is a KiriKiri layer compositor; if this engine build
+// lacks it, fall back to the host surface and record capture_mode.
+function OTAEffCapture(label, index) {
+    var win = void;
+    try { win = global.UIStoryWin; } catch (e0) { win = void; }
+    if (OTAEffMissing(win)) return '';
+    var host = void;
+    try { host = win.primLayer; } catch (e1) { host = void; }
+    if (OTAEffMissing(host)) {
+        try { host = win.stageLayer; } catch (e2) { host = void; }
+    }
+    if (OTAEffMissing(host)) return '';
+    var dir = '';
+    try { dir = '' + Debug.logLocation; } catch (e3) { dir = ''; }
+    if (dir == '') return '';
+    var last = dir.charAt(dir.length - 1);
+    if (last != '/' && last != '\\') dir = dir + '/';
+    var name = 'ota_effect_bg_' + OTAEffText(label) + '.png';
+    var out = dir + name;
+    var bmp = void;
+    // Preferred: compose the object layer at its current geometry into a
+    // viewport, so the PNG contains the visible shift, not just the source.
+    var src = void;
+    if (!OTAEffMissing(OTAEffectCurrentManager) &&
+        !OTAEffMissing(OTAEffectCurrentManager.objects)) {
+        try { src = OTAObjectAcquire(OTAEffectCurrentManager, index).layer; }
+        catch (eSrc) { src = void; }
+    }
+    if (!OTAEffMissing(src)) {
+        var vp = OTAEffEnsureViewport(win, host);
+        if (!OTAEffMissing(vp)) {
+            try {
+                vp.fillRect(0, 0, OTAEffectScreenW, OTAEffectScreenH, 0x00000000);
+                vp.copyRect(src.left, src.top, src, 0, 0,
+                            src.imageWidth, src.imageHeight, 0);
+                bmp = new Bitmap();
+                vp.copyToBitmapFromMainImage(bmp);
+                bmp.save(out, 'png');
+                OTAEffectViewportMode = 'viewport_copyRect';
+                OTAEffectLastCapture = out;
+                OTAEffectCaptureCount = OTAEffectCaptureCount + 1;
+                OTAEffLog('[OTA][EFFECT] capture label=' + OTAEffText(label) +
+                    ' mode=viewport_copyRect src_left=' + src.left +
+                    ' src_top=' + src.top + ' file=' + out);
+                return out;
+            } catch (eVC) {
+                OTAEffLog('[OTA][EFFECT] capture_viewport_fail label=' +
+                    OTAEffText(label) + ' detail=' + OTAEffErrorText(eVC));
+            }
+        }
+    }
+    try {
+        bmp = new Bitmap();
+        host.copyToBitmapFromMainImage(bmp);
+        bmp.save(out, 'png');
+        OTAEffectViewportMode = 'host_main_image';
+        OTAEffectLastCapture = out;
+        OTAEffectCaptureCount = OTAEffectCaptureCount + 1;
+        OTAEffLog('[OTA][EFFECT] capture label=' + OTAEffText(label) +
+            ' mode=host_main_image file=' + out);
+        return out;
+    } catch (e4) {
+        OTAEffLog('[OTA][EFFECT] capture_fail label=' + OTAEffText(label) +
+            ' detail=' + OTAEffErrorText(e4));
+        return '';
+    }
+}
+
+function OTAEffEnsureTimer() {
+    if (!OTAEffMissing(OTAEffectTimer)) return 1;
+    try {
+        OTAEffectTimer = new Timer(OTABgEffectTimerTick, '');
+        OTAEffectTimer.interval = OTAEffectFrameMs;
+        OTAEffectTimer.enabled = true;
+        OTAEffLog('[OTA][EFFECT] timer start interval=' + OTAEffectFrameMs +
+            ' duration=' + OTAEffectDurationMs);
+        return 1;
+    } catch (e) {
+        OTAEffectTimer = void;
+        OTAEffLog('[OTA][EFFECT] timer_fail detail=' + OTAEffErrorText(e));
+        return 0;
+    }
+}
+
+function OTAEffStopTimerIfIdle() {
+    var active = 0;
+    for (var i = 0; i < OTAEffectStates.count; i = i + 1)
+        if (OTAEffectStates[i].active == 1) active = active + 1;
+    if (active == 0 && !OTAEffMissing(OTAEffectTimer)) {
+        try { OTAEffectTimer.enabled = false; } catch (e) {}
+        OTAEffLog('[OTA][EFFECT] timer stop idle');
+    }
+}
+
+function OTABgEffectStart(manager, index, direction, mode, now) {
+    if (OTAEffMissing(manager) || OTAEffMissing(manager.world))
+        throw new global.Exception('OTA_EFFECT_MANAGER_MISSING');
+    var obj = OTAObjectAcquire(manager, index);
+    if (OTAEffMissing(obj.resource))
+        throw new global.Exception('OTA_EFFECT_RESOURCE_MISSING');
+    var dir = OTAEffText(direction);
+    if (dir != 'r' && dir != 'l')
+        throw new global.Exception('OTA_EFFECT_DIRECTION_UNSUPPORTED:' + dir);
+    var w = 0 + obj.resource.width;
+    var h = 0 + obj.resource.height;
+    var extra = (w > OTAEffectScreenW) ? (w - OTAEffectScreenW) : 0;
+    if (extra <= 0)
+        throw new global.Exception('OTA_EFFECT_NO_PAN_RANGE:' + w);
+    var fromX = (dir == 'r') ? 0 : -extra;
+    var toX = (dir == 'r') ? -extra : 0;
+    var start = OTAEffMissing(now) ? OTAEffNow() : (0 + now);
+    var state = OTAEffStateFor(manager, index);
+    if (OTAEffMissing(state)) {
+        state = %[
+            manager: manager, index: 0 + index,
+            active: 0, complete: 0,
+            direction: dir, mode: 0 + mode,
+            from_x: 0, to_x: 0, from_y: 0, to_y: 0,
+            start_ms: 0, duration_ms: OTAEffectDurationMs,
+            frame_ms: OTAEffectFrameMs, frame_count: OTAEffectFrameCount,
+            frame_index: -1, last_x: 0, capture_start: '', capture_mid: '',
+            capture_end: '', query_after_complete: 0
+        ];
+        OTAEffectStates.push(state);
+    }
+    state.active = 1;
+    state.complete = 0;
+    state.direction = dir;
+    state.mode = 0 + mode;
+    state.from_x = fromX;
+    state.to_x = toX;
+    state.from_y = 0 + mode; // native +0x54 receives the handler's second arg
+    state.to_y = 0 + mode;
+    state.start_ms = start;
+    state.duration_ms = OTAEffectDurationMs;
+    state.frame_index = -1;
+    state.last_x = fromX;
+    state.query_after_complete = 0;
+
+    // Native op48 start state: +0x58=-1, +0x68=0.  The consumer must make the
+    // draw branch live; it uses the native float slot as an explicit 1.0 alpha
+    // while the effect is active.  The native-vs-consumer distinction is logged.
+    var dr = OTAObjectSetDrawState(manager, index, fromX, state.from_y, -1,
+                                   OTAEffFloat1Bits());
+    if (!OTAEffMissing(obj.layer)) {
+        try { obj.layer.visible = true; } catch (e2) {}
+        try { obj.layer.opacity = 255; } catch (e3) {}
+    }
+    OTAEffectStartCount = OTAEffectStartCount + 1;
+    state.capture_start = OTAEffCapture('start', index);
+    OTAEffEnsureTimer();
+    var qa = OTABgEffectWaitResult(manager, index);
+    OTAEffLog('[OTA][EFFECT] query active index=' + (0 + index) +
+        ' ret=' + qa + ' state=active');
+    OTAEffLog('[OTA][EFFECT] start kind=bg_panime index=' + (0 + index) +
+        ' direction=' + dir + ' mode=' + (0 + mode) +
+        ' image=' + w + 'x' + h +
+        ' screen=' + OTAEffectScreenW + 'x' + OTAEffectScreenH +
+        ' from_x=' + fromX + ' to_x=' + toX +
+        ' frame_ms=' + OTAEffectFrameMs + ' frame_count=' + OTAEffectFrameCount +
+        ' duration_ms=' + OTAEffectDurationMs +
+        ' native_field58=-1 native_field68=0' +
+        ' consumer_field68_bits=' + OTAEffFloat1Bits() +
+        ' timeline_source=0x4A41B0/0x4A3D00' +
+        ' capture=' + state.capture_start);
+    return %[ok: 1, index: 0 + index, direction: dir, mode: 0 + mode,
+              from_x: fromX, to_x: toX, duration_ms: OTAEffectDurationMs,
+              draw_state: dr.state];
+}
+
+function OTABgEffectTick(manager, now) {
+    if (OTAEffMissing(manager)) manager = OTAEffectCurrentManager;
+    if (OTAEffMissing(manager)) return 0;
+    var t = OTAEffMissing(now) ? OTAEffNow() : (0 + now);
+    var updated = 0;
+    for (var i = 0; i < OTAEffectStates.count; i = i + 1) {
+        var s = OTAEffectStates[i];
+        if (s.manager != manager || s.active != 1) continue;
+        var elapsed = t - s.start_ms;
+        if (elapsed < 0) elapsed = 0;
+        var p = elapsed / s.duration_ms;
+        if (p > 1) p = 1;
+        var x = s.from_x + (s.to_x - s.from_x) * p;
+        var y = s.from_y;
+        var fi = 0;
+        if (s.duration_ms > 0)
+            fi = (elapsed * s.frame_count / s.duration_ms) & 0x7fffffff;
+        OTAObjectSetDrawState(manager, s.index, x, y, -1, OTAEffFloat1Bits());
+        s.last_x = x;
+        s.frame_index = fi;
+        updated = updated + 1;
+        if (fi != OTAEffectLastFrame) {
+            OTAEffectLastFrame = fi;
+            if (fi == 0 || fi == 12 || fi == 25 || fi == 37 || fi >= s.frame_count) {
+                var cap = '';
+                if (fi == 25) cap = OTAEffCapture('mid', s.index);
+                if (fi >= s.frame_count) cap = OTAEffCapture('end', s.index);
+                if (fi == 25) s.capture_mid = cap;
+                if (fi >= s.frame_count) s.capture_end = cap;
+                OTAEffLog('[OTA][EFFECT] frame index=' + (0 + s.index) +
+                    ' frame=' + fi + '/' + s.frame_count +
+                    ' elapsed_ms=' + elapsed +
+                    ' x=' + x + ' y=' + y +
+                    ' source_rect=-1 alpha_bits=' + OTAEffFloat1Bits() +
+                    ' capture=' + cap);
+            }
+        }
+        if (p >= 1) {
+            s.active = 0;
+            s.complete = 1;
+            OTAObjectSetDrawState(manager, s.index, s.to_x, s.to_y, -1,
+                                  OTAEffFloat1Bits());
+            s.query_after_complete = 1;
+            OTAEffectCompleteCount = OTAEffectCompleteCount + 1;
+            s.capture_end = OTAEffCapture('end', s.index);
+            var qc = OTABgEffectWaitResult(manager, s.index);
+            OTAEffLog('[OTA][EFFECT] complete kind=bg_panime index=' +
+                (0 + s.index) + ' elapsed_ms=' + elapsed +
+                ' frame=' + s.frame_index + '/' + s.frame_count +
+                ' x=' + s.to_x + ' query=complete ret=' + qc +
+                ' capture=' + s.capture_end);
+        }
+    }
+    if (updated > 0) OTAEffStopTimerIfIdle();
+    return updated;
+}
+
+// KiriKiri Timer callback (no arguments).
+function OTABgEffectTimerTick() {
+    try {
+        if (!OTAEffMissing(OTAEffectCurrentManager))
+            OTABgEffectTick(OTAEffectCurrentManager, OTAEffNow());
+    } catch (e) {
+        OTAEffLog('[OTA][EFFECT] timer_tick_fail detail=' + OTAEffErrorText(e));
+    }
+}
+
+function OTABgEffectQuery(manager, index) {
+    var s = OTAEffStateFor(manager, index);
+    if (OTAEffMissing(s))
+        return %[ok: 0, index: 0 + index, state: 'idle', complete: 0, active: 0];
+    return %[
+        ok: 1, index: 0 + index,
+        state: (s.active == 1) ? 'active' : ((s.complete == 1) ? 'complete' : 'idle'),
+        complete: 0 + s.complete, active: 0 + s.active,
+        direction: OTAEffText(s.direction), mode: 0 + s.mode,
+        from_x: 0 + s.from_x, to_x: 0 + s.to_x,
+        last_x: 0 + s.last_x, frame_index: 0 + s.frame_index,
+        duration_ms: 0 + s.duration_ms,
+        capture_start: OTAEffText(s.capture_start),
+        capture_mid: OTAEffText(s.capture_mid),
+        capture_end: OTAEffText(s.capture_end)
+    ];
+}
+
+// Native op91 shape: -1 while busy, 0 when complete.
+function OTABgEffectWaitResult(manager, index) {
+    var q = OTABgEffectQuery(manager, index);
+    if (q.state == 'active') return -1;
+    return 0;
+}
+
+function OTABgEffectAnyActive() {
+    for (var i = 0; i < OTAEffectStates.count; i = i + 1)
+        if (OTAEffectStates[i].active == 1) return 1;
+    return 0;
+}
+
+function OTABgEffectDescribe() {
+    var rows = [];
+    for (var i = 0; i < OTAEffectStates.count; i = i + 1) {
+        var s = OTAEffectStates[i];
+        rows.push(%[
+            index: 0 + s.index, state: (s.active == 1) ? 'active' :
+                ((s.complete == 1) ? 'complete' : 'idle'),
+            direction: OTAEffText(s.direction), mode: 0 + s.mode,
+            from_x: 0 + s.from_x, to_x: 0 + s.to_x, last_x: 0 + s.last_x,
+            frame_index: 0 + s.frame_index, frame_count: 0 + s.frame_count,
+            duration_ms: 0 + s.duration_ms,
+            capture_start: OTAEffText(s.capture_start),
+            capture_mid: OTAEffText(s.capture_mid),
+            capture_end: OTAEffText(s.capture_end)
+        ]);
+    }
+    return %[
+        schema: 'ota-object-effect/1', version: OTAEffectVersion,
+        starts: 0 + OTAEffectStartCount, completes: 0 + OTAEffectCompleteCount,
+        timer: OTAEffMissing(OTAEffectTimer) ? 0 : 1,
+        frame_ms: OTAEffectFrameMs, frame_count: OTAEffectFrameCount,
+        duration_ms: OTAEffectDurationMs,
+        screen: OTAEffectScreenW + 'x' + OTAEffectScreenH,
+        geometry_policy: 'r: 0 -> -(image_w-800); l: -(image_w-800) -> 0',
+        timeline_source: '0x4A41B0/0x4A3D00 defaults +0xA4=25, +0xA8=50',
+        effects: rows
+    ];
+}
+
+function OTABgEffectInstall(world, manager) {
+    OTAEffectCurrentManager = manager;
+    OTAEffLog('[OTA][EFFECT] install version=' + OTAEffectVersion +
+        ' screen=' + OTAEffectScreenW + 'x' + OTAEffectScreenH +
+        ' frame_ms=' + OTAEffectFrameMs + ' frames=' + OTAEffectFrameCount +
+        ' duration=' + OTAEffectDurationMs);
+    return 1;
+}
+
+

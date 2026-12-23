@@ -1,0 +1,147 @@
+class MusicTable extends RefCounted:
+	var tracks:Dictionary
+	var scenes:Dictionary
+
+class MusicHost extends RefCounted:
+	var _catalog
+	var queue=preload("res://fast/cue.gd").new()
+	func _take_otv_song(path:String,row:Array)->AudioStreamWAV:
+		return queue.take(path,row)
+
+class Remap extends RefCounted:
+	var base:String
+	func physical_path(file:String)->String:
+		return base.path_join(file.trim_prefix("res://"))
+
+
+func _wait_song(queue)->void:
+	if queue._job>=0:queue._join()
+	queue.poll()
+
+
+func _expect_song(a:AudioStreamWAV,b:AudioStreamWAV,track:Dictionary)->bool:
+	return a!=null and b!=null and a!=b and a.data==b.data and a.stereo==b.stereo \
+		and a.mix_rate==b.mix_rate and a.format==b.format and a.get_length()==b.get_length() \
+		and a.loop_mode==b.loop_mode and a.loop_begin==b.loop_begin and a.loop_end==b.loop_end \
+		and roundi(a.mix_rate*a.get_length())==int(track.frames)
+
+
+func _bench_songs()->void:
+	var host:=MusicHost.new()
+	var queue=host.queue
+	var base:String=setup.game.path_join("formal_data")
+	host._catalog=load("res://formal/presentation_catalog.gd").open(base)
+	var runtime=load("res://formal/presentation_audio_otv.gd")
+	var plan:=MusicTable.new()
+	var pins:Dictionary=JSON.parse_string(FileAccess.get_file_as_string(base.path_join("presentation-otv-bgm-program-v1.json")))
+	plan.tracks=pins.tracks
+	for scene:Dictionary in pins.scenes:plan.scenes[scene.scene]=scene
+	var receipts:=[]
+	var decodes:=0
+	var startup:=0
+	var checks:=0
+	var ready:=0
+	var bad:=0
+	var restarts:=0
+	var nodes:={}
+	for scene:Dictionary in pins.scenes:
+		var done:={}
+		var name:String=scene.scene
+		queue.schedule(host._catalog,plan,name,done)
+		var previous:AudioStreamWAV
+		var last_file:=""
+		for rec:Dictionary in scene.rows:
+			var action:Dictionary=rec.action
+			done[action.id]=true
+			if action.args.operation!="play":
+				queue.schedule(host._catalog,plan,name,done)
+				continue
+			var track:Dictionary=plan.tracks[str(int(action.args.cue))]
+			var path:String=host._catalog.physical_path(track.file)
+			if not _check(queue._desired!=null and queue._pending==queue._desired and queue._pending.path==path,"selected "+str(action.id)):
+				queue.close()
+				return
+			var start:=Time.get_ticks_usec()
+			_wait_song(queue)
+			var complete:=Time.get_ticks_usec()
+			var expected:AudioStreamWAV=queue._pending.stream
+			var current:AudioStreamWAV=runtime._validated_wave(host,track)
+			var taken:=Time.get_ticks_usec()
+			var cold:AudioStreamWAV=runtime._validated_wave(host,track)
+			var after:=Time.get_ticks_usec()
+			if not _check(_expect_song(current,cold,track) and current==expected and queue.standby_bytes==0,"contents "+str(action.id)):return
+			if last_file==path:
+				_check(previous!=current and previous.loop_mode==AudioStreamWAV.LOOP_DISABLED,"isolated restart")
+				restarts+=1
+			last_file=path
+			previous=current
+			current.loop_mode=AudioStreamWAV.LOOP_DISABLED
+			current.loop_begin=0
+			ready+=int(rec.previous_line=="")
+			checks+=taken-complete
+			startup+=complete-start
+			decodes+=after-taken
+			nodes[path]=true
+			receipts.append([name,int(track.cue),int(track.bytes),int(rec.previous_line==""),complete-start,taken-complete,after-taken])
+			queue.schedule(host._catalog,plan,name,done)
+		_check(queue._desired==null and queue._pending==null,"all consumed "+name)
+	var report:={"takes":receipts.size(),"files":nodes.size(),"early":ready,"starts":queue.started,"served":queue.served,
+		"replayed":restarts,"peak":queue.peak_bytes,"cold":decodes,"wait":startup,"warm":checks}
+	_check(receipts.size()==83 and nodes.size()==28 and ready==16 and queue.started==83 and queue.served==83 and restarts>=2,"coverage")
+	var chosen:Dictionary=plan.tracks["13"]
+	var ref_path:String=host._catalog.physical_path(chosen.file)
+	var row:Array=data.wave_info(ref_path)
+	var redirect:=Remap.new()
+	redirect.base=output.path_join("sample")
+	var target:String=redirect.physical_path(chosen.file)
+	var wire:=FileAccess.get_file_as_bytes(ref_path+".zst")
+	_check(DirAccess.make_dir_recursive_absolute(target.get_base_dir())==OK,"fixture folder")
+	var temp:=FileAccess.open(target+".zst",FileAccess.WRITE)
+	temp.store_buffer(wire)
+	temp.close()
+	queue.schedule(redirect,plan,"M01_01",{})
+	_wait_song(queue)
+	var changed:=wire.duplicate()
+	changed[changed.size()/2]^=1
+	temp=FileAccess.open(target+".zst",FileAccess.WRITE)
+	temp.store_buffer(changed)
+	temp.close()
+	_check(queue.take(target,row)==null and queue.rejected==1,"stale bytes")
+	bad+=1
+	queue.schedule(redirect,plan,"M01_01",{})
+	_wait_song(queue)
+	_check(queue.take(target,row)==null and queue.rejected==2,"invalid before queue")
+	bad+=1
+	_check(DirAccess.remove_absolute(target+".zst")==OK,"release own fixture")
+	for field in ["bytes","sha256","file","frames","channels","sample_rate"]:
+		var changed_track:=chosen.duplicate(true)
+		changed_track[field]="bad" if changed_track[field] is String else changed_track[field]+1
+		plan.tracks["13"]=changed_track
+		queue.schedule(host._catalog,plan,"M01_01",{})
+		_check(queue._pending==null and runtime._validated_wave(host,changed_track)==null,"reject "+field)
+		bad+=1
+	plan.tracks["13"]=chosen
+	queue.schedule(host._catalog,plan,"M01_01",{})
+	queue.schedule(host._catalog,plan,"M01_02",{})
+	_wait_song(queue)
+	_wait_song(queue)
+	_check(queue._pending!=null and queue._pending.key==plan.tracks["87"].sha256,"changed scene")
+	queue.discard()
+	_check(queue.standby_bytes==0 and queue._pending==null,"discard")
+	queue.schedule(host._catalog,plan,"M01_01",{})
+	var immediate:AudioStreamWAV=runtime._validated_wave(host,chosen)
+	_check(immediate!=null and _expect_song(immediate,runtime._validated_wave(host,chosen),chosen),"immediate")
+	for i in 6:
+		queue.schedule(host._catalog,plan,"M01_01",{})
+		queue.discard()
+		queue.schedule(host._catalog,plan,"M01_02",{})
+		queue.close()
+		_check(queue._pending==null and queue._desired==null and queue._job==-1 and queue.standby_bytes==0,"exit in flight")
+	report.denied=bad
+	report.closed=queue.retired
+	report.late=queue.late
+	report.total=queue.started
+	report.unaccounted=queue.started-queue.retired-queue.served-queue.rejected
+	_check(report.unaccounted==0,"lifecycle")
+	result.songs=report
+	result.receipts=receipts

@@ -1,0 +1,676 @@
+// ota_bitmap_source_native.tjs
+// OTA real source-bitmap filter consumer: op38 box blur and op43 bg_zoom.
+// (Apeiria 47th thread, H = dispatch-20261101-node6-ota-bitmap-source-consumers)
+//
+// The two opcodes are NOT another object manager, renderer, VM or resource
+// loader.  They consume the Layer that ota_resource_native.tjs already created
+// for the object from the registered source bitmap:
+//
+//   op34 -> OTAObjectSetName -> OTAResourceLoad -> obj.resource / obj.layer
+//   op38 -> box blur on obj.layer's main image (source pixel consumer)
+//   op43 -> bg_zoom self-zoom on obj.layer's main image (source pixel consumer)
+//
+// Native facts (OT_AFTER_CN.EXE SHA-256 92fce023...d25f5, derived locally):
+//
+//   op38 handler 0x440660 -> helper 0x43a520(ctx, radius_byte, index_byte).
+//   The helper calls 0x435b50(ctx,index,0), skips when object+0x4e or +0x4f is
+//   set or object+0xc4 (bitmap) is null, duplicates the bitmap through
+//   0x43a2a0 (copy-on-write between the two object slots), sets object+0x4f=1,
+//   calls 0x4b2740(bitmap, radius, radius, 0, 0) and refreshes the screen
+//   through 0x450450.  The handler itself returns 0 in every case.
+//
+//   0x4b2740 is a 32bpp-only wrapper:
+//       [bitmap+0x3c] == 0           -> return 1 (no image)
+//       [bitmap+0x40] != 0x20        -> return 2 (not 32bpp)
+//       [0x52e374] == 0              -> return 2 (tvpgl disabled)
+//       call [0x52e730](bitmap, radius, radius, 0, 0)
+//       false                        -> return 3
+//       [bitmap+0x58] != 0           -> update dirty rect via 0x4db3f0
+//       [bitmap+0x51] = 1            -> return 0
+//
+//   [0x52e730] is the tvpgl config interface field at +0x34.  The loaded
+//   tvpgl.dll (SHA-256 63e9308c...a985) fills that field in its table
+//   constructor at RVA 0x11b5 with RVA 0xbbb0 == 0x1000bbb0, which is the
+//   TVPDoBoxBlur dispatcher: it intersects the bitmap rect, computes the blur
+//   area, divides by the scale argument, selects the 16/32-bit accumulator
+//   kernel from the area size and hash-alpha flag, and returns 0 on success.
+//   Therefore op38's real filter identity is box blur with xblur==yblur==the
+//   first opcode parameter, not an unknown/mosaic filter.  The first parameter
+//   is a radius, NOT an object slot.
+//
+//   op43 handler 0x440710 reads four rows:
+//       row0 (param+4)    source string pointer
+//       row1 (param+8)    tag, param+0xc width value  (default 400)
+//       row2 (param+0x10) tag, param+0x14 height value (default 300)
+//       row3 (param+0x18) tag, param+0x1c flag byte
+//   and calls helper 0x43a7b0(ctx, width, height, string, flag).
+//   The helper normalizes flag to 0/1 and uses it BOTH as object index and as
+//   the effect enable/phase byte; it looks up the fixed name "bg_zoom"
+//   (0x5228b0) in the engine registry 0x5299a4 with 0x4936f0, and invokes the
+//   registry field at entry+0xc.  The registry Add method (vtable 0x511ce0,
+//   method 0x493130) stores entry+0xc = the registration's fourth argument.
+//   The registrations at 0x4112a2 install:
+//       class 0x4a09f0, factory 0x413a40, parser 0x4a0c60 for "bg_zoom".
+//   The factory is `lea eax,[esp+4]; push eax; call 0x4a0c60`, i.e. it hands
+//   the helper's argument block to the parser as a struct:
+//       +0x00 layer, +0x04 centerX, +0x08 centerY, +0x0c scale string,
+//       +0x10..+0x1c out pointers.
+//   The parser converts the string with 0x4fe0f7 (atof; default 1.0), calls
+//   the core 0x4a0b10, which computes
+//       outW = round(imageW / scale)
+//       outH = round(imageH / scale)
+//       left = centerX - outW/2, clamped to [0, imageW-outW]
+//       top  = centerY - outH/2, clamped to [0, imageH-outH]
+//   and then draws the source rectangle (left,top,left+outW,top+outH)
+//   stretched onto the full bitmap through 0x44fc50 -- the same stretch
+//   primitive used by the op42/op49 consumers.  The helper writes the computed
+//   rectangle back to object+0x58..+0x64.
+//   Therefore op43 is a centered bg_zoom of the object's real source bitmap;
+//   the width/height parameters are the zoom center, and the string is the
+//   scale divisor.  All five frozen records carry scale byte 0x33 and flag 1.
+//
+// Host mapping (all APIs already present in this workspace):
+//   layer.doBoxBlur(x,y)            krkrz-1.4.0r2 visual/LayerIntf.cpp:7541
+//   layer.operateStretch(...)       UI组/krkr/game/ui_widget.tjs:247, OTV adapter
+//   layer.affineCopy(...)           OTV/otv_inout_act_adapter.tjs:483
+//   layer.copyRect(...)             ota_object_layer_native.tjs fallback
+//   layer.setImageSize/setSizeToImageSize/imageWidth/imageHeight
+//   OTAObjectLayerSourceLayer/Host/RefreshPatch (v3 bridge)
+//
+// Honest limits:
+//   * The native blur uses TVPDoBoxBlur(hasalpha=0).  KiriKiri's
+//     Layer.doBoxBlur selects the non-alpha or alpha variant from the layer's
+//     own opacity, so for alpha-bearing sources the alpha channel branch can
+//     differ.  Opaque background sources match; this is recorded per call as
+//     alpha_branch=auto.
+//   * The native self-stretch uses tvpgl's 0x44fc50 path.  The host uses
+//     operateStretch(stNearest=0) which is the same real TVP stretch family,
+//     but bit-exact sampling flags are not proven.
+//   * No runtime/TVP/desktop/window/GUI is started by this module.  Verified
+//     state is code/contract/static only.
+//
+// Public API:
+//   OTABitmapSourceInstall()
+//   OTABitmapSourceBoxBlur(manager, index, radius)      -> result dictionary
+//   OTABitmapSourceZoom(manager, index, scaleText, cx, cy, flags)
+//   OTABitmapSourceSync(manager, obj)                   -> 1
+//   OTABitmapSourceRelease(manager, index)              -> 1
+//   OTABitmapSourceState(index)                         -> dictionary
+//   OTABitmapSourceDescribe()                           -> dictionary
+
+var OTABitmapSourceVersion = 'ota-bitmap-source-native/1';
+var OTABitmapSourceInstalled = 0;
+var OTABitmapSourceStates = [];
+var OTABitmapSourceBlurCount = 0;
+var OTABitmapSourceZoomCount = 0;
+var OTABitmapSourceSkipCount = 0;
+var OTABitmapSourceFailCount = 0;
+var OTABitmapSourceRefreshCount = 0;
+var OTABitmapSourceLastCode = 'none';
+var OTABitmapSourceLastError = '';
+var OTABitmapSourceLastIndex = -1;
+
+function OTABitmapSourceMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTABitmapSourceText(v) {
+    if (OTABitmapSourceMissing(v)) return '';
+    return '' + v;
+}
+
+function OTABitmapSourceErrorText(e) {
+    if (OTABitmapSourceMissing(e)) return 'void';
+    try { if (!OTABitmapSourceMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTABitmapSourceLog(line) {
+    try { Debug.message('[OTA][BITMAP_SOURCE] ' + line); } catch (eLog) {}
+}
+
+function OTABitmapSourceStateNew() {
+    return %[
+        applied: 0,
+        layer: void,
+        manager: void,
+        index: -1,
+        source_original_sha256: '',
+        source_png_sha256: '',
+        source_width: 0,
+        source_height: 0,
+        blur_gate: 0,
+        blur_radius: 0,
+        blur_count: 0,
+        zoom_scale: 0.0,
+        zoom_count: 0,
+        zoom_left: 0,
+        zoom_top: 0,
+        zoom_width: 0,
+        zoom_height: 0,
+        last_code: 'none',
+        last_error: ''
+    ];
+}
+
+function OTABitmapSourceStateSlot(index) {
+    var i = (0 + index) & 0xffff;
+    if (OTABitmapSourceMissing(OTABitmapSourceStates[i]))
+        OTABitmapSourceStates[i] = OTABitmapSourceStateNew();
+    return OTABitmapSourceStates[i];
+}
+
+function OTABitmapSourceState(index) {
+    return OTABitmapSourceStateSlot(index);
+}
+
+function OTABitmapSourceObject(manager, index) {
+    var obj = void;
+    if (OTABitmapSourceMissing(manager)) return void;
+    try { obj = OTAObjectAcquire(manager, index); } catch (e0) { obj = void; }
+    return obj;
+}
+
+function OTABitmapSourceResource(obj) {
+    var rd = %[ok: 0];
+    if (OTABitmapSourceMissing(obj)) return rd;
+    if (OTABitmapSourceMissing(obj.resource)) return rd;
+    try { rd = OTAResourceDescribe(obj.resource); } catch (e0) { rd = %[ok: 0]; }
+    return rd;
+}
+
+// Acquire the real source Layer through the v3 bridge.  No synthetic layer and
+// no patch layer is accepted here: op38/op43 modify the bitmap the object was
+// loaded from.
+function OTABitmapSourceLayer(manager, index) {
+    if (OTABitmapSourceMissing(manager)) return void;
+    var layer = void;
+    if (global.OTAObjectLayerSourceLayer instanceof 'Function') {
+        try { layer = global.OTAObjectLayerSourceLayer(manager, index); }
+        catch (e0) { layer = void; }
+    }
+    if (OTABitmapSourceMissing(layer)) {
+        var obj = OTABitmapSourceObject(manager, index);
+        if (!OTABitmapSourceMissing(obj)) layer = obj.layer;
+    }
+    return layer;
+}
+
+function OTABitmapSourceLayerSize(layer) {
+    var w = 0;
+    var h = 0;
+    try { w = 0 + layer.imageWidth; h = 0 + layer.imageHeight; } catch (e0) { w = 0; h = 0; }
+    return %[width: w, height: h];
+}
+
+function OTABitmapSourceResult(index, code, ok, extra) {
+    var out = extra;
+    if (OTABitmapSourceMissing(out)) out = %[];
+    var st = OTABitmapSourceStateSlot(index);
+    st.last_code = OTABitmapSourceText(code);
+    if (!OTABitmapSourceMissing(out.error))
+        st.last_error = OTABitmapSourceText(out.error);
+    else
+        st.last_error = '';
+    out.schema = 'ota-bitmap-source-result/1';
+    out.index = 0 + index;
+    out.ok = (ok == 1) ? 1 : 0;
+    out.code = OTABitmapSourceText(code);
+    out.applied = (ok == 1) ? 1 : 0;
+    out.state_applied = 0 + st.applied;
+    out.error = st.last_error;
+    OTABitmapSourceLastCode = out.code;
+    OTABitmapSourceLastIndex = 0 + index;
+    if (out.error != '') OTABitmapSourceLastError = out.error;
+    return out;
+}
+
+// Reproduce the native screen-side refresh of an already-present op42 patch:
+// the patch was a snapshot of the source; after the source pixels change it
+// must be redrawn from the same source rectangle.  Absent patch -> no-op.
+function OTABitmapSourceRefreshPatch(manager, index) {
+    if (!(global.OTAObjectLayerSourceRefreshPatch instanceof 'Function')) return 0;
+    var r = 0;
+    try { r = global.OTAObjectLayerSourceRefreshPatch(manager, index); }
+    catch (e0) {
+        OTABitmapSourceLastError = OTABitmapSourceErrorText(e0);
+        OTABitmapSourceLog('patch_refresh_fail index=' + index +
+            ' detail=' + OTABitmapSourceLastError);
+        return 0;
+    }
+    if ((0 + r) == 1) {
+        OTABitmapSourceRefreshCount = OTABitmapSourceRefreshCount + 1;
+        OTABitmapSourceLog('patch_refresh index=' + index + ' ok=1');
+    }
+    return 0 + r;
+}
+
+// op38 real consumer: TVPDoBoxBlur(radius, radius) on the source main image.
+// The native helper skips (returns 2) when object+0x4e/+0x4f is set; the host
+// mirrors that with blur_gate, which is cleared whenever op34 creates a new
+// source layer (detected by layer identity).
+function OTABitmapSourceBoxBlur(manager, index, radius) {
+    var r = (0 + radius) & 0xff;
+    if (r < 1) r = 1;
+    var st = OTABitmapSourceStateSlot(index);
+    var layer = OTABitmapSourceLayer(manager, index);
+    if (OTABitmapSourceMissing(layer)) {
+        OTABitmapSourceSkipCount = OTABitmapSourceSkipCount + 1;
+        OTABitmapSourceLog('op38 skip index=' + (0 + index) +
+            ' code=OTA_BITMAP_SOURCE_MISSING radius=' + r +
+            ' native_helper_return=1');
+        return OTABitmapSourceResult(index, 'OTA_BITMAP_SOURCE_MISSING', 0,
+            %[blur_radius: r, layer_present: 0, native_helper_return: 1]);
+    }
+    if (st.layer !== layer) {
+        // op34/OTAObjectSetName replaced the layer: native +0x4e/+0x4f state
+        // does not survive a new bitmap, so the gate is reset.
+        st = OTABitmapSourceStateNew();
+        st.index = 0 + index;
+        st.layer = layer;
+        st.manager = manager;
+        OTABitmapSourceStates[(0 + index) & 0xffff] = st;
+    }
+    if (st.blur_gate == 1) {
+        OTABitmapSourceSkipCount = OTABitmapSourceSkipCount + 1;
+        OTABitmapSourceLog('op38 skip index=' + (0 + index) +
+            ' code=OTA_BITMAP_BLUR_GATED radius=' + r +
+            ' native_helper_return=2');
+        return OTABitmapSourceResult(index, 'OTA_BITMAP_BLUR_GATED', 0,
+            %[blur_radius: r, layer_present: 1, native_helper_return: 2]);
+    }
+
+    if (typeof layer.doBoxBlur != 'Function') {
+        OTABitmapSourceFailCount = OTABitmapSourceFailCount + 1;
+        OTABitmapSourceLastError = 'OTA_BITMAP_BLUR_API_MISSING';
+        OTABitmapSourceLog('op38 fail index=' + (0 + index) +
+            ' code=OTA_BITMAP_BLUR_API_MISSING radius=' + r);
+        throw new global.Exception('OTA_BITMAP_BLUR_API_MISSING');
+    }
+
+    var size = OTABitmapSourceLayerSize(layer);
+    var obj = OTABitmapSourceObject(manager, index);
+    var rd = OTABitmapSourceResource(obj);
+    try {
+        layer.doBoxBlur(r, r);
+    } catch (eBlur) {
+        OTABitmapSourceFailCount = OTABitmapSourceFailCount + 1;
+        OTABitmapSourceLastError = OTABitmapSourceErrorText(eBlur);
+        OTABitmapSourceLog('op38 fail index=' + (0 + index) +
+            ' radius=' + r + ' detail=' + OTABitmapSourceLastError);
+        throw new global.Exception('OTA_BITMAP_BLUR_FAILED:' +
+            OTABitmapSourceLastError);
+    }
+
+    st.applied = 1;
+    st.blur_gate = 1;
+    st.blur_radius = r;
+    st.blur_count = st.blur_count + 1;
+    st.source_width = size.width;
+    st.source_height = size.height;
+    if (!OTABitmapSourceMissing(rd)) {
+        try { st.source_original_sha256 = OTABitmapSourceText(rd.original_sha256); } catch (eS0) {}
+        try { st.source_png_sha256 = OTABitmapSourceText(rd.png_sha256); } catch (eS1) {}
+    }
+    OTABitmapSourceBlurCount = OTABitmapSourceBlurCount + 1;
+    OTABitmapSourceLastError = '';
+    OTABitmapSourceLog('op38 apply index=' + (0 + index) +
+        ' radius=' + r + ' filter=TVPDoBoxBlur' +
+        ' layer=' + size.width + 'x' + size.height +
+        ' alpha_branch=auto' +
+        ' native=0x4b2740/0x52e730->0x1000bbb0');
+    OTABitmapSourceRefreshPatch(manager, index);
+    return OTABitmapSourceResult(index, 'ok', 1, %[
+        blur_radius: r,
+        layer_present: 1,
+        filter: 'TVPDoBoxBlur',
+        filter_identity: 'tvpgl+0x34=0x1000bbb0',
+        native_x: r,
+        native_y: r,
+        native_wrapper: '0x4b2740',
+        native_call: '0x52e730(bitmap,radius,radius,0,0)',
+        alpha_branch: 'auto',
+        source_width: size.width,
+        source_height: size.height,
+        source_original_sha256: st.source_original_sha256,
+        source_png_sha256: st.source_png_sha256,
+        patch_refreshed: OTABitmapSourceRefreshCount
+    ]);
+}
+
+// Parse the bg_zoom scale string without inventing a value.  Accepted: optional
+// sign, digits, at most one dot.  The engine uses atof and rejects scale<=0 in
+// the core (returns 1), so this parser is deliberately strict.
+function OTABitmapSourceParseScale(text) {
+    var s = OTABitmapSourceText(text);
+    if (s == '') return 0.0;
+    var dots = 0;
+    var digits = 0;
+    var start = 0;
+    if (s.charAt(0) == '+' || s.charAt(0) == '-') start = 1;
+    for (var i = start; i < s.length; i = i + 1) {
+        var c = s.charAt(i);
+        if (c == '.') {
+            dots = dots + 1;
+            if (dots > 1) return 0.0;
+        } else if (c >= '0' && c <= '9') {
+            digits = digits + 1;
+        } else {
+            return 0.0;
+        }
+    }
+    if (digits == 0) return 0.0;
+    var v = 1.0 * s;
+    if (!(v > 0.0)) return 0.0;
+    return v;
+}
+
+function OTABitmapSourceRound(v) {
+    var r = 0;
+    try { r = 0 + Math.round(v); } catch (e0) { r = 0 + (v + 0.5); }
+    return r;
+}
+
+// op43 real consumer: centered bg_zoom, scale = 1/divisor.
+//   outW = round(srcW/scale), outH = round(srcH/scale)
+//   left = clamp(cx - outW/2, 0, srcW-outW), top likewise
+//   draw src rect -> full layer through operateStretch/affineCopy.
+// The source rect is first snapshotted so the in-place stretch never reads
+// pixels it is overwriting.
+function OTABitmapSourceZoom(manager, index, scaleText, cx, cy, flags) {
+    var st = OTABitmapSourceStateSlot(index);
+    var layer = OTABitmapSourceLayer(manager, index);
+    if (OTABitmapSourceMissing(layer)) {
+        OTABitmapSourceSkipCount = OTABitmapSourceSkipCount + 1;
+        OTABitmapSourceLog('op43 skip index=' + (0 + index) +
+            ' code=OTA_BITMAP_SOURCE_MISSING scale=' + scaleText +
+            ' native_helper_return=1');
+        return OTABitmapSourceResult(index, 'OTA_BITMAP_SOURCE_MISSING', 0,
+            %[scale: 0.0, layer_present: 0, native_helper_return: 1]);
+    }
+    if (st.layer !== layer) {
+        st = OTABitmapSourceStateNew();
+        st.index = 0 + index;
+        st.layer = layer;
+        st.manager = manager;
+        OTABitmapSourceStates[(0 + index) & 0xffff] = st;
+    }
+
+    var scale = OTABitmapSourceParseScale(scaleText);
+    if (!(scale > 0.0)) {
+        OTABitmapSourceSkipCount = OTABitmapSourceSkipCount + 1;
+        OTABitmapSourceLog('op43 skip index=' + (0 + index) +
+            ' code=OTA_BITMAP_ZOOM_SCALE_INVALID text_length=' +
+            OTABitmapSourceText(scaleText).length +
+            ' native_core_return=1');
+        return OTABitmapSourceResult(index,
+            'OTA_BITMAP_ZOOM_SCALE_INVALID', 0,
+            %[scale: 0.0, layer_present: 1, native_core_return: 1]);
+    }
+
+    var size = OTABitmapSourceLayerSize(layer);
+    var sw = 0 + size.width;
+    var sh = 0 + size.height;
+    if (sw <= 0 || sh <= 0) {
+        OTABitmapSourceSkipCount = OTABitmapSourceSkipCount + 1;
+        OTABitmapSourceLog('op43 skip index=' + (0 + index) +
+            ' code=OTA_BITMAP_SOURCE_EMPTY');
+        return OTABitmapSourceResult(index, 'OTA_BITMAP_SOURCE_EMPTY', 0,
+            %[scale: scale, layer_present: 1, native_helper_return: 1]);
+    }
+
+    var ow = OTABitmapSourceRound(sw * 1.0 / scale);
+    var oh = OTABitmapSourceRound(sh * 1.0 / scale);
+    if (ow < 1) ow = 1;
+    if (oh < 1) oh = 1;
+    if (ow > sw) ow = sw;
+    if (oh > sh) oh = sh;
+    var left = (0 + cx) - (ow >> 1);
+    var top = (0 + cy) - (oh >> 1);
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (left + ow > sw) left = sw - ow;
+    if (top + oh > sh) top = sh - oh;
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+
+    var host = %[win: void, host: void];
+    if (global.OTAObjectLayerSourceHost instanceof 'Function') {
+        try { host = global.OTAObjectLayerSourceHost(manager, index); }
+        catch (eH) { host = %[win: void, host: void]; }
+    }
+    if (OTABitmapSourceMissing(host.win) || OTABitmapSourceMissing(host.host)) {
+        OTABitmapSourceFailCount = OTABitmapSourceFailCount + 1;
+        OTABitmapSourceLastError = 'OTA_BITMAP_HOST_MISSING';
+        throw new global.Exception('OTA_BITMAP_HOST_MISSING');
+    }
+
+    var scratch = void;
+    try {
+        scratch = new Layer(host.win, host.host);
+        scratch.visible = false;
+        try { scratch.type = ltAlpha; } catch (eType) {}
+        scratch.setImageSize(sw, sh);
+        scratch.setSizeToImageSize();
+        scratch.copyRect(0, 0, layer, 0, 0, sw, sh, 255);
+    } catch (eSnap) {
+        if (!OTABitmapSourceMissing(scratch)) {
+            try { scratch.visible = false; scratch.parent = null; } catch (eRel) {}
+        }
+        OTABitmapSourceFailCount = OTABitmapSourceFailCount + 1;
+        OTABitmapSourceLastError = OTABitmapSourceErrorText(eSnap);
+        OTABitmapSourceLog('op43 snapshot_fail index=' + (0 + index) +
+            ' detail=' + OTABitmapSourceLastError);
+        throw new global.Exception('OTA_BITMAP_ZOOM_SNAPSHOT_FAILED:' +
+            OTABitmapSourceLastError);
+    }
+
+    var mode = 'none';
+    if (typeof layer.operateStretch == 'Function') {
+        try {
+            layer.operateStretch(0, 0, sw, sh, scratch, left, top, ow, oh,
+                2, 255, 0);
+            mode = 'operateStretch';
+        } catch (eStretch) {
+            OTABitmapSourceLastError = OTABitmapSourceErrorText(eStretch);
+            mode = 'none';
+        }
+    }
+    if (mode == 'none' && typeof layer.affineCopy == 'Function') {
+        try {
+            layer.affineCopy(scratch, left, top, ow, oh, true,
+                sw * 1.0 / ow, 0, 0, sh * 1.0 / oh, 0, 0, 0);
+            mode = 'affineCopy';
+        } catch (eAffine) {
+            OTABitmapSourceLastError = OTABitmapSourceErrorText(eAffine);
+            mode = 'none';
+        }
+    }
+    try { scratch.visible = false; scratch.parent = null; } catch (eScratch) {}
+
+    if (mode == 'none') {
+        OTABitmapSourceFailCount = OTABitmapSourceFailCount + 1;
+        OTABitmapSourceLastError = 'OTA_BITMAP_ZOOM_API_MISSING';
+        OTABitmapSourceLog('op43 fail index=' + (0 + index) +
+            ' code=OTA_BITMAP_ZOOM_API_MISSING detail=' +
+            OTABitmapSourceLastError);
+        throw new global.Exception('OTA_BITMAP_ZOOM_API_MISSING:' +
+            OTABitmapSourceLastError);
+    }
+
+    // Mirror the native helper's object-side rect write after the effect.
+    var obj = OTABitmapSourceObject(manager, index);
+    if (!OTABitmapSourceMissing(obj) && !OTABitmapSourceMissing(obj.base) &&
+        global.OTAObjMemWrite32 instanceof 'Function') {
+        try {
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x50) & 0xffffffff, 0);
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x54) & 0xffffffff, 0);
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x58) & 0xffffffff, left);
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x5c) & 0xffffffff, top);
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x60) & 0xffffffff, left + ow);
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x64) & 0xffffffff, top + oh);
+            global.OTAObjMemWrite32(manager.world, (obj.base + 0x68) & 0xffffffff, 0);
+        } catch (eRect) {}
+    }
+
+    var rd = OTABitmapSourceResource(obj);
+    st.applied = 1;
+    st.zoom_scale = scale;
+    st.zoom_count = st.zoom_count + 1;
+    st.zoom_left = left;
+    st.zoom_top = top;
+    st.zoom_width = ow;
+    st.zoom_height = oh;
+    st.source_width = sw;
+    st.source_height = sh;
+    if (!OTABitmapSourceMissing(rd)) {
+        try { st.source_original_sha256 = OTABitmapSourceText(rd.original_sha256); } catch (eS0) {}
+        try { st.source_png_sha256 = OTABitmapSourceText(rd.png_sha256); } catch (eS1) {}
+    }
+    OTABitmapSourceZoomCount = OTABitmapSourceZoomCount + 1;
+    OTABitmapSourceLastError = '';
+    OTABitmapSourceLog('op43 apply index=' + (0 + index) +
+        ' effect=bg_zoom scale=' + scale +
+        ' center=' + (0 + cx) + ',' + (0 + cy) +
+        ' src_rect=' + left + ',' + top + ',' + (left + ow) + ',' + (top + oh) +
+        ' dest=' + sw + 'x' + sh +
+        ' mode=' + mode + ' flags=' + (0 + flags) +
+        ' native=0x413a40->0x4a0c60->0x4a0b10->0x44fc50');
+    OTABitmapSourceRefreshPatch(manager, index);
+    return OTABitmapSourceResult(index, 'ok', 1, %[
+        effect: 'bg_zoom',
+        scale: scale,
+        center_x: 0 + cx,
+        center_y: 0 + cy,
+        flags: 0 + flags,
+        src_left: left,
+        src_top: top,
+        src_right: left + ow,
+        src_bottom: top + oh,
+        src_width: ow,
+        src_height: oh,
+        dest_width: sw,
+        dest_height: sh,
+        layer_present: 1,
+        draw_mode: mode,
+        native_factory: '0x413a40',
+        native_parser: '0x4a0c60',
+        native_core: '0x4a0b10',
+        native_draw: '0x44fc50',
+        source_width: sw,
+        source_height: sh,
+        source_original_sha256: st.source_original_sha256,
+        source_png_sha256: st.source_png_sha256
+    ]);
+}
+
+// Called by the v3 layer bridge after the owner's Sync.  A new layer means a
+// new bitmap (op34); the old filter state must not be attributed to it.
+function OTABitmapSourceSync(manager, obj) {
+    if (OTABitmapSourceMissing(obj)) return 0;
+    var idx = (0 + obj.index) & 0xffff;
+    var st = OTABitmapSourceStates[idx];
+    if (OTABitmapSourceMissing(st)) return 0;
+    if (st.layer !== obj.layer) {
+        OTABitmapSourceStates[idx] = OTABitmapSourceStateNew();
+        OTABitmapSourceLog('sync reset index=' + idx + ' reason=layer_replaced');
+    }
+    return 1;
+}
+
+function OTABitmapSourceRelease(manager, index) {
+    var idx = (0 + index) & 0xffff;
+    OTABitmapSourceStates[idx] = OTABitmapSourceStateNew();
+    OTABitmapSourceLog('release index=' + idx);
+    return 1;
+}
+
+function OTABitmapSourceInstall() {
+    if (OTABitmapSourceInstalled == 1) return 1;
+    var names = ['OTAActionForOpcode', 'OTAObjectManagerForWorld',
+                 'OTAObjectAcquire', 'OTAObjMemWrite32',
+                 'OTAResourceDescribe'];
+    for (var i = 0; i < names.count; i = i + 1) {
+        var v = void;
+        try { v = global[names[i]]; } catch (e0) { v = void; }
+        if (OTABitmapSourceMissing(v)) {
+            OTABitmapSourceLastError = 'MISSING:' + names[i];
+            throw new global.Exception('OTA_BITMAP_SOURCE_INSTALL_MISSING:' +
+                names[i]);
+        }
+    }
+    if (OTABitmapSourceStates.count < 2) {
+        for (var j = OTABitmapSourceStates.count; j < 2; j = j + 1)
+            OTABitmapSourceStates[j] = OTABitmapSourceStateNew();
+    }
+    OTABitmapSourceInstalled = 1;
+    OTABitmapSourceLog('install=1 version=' + OTABitmapSourceVersion +
+        ' op38=TVPDoBoxBlur op43=bg_zoom ' +
+        'consumer=obj.layer(real_source) ' +
+        'blur_api=Layer.doBoxBlur stretch_api=operateStretch|affineCopy');
+    return 1;
+}
+
+function OTABitmapSourceDescribe() {
+    var states = [];
+    for (var i = 0; i < OTABitmapSourceStates.count; i = i + 1) {
+        var s = OTABitmapSourceStates[i];
+        if (OTABitmapSourceMissing(s)) continue;
+        states.push(%[
+            index: 0 + s.index,
+            applied: 0 + s.applied,
+            layer_present: (OTABitmapSourceMissing(s.layer) ? 0 : 1),
+            blur_gate: 0 + s.blur_gate,
+            blur_radius: 0 + s.blur_radius,
+            blur_count: 0 + s.blur_count,
+            zoom_scale: s.zoom_scale,
+            zoom_count: 0 + s.zoom_count,
+            zoom_rect: s.zoom_left + ',' + s.zoom_top + ',' +
+                       s.zoom_width + ',' + s.zoom_height,
+            source_width: 0 + s.source_width,
+            source_height: 0 + s.source_height,
+            source_original_sha256: s.source_original_sha256,
+            source_png_sha256: s.source_png_sha256,
+            last_code: s.last_code,
+            last_error: s.last_error
+        ]);
+    }
+    return %[
+        schema: 'ota-bitmap-source/1',
+        version: OTABitmapSourceVersion,
+        installed: 0 + OTABitmapSourceInstalled,
+        op38: %[
+            real_filter: 'TVPDoBoxBlur',
+            tvpgl_table_entry: '+0x34',
+            tvpgl_function: '0x1000bbb0',
+            wrapper: '0x4b2740',
+            radius_from: 'param+4 byte',
+            index_from: 'param+0xc byte',
+            alpha_branch: 'auto (native hasalpha=0)'
+        ],
+        op43: %[
+            real_effect: 'bg_zoom',
+            registry: '0x5299a4',
+            lookup: '0x4936f0',
+            factory: '0x413a40',
+            parser: '0x4a0c60',
+            core: '0x4a0b10',
+            draw: '0x44fc50',
+            scale_from: 'param+4 string (atof)',
+            center_from: 'param+0xc/param+0x14 (default 400/300)',
+            flag_from: 'param+0x1c byte (object index + enable)',
+            geometry: 'outW=round(srcW/scale); center-clamped source rect stretched to full layer'
+        ],
+        blur_dispatches: 0 + OTABitmapSourceBlurCount,
+        zoom_dispatches: 0 + OTABitmapSourceZoomCount,
+        skips: 0 + OTABitmapSourceSkipCount,
+        failures: 0 + OTABitmapSourceFailCount,
+        patch_refreshes: 0 + OTABitmapSourceRefreshCount,
+        last_code: OTABitmapSourceLastCode,
+        last_error: OTABitmapSourceLastError,
+        last_index: 0 + OTABitmapSourceLastIndex,
+        states: states,
+        runtime_verified: 0
+    ];
+}

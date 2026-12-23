@@ -1,0 +1,181 @@
+func _test_sidebooks()->void:
+	var side=load("res://fast/side.gd")
+	var route=load("res://formal/otv_route_owner.gd")
+	var original:String=setup.src.path_join("formal_data")
+	var root:String=setup.game.path_join("formal_data")
+	var manifest:Dictionary=side.Ledger.document(root.path_join("执行稿/r07/manifest.json"))
+	var files:=[route.STAGE_FILE,route.ACTORS_FILE,route.Bgm.FILE,route.Se.FILE]
+	var before:={}
+	for name:String in files:
+		before[name]=JSON.parse_string(FileAccess.get_file_as_string(original.path_join(name)))
+	var tables:={}
+	var timers:=[]
+	var total:=0
+	var incorrect:=0
+	var retained_memory:=OS.get_static_memory_usage()
+	for mode_id:int in [2,2,1,0,2]:
+		var book:=[]
+		var begin:=Time.get_ticks_usec()
+		for name:String in files:
+			var entry=side.new()
+			entry.begin(root.path_join(name),mode_id)
+			book.append(entry)
+		var reads:={}
+		for i in files.size():
+			var doc:Variant=book[i].take(root.path_join(files[i]))
+			reads[files[i]]=doc
+		timers.append(Time.get_ticks_usec()-begin)
+		for name:String in files:
+			var serial:Dictionary=before[name]
+			var value:Dictionary=reads[name]
+			if not _check(var_to_bytes(value)==var_to_bytes(serial),"binary "+name):return
+			if tables.has(name):_check(not is_same(tables[name],value),"separate owner")
+			if mode_id==2 and files.find(name)>=2 and OS.get_processor_count()>=6:
+				if not _check(_sealed_count(value)>0,"sealed "+name):return
+			else:
+				_check(not value.is_read_only(),"private fallback")
+				value["probe"]=true
+				_check(not serial.has("probe"),"fresh copy")
+				value.erase("probe")
+			tables[name]=value
+			total+=1
+		if timers.size()==1:retained_memory=OS.get_static_memory_usage()-retained_memory
+		for outstanding in book:
+			_check(outstanding._job<0 and outstanding._value==null,"transfer and join")
+	var legacy=load("res://old_character_action_model.gd").new()
+	var model=load("res://formal/otv_character_action_model.gd").new()
+	var characters=side.new()
+	characters.begin(root.path_join(route.ACTORS_FILE),2)
+	var rows:=[]
+	if not _check(legacy.configure(original.path_join(route.ACTORS_FILE),route.ACTORS_SHA) and model.configure(root.path_join(route.ACTORS_FILE),route.ACTORS_SHA,characters,rows),"model registration"):return
+	_check(model.definitions==legacy.definitions and rows[0]==before[route.ACTORS_FILE].scenes,"model")
+	var samples:=0
+	var old_us:=0
+	var fast_us:=0
+	for key:String in legacy.definitions:
+		var action:int=int(key)
+		var item:Dictionary=legacy.definitions[key]
+		var stop:=int(item.root_fields.Frame)
+		var times:=[-1.,0.,float(stop),float(stop*6)+0.1,1.0e6,INF,NAN]
+		for i in stop:
+			times.append(float(i))
+			times.append(i+0.5)
+			times.append(2*stop+i+0.67)
+		for frame:Dictionary in item.frame_nodes_first:
+			times.append(float(frame.frame)-0.00001)
+			times.append(float(frame.frame)+0.00001)
+		for moment:float in times:
+			var start:=Time.get_ticks_usec()
+			var old:Dictionary=legacy.sample(action,moment)
+			old_us+=Time.get_ticks_usec()-start
+			start=Time.get_ticks_usec()
+			var fresh:Dictionary=model.sample(action,moment)
+			fast_us+=Time.get_ticks_usec()-start
+			if not _check(var_to_bytes(fresh)==var_to_bytes(old),"action "+str([action,moment])):return
+			if not fresh.is_empty():fresh.fields["probe"]=true
+			samples+=1
+		if not _check(model.endpoint(action)==legacy.endpoint(action),"endpoint "+key):return
+	var action_count:int=model._tracks.size()
+	_check(action_count==76 and model.sample(-4,1.0).is_empty(),"tracks")
+	_check(not model.configure(root.path_join(route.ACTORS_FILE),"invalid") and model.definitions.is_empty() and model._tracks.is_empty(),"clear failed owner")
+	var commands:=0
+	var plans:=[]
+	for group in 2:
+		var name:String=files[group+2]
+		var is_bgm:bool=group==0
+		var proof:String=route.BGM_SHA if is_bgm else route.SE_SHA
+		var old=load("res://old_"+("bgm" if is_bgm else "se")+"_program.gd").new()
+		var current=route.Bgm.new() if is_bgm else route.Se.new()
+		var staged=side.new()
+		staged.begin(root.path_join(name),2)
+		if not _check(old.configure(original,manifest,proof) and current.configure(root,manifest,proof,staged),"music program "+name):return
+		_check(current.scenes==old.scenes and current.pins==old.pins and current.tracks==old.tracks,"matching sound references")
+		for id:String in old.pins:
+			var act:Dictionary=old.pins[id].action.duplicate(true)
+			var where:={"scene":act.origin.locator,"step":id,"source":"OTV"}
+			act["verified_otv_bgm_cue" if is_bgm else "verified_otv_se_cue"]=true
+			var expected:Dictionary=old.resolve(where,act)
+			var observed:Dictionary=current.resolve(where,act)
+			if not _check(not observed.is_empty() and observed==expected,"command "+id):return
+			observed.args["probe"]=true
+			observed.track["probe"]=true
+			_check(current.resolve(where,act)==expected,"private sound owner")
+			act.id="wrong"
+			_check(current.resolve(where,act).is_empty(),"reject wrong owner")
+			commands+=1
+		for scene:String in old.scenes:
+			var leads:=[]
+			var again:=[]
+			_check(current.scene_preflight(scene,func(t):leads.append(t);return true) and old.scene_preflight(scene,func(t):again.append(t);return true) and leads==again,"preflight "+scene)
+		plans.append(current)
+	_measure_sound(root,plans[0],plans[1])
+	for plan in plans:_check(not plan.configure(root,manifest,"invalid"),"program invalid")
+	var fixture:=output.path_join("formal_data")
+	DirAccess.make_dir_recursive_absolute(fixture)
+	for name:String in files:
+		var path:=fixture.path_join(name)
+		var file:=FileAccess.open(path,FileAccess.WRITE)
+		file.store_string('{"modified":true}')
+		file.close()
+		var ahead=side.new()
+		ahead.begin(path,2)
+		var probe:Variant=ahead.take(path)
+		if not _check(probe=={"modified":true} and ahead._value==null,"different release "+name):return
+		incorrect+=1
+	result.misaki={"views":total,"admissions":incorrect,"bytes":retained_memory,"loads":timers,"definitions":action_count,"samples":samples,"timing":[old_us,fast_us],"verified_commands":commands}
+
+
+class _SoundTestCatalog extends RefCounted:
+	var root:String
+	func physical_path(uri:String)->String:
+		return root.path_join(uri.trim_prefix("res://"))
+
+
+func _measure_sound(root:String,bgm:RefCounted,se:RefCounted)->void:
+	var helper=load("res://fast/sound_checks.gd")
+	var catalog:=_SoundTestCatalog.new()
+	catalog.root=root
+	var stats:={"total":0,"matched":0,"refused":0,"fresh_us":0,"jobs_us":0,"scenes":0}
+	result.misaki_media=stats
+	for scene:String in bgm.scenes:
+		var expected:=[]
+		var seen:={}
+		var index:=0
+		var t0:=Time.get_ticks_usec()
+		for plan in [bgm,se]:
+			var music:bool=is_same(plan,bgm)
+			for rec:Dictionary in plan.scenes[scene].rows:
+				var args:Dictionary=rec.action.args
+				if args.operation!="play":continue
+				var track:Dictionary=plan.tracks[str(int(args.cue))]
+				var uri:String=track.file if music else track.path
+				if seen.has(uri):continue
+				seen[uri]=true
+				var size:int=int(track.frames if music else track.effective_frames)
+				var ready:bool=helper.Pcm.matches(catalog,uri,track,size)
+				expected.append([music,track,ready])
+		stats.fresh_us+=Time.get_ticks_usec()-t0
+		var task=helper.new()
+		t0=Time.get_ticks_usec()
+		task.begin(catalog,scene,bgm,se)
+		task.finish()
+		var duration:=Time.get_ticks_usec()-t0
+		for row:Array in expected:
+			var altered:Dictionary=row[1].duplicate(true)
+			altered.sha256="bad"
+			_check(not task.available(catalog,altered,row[0]),"invalid descriptor")
+			catalog.root=output
+			_check(not task.available(catalog,row[1],row[0]),"invalid media root")
+			catalog.root=root
+			t0=Time.get_ticks_usec()
+			var valid:bool=task.available(catalog,row[1],row[0])
+			duration+=Time.get_ticks_usec()-t0
+			if not _check(valid==row[2],"media "+str([scene,index])):return
+			_check(not task.available(catalog,row[1],row[0]),"no stale result")
+			index+=1
+			stats.refused+=3
+		stats.total+=index
+		stats.jobs_us+=duration
+		stats.matched+=task.hits
+		stats.scenes+=1
+	_check(stats.scenes==27 and stats.matched>=100,"concurrent media coverage")

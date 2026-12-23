@@ -1,0 +1,235 @@
+// r_scene_system_bitmap_blit_native.tjs
+// -----------------------------------------------------------------------------
+// Original-family 32bpp bitmap blit semantics for the R object draw modes.
+//
+// This backend is deliberately small and explicit: it reads a real source
+// Bitmap, writes a real destination Bitmap through getPixel/setPixel and
+// getMaskPixel/setMaskPixel, and reports clipping/dirty generation.  It is not
+// a GDI/DIB emulator and does not claim palette/8bpp/province coverage.
+//
+// Original evidence used:
+//   0x4E0480 normal source-over family (source RGB, constant alpha, destination
+//            alpha preserved);
+//   0x4E0550 paddusb additive, destination alpha preserved;
+//   0x4E06C0 psubusb subtractive, destination alpha preserved.
+// The fixed point used here is 8-bit source-over/add/sub with nearest rounding
+// on /255.  The original helpers use SIMD tables; exact table rounding is
+// recorded in evidence/contract rather than silently claimed.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemBitmapBlitVersion = 'r-scene-system-bitmap-blit-native/4';
+
+function RSBBMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function RSBBIsInteger(v) { return (typeof v) == 'Integer'; }
+function RSBBIsFunction(v)
+{
+    if (RSBBMissing(v)) return 0;
+    try { return (v instanceof 'Function') ? 1 : 0; } catch (e) { return 0; }
+}
+function RSBBU32(v) { return (0 + v) & 0xffffffff; }
+function RSBBText(e)
+{
+    if (RSBBMissing(e)) return 'void';
+    try { return (typeof e == 'Object') ? ('' + e.message) : ('' + e); }
+    catch (e2) { return 'exception'; }
+}
+function RSBBState(world, create)
+{
+    if (RSBBMissing(world) || typeof world != 'Object') return void;
+    var state = world.system_bitmap_blit;
+    if (RSBBMissing(state))
+    {
+        if (create != 1) return void;
+        state = %[version:RSceneSystemBitmapBlitVersion, installed:0,
+            calls:0, written:0, clipped:0, unsupported:0,
+            generation:0, last_mode:-1, last_alpha:-1, last_alpha_source:0,
+            last_src_rect:void, last_dst_rect:void, last_error:''];
+        world.system_bitmap_blit = state;
+    }
+    return state;
+}
+function RSBBBitmap(bmp, code)
+{
+    if (RSBBMissing(bmp) || typeof bmp != 'Object')
+        return %[ok:0, code:code + '_BITMAP_MISSING'];
+    if (!RSBBIsInteger(bmp.width) || !RSBBIsInteger(bmp.height))
+        return %[ok:0, code:code + '_BITMAP_SIZE_MISSING'];
+    if (bmp.width <= 0 || bmp.height <= 0)
+        return %[ok:0, code:code + '_BITMAP_EMPTY'];
+    if (RSBBIsFunction(bmp.getPixel) != 1 || RSBBIsFunction(bmp.setPixel) != 1
+        || RSBBIsFunction(bmp.getMaskPixel) != 1 || RSBBIsFunction(bmp.setMaskPixel) != 1)
+        return %[ok:0, code:code + '_BITMAP_API_MISSING'];
+    return %[ok:1, width:bmp.width, height:bmp.height];
+}
+function RSBBChannel(color, shift) { return (RSBBU32(color) >> shift) & 0xff; }
+function RSBBColor(r, g, b)
+{
+    return ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+}
+function RSBBClamp(v) { return (v < 0) ? 0 : ((v > 255) ? 255 : v); }
+function RSBBCoefficient(alpha, sourceAlpha, alphaSource)
+{
+    // Original R coefficient table 0x535ED0 after 0x4EC430:
+    //   index 0 -> 0; index a>0 -> a+1 (alpha 255 -> 256).
+    // Source-alpha family uses the source mask; constant family uses the
+    // child opacity.  Both use the same table, not two different formulas.
+    var a = (alphaSource == 1) ? sourceAlpha : alpha;
+    if (a <= 0) return 0;
+    return (a & 0xff) + 1;
+}
+function RSBBMulDiv256(v, coeff)
+{
+    // pmullw + psrlw 8: floor(v*coeff/256), coeff 0..256.
+    if (coeff <= 0) return 0;
+    return (v * coeff) >> 8;
+}
+function RSBBAlphaChannel(d, s, coeff)
+{
+    if (coeff <= 0) return d;
+    // Floor for signed differences, matching the native shift.
+    return RSBBClamp(d + (((s - d) * coeff) >> 8));
+}
+function RSBBModeName(mode)
+{
+    if (mode == 0) return 'copy-or-alpha';
+    if (mode == 2) return 'alpha';
+    if (mode == 4) return 'add';
+    if (mode == 5) return 'sub';
+    if (mode == 1) return 'unsupported-1';
+    if (mode == 3) return 'unsupported-3';
+    return 'unsupported-other';
+}
+function RSceneSystemBitmapBlitBlit(world, dst, src, dstX, dstY, srcX, srcY, w, h, mode, alpha, alphaSource)
+{
+    var d = RSBBBitmap(dst, 'BITMAP_BLIT_DST');
+    if (d.ok != 1) return d;
+    var s = RSBBBitmap(src, 'BITMAP_BLIT_SRC');
+    if (s.ok != 1) return s;
+    var state = RSBBState(world, 1);
+    if (RSBBMissing(state)) state = %[version:RSceneSystemBitmapBlitVersion, installed:0,
+        calls:0, written:0, clipped:0, unsupported:0, generation:0,
+        last_mode:-1, last_alpha:-1, last_alpha_source:0, last_src_rect:void, last_dst_rect:void, last_error:''];
+    state.calls = state.calls + 1;
+    if (!RSBBIsInteger(dstX) || !RSBBIsInteger(dstY) || !RSBBIsInteger(srcX) || !RSBBIsInteger(srcY)
+        || !RSBBIsInteger(w) || !RSBBIsInteger(h))
+        return %[ok:0, code:'BITMAP_BLIT_RECT_NOT_INTEGER',
+            types:%[dstX:typeof dstX, dstY:typeof dstY, srcX:typeof srcX, srcY:typeof srcY, w:typeof w, h:typeof h],
+            values:%[dstX:dstX, dstY:dstY, srcX:srcX, srcY:srcY, w:w, h:h]];
+    if (!RSBBIsInteger(mode) || !RSBBIsInteger(alpha))
+        return %[ok:0, code:'BITMAP_BLIT_MODE_ALPHA_NOT_INTEGER'];
+    if (RSBBMissing(alphaSource)) alphaSource = 0;
+    if (!RSBBIsInteger(alphaSource) || (alphaSource != 0 && alphaSource != 1))
+        return %[ok:0, code:'BITMAP_BLIT_ALPHA_SOURCE_INVALID'];
+    mode = mode & 0xff;
+    alpha = alpha & 0xff;
+    if (!(mode == 0 || mode == 2 || mode == 4 || mode == 5))
+    {
+        state.unsupported = state.unsupported + 1;
+        state.last_mode = mode;
+        state.last_alpha = alpha;
+        state.last_error = 'BITMAP_BLIT_MODE_UNSUPPORTED:' + mode;
+        return %[ok:0, code:'BITMAP_BLIT_MODE_UNSUPPORTED', mode:mode,
+            mode_name:RSBBModeName(mode)];
+    }
+    var dx = dstX; var dy = dstY; var sx = srcX; var sy = srcY;
+    var ww = w; var hh = h;
+    if (dx < 0) { sx = sx - dx; ww = ww + dx; dx = 0; }
+    if (dy < 0) { sy = sy - dy; hh = hh + dy; dy = 0; }
+    if (sx < 0) { dx = dx - sx; ww = ww + sx; sx = 0; }
+    if (sy < 0) { dy = dy - sy; hh = hh + sy; sy = 0; }
+    if (dx + ww > d.width) ww = d.width - dx;
+    if (dy + hh > d.height) hh = d.height - dy;
+    if (sx + ww > s.width) ww = s.width - sx;
+    if (sy + hh > s.height) hh = s.height - sy;
+    if (ww <= 0 || hh <= 0)
+    {
+        state.clipped = state.clipped + 1;
+        state.last_error = 'BITMAP_BLIT_EMPTY_CLIP';
+        return %[ok:1, written:0, clipped:1, mode:mode, alpha:alpha,
+            mode_name:RSBBModeName(mode), generation:state.generation];
+    }
+    var written = 0;
+    var x = 0;
+    while (x < ww)
+    {
+        var y = 0;
+        while (y < hh)
+        {
+            var dc = RSBBU32(dst.getPixel(dx + x, dy + y)) & 0xffffff;
+            var da = dst.getMaskPixel(dx + x, dy + y) & 0xff;
+            var sc = RSBBU32(src.getPixel(sx + x, sy + y)) & 0xffffff;
+            var sa = src.getMaskPixel(sx + x, sy + y) & 0xff;
+            var coeff = RSBBCoefficient(alpha, sa, alphaSource);
+            var outColor = dc;
+            var outMask = da;
+            if (mode == 0 && alpha == 255 && alphaSource == 0)
+            {
+                outColor = sc;
+                outMask = sa;
+            }
+            else if (mode == 0 || mode == 2)
+            {
+                // Native normal source-over (tvpgl translucent ordinary):
+                // a = (sourceAlpha * childOpacity) >> 8, then
+                // d + ((s-d)*a >> 8).  This is a two-alpha product with two
+                // separate 8.8 shifts, not source-only and not +1 coefficient.
+                // Explicit alphaSource=0 keeps the old constant-only path for
+                // callers that opt out; default object normal uses alphaSource=1.
+                var a = alpha;
+                if (alphaSource == 1) a = (alpha == 255) ? sa : ((sa * alpha) >> 8);
+                var r = RSBBClamp(RSBBChannel(dc, 16) + (((RSBBChannel(sc, 16) - RSBBChannel(dc, 16)) * a) >> 8));
+                var g = RSBBClamp(RSBBChannel(dc, 8) + (((RSBBChannel(sc, 8) - RSBBChannel(dc, 8)) * a) >> 8));
+                var b = RSBBClamp(RSBBChannel(dc, 0) + (((RSBBChannel(sc, 0) - RSBBChannel(dc, 0)) * a) >> 8));
+                outColor = RSBBColor(r, g, b);
+                outMask = da;
+            }
+            else if (mode == 4)
+            {
+                var ar = RSBBClamp(RSBBChannel(dc, 16) + RSBBMulDiv256(RSBBChannel(sc, 16), coeff));
+                var ag = RSBBClamp(RSBBChannel(dc, 8) + RSBBMulDiv256(RSBBChannel(sc, 8), coeff));
+                var ab = RSBBClamp(RSBBChannel(dc, 0) + RSBBMulDiv256(RSBBChannel(sc, 0), coeff));
+                outColor = RSBBColor(ar, ag, ab);
+                outMask = da;
+            }
+            else if (mode == 5)
+            {
+                var sr = RSBBClamp(RSBBChannel(dc, 16) - RSBBMulDiv256(RSBBChannel(sc, 16), coeff));
+                var sg = RSBBClamp(RSBBChannel(dc, 8) - RSBBMulDiv256(RSBBChannel(sc, 8), coeff));
+                var sb = RSBBClamp(RSBBChannel(dc, 0) - RSBBMulDiv256(RSBBChannel(sc, 0), coeff));
+                outColor = RSBBColor(sr, sg, sb);
+                outMask = da;
+            }
+            dst.setPixel(dx + x, dy + y, outColor);
+            dst.setMaskPixel(dx + x, dy + y, outMask);
+            written = written + 1;
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    state.written = state.written + written;
+    state.generation = state.generation + 1;
+    state.last_mode = mode;
+    state.last_alpha = alpha;
+    state.last_alpha_source = alphaSource;
+    state.last_src_rect = %[x:sx, y:sy, w:ww, h:hh];
+    state.last_dst_rect = %[x:dx, y:dy, w:ww, h:hh];
+    state.last_error = '';
+    return %[ok:1, written:written, clipped:0, mode:mode, alpha:alpha,
+        alpha_source:alphaSource, algorithm:'native-coefficient-alpha',
+        mode_name:RSBBModeName(mode), generation:state.generation,
+        src_rect:state.last_src_rect, dst_rect:state.last_dst_rect];
+}
+function RSceneSystemBitmapBlitStatus(world)
+{
+    var state = RSBBState(world, 0);
+    if (RSBBMissing(state)) return %[ok:0, code:'BITMAP_BLIT_NOT_INSTALLED'];
+    return %[ok:1, version:state.version, calls:state.calls, written:state.written,
+        clipped:state.clipped, unsupported:state.unsupported,
+        generation:state.generation, last_mode:state.last_mode,
+        last_alpha:state.last_alpha, last_alpha_source:state.last_alpha_source, last_src_rect:state.last_src_rect,
+        last_dst_rect:state.last_dst_rect, last_error:state.last_error];
+}

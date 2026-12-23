@@ -1,0 +1,944 @@
+// r_scene_first_scene_remaining_adapter.tjs
+// -----------------------------------------------------------------------------
+// Target-side consumer for the remaining R first-scene bank-effect family:
+// opcode 59 (noise start) and opcode 64 (bank effect cancel).
+//
+// Reuse (no new manager / player / channel table / IR / VM):
+//   * the existing RScenePresentationBusinessCurrent effect-bank job store
+//     (effect_banks.b0/b1), the same store used by the op60 family;
+//   * the existing UIStoryWin.stageLayer tree; one real Layer per bank;
+//   * the original SYS\\NOISE.ELG texture extracted once from SYS.LPK
+//     (800x600, 8bpp, SHA-256 0cc0c15b...), not a procedural approximation;
+//   * one Timer for the optional fade, following the existing 121 timer
+//     pattern.
+//
+// Native mapping:
+//   opcode 59  args (bank, density, fade!=0, state!=0)
+//     -> cancel the previous bank effect, set bank state +0x7C=1 and
+//        +0x80/+0x84/+0x88, start the "noise" static effect, return 0.
+//   opcode 64  args (bank, force, value)
+//     -> clear bank +0x7C and stop/cancel the live effect object, return 0.
+//
+// Failure policy:
+//   * missing world / ctx / presentation business / 0x433C30 contract raises;
+//   * a missing texture or Layer records visual_applied=0 and still returns
+//     the original handler value 0 (the native handler returns 0 even on the
+//     factory failure path); the error is never converted into a fake success;
+//   * the fade duration is not present in the record.  When fade!=0 and no
+//     proven duration exists, the texture is shown immediately and the pending
+//     duration is recorded (fade_ms_pending=1); this scene's records use
+//     fade=0, so the current path is exact.
+// -----------------------------------------------------------------------------
+
+var RSceneFirstSceneRemainingAdapterVersion = 'r-scene-first-scene-remaining-adapter/1';
+var RSceneFirstSceneRemainingAdapterKind = 'r-scene-first-scene-remaining-adapter';
+var RSceneFirstSceneRemainingAdapterStatus = 'not-installed';
+var RSceneFirstSceneRemainingOwner = void;
+var RSceneFirstSceneRemainingProbeOwner = %[kind:'r-scene-first-scene-remaining-probe'];
+var RSceneFirstSceneRemainingAssetRoot =
+    'D:\\E盘暂存\\codex借用\\子代理工作区\\ISSUE-20261011-02\\dispatch-20261101-node3-r-first-scene-remaining-family\\modules\\assets\\';
+var RSceneFirstSceneRemainingLayers = [void, void];
+var RSceneFirstSceneRemainingJobs = [void, void];
+var RSceneFirstSceneRemainingTimer = void;
+var RSceneFirstSceneRemainingTickIntervalMs = 16;
+var RSceneFirstSceneRemainingStarted = 0;
+var RSceneFirstSceneRemainingCanceled = 0;
+var RSceneFirstSceneRemainingVisualApplied = 0;
+var RSceneFirstSceneRemainingVisualFailed = 0;
+var RSceneFirstSceneRemainingTimerTicks = 0;
+var RSceneFirstSceneRemainingLastResult = void;
+var RSceneFirstSceneRemainingLastError = '';
+
+function RSceneFirstSceneRemainingAdapterMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function RSceneFirstSceneRemainingAdapterIsFunction(v)
+{
+    if (RSceneFirstSceneRemainingAdapterMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch(eFn) { }
+    var t = typeof v;
+    if (t == 'Object' || t == 'Class' || t == 'Instance')
+    {
+        try
+        {
+            var bound = v incontextof RSceneFirstSceneRemainingProbeOwner;
+            if (!RSceneFirstSceneRemainingAdapterMissing(bound)) return 1;
+        }
+        catch(eProbe) { }
+    }
+    return 0;
+}
+
+function RSceneFirstSceneRemainingAdapterGlobal(name)
+{
+    try { return global[name]; } catch(e) { return void; }
+}
+
+function RSceneFirstSceneRemainingAdapterText(v)
+{
+    try { return '' + v; } catch(e) { return 'void'; }
+}
+
+function RSceneFirstSceneRemainingAdapterLog(code, message)
+{
+    try { Debug.message('[R][REMAINING][' + ('' + code) + '] ' + ('' + message)); } catch(e) { }
+}
+
+function RSceneFirstSceneRemainingAdapterFail(code, detail)
+{
+    var text = 'R_FIRST_SCENE_REMAINING_ADAPTER:' + ('' + code) + ':' + ('' + detail);
+    RSceneFirstSceneRemainingLastError = text;
+    throw new global.Exception(text);
+}
+
+function RSceneFirstSceneRemainingAdapterExceptionText(e)
+{
+    if (RSceneFirstSceneRemainingAdapterMissing(e)) return 'void';
+    try { if (!RSceneFirstSceneRemainingAdapterMissing(e.message)) return '' + e.message; } catch(e2) { }
+    return RSceneFirstSceneRemainingAdapterText(e);
+}
+
+function RSceneFirstSceneRemainingAdapterInt(v, d)
+{
+    if (typeof v == 'Integer') return 0 + v;
+    if (typeof v == 'Real') return 0 + v;
+    return d;
+}
+
+function RSceneFirstSceneRemainingAdapterTickNow()
+{
+    try { return 0 + System.getTickCount(); } catch(eNow) { return 0; }
+}
+
+function RSceneFirstSceneRemainingAdapterClamp(v, lo, hi)
+{
+    var x = RSceneFirstSceneRemainingAdapterInt(v, lo);
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+function RSceneFirstSceneRemainingAdapterBusiness()
+{
+    var business = RSceneFirstSceneRemainingAdapterGlobal('RScenePresentationBusinessCurrent');
+    if (RSceneFirstSceneRemainingAdapterMissing(business)
+        || typeof business != 'Object' && typeof business != 'Class' && typeof business != 'Instance')
+        RSceneFirstSceneRemainingAdapterFail('PRESENTATION_BUSINESS_MISSING',
+            'RScenePresentationBusinessCurrent');
+    if (RSceneFirstSceneRemainingAdapterMissing(business.effect_banks))
+        RSceneFirstSceneRemainingAdapterFail('EFFECT_BANKS_MISSING', 'business.effect_banks');
+    return business;
+}
+
+function RSceneFirstSceneRemainingAdapterLayerParent(win)
+{
+    var parent = void;
+    try { parent = win.stageLayer; } catch(eStage) { parent = void; }
+    if (RSceneFirstSceneRemainingAdapterMissing(parent))
+    {
+        try { parent = win.primaryLayer; } catch(ePrimary) { parent = void; }
+    }
+    if (RSceneFirstSceneRemainingAdapterMissing(parent))
+        RSceneFirstSceneRemainingAdapterFail('STORY_LAYER_MISSING', 'UIStoryWin.stageLayer/primaryLayer');
+    return parent;
+}
+
+function RSceneFirstSceneRemainingAdapterAddAssetPath()
+{
+    var root = RSceneFirstSceneRemainingAssetRoot;
+    try
+    {
+        if (!RSceneFirstSceneRemainingAdapterMissing(global.RSceneFirstSceneRemainingAssetRoot))
+            root = '' + global.RSceneFirstSceneRemainingAssetRoot;
+    }
+    catch(eRoot) { }
+    var url = 'file:///D:/E盘暂存/codex借用/子代理工作区/ISSUE-20261011-02/'
+        + 'dispatch-20261101-node3-r-first-scene-remaining-family/modules/assets/';
+    try
+    {
+        if (!RSceneFirstSceneRemainingAdapterMissing(global.RSceneFirstSceneRemainingAssetUrl))
+            url = '' + global.RSceneFirstSceneRemainingAssetUrl;
+    }
+    catch(eUrl) { }
+    var added = 0;
+    try { Storages.addAutoPath(root); added = added + 1; } catch(eAdd1) { }
+    try { Storages.addAutoPath(url); added = added + 1; } catch(eAdd2) { }
+    if (added > 0)
+        RSceneFirstSceneRemainingAdapterLog('ASSET-PATH',
+            'root=' + root + ' url=' + url + ' added=' + added);
+    return %[ok:(added > 0) ? 1 : 0, root:root, url:url, added:added];
+}
+
+function RSceneFirstSceneRemainingAdapterLoadTexture(layer)
+{
+    // Do not call Storages.addAutoPath here.  A raw filesystem root makes the
+    // existing game storage resolver fail for every relative path
+    // ("cannot get local name"), including elg_assets and original_otr.  The
+    // derived SYS/NOISE.PNG is deployed into the candidate game's SYS/ folder
+    // and is resolved by the normal -assetdir storage instead.
+    var paths = ['SYS/NOISE.PNG', 'SYS/NOISE.png', 'SYS\\NOISE.PNG',
+        'SYS/NOISE.ELG', 'SYS\\NOISE.ELG', 'sys/noise.elg'];
+    var i = 0;
+    var last = '';
+    while (i < paths.count)
+    {
+        try
+        {
+            layer.loadImages(paths[i]);
+            return %[ok:1, path:paths[i]];
+        }
+        catch(eLoad)
+        {
+            last = RSceneFirstSceneRemainingAdapterExceptionText(eLoad);
+        }
+        i = i + 1;
+    }
+    return %[ok:0, code:'NOISE_TEXTURE_LOAD_FAILED', path:'SYS/NOISE.ELG', detail:last];
+}
+
+function RSceneFirstSceneRemainingAdapterEnsureLayer(bank)
+{
+    var b = RSceneFirstSceneRemainingAdapterInt(bank, -1);
+    if (b < 0 || b > 1)
+        RSceneFirstSceneRemainingAdapterFail('BANK_INVALID', '' + bank);
+    var existing = RSceneFirstSceneRemainingLayers[b];
+    if (!RSceneFirstSceneRemainingAdapterMissing(existing))
+        return %[ok:1, layer:existing, bank:b, cached:1];
+    var win = RSceneFirstSceneRemainingAdapterGlobal('UIStoryWin');
+    if (RSceneFirstSceneRemainingAdapterMissing(win))
+        return %[ok:0, code:'STORY_WINDOW_MISSING', bank:b];
+    var parent = RSceneFirstSceneRemainingAdapterLayerParent(win);
+    var layer = void;
+    try { layer = new Layer(win, parent); }
+    catch(eNew)
+    {
+        return %[ok:0, code:'NOISE_LAYER_CREATE_FAILED', bank:b,
+            detail:RSceneFirstSceneRemainingAdapterExceptionText(eNew)];
+    }
+    var loaded = RSceneFirstSceneRemainingAdapterLoadTexture(layer);
+    if (loaded.ok != 1)
+    {
+        try { layer.visible = false; } catch(eHide) { }
+        return %[ok:0, code:loaded.code, bank:b, detail:loaded.detail, path:loaded.path];
+    }
+    try { layer.left = 0; layer.top = 0; } catch(ePos) { }
+    try { layer.visible = false; } catch(eVis) { }
+    try { layer.opacity = 0; } catch(eOp) { }
+    try { layer.type = ltAlpha; } catch(eType1) { try { layer.type = 1; } catch(eType2) { } }
+    try { layer.setImageSize(800, 600); } catch(eSize) { }
+    try { layer.setSizeToImageSize(); } catch(eSize2) { }
+    var iw = -1; var ih = -1;
+    try { iw = 0 + layer.imageWidth; } catch(eIw) { }
+    try { ih = 0 + layer.imageHeight; } catch(eIh) { }
+    RSceneFirstSceneRemainingLayers[b] = layer;
+    RSceneFirstSceneRemainingAdapterLog('LAYER',
+        'bank=' + b + ' path=' + loaded.path + ' image=' + iw + 'x' + ih
+        + ' original_elg_sha256=' + '0cc0c15b1bd7d454187ce102e82ebfe18fdba65294cc6e34af81bcdc138d1e88'
+        + ' png_sha256=' + 'b46ca348c704aa5481077489a8082ca342a432303def3c94ea470e4050ceea09');
+    return %[ok:1, layer:layer, bank:b, cached:0, path:loaded.path, image_w:iw, image_h:ih];
+}
+
+function RSceneFirstSceneRemainingAdapterSetOpacity(bank, alpha)
+{
+    var b = RSceneFirstSceneRemainingAdapterInt(bank, -1);
+    if (b < 0 || b > 1) return 0;
+    var layer = RSceneFirstSceneRemainingLayers[b];
+    if (RSceneFirstSceneRemainingAdapterMissing(layer)) return 0;
+    var a = RSceneFirstSceneRemainingAdapterClamp(alpha, 0, 255);
+    try { layer.opacity = a; } catch(eOp) { return 0; }
+    try { layer.visible = (a > 0); } catch(eVis) { }
+    return a;
+}
+
+function RSceneFirstSceneRemainingAdapterStartTimer()
+{
+    if (RSceneFirstSceneRemainingAdapterMissing(RSceneFirstSceneRemainingTimer))
+    {
+        var timer = new Timer(RSceneFirstSceneRemainingAdapterTimerTick, '');
+        timer.interval = RSceneFirstSceneRemainingTickIntervalMs;
+        RSceneFirstSceneRemainingTimer = timer;
+    }
+    if (RSceneFirstSceneRemainingTimer.enabled != true)
+        RSceneFirstSceneRemainingTimer.enabled = true;
+    return %[ok:1, interval_ms:RSceneFirstSceneRemainingTickIntervalMs];
+}
+
+function RSceneFirstSceneRemainingAdapterStopTimer()
+{
+    if (!RSceneFirstSceneRemainingAdapterMissing(RSceneFirstSceneRemainingTimer))
+    {
+        try { RSceneFirstSceneRemainingTimer.enabled = false; } catch(eStop) { }
+    }
+    return %[ok:1];
+}
+
+function RSceneFirstSceneRemainingAdapterTimerTick()
+{
+    RSceneFirstSceneRemainingTimerTicks = RSceneFirstSceneRemainingTimerTicks + 1;
+    var now = RSceneFirstSceneRemainingAdapterTickNow();
+    var active = 0;
+    var b = 0;
+    while (b < 2)
+    {
+        var job = RSceneFirstSceneRemainingJobs[b];
+        if (!RSceneFirstSceneRemainingAdapterMissing(job) && job.active == 1 && job.fade_pending == 1)
+        {
+            var elapsed = now - job.start_tick;
+            if (elapsed < 0) elapsed = 0;
+            if (job.fade_ms <= 0 || elapsed >= job.fade_ms)
+            {
+                RSceneFirstSceneRemainingAdapterSetOpacity(b, job.target_alpha);
+                job.fade_pending = 0;
+                job.current_alpha = job.target_alpha;
+                job.status = 'fade_completed';
+            }
+            else
+            {
+                var delta = job.target_alpha - job.start_alpha;
+                var alpha = job.start_alpha + ((delta * elapsed) / job.fade_ms);
+                var applied = RSceneFirstSceneRemainingAdapterSetOpacity(b, alpha);
+                job.current_alpha = applied;
+                job.status = 'fading';
+            }
+            RSceneFirstSceneRemainingJobs[b] = job;
+        }
+        if (!RSceneFirstSceneRemainingAdapterMissing(RSceneFirstSceneRemainingJobs[b])
+            && RSceneFirstSceneRemainingJobs[b].active == 1
+            && RSceneFirstSceneRemainingJobs[b].fade_pending == 1)
+            active = active + 1;
+        b = b + 1;
+    }
+    if (active == 0)
+        RSceneFirstSceneRemainingAdapterStopTimer();
+}
+
+function RSceneFirstSceneRemainingAdapterUpdateBusinessStart(business, plan, layerResult, applied)
+{
+    var key = (plan.bank_index == 1) ? 'b1' : 'b0';
+    var job = business.effect_banks[key];
+    if (RSceneFirstSceneRemainingAdapterMissing(job))
+        RSceneFirstSceneRemainingAdapterFail('EFFECT_BANK_MISSING', key);
+    var params = [plan.density, plan.fade, plan.state_flag, plan.bank];
+    var visualOk = (applied == 1) ? 1 : 0;
+    job.active = 1;
+    job.status = (visualOk == 1)
+        ? ((plan.fade == 1 && plan.fade_ms > 0) ? 'started' : 'applied')
+        : 'visual_failed';
+    job.mode = 0;
+    job.family = 'noise';
+    job.params = params;
+    job.token_id = '';
+    job.wait_active = 0;
+    job.effect_applied = visualOk;
+    job.effect_status = (visualOk == 1) ? 'applied' : 'visual_failed';
+    job.effect_code = (visualOk == 1) ? '' : 'NOISE_LAYER_NOT_APPLIED';
+    job.factory_result = (visualOk == 1) ? 'static_noise' : 'static_noise_visual_missing';
+    job.runtime_registration = 'original_static_noise_factory';
+    job.native_helper_return = (visualOk == 1) ? 1 : 0;
+    job.immediate_completion_code = void;
+    if (RSceneFirstSceneRemainingAdapterMissing(job.job))
+        job.job = %[];
+    job.job.kind = 'effect59';
+    job.job.status = job.status;
+    job.job.token_id = '';
+    job.job.family = 'noise';
+    job.job.mode = 0;
+    job.job.parameter_count = 4;
+    job.job.duration_ms = plan.fade_ms;
+    job.job.factory_result = 'static_noise';
+    job.job.native_helper_return = 1;
+    job.job.immediate_completion_code = void;
+    job.job.physical_mapping = 'SYS/NOISE.PNG (derived from original SYS/NOISE.ELG) overlay';
+    if (RSceneFirstSceneRemainingAdapterMissing(job.metadata))
+        job.metadata = %[];
+    job.metadata.family = 'noise';
+    job.metadata.mode = 0;
+    job.metadata.source_kind = 'SYS\\NOISE.PNG';
+    job.metadata.physical_mapping = 'SYS/NOISE.PNG (derived from original SYS/NOISE.ELG) overlay';
+    business.effect_banks[key] = job;
+    return %[ok:1, key:key, layer:layerResult.layer];
+}
+
+function RSceneFirstSceneRemainingAdapterUpdateBusinessCancel(business, plan, reason)
+{
+    var key = (plan.bank_index == 1) ? 'b1' : 'b0';
+    var job = business.effect_banks[key];
+    if (RSceneFirstSceneRemainingAdapterMissing(job))
+        RSceneFirstSceneRemainingAdapterFail('EFFECT_BANK_MISSING', key);
+    var wasActive = (job.active == 1) ? 1 : 0;
+    job.active = 0;
+    job.status = 'cancelled';
+    job.token_id = '';
+    job.wait_active = 0;
+    job.effect_applied = 0;
+    job.effect_status = 'cancelled';
+    job.effect_code = '';
+    job.immediate_completion_code = void;
+    if (RSceneFirstSceneRemainingAdapterMissing(job.job))
+        job.job = %[];
+    job.job.status = 'cancelled';
+    job.job.token_id = '';
+    business.effect_banks[key] = job;
+    return %[ok:1, key:key, was_active:wasActive];
+}
+
+function RSceneFirstSceneRemainingAdapterStartNoise(plan, world)
+{
+    var business = RSceneFirstSceneRemainingAdapterBusiness();
+    var previous = RSceneFirstSceneRemainingJobs[plan.bank_index];
+    if (!RSceneFirstSceneRemainingAdapterMissing(previous) && previous.active == 1)
+    {
+        try
+        {
+            business.cancelEffectJob(plan.bank_index, 'native440690_replace', world.ctx);
+        }
+        catch(eCancelPrev)
+        {
+            RSceneFirstSceneRemainingAdapterLog('REPLACE-CANCEL-WARN',
+                RSceneFirstSceneRemainingAdapterExceptionText(eCancelPrev));
+        }
+        RSceneFirstSceneRemainingAdapterSetOpacity(plan.bank_index, 0);
+    }
+    var layerResult = RSceneFirstSceneRemainingAdapterEnsureLayer(plan.bank_index);
+    var now = RSceneFirstSceneRemainingAdapterTickNow();
+    var target = RSceneFirstSceneRemainingAdapterClamp(plan.density, 0, 255);
+    var startAlpha = 0;
+    var fadeMs = plan.fade_ms;
+    var fadePending = 0;
+    var fadePendingUnknown = 0;
+    if (plan.fade == 1)
+    {
+        if (fadeMs > 0)
+            fadePending = 1;
+        else
+            fadePendingUnknown = 1;
+    }
+    if (fadePending == 0)
+        RSceneFirstSceneRemainingAdapterSetOpacity(plan.bank_index, target);
+    else
+        RSceneFirstSceneRemainingAdapterSetOpacity(plan.bank_index, startAlpha);
+    var job = %[
+        bank: plan.bank,
+        bank_index: plan.bank_index,
+        active: 1,
+        status: (fadePending == 1) ? 'fading' : 'applied',
+        density: plan.density,
+        target_alpha: target,
+        start_alpha: startAlpha,
+        current_alpha: (fadePending == 1) ? startAlpha : target,
+        fade: plan.fade,
+        fade_ms: fadeMs,
+        fade_pending: fadePending,
+        fade_ms_pending: fadePendingUnknown,
+        state_flag: plan.state_flag,
+        start_tick: now,
+        layer: layerResult.layer,
+        source_offset: plan.source_offset
+    ];
+    RSceneFirstSceneRemainingJobs[plan.bank_index] = job;
+    var businessStart = void;
+    if (layerResult.ok == 1)
+    {
+        businessStart = RSceneFirstSceneRemainingAdapterUpdateBusinessStart(business, plan, layerResult, 1);
+        RSceneFirstSceneRemainingVisualApplied = RSceneFirstSceneRemainingVisualApplied + 1;
+    }
+    else
+    {
+        RSceneFirstSceneRemainingVisualFailed = RSceneFirstSceneRemainingVisualFailed + 1;
+        businessStart = RSceneFirstSceneRemainingAdapterUpdateBusinessStart(business, plan,
+            %[ok:0, layer:void], 0);
+    }
+    if (fadePending == 1)
+        RSceneFirstSceneRemainingAdapterStartTimer();
+    RSceneFirstSceneRemainingStarted = RSceneFirstSceneRemainingStarted + 1;
+    var result = %[
+        ok: 1,
+        value: 0,
+        opcode: 59,
+        address: 0x440690,
+        action: 'native440690_bank_noise_start',
+        source_offset: plan.source_offset,
+        bank: plan.bank,
+        bank_index: plan.bank_index,
+        density: plan.density,
+        fade: plan.fade,
+        fade_ms: plan.fade_ms,
+        fade_ms_pending: fadePendingUnknown,
+        state_flag: plan.state_flag,
+        texture: 'SYS\\NOISE.PNG',
+        texture_sha256: plan.texture_sha256,
+        texture_png: plan.texture_png,
+        texture_png_sha256: plan.texture_png_sha256,
+        visual_applied: (layerResult.ok == 1) ? 1 : 0,
+        layer: layerResult.layer,
+        layer_error: (layerResult.ok == 1) ? '' : layerResult.code,
+        business_key: businessStart.key,
+        started: RSceneFirstSceneRemainingStarted
+    ];
+    RSceneFirstSceneRemainingLastResult = result;
+    RSceneFirstSceneRemainingAdapterLog('START',
+        'offset=' + plan.source_offset + ' bank=' + plan.bank
+        + ' density=' + plan.density + ' fade=' + plan.fade
+        + ' state=' + plan.state_flag + ' visual=' + result.visual_applied
+        + ' texture=SYS/NOISE.PNG');
+    return result;
+}
+
+function RSceneFirstSceneRemainingAdapterCancelNoise(plan, world)
+{
+    var business = RSceneFirstSceneRemainingAdapterBusiness();
+    var b = plan.bank_index;
+    var job = RSceneFirstSceneRemainingJobs[b];
+    var wasActive = (!RSceneFirstSceneRemainingAdapterMissing(job) && job.active == 1) ? 1 : 0;
+    var canceled = 0;
+    try
+    {
+        var cancelResult = business.cancelEffectJob(b, 'native4407a0_cancel', world.ctx);
+        if (!RSceneFirstSceneRemainingAdapterMissing(cancelResult))
+            canceled = 0 + cancelResult;
+    }
+    catch(eCancel)
+    {
+        RSceneFirstSceneRemainingAdapterLog('CANCEL-WARN',
+            RSceneFirstSceneRemainingAdapterExceptionText(eCancel));
+    }
+    RSceneFirstSceneRemainingAdapterSetOpacity(b, 0);
+    var businessCancel = RSceneFirstSceneRemainingAdapterUpdateBusinessCancel(business, plan, 'native4407a0');
+    if (!RSceneFirstSceneRemainingAdapterMissing(job))
+    {
+        job.active = 0;
+        job.status = 'cancelled';
+        job.fade_pending = 0;
+        job.current_alpha = 0;
+        RSceneFirstSceneRemainingJobs[b] = job;
+    }
+    RSceneFirstSceneRemainingCanceled = RSceneFirstSceneRemainingCanceled + 1;
+    var result = %[
+        ok: 1,
+        value: 0,
+        opcode: 64,
+        address: 0x4407a0,
+        action: 'native4407a0_bank_effect_cancel',
+        source_offset: plan.source_offset,
+        bank: plan.bank,
+        bank_index: plan.bank_index,
+        force: plan.force,
+        value: plan.value,
+        third_word_read: 0,
+        was_active: wasActive,
+        helper_cancel_result: canceled,
+        business_key: businessCancel.key,
+        visual_applied: 0,
+        canceled: RSceneFirstSceneRemainingCanceled
+    ];
+    RSceneFirstSceneRemainingLastResult = result;
+    RSceneFirstSceneRemainingAdapterLog('CANCEL',
+        'offset=' + plan.source_offset + ' bank=' + plan.bank
+        + ' force=' + plan.force + ' was_active=' + wasActive
+        + ' helper_cancel_result=' + canceled);
+    return result;
+}
+
+function RSceneFirstSceneRemainingAdapterDispatch59(host, payload, world)
+{
+    var planFn = RSceneFirstSceneRemainingAdapterGlobal('RSceneFirstSceneRemainingPlanNoise');
+    if (RSceneFirstSceneRemainingAdapterIsFunction(planFn) != 1)
+        RSceneFirstSceneRemainingAdapterFail('PLAN59_MISSING', 'RSceneFirstSceneRemainingPlanNoise');
+    var plan = planFn(payload);
+    if (RSceneFirstSceneRemainingAdapterMissing(world))
+        RSceneFirstSceneRemainingAdapterFail('WORLD_MISSING', 'op59');
+    var result = void;
+    try
+    {
+        result = RSceneFirstSceneRemainingAdapterStartNoise(plan, world);
+    }
+    catch(eStart)
+    {
+        var text = RSceneFirstSceneRemainingAdapterExceptionText(eStart);
+        RSceneFirstSceneRemainingLastError = text;
+        RSceneFirstSceneRemainingAdapterLog('START-ERROR', 'offset=' + plan.source_offset + ' ' + text);
+        result = %[
+            ok: 1,
+            value: 0,
+            opcode: 59,
+            address: 0x440690,
+            action: 'native440690_bank_noise_start',
+            source_offset: plan.source_offset,
+            bank: plan.bank,
+            bank_index: plan.bank_index,
+            density: plan.density,
+            fade: plan.fade,
+            state_flag: plan.state_flag,
+            visual_applied: 0,
+            error: text
+        ];
+    }
+    RSceneFirstSceneRemainingLastResult = result;
+    return result;
+}
+
+function RSceneFirstSceneRemainingAdapterDispatch64(host, payload, world)
+{
+    var planFn = RSceneFirstSceneRemainingAdapterGlobal('RSceneFirstSceneRemainingPlanCancel');
+    if (RSceneFirstSceneRemainingAdapterIsFunction(planFn) != 1)
+        RSceneFirstSceneRemainingAdapterFail('PLAN64_MISSING', 'RSceneFirstSceneRemainingPlanCancel');
+    var plan = planFn(payload);
+    if (RSceneFirstSceneRemainingAdapterMissing(world))
+        RSceneFirstSceneRemainingAdapterFail('WORLD_MISSING', 'op64');
+    var result = void;
+    try
+    {
+        result = RSceneFirstSceneRemainingAdapterCancelNoise(plan, world);
+    }
+    catch(eCancel)
+    {
+        var text = RSceneFirstSceneRemainingAdapterExceptionText(eCancel);
+        RSceneFirstSceneRemainingLastError = text;
+        RSceneFirstSceneRemainingAdapterLog('CANCEL-ERROR', 'offset=' + plan.source_offset + ' ' + text);
+        result = %[
+            ok: 1,
+            value: 0,
+            opcode: 64,
+            address: 0x4407a0,
+            action: 'native4407a0_bank_effect_cancel',
+            source_offset: plan.source_offset,
+            bank: plan.bank,
+            bank_index: plan.bank_index,
+            force: plan.force,
+            value: plan.value,
+            visual_applied: 0,
+            error: text
+        ];
+    }
+    RSceneFirstSceneRemainingLastResult = result;
+    return result;
+}
+
+var RSceneFirstSceneRemainingOriginalOp64 = void;
+var RSceneFirstSceneRemainingOp64Wrapped = 0;
+var RSceneFirstSceneRemainingBgmResolvers = [];
+var RSceneFirstSceneRemainingBgmOriginals = [];
+var RSceneFirstSceneRemainingBgmDefaultOriginal = void;
+
+function RSceneFirstSceneRemainingAdapterBgmNumberPath(kind, number)
+{
+    // This function is installed with incontextof resolver.  Unqualified
+    // identifiers resolve against that context, so all module state and the
+    // exception constructor are read through global explicitly.
+    var G = global;
+    var k = '' + kind;
+    var n = 0 + number;
+    if (n == 5)
+    {
+        // The source record at 5135 is BGM number 5; the original OTR files
+        // are otr_bgm05a.ogg / otr_bgm05b.ogg.  The existing composition only
+        // binds 53, so bind 5 here without changing the shared composition.
+        if (k == 'initial' || k == 'first') return 'original_otr/bgm/otr_bgm05a.ogg';
+        if (k == 'second') return 'original_otr/bgm/otr_bgm05b.ogg';
+        throw new G.Exception('K09_BGM_FORMAT_KIND:' + k);
+    }
+    if (n == 53)
+    {
+        // Preserve the existing composition mapping explicitly.  Do not call
+        // back into a resolver that may already point at this wrapper.
+        if (k == 'initial') return 'original_otr/bgm/otr_bgm53.ogg';
+        if (k == 'first') return 'original_otr/bgm/otr_bgm53a.ogg';
+        if (k == 'second') return 'original_otr/bgm/otr_bgm53b.ogg';
+        throw new G.Exception('K09_BGM_FORMAT_KIND:' + k);
+    }
+    // Route the complete shared numeric family directly when it is installed.
+    // The 2026-11-01 live run reached number 1 but the legacy composition path
+    // still raised K09_BGM_NUMBER_NOT_BOUND:1.  This resolver is the frozen
+    // 70-number source table; it preserves unknown-number errors and does not
+    // select a replacement track.
+    var numberResolver = G.RSceneBgmNumberPath;
+    if (RSceneFirstSceneRemainingAdapterIsFunction(numberResolver) != 1)
+    {
+        // A module function can be visible in this script scope without being
+        // exported as a property by older execStorage loaders.
+        try { numberResolver = RSceneBgmNumberPath; } catch(eResolver) { numberResolver = void; }
+    }
+    if (RSceneFirstSceneRemainingAdapterIsFunction(numberResolver) == 1)
+    {
+        // This adapter is installed incontextof the presentation resolver.
+        // Rebind the shared provider to global so its module data resolves in
+        // the provider's own execution context.
+        var sharedNumberResolver = numberResolver incontextof G;
+        return sharedNumberResolver(k, n);
+    }
+
+    // Preserve the earlier composition fallback when the full-family resolver
+    // is not installed.  It uses global internally and needs no resolver `this`.
+    var direct = G.K09CBgmNumberPath;
+    if (RSceneFirstSceneRemainingAdapterIsFunction(direct) == 1) return direct(k, n);
+    var list = G.RSceneFirstSceneRemainingBgmResolvers;
+    var originals = G.RSceneFirstSceneRemainingBgmOriginals;
+    if (list !== void && list !== null && originals !== void && originals !== null)
+    {
+        var i = 0;
+        while (i < list.count)
+        {
+            if (list[i] === this)
+            {
+                var fn = originals[i];
+                if (RSceneFirstSceneRemainingAdapterIsFunction(fn) == 1) return fn(k, n);
+            }
+            i = i + 1;
+        }
+    }
+    var defaultFn = G.RSceneFirstSceneRemainingBgmDefaultOriginal;
+    if (RSceneFirstSceneRemainingAdapterIsFunction(defaultFn) == 1) return defaultFn(k, n);
+    throw new G.Exception('K09_BGM_NUMBER_NOT_BOUND:' + n);
+}
+
+function RSceneFirstSceneRemainingAdapterPatchBgmResolver(resolver)
+{
+    if (RSceneFirstSceneRemainingAdapterMissing(resolver)) return 0;
+    var fn = resolver.formatBgmNumber;
+    if (RSceneFirstSceneRemainingAdapterMissing(fn)
+        || RSceneFirstSceneRemainingAdapterIsFunction(fn) != 1) return 0;
+    var i = 0;
+    while (i < RSceneFirstSceneRemainingBgmResolvers.count)
+    {
+        if (RSceneFirstSceneRemainingBgmResolvers[i] === resolver) return 0;
+        i = i + 1;
+    }
+    RSceneFirstSceneRemainingBgmResolvers.push(resolver);
+    RSceneFirstSceneRemainingBgmOriginals.push(fn incontextof resolver);
+    if (RSceneFirstSceneRemainingAdapterMissing(RSceneFirstSceneRemainingBgmDefaultOriginal))
+        RSceneFirstSceneRemainingBgmDefaultOriginal = fn incontextof resolver;
+    resolver.formatBgmNumber =
+        global.RSceneFirstSceneRemainingAdapterBgmNumberPath incontextof resolver;
+    return 1;
+}
+
+function RSceneFirstSceneRemainingAdapterBankFromPayload(payload)
+{
+    if (RSceneFirstSceneRemainingAdapterMissing(payload)) return -1;
+    var nums = payload.param_numbers;
+    if (!RSceneFirstSceneRemainingAdapterMissing(nums)
+        && !RSceneFirstSceneRemainingAdapterMissing(nums.count)
+        && nums.count >= 1 && typeof nums[0] == 'Integer')
+        return (0 + nums[0]) & 0xff;
+    var items = payload.items;
+    if (!RSceneFirstSceneRemainingAdapterMissing(items)
+        && !RSceneFirstSceneRemainingAdapterMissing(items.count)
+        && items.count >= 1)
+    {
+        var item = items[0];
+        if (!RSceneFirstSceneRemainingAdapterMissing(item)
+            && typeof item.value == 'Integer')
+            return (0 + item.value) & 0xff;
+    }
+    return -1;
+}
+
+function RSceneFirstSceneRemainingAdapterObserveExisting64(payload, world)
+{
+    var bank = RSceneFirstSceneRemainingAdapterBankFromPayload(payload);
+    if (bank < 0)
+        return %[ok:0, code:'OP64_BANK_UNREADABLE'];
+    var b = (bank != 0) ? 1 : 0;
+    RSceneFirstSceneRemainingAdapterSetOpacity(b, 0);
+    var job = RSceneFirstSceneRemainingJobs[b];
+    if (!RSceneFirstSceneRemainingAdapterMissing(job))
+    {
+        job.active = 0;
+        job.status = 'cancelled_by_rpresent64';
+        job.fade_pending = 0;
+        job.current_alpha = 0;
+        RSceneFirstSceneRemainingJobs[b] = job;
+    }
+    RSceneFirstSceneRemainingCanceled = RSceneFirstSceneRemainingCanceled + 1;
+    var result = %[
+        ok: 1,
+        bank: bank,
+        bank_index: b,
+        visual_applied: 0,
+        source: 'rpresent64_native_three_args'
+    ];
+    RSceneFirstSceneRemainingLastResult = result;
+    RSceneFirstSceneRemainingAdapterLog('CANCEL-OBSERVE',
+        'bank=' + bank + ' source=rpresent64_native_three_args layer_hidden=1');
+    return result;
+}
+
+function RSceneFirstSceneRemainingAdapterWrapExisting64(host, payload, world)
+{
+    var original = RSceneFirstSceneRemainingOriginalOp64;
+    var result = void;
+    if (!RSceneFirstSceneRemainingAdapterMissing(original)
+        && RSceneFirstSceneRemainingAdapterIsFunction(original) == 1)
+    {
+        try
+        {
+            result = original(host, payload, world);
+        }
+        catch(eOriginal)
+        {
+            RSceneFirstSceneRemainingAdapterLog('OP64-ORIGINAL-ERROR',
+                RSceneFirstSceneRemainingAdapterExceptionText(eOriginal));
+            throw eOriginal;
+        }
+    }
+    try
+    {
+        RSceneFirstSceneRemainingAdapterObserveExisting64(payload, world);
+    }
+    catch(eObserve)
+    {
+        RSceneFirstSceneRemainingAdapterLog('OP64-OBSERVE-ERROR',
+            RSceneFirstSceneRemainingAdapterExceptionText(eObserve));
+    }
+    return result;
+}
+
+function RSceneFirstSceneRemainingAdapterDispatch90(host, payload, world)
+{
+    var business = RSceneFirstSceneRemainingAdapterBusiness();
+    var ctx = void;
+    try { ctx = payload.ctx; } catch(eCtx1) { ctx = void; }
+    if (RSceneFirstSceneRemainingAdapterMissing(ctx))
+    {
+        try { ctx = world.ctx; } catch(eCtx2) { ctx = void; }
+    }
+    var helper = business.helper435520;
+    if (RSceneFirstSceneRemainingAdapterIsFunction(helper) != 1)
+        RSceneFirstSceneRemainingAdapterFail('COMMIT_HELPER_MISSING', 'helper435520');
+    var call = helper incontextof business;
+    var result = call(ctx, [0]);
+    var sourceOffset = -1;
+    try
+    {
+        if (!RSceneFirstSceneRemainingAdapterMissing(payload.offset))
+            sourceOffset = 0 + payload.offset;
+    }
+    catch(eOffset) { }
+    var out = %[
+        ok: 1,
+        value: 0,
+        opcode: 90,
+        address: 0x440c50,
+        action: 'native440c50_presentation_commit',
+        source_offset: sourceOffset,
+        commit_result: result,
+        helper: 'RScenePresentationBusinessCurrent.helper435520',
+        physical_mapping: '0x435140 bank reset + presentation commit mapped through the existing 93 commit helper'
+    ];
+    RSceneFirstSceneRemainingLastResult = out;
+    RSceneFirstSceneRemainingAdapterLog('COMMIT',
+        'offset=' + sourceOffset + ' helper435520 result=' + RSceneFirstSceneRemainingAdapterText(result));
+    return out;
+}
+
+function RSceneFirstSceneRemainingAdapterInstall()
+{
+    if (RSceneFirstSceneRemainingAdapterMissing(RSceneFirstSceneRemainingOwner))
+    {
+        RSceneFirstSceneRemainingOwner = %[
+            kind: 'first-scene-remaining-owner',
+            version: RSceneFirstSceneRemainingAdapterVersion,
+            action59: 'native440690_bank_noise_start',
+            action64: 'native4407a0_bank_effect_cancel',
+            native59: 0x440690,
+            native64: 0x4407a0,
+            registered: 0,
+            noise_started: 0,
+            noise_canceled: 0,
+            last_result: void
+        ];
+    }
+    var register = RSceneFirstSceneRemainingAdapterGlobal('RSceneEngineHostRegisterAction');
+    if (RSceneFirstSceneRemainingAdapterIsFunction(register) != 1)
+        RSceneFirstSceneRemainingAdapterFail('HOST_ACTION_REGISTRY_MISSING', 'RSceneEngineHostRegisterAction');
+    register('native440690_bank_noise_start', global.RSceneFirstSceneRemainingAdapterDispatch59);
+    register('native4407a0_bank_effect_cancel', global.RSceneFirstSceneRemainingAdapterDispatch64);
+    register('native440c50_presentation_commit', global.RSceneFirstSceneRemainingAdapterDispatch90);
+    // Reuse the existing source-presentation backend action for opcode 64.
+    // The table already owns 0x4407A0 -> rpresent64_native_three_args; adding a
+    // second descriptor would be a real NATIVE_TABLE_ADDRESS_ACTION_CONFLICT.
+    // Wrap that action so the native helper still runs first, then hide the
+    // noise Layer for the same bank.
+    var find = RSceneFirstSceneRemainingAdapterGlobal('RSceneEngineHostFindAction');
+    if (RSceneFirstSceneRemainingAdapterIsFunction(find) == 1)
+    {
+        var existing64 = find('rpresent64_native_three_args');
+        if (!RSceneFirstSceneRemainingAdapterMissing(existing64)
+            && RSceneFirstSceneRemainingAdapterIsFunction(existing64) == 1)
+        {
+            RSceneFirstSceneRemainingOriginalOp64 = existing64;
+            register('rpresent64_native_three_args',
+                global.RSceneFirstSceneRemainingAdapterWrapExisting64);
+            RSceneFirstSceneRemainingOp64Wrapped = 1;
+        }
+    }
+    // Bind BGM number 5 for the existing rpresent116_bgm_number action.  The
+    // composition resolver currently binds only number 53; this is a real
+    // audio-path wiring delta for the current scene, not a new manager.
+    var bgmPatched = 0;
+    var resolver = RSceneFirstSceneRemainingAdapterGlobal('K09PresentationResolver');
+    bgmPatched = bgmPatched + RSceneFirstSceneRemainingAdapterPatchBgmResolver(resolver);
+    var business = RSceneFirstSceneRemainingAdapterGlobal('RScenePresentationBusinessCurrent');
+    if (!RSceneFirstSceneRemainingAdapterMissing(business)
+        && !RSceneFirstSceneRemainingAdapterMissing(business.resolver)
+        && business.resolver !== resolver)
+        bgmPatched = bgmPatched + RSceneFirstSceneRemainingAdapterPatchBgmResolver(business.resolver);
+    RSceneFirstSceneRemainingOwner.registered = 1;
+    RSceneFirstSceneRemainingOwner.op64_wrapped = RSceneFirstSceneRemainingOp64Wrapped;
+    RSceneFirstSceneRemainingOwner.bgm_patched = bgmPatched;
+    RSceneFirstSceneRemainingAdapterStatus = 'registered';
+    RSceneFirstSceneRemainingAdapterLog('INSTALL',
+        'actions=59,64 texture=SYS/NOISE.PNG op64_wrapped=' + RSceneFirstSceneRemainingOp64Wrapped
+        + ' bgm_patched=' + bgmPatched
+        + ' version=' + RSceneFirstSceneRemainingAdapterVersion);
+    return %[ok:1, action59:'native440690_bank_noise_start',
+        action64:'native4407a0_bank_effect_cancel',
+        op64_wrapped:RSceneFirstSceneRemainingOp64Wrapped,
+        bgm_patched:bgmPatched,
+        version:RSceneFirstSceneRemainingAdapterVersion, status:RSceneFirstSceneRemainingAdapterStatus];
+}
+
+function RSceneFirstSceneRemainingAdapterRelease()
+{
+    RSceneFirstSceneRemainingAdapterStopTimer();
+    var b = 0;
+    while (b < 2)
+    {
+        RSceneFirstSceneRemainingAdapterSetOpacity(b, 0);
+        var layer = RSceneFirstSceneRemainingLayers[b];
+        if (!RSceneFirstSceneRemainingAdapterMissing(layer))
+        {
+            try { layer.visible = false; } catch(eHide) { }
+            try { layer.parent.remove(layer); } catch(eRemove) { }
+        }
+        RSceneFirstSceneRemainingLayers[b] = void;
+        RSceneFirstSceneRemainingJobs[b] = void;
+        b = b + 1;
+    }
+    RSceneFirstSceneRemainingAdapterStatus = 'released';
+    return %[ok:1, status:RSceneFirstSceneRemainingAdapterStatus];
+}
+
+function RSceneFirstSceneRemainingAdapterSummary()
+{
+    return %[
+        ok: 1,
+        version: RSceneFirstSceneRemainingAdapterVersion,
+        kind: RSceneFirstSceneRemainingAdapterKind,
+        status: RSceneFirstSceneRemainingAdapterStatus,
+        started: RSceneFirstSceneRemainingStarted,
+        canceled: RSceneFirstSceneRemainingCanceled,
+        visual_applied: RSceneFirstSceneRemainingVisualApplied,
+        visual_failed: RSceneFirstSceneRemainingVisualFailed,
+        timer_ticks: RSceneFirstSceneRemainingTimerTicks,
+        last_error: RSceneFirstSceneRemainingLastError,
+        last_result: RSceneFirstSceneRemainingLastResult,
+        banks: %[
+            b0: RSceneFirstSceneRemainingJobs[0],
+            b1: RSceneFirstSceneRemainingJobs[1]
+        ]
+    ];
+}

@@ -1,0 +1,221 @@
+// E2706 r14 source-branch priority host.
+//
+// Source PE 0x413230/0x4132C0:
+//   app+1C == 0 -> GetCurrentThread(); if nonzero -> SetThreadPriority(h, -2)
+//                  and return 0; only a null result returns 2.
+//   app+1C != 0 -> provider slot +8 / +2C; false returns 2, else SetThreadPriority.
+//   final leave at count 0 -> SetThreadPriority(h, 0).
+//
+// This module does not replace the Windows current-thread branch with a
+// constant has_handle=0.  The product host requires an explicitly bound native
+// bridge for the two source calls.  Without that bridge it raises a typed block;
+// it never fabricates a pseudo success or selects the source null branch.
+//
+// A separate diagnostic fixture can bind the documented GetCurrentThread pseudo
+// handle (-2) and record SetThreadPriority(-2/0) without mutating the OS.  It is
+// explicitly marked applied=0 and is only for offline/short source experiments;
+// it is never installed by the product bootstrap.
+var OTA2706PHVersion = 'ota-2706-priority-host/2-source-branch-bridge';
+var OTA2706PHMode = 'uninstalled';
+var OTA2706PHFixtureCalls = %[count:0, rows:[]];
+var OTA2706PHLastResolve = '';
+var OTA2706PHLastSet = '';
+
+function OTA2706PHMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+function OTA2706PHGlobal(name) {
+    try { return global[name]; } catch (e) { return void; }
+}
+function OTA2706PHFunction(v) {
+    if (OTA2706PHMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e0) { }
+    try { if (typeof v == 'Function') return 1; } catch (e1) { }
+    return 0;
+}
+function OTA2706PHText(v) {
+    if (OTA2706PHMissing(v)) return '';
+    try { return '' + v; } catch (e) { return ''; }
+}
+function OTA2706PHLog(s) {
+    try { Debug.message('[OTA][PHOST] ' + s); } catch (e) { }
+}
+function OTA2706PHError(code, detail) {
+    throw new global.Exception(code + (OTA2706PHText(detail) == '' ? '' : ':' + detail));
+}
+function OTA2706PHBridge(name, request, code) {
+    var fn = OTA2706PHGlobal(name);
+    if (OTA2706PHFunction(fn) != 1)
+        OTA2706PHError(code + '_UNBOUND', name);
+    var r = void;
+    try { r = fn(request); }
+    catch (e) { OTA2706PHError(code + '_FAILED', OTA2706PHText(e)); }
+    if (OTA2706PHMissing(r))
+        OTA2706PHError(code + '_INVALID', 'void result');
+    if (!OTA2706PHMissing(r.ok) && (0 + r.ok) != 1)
+        OTA2706PHError(code + '_BLOCKED', OTA2706PHText(r.code));
+    return r;
+}
+function OTA2706PHResolve(request, strict) {
+    var mode = OTA2706PHText(request.mode);
+    var bridge = '';
+    var code = '';
+    var r = void;
+    if (mode == 'current-thread') {
+        // GetCurrentThread() returns the documented current-thread pseudo
+        // handle -2 (0xFFFFFFFE).  The handle identity is source-exact without
+        // a provider object; an optional bridge may override it for a real API
+        // call.  SetThreadPriority still requires a separate bridge below.
+        var currentBridge = OTA2706PHGlobal('OTAApplicationAbiCurrentThread');
+        if (OTA2706PHFunction(currentBridge) == 1) {
+            r = OTA2706PHBridge('OTAApplicationAbiCurrentThread', request,
+                'E2706_PHOST_CURRENT_THREAD_BRIDGE');
+        } else {
+            OTA2706PHLastResolve = mode + ':1';
+            OTA2706PHLog('resolve current-thread pseudo_handle=-2 source=GetCurrentThread-constant');
+            return %[has_handle:1, handle:0xfffffffe, mode:mode,
+                handle_kind:'current-thread-pseudo',
+                branch:'getcurrentthread-pseudo-constant',
+                basis:'Windows GetCurrentThread returns pseudo handle -2; handle identity only, no OS priority call',
+                strict:strict];
+        }
+    } else if (mode == 'application-thread-provider') {
+        bridge = 'OTAApplicationAbiApplicationThread';
+        code = 'E2706_PHOST_APPLICATION_THREAD_BRIDGE';
+        r = OTA2706PHBridge(bridge, request, code);
+    } else {
+        OTA2706PHError('E2706_PHOST_MODE_UNKNOWN', mode);
+    }
+    if (OTA2706PHMissing(r.has_handle))
+        OTA2706PHError(code + '_HAS_HANDLE_MISSING', mode);
+    var has = 0 + r.has_handle;
+    if (has != 0 && has != 1)
+        OTA2706PHError(code + '_HAS_HANDLE_INVALID', '' + has);
+    OTA2706PHLastResolve = mode + ':' + has;
+    if (has == 0) {
+        if (mode == 'current-thread') {
+            OTA2706PHLog('resolve current-thread bridge_null; source null branch explicitly reported');
+            return %[has_handle:0, handle:void, mode:mode,
+                branch:'bridge-reported-null', strict:strict];
+        }
+        OTA2706PHLog('resolve provider_false mode=' + mode);
+        return %[has_handle:0, handle:void, mode:mode,
+            branch:'provider-false', strict:strict];
+    }
+    if (OTA2706PHMissing(r.handle))
+        OTA2706PHError(code + '_HANDLE_MISSING', mode);
+    var handle = r.handle;
+    if (typeof handle != 'Integer' && typeof handle != 'Real')
+        OTA2706PHError(code + '_HANDLE_TYPE_INVALID', '' + (typeof handle));
+    if ((0 + handle) == 0)
+        OTA2706PHError(code + '_HANDLE_ZERO', mode);
+    var kind = OTA2706PHMissing(r.handle_kind) ? '' : OTA2706PHText(r.handle_kind);
+    OTA2706PHLog('resolve ' + mode + ' handle=' + (0 + handle)
+        + ' kind=' + kind + ' strict=' + strict);
+    return %[has_handle:1, handle:handle, mode:mode, handle_kind:kind,
+        branch:'bridge-handle', strict:strict];
+}
+function OTA2706PHAction(request, strict) {
+    if (OTA2706PHMissing(request)
+        || ('' + request.schema) != 'ota-application-priority-host-request/1')
+        OTA2706PHError('E2706_PHOST_SCHEMA_INVALID', '');
+    var action = OTA2706PHText(request.action);
+    if (action == 'resolve_thread')
+        return OTA2706PHResolve(request, strict);
+    if (action == 'set_priority') {
+        if (OTA2706PHMissing(request.handle))
+            OTA2706PHError('E2706_PHOST_SET_HANDLE_MISSING', OTA2706PHText(request.mode));
+        var r = OTA2706PHBridge('OTAApplicationAbiSetThreadPriority',
+            request, 'E2706_PHOST_SET_PRIORITY_BRIDGE');
+        var applied = OTA2706PHMissing(r.applied) ? 0 : (0 + r.applied);
+        if (strict == 1 && applied != 1)
+            OTA2706PHError('E2706_PHOST_SET_PRIORITY_NOT_APPLIED',
+                'applied=' + applied + ':' + OTA2706PHText(r.reason));
+        OTA2706PHLastSet = OTA2706PHText(request.mode) + ':'
+            + (0 + request.handle) + ':' + (0 + request.priority)
+            + ':applied=' + applied;
+        OTA2706PHLog('set_priority ' + OTA2706PHLastSet);
+        return r;
+    }
+    OTA2706PHError('E2706_PHOST_ACTION_UNKNOWN', action);
+}
+function OTA2706PriorityHost(request) {
+    return OTA2706PHAction(request, 1);
+}
+function OTA2706PriorityHostDiagnostic(request) {
+    return OTA2706PHAction(request, 0);
+}
+function OTA2706PHBridgeCurrentThread(request) {
+    // Windows GetCurrentThread() returns the current-thread pseudo handle -2.
+    // This fixture represents that documented handle value; it does not call
+    // the Win32 API and is never the product host.
+    return %[schema:'ota-application-current-thread-result/1', ok:1,
+        has_handle:1, handle:0xfffffffe, handle_kind:'current-thread-pseudo',
+        side_effect:'none: diagnostic fixture; GetCurrentThread constant -2'];
+}
+function OTA2706PHBridgeApplicationThread(request) {
+    // The diagnostic fixture does not construct the real app+0xC44 provider.
+    // It reports the source provider-false branch only when explicitly asked.
+    if (!OTA2706PHMissing(request.provider_false)
+        && (0 + request.provider_false) == 1)
+        return %[schema:'ota-application-app-thread-result/1', ok:1,
+            has_handle:0, handle:void, basis:'diagnostic fixture provider_false'];
+    return %[schema:'ota-application-app-thread-result/1', ok:1,
+        has_handle:1, handle:0x11111111, handle_kind:'diagnostic-provider',
+        side_effect:'none: diagnostic fixture provider handle'];
+}
+function OTA2706PHBridgeSetThreadPriority(request) {
+    var row = %[handle:(0 + request.handle), priority:(0 + request.priority),
+        mode:OTA2706PHText(request.mode), applied:0,
+        reason:'diagnostic-no-os-priority'];
+    OTA2706PHFixtureCalls.count = (0 + OTA2706PHFixtureCalls.count) + 1;
+    OTA2706PHFixtureCalls.rows.push(row);
+    OTA2706PHLog('fixture set_priority handle=' + row.handle
+        + ' priority=' + row.priority + ' applied=0 (diagnostic)');
+    return %[schema:'ota-application-set-priority-result/1', ok:1,
+        applied:0, side_effect:'none: diagnostic fixture; OS priority not changed'];
+}
+function OTA2706PriorityHostInstallProduct() {
+    OTA2706PHMode = 'product';
+    // Remove any diagnostic fixture bridges so the product host cannot
+    // silently reuse a pseudo handle/no-op setter from a prior probe.
+    try { global.OTAApplicationAbiCurrentThread = void; } catch (eC) { }
+    try { global.OTAApplicationAbiApplicationThread = void; } catch (eA) { }
+    try { global.OTAApplicationAbiSetThreadPriority = void; } catch (eS) { }
+    global.OTAApplicationAbiPriorityHost = OTA2706PriorityHost;
+    OTA2706PHLog('installed product version=' + OTA2706PHVersion
+        + ' current-thread pseudo handle -2; set_priority native bridge required');
+    return 1;
+}
+function OTA2706PriorityHostInstallDiagnostic() {
+    OTA2706PHMode = 'diagnostic-pseudo-current-thread';
+    global.OTAApplicationAbiCurrentThread = OTA2706PHBridgeCurrentThread;
+    global.OTAApplicationAbiApplicationThread = OTA2706PHBridgeApplicationThread;
+    global.OTAApplicationAbiSetThreadPriority = OTA2706PHBridgeSetThreadPriority;
+    global.OTAApplicationAbiPriorityHost = OTA2706PriorityHostDiagnostic;
+    OTA2706PHFixtureCalls = %[count:0, rows:[]];
+    OTA2706PHLog('installed diagnostic version=' + OTA2706PHVersion
+        + ' handle=-2 applied=0 OS_priority_claim=0');
+    return 1;
+}
+function OTA2706PriorityHostInstall() {
+    return OTA2706PriorityHostInstallProduct();
+}
+function OTA2706PriorityHostDescribe() {
+    return %[schema:'ota-2706-priority-host/2', version:OTA2706PHVersion,
+        mode:OTA2706PHMode,
+        installed:(OTA2706PHFunction(OTA2706PHGlobal('OTAApplicationAbiPriorityHost')) == 1 ? 1 : 0),
+        current_thread_bridge:(OTA2706PHFunction(OTA2706PHGlobal('OTAApplicationAbiCurrentThread')) == 1 ? 1 : 0),
+        set_priority_bridge:(OTA2706PHFunction(OTA2706PHGlobal('OTAApplicationAbiSetThreadPriority')) == 1 ? 1 : 0),
+        fixture_calls:OTA2706PHFixtureCalls,
+        last_resolve:OTA2706PHLastResolve, last_set:OTA2706PHLastSet,
+        os_thread_priority_claim:(OTA2706PHMode == 'product' ? 0 : 0),
+        product_rule:'no current-thread has_handle=0 without an explicit bridge null; no fake applied success',
+        diagnostic_rule:'pseudo handle -2 and applied=0 are diagnostic-only; never product'];
+}
+global.OTA2706PriorityHostInstall = OTA2706PriorityHostInstall;
+global.OTA2706PriorityHostInstallProduct = OTA2706PriorityHostInstallProduct;
+global.OTA2706PriorityHostInstallDiagnostic = OTA2706PriorityHostInstallDiagnostic;
+global.OTA2706PriorityHostDescribe = OTA2706PriorityHostDescribe;
+

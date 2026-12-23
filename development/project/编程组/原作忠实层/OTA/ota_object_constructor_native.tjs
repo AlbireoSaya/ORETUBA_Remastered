@@ -1,0 +1,1119 @@
+// ota_object_constructor_native.tjs
+// -----------------------------------------------------------------------------
+// OTA 0x42B250 -> 0x469FE0 subfield/motion object constructor consumer.
+//
+// This module is the host-side consumer for the exact native call that stopped
+// the 39E eyecatch run.  It is not a second VM and it does not reinterpret the
+// script: it reads the same raw native frame words that 0x42B250 reads and
+// follows the same branches.
+//
+// PE facts (OT_AFTER_CN.EXE, this-version base 0x00400000; all addresses are
+// derived locally, no PE bytes are stored here):
+//
+//   0x42B250  alloc(0x68); if frame+0x18 == 0xffff use the short constructor
+//             argument set, else the long set; call 0x469FE0; then call
+//             0x46A420(this, frame+8, frame+0xc); then call
+//             0x46A910(this, [0x5299d0], frame+0).  A non-zero attach result
+//             deletes the object and returns 0; a zero attach result returns
+//             the native object pointer.
+//   0x469FE0  constructor for the 0x68 object, vtable 0x512B88:
+//             +0x30 = arg1, +0x34 = arg4, +0x4c = arg5 byte,
+//             +0x38/+0x3c = arg6/arg7, +0x4d = arg8 byte, +0x4e = arg9 byte,
+//             +0x40 count = 0, +0x44 points = 0, +0x48 flags = 0,
+//             +0x24/+0x28 target = 0, +0x2e/+0x2f state bytes = 0.
+//             The function has `ret 0x24` (9 stack words).  Its reads of
+//             [esp+0x24]/[esp+0x28] after `push esi` fall outside those nine
+//             words; those two slots are marked unknown instead of guessed.
+//   0x46A420  (count, points) copies `count` 12-byte source points
+//             (int x at +0, int y at +4, byte flag at +8) into 16-byte
+//             destination points (double x at +0, double y at +8) and a
+//             parallel byte-flag array.
+//   0x46A910  (app, target): null app/target -> 1; zero points -> 1;
+//             unknown target class -> no host claim; interval +0x30 == 0 ->
+//             0xFFFFFFFE; target add failure -> 2; success -> 0.
+//   0x46A110  timer update; +0x50 first-update latch, +0x54 start tick,
+//             +0x58 duration, +0x30 interval, +0x38 easing double.
+//   0x46A070  destructor: releases +0x44/+0x48/+0x5c/+0x60 and the target
+//             reference.
+//
+// 39E observed frame (structured receipt only, not console text):
+//   frame pointer 2048926152 (0x7A2021C8), first 8 words
+//   [0, 750, 1, 2048926140, 0, 0, 1, 0].
+//   Therefore: target slot = 0, interval = 750, count = 1, points pointer =
+//   frame-12, branch = long (frame+0x18 = 1), and 0x46A910's null-target
+//   branch returns 1.  0x42B250 then destroys the object and returns 0.
+//   This module follows that branch exactly.  It does not return a fake object
+//   pointer for the observed call.
+//
+// Deliberate boundaries:
+//   * The 0x70 sibling constructors 0x42B3D0/0x42B560 are adjacent but are not
+//     claimed by this module; a caller that routes them gets an explicit block.
+//   * The long-branch flag at +0x4d and the meaning of the two out-of-frame
+//     constructor reads are not proven.  A non-null target therefore blocks
+//     before target mutation instead of guessing.
+//   * Motion update is only performed when the native easing double is proven
+//     zero (the native linear branch); otherwise it returns an explicit block.
+//     No synthetic motion values are written.
+//
+// Public API:
+//   OTAObjectConstructorHandles(addr)              -> 1/0
+//   OTAObjectConstructorInvoke(world, addr, frame)  -> native-shaped int
+//   OTAObjectConstructorResolve(handle)             -> motion | void
+//   OTAObjectConstructorGetState(handle)            -> dictionary
+//   OTAObjectConstructorDescribe()                  -> dictionary
+//   OTAObjectConstructorSelfCheck()                 -> dictionary
+//   OTAObjectConstructorUpdateAll(manager, now)     -> dictionary
+//   OTAObjectConstructorReleaseAll(manager)         -> count
+//   OTAObjectConstructorDestroy(motion)             -> 1/0
+//   OTAObjectConstructorInstall()                   -> 1
+//   OTAObjectConstructorInstallSystemRoute()        -> 1/0 (optional adapter)
+//   OTAObjectConstructorFieldContract()             -> Array
+// -----------------------------------------------------------------------------
+
+var OTAObjectConstructorVersion = 'ota-object-constructor-native/1';
+var OTAObjectConstructorPrimary = 0x42b250;
+var OTAObjectConstructorString = 0x42b0e0;
+var OTAObjectConstructorSibling70String = 0x42b3d0;
+var OTAObjectConstructorSibling70Array = 0x42b560;
+var OTAObjectConstructorStructSize = 0x68;
+var OTAObjectConstructorVtable = 0x512b88;
+var OTAObjectConstructorHandleBase = 0x4f000000;
+var OTAObjectConstructorSerial = 0;
+var OTAObjectConstructorCalls = 0;
+var OTAObjectConstructorCreated = 0;
+var OTAObjectConstructorAttached = 0;
+var OTAObjectConstructorFailed = 0;
+var OTAObjectConstructorBlocked = 0;
+var OTAObjectConstructorUpdates = 0;
+var OTAObjectConstructorUpdateBlocked = 0;
+var OTAObjectConstructorLast = void;
+var OTAObjectConstructorLastError = '';
+var OTAObjectConstructorRegistry = [];
+var OTAObjectConstructorByHandle = %[];
+var OTAObjectConstructorSystemRouteInstalled = 0;
+var OTAObjectConstructorOriginalSystemHandles = void;
+var OTAObjectConstructorOriginalSystemInvoke = void;
+
+// TJS2 has no String.fromCharCode / charCodeAt.  The native string and point
+// parsers are ASCII-only; this is the same byte bridge used by the existing
+// OTA object manager.
+var OTAOCAscii =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+function OTAOCMissing(v)
+{
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAOCIsFunction(v)
+{
+    if (OTAOCMissing(v)) return 0;
+    try { if (v instanceof 'Function') return 1; } catch (e0) { }
+    try { return (typeof v == 'Function') ? 1 : 0; } catch (e1) { }
+    return 0;
+}
+
+function OTAOCGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function OTAOCText(v)
+{
+    if (OTAOCMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAOCErrorText(e)
+{
+    if (OTAOCMissing(e)) return 'void';
+    try { if (!OTAOCMissing(e.message)) return '' + e.message; } catch (e2) { }
+    return '' + e;
+}
+
+function OTAOCLog(line)
+{
+    try
+    {
+        if (OTAOCIsFunction(OTAOCGlobal('OTASceneLog')) == 1)
+        {
+            global.OTASceneLog('[OTA][OBJECT-CTOR] ' + line);
+            return;
+        }
+    }
+    catch (e0) { }
+    try { Debug.message('[OTA][OBJECT-CTOR] ' + line); } catch (e1) { }
+}
+
+function OTAOCByteChar(b)
+{
+    if (b >= 32 && b <= 126) return OTAOCAscii.charAt(b - 32);
+    if (b == 0) return '';
+    return '?';
+}
+
+function OTAOCCharCode(c)
+{
+    var i = OTAOCAscii.indexOf(c);
+    if (i < 0) throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_NON_ASCII');
+    return i + 32;
+}
+
+function OTAOCU32(v)
+{
+    return (0 + v) & 0xffffffff;
+}
+
+function OTAOCInt32(v)
+{
+    var x = OTAOCU32(v);
+    if (x > 0x7fffffff) x = x - 0x100000000;
+    return x;
+}
+
+function OTAOCRead32(world, address)
+{
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTAOCIsFunction(fn) != 1) fn = OTAOCGlobal('RSceneSystemManagerRead32');
+    if (OTAOCIsFunction(fn) != 1)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_MEMORY_API_MISSING');
+    if (OTAOCMissing(world) || OTAOCMissing(world.memory))
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_WORLD_MEMORY_MISSING');
+    return OTAOCU32(fn(world.memory, address & 0xffffffff));
+}
+
+function OTAOCRead8(world, address)
+{
+    var fn = void;
+    try { fn = global.RSceneMemRead8; } catch (e0) { fn = void; }
+    if (OTAOCIsFunction(fn) != 1) fn = OTAOCGlobal('RSceneSystemManagerRead8');
+    if (OTAOCIsFunction(fn) != 1)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_MEMORY_API_MISSING');
+    if (OTAOCMissing(world) || OTAOCMissing(world.memory))
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_WORLD_MEMORY_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTAOCReadCString(world, pointer, limit)
+{
+    var out = '';
+    if (pointer == 0) return out;
+    var i = 0;
+    while (i < limit)
+    {
+        var b = OTAOCRead8(world, (pointer + i) & 0xffffffff);
+        if (b == 0) break;
+        if (b < 32 || b > 126)
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_STRING_BYTE:' + b);
+        out = out + OTAOCByteChar(b);
+        i = i + 1;
+    }
+    if (i >= limit)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_STRING_LIMIT');
+    return out;
+}
+
+// Reconstruct the IEEE-754 double that the native constructor stores at +0x38
+// from the two 32-bit words at args 6/7.  The caller uses this only for
+// diagnostics / the proven-zero linear branch; it never invents a value.
+function OTAOCDoubleFromWords(loWord, hiWord)
+{
+    var lo = OTAOCU32(loWord);
+    var hi = OTAOCU32(hiWord);
+    var sign = (hi >= 0x80000000) ? -1 : 1;
+    var body = (hi >= 0x80000000) ? (hi - 0x80000000) : hi;
+    var exp = Math.floor(body / 0x100000);
+    var mantHi = body - exp * 0x100000;
+    var mant = mantHi * 4294967296 + lo;
+    if (exp == 0x7ff)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_EASING_NOT_FINITE');
+    if (exp == 0)
+        return sign * mant * Math.pow(2, -1074);
+    return sign * (1 + mant / 4503599627370496) * Math.pow(2, exp - 1023);
+}
+
+function OTAOCReadDoublePointer(world, pointer)
+{
+    if (pointer == 0) return 0;
+    var lo = OTAOCRead32(world, pointer);
+    var hi = OTAOCRead32(world, (pointer + 4) & 0xffffffff);
+    return OTAOCDoubleFromWords(lo, hi);
+}
+
+function OTAOCParseIntAt(text, start)
+{
+    var i = start;
+    var sign = 1;
+    if (i < text.length && text.charAt(i) == '-')
+    {
+        sign = -1;
+        i = i + 1;
+    }
+    var digits = 0;
+    var value = 0;
+    while (i < text.length)
+    {
+        var c = text.charAt(i);
+        var digit = '0123456789'.indexOf(c);
+        if (digit < 0) break;
+        value = value * 10 + digit;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0)
+        return %[ok:0, next:start, value:0];
+    return %[ok:1, next:i, value:sign * value];
+}
+
+function OTAOCSkipPointSeparators(text, start)
+{
+    var i = start;
+    while (i < text.length)
+    {
+        var c = text.charAt(i);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == ',' || c == ';')
+        {
+            i = i + 1;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+// 0x46A260 counts '(' and parses the same numeric groups for the string
+// overload.  The exact separator set is not fully proven; this parser accepts
+// whitespace/comma/semicolon between numbers and requires the evidenced '('
+// group marker.  Any other byte is an explicit failure.
+function OTAOCParsePointsString(text)
+{
+    var points = [];
+    var i = 0;
+    while (i < text.length)
+    {
+        i = OTAOCSkipPointSeparators(text, i);
+        if (i >= text.length) break;
+        if (text.charAt(i) != '(')
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_STRING_MARKER:' + i);
+        i = i + 1;
+        i = OTAOCSkipPointSeparators(text, i);
+        var px = OTAOCParseIntAt(text, i);
+        if (px.ok != 1)
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_STRING_X');
+        i = OTAOCSkipPointSeparators(text, px.next);
+        var py = OTAOCParseIntAt(text, i);
+        if (py.ok != 1)
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_STRING_Y');
+        i = OTAOCSkipPointSeparators(text, py.next);
+        var pf = OTAOCParseIntAt(text, i);
+        if (pf.ok != 1)
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_STRING_FLAG');
+        i = OTAOCSkipPointSeparators(text, pf.next);
+        if (i >= text.length || text.charAt(i) != ')')
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_STRING_CLOSE');
+        i = i + 1;
+        points.push(%[x:px.value, y:py.value, flag:(pf.value & 0xff)]);
+        if (points.count > 0x10000)
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_LIMIT');
+    }
+    if (points.count == 0)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_STRING_EMPTY');
+    return points;
+}
+
+function OTAOCReadPointsArray(world, count, pointer)
+{
+    var n = OTAOCInt32(count);
+    if (n < 0 || n > 0x10000)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_COUNT:' + n);
+    var points = [];
+    if (n == 0) return points;
+    if (pointer == 0)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_POINTS_POINTER_NULL');
+    var i = 0;
+    while (i < n)
+    {
+        var base = (pointer + i * 12) & 0xffffffff;
+        var x = OTAOCInt32(OTAOCRead32(world, base));
+        var y = OTAOCInt32(OTAOCRead32(world, (base + 4) & 0xffffffff));
+        var flag = OTAOCRead8(world, (base + 8) & 0xffffffff);
+        points.push(%[x:x, y:y, flag:flag]);
+        i = i + 1;
+    }
+    return points;
+}
+
+function OTAOCFrame32(world, frame, offset)
+{
+    return OTAOCRead32(world, (frame + offset) & 0xffffffff);
+}
+
+function OTAOCCreateMotion(world, frame, source, typeOffset)
+{
+    var target = OTAOCFrame32(world, frame, 0);
+    var a1 = OTAOCFrame32(world, frame, 4);
+    var a2 = OTAOCFrame32(world, frame, 8);
+    var a3 = OTAOCFrame32(world, frame, 0x0c);
+    var a4 = OTAOCFrame32(world, frame, 0x10);
+    var a5 = OTAOCFrame32(world, frame, 0x14);
+    var type = OTAOCFrame32(world, frame, typeOffset);
+    var a7 = OTAOCFrame32(world, frame, typeOffset + 4);
+    var a8 = OTAOCFrame32(world, frame, typeOffset + 8);
+    var a9 = OTAOCFrame32(world, frame, typeOffset + 0x0c);
+    var a10 = OTAOCFrame32(world, frame, typeOffset + 0x10);
+    var a11 = OTAOCFrame32(world, frame, typeOffset + 0x14);
+    var branch = (type == 0xffff) ? 'short' : 'long';
+    var motion = %[
+        schema:'ota-object-constructor-motion/1',
+        version:OTAObjectConstructorVersion,
+        object_class:'0x68/vtable-0x512b88',
+        struct_size:OTAObjectConstructorStructSize,
+        world:world,
+        handle:0,
+        handle_valid:0,
+        frame:(frame & 0xffffffff),
+        source:source,
+        branch:branch,
+        target:target,
+        created:0,
+        attached:0,
+        started:0,
+        finished:0,
+        released:0,
+        manager:void,
+        target_entry:void,
+        target_layer:void,
+        field24:0,
+        field28:0,
+        field2c:0,
+        field2d:0,
+        field2e:0,
+        field2f:0,
+        field30:a1,
+        field34:0,
+        field38_lo:0,
+        field38_hi:0,
+        field38_double:0,
+        field40:0,
+        field44:[],
+        field48:[],
+        field4c:0,
+        field4d:0,
+        field4e:0,
+        field4f:0,
+        field50:1,
+        field54:0,
+        field58:0,
+        field5c:0,
+        field60:0,
+        field30_known:1,
+        field34_known:0,
+        field4c_known:0,
+        field4d_known:0,
+        field4e_known:0,
+        field4f_known:0,
+        field2f_known:0,
+        easing_known:0,
+        easing_words:[],
+        easing_model:'not-proven',
+        constructor_args:[a1, a2, a3, a4, a5, type, a7, a8, a9, a10, a11],
+        constructor_offsets:[4, 8, 0x0c, 0x10, 0x14, typeOffset,
+            typeOffset + 4, typeOffset + 8, typeOffset + 0x0c,
+            typeOffset + 0x10, typeOffset + 0x14],
+        points:[],
+        last_x:0,
+        last_y:0,
+        last_flag:0,
+        update_blocked:0,
+        last_error:''
+    ];
+    if (branch == 'short')
+    {
+        // 0x42B250/0x42B0E0 short branch pushes the constant set
+        // (1,0,0,1,0,0,bool,arg,arg).  The constructor stores the proven
+        // defaults below; the out-of-frame +0x4f/+0x2f reads stay unknown.
+        motion.field34 = 0;
+        motion.field4c = 0;
+        motion.field4d = 0;
+        motion.field4e = 1;
+        motion.field34_known = 1;
+        motion.field4c_known = 1;
+        motion.field4d_known = 1;
+        motion.field4e_known = 1;
+        motion.easing_words = [1, 0];
+        motion.easing_model = 'constant-short-set';
+    }
+    else
+    {
+        // Long branch: the constructor gets the double from frame+0x20 when
+        // that pointer is non-zero.  The raw words are retained; the flag at
+        // +0x4d is not assigned from a guessed slot.
+        var doublePointer = 0;
+        try { doublePointer = OTAOCFrame32(world, frame, 0x20); } catch (eDp) { doublePointer = 0; }
+        if (doublePointer != 0)
+        {
+            try
+            {
+                motion.field38_double = OTAOCReadDoublePointer(world, doublePointer);
+                motion.easing_known = 1;
+            }
+            catch (eDouble)
+            {
+                motion.last_error = 'OTA_OBJECT_CONSTRUCTOR_EASING_READ:' + OTAOCErrorText(eDouble);
+            }
+        }
+    }
+    return motion;
+}
+
+function OTAOCResolveTarget(world, target)
+{
+    var stateFn = OTAOCGlobal('RSceneSystemResourceState');
+    if (OTAOCIsFunction(stateFn) != 1)
+        return %[ok:0, code:'RESOURCE_STATE_API_MISSING'];
+    var state = void;
+    try { state = stateFn(world, 0); } catch (eState) { state = void; }
+    if (OTAOCMissing(state))
+        return %[ok:0, code:'RESOURCE_STATE_MISSING'];
+    var entry = void;
+    try { entry = state.by_addr['' + (target & 0xffffffff)]; } catch (eEntry) { entry = void; }
+    if (OTAOCMissing(entry) || entry.live != 1)
+        return %[ok:0, code:'RESOURCE_TARGET_NOT_LIVE'];
+    var layerFn = OTAOCGlobal('RSceneSystemResourceLayerForHandle');
+    if (OTAOCIsFunction(layerFn) != 1)
+        return %[ok:0, code:'RESOURCE_LAYER_API_MISSING'];
+    var info = void;
+    try { info = layerFn(world, target); } catch (eLayer) { info = void; }
+    if (OTAOCMissing(info) || info.ok != 1)
+        return %[ok:0, code:'RESOURCE_LAYER_NOT_LIVE'];
+    return %[ok:1, code:'', entry:entry, layer:info.layer, info:info];
+}
+
+function OTAObjectConstructorRegister(motion)
+{
+    OTAObjectConstructorSerial = (0 + OTAObjectConstructorSerial) + 1;
+    var handle = (OTAObjectConstructorHandleBase + OTAObjectConstructorSerial) & 0xffffffff;
+    motion.handle = handle;
+    motion.handle_valid = 1;
+    OTAObjectConstructorRegistry.push(motion);
+    OTAObjectConstructorByHandle['' + handle] = motion;
+    return handle;
+}
+
+function OTAObjectConstructorResolve(handle)
+{
+    if (OTAOCMissing(handle)) return void;
+    var key = '' + (handle & 0xffffffff);
+    var motion = void;
+    try { motion = OTAObjectConstructorByHandle[key]; } catch (e) { motion = void; }
+    return motion;
+}
+
+function OTAObjectConstructorAttach(world, motion)
+{
+    if (motion.target == 0)
+        return %[code:1, detail:'TARGET_SLOT_ZERO'];
+    if (motion.points.count == 0)
+        return %[code:1, detail:'POINTS_EMPTY'];
+    if (motion.field30 == 0)
+        return %[code:0xfffffffe, detail:'INTERVAL_ZERO'];
+    if (motion.field4d_known != 1)
+        return %[code:-1, detail:'FLAG_4D_UNPROVEN', blocked:1];
+
+    var res = OTAOCResolveTarget(world, motion.target);
+    if (res.ok != 1)
+        return %[code:-1, detail:res.code, blocked:1];
+
+    // 0x46A910 reads the target's vtable +0x14/+0x18 (position) for the
+    // non-mode-2 branch.  The existing R resource object stores x at object+4
+    // and y at object+8 (vtable 0x5197F4 slots +0x08/+0x0C); use that proven
+    // layout rather than an arbitrary property name.
+    var tx = 0;
+    var ty = 0;
+    try
+    {
+        tx = OTAOCInt32(OTAOCRead32(world, (motion.target + 4) & 0xffffffff));
+        ty = OTAOCInt32(OTAOCRead32(world, (motion.target + 8) & 0xffffffff));
+    }
+    catch (ePos)
+    {
+        return %[code:-1, detail:'TARGET_POSITION_UNREADABLE:' + OTAOCErrorText(ePos), blocked:1];
+    }
+    if (motion.field4d != 2)
+    {
+        motion.points[0].x = tx;
+        motion.points[0].y = ty;
+    }
+    motion.field24 = 0;
+    motion.field28 = motion.target;
+    motion.field2d = 1;
+    motion.field2c = 1;
+    motion.target_entry = res.entry;
+    motion.target_layer = res.layer;
+    motion.started = 1;
+    motion.attached = 1;
+    motion.field50 = 1;
+    motion.field54 = 0;
+    motion.field40 = motion.points.count;
+    motion.field44 = motion.points;
+    motion.field48 = [];
+    var i = 0;
+    while (i < motion.points.count)
+    {
+        motion.field48.push(motion.points[i].flag & 0xff);
+        i = i + 1;
+    }
+    if (motion.field30 > 0)
+        motion.field58 = (motion.points.count - 1) * motion.field30;
+    else
+        motion.field58 = 0;
+    motion.handle = OTAObjectConstructorRegister(motion);
+    var mgr = void;
+    try { mgr = OTAObjectManagerForWorld(world); } catch (eMgr) { mgr = void; }
+    if (!OTAOCMissing(mgr))
+    {
+        motion.manager = mgr;
+        if (OTAOCIsFunction(OTAOCGlobal('OTAObjectManagerRegisterMotion')) == 1)
+        {
+            try { global.OTAObjectManagerRegisterMotion(mgr, motion); } catch (eReg) { }
+        }
+    }
+    OTAObjectConstructorAttached = (0 + OTAObjectConstructorAttached) + 1;
+    return %[code:0, detail:'ATTACHED', handle:motion.handle];
+}
+
+function OTAObjectConstructorDestroy(motion)
+{
+    if (OTAOCMissing(motion) || motion.released == 1) return 0;
+    if (motion.handle_valid == 1)
+    {
+        try { OTAObjectConstructorByHandle['' + (motion.handle & 0xffffffff)] = void; }
+        catch (eDel) { }
+    }
+    motion.released = 1;
+    motion.started = 0;
+    motion.attached = 0;
+    motion.handle_valid = 0;
+    motion.target_layer = void;
+    motion.target_entry = void;
+    motion.field44 = [];
+    motion.field48 = [];
+    OTAOCLog('destroy handle=' + motion.handle + ' source=' + motion.source
+        + ' target=' + motion.target + ' reason=' + OTAOCText(motion.last_error));
+    return 1;
+}
+
+function OTAOCCreate68Array(world, frame)
+{
+    OTAObjectConstructorCalls = (0 + OTAObjectConstructorCalls) + 1;
+    var motion = OTAOCCreateMotion(world, frame, 'array', 0x18);
+    var count = OTAOCFrame32(world, frame, 8);
+    var pointer = OTAOCFrame32(world, frame, 0x0c);
+    motion.points = OTAOCReadPointsArray(world, count, pointer);
+    motion.field40 = motion.points.count;
+    motion.field44 = motion.points;
+    var attach = OTAObjectConstructorAttach(world, motion);
+    if (attach.code != 0)
+    {
+        OTAObjectConstructorFailed = (0 + OTAObjectConstructorFailed) + 1;
+        motion.last_error = OTAOCText(attach.detail);
+        OTAObjectConstructorLast = %[
+            schema:'ota-object-constructor-result/1',
+            address:OTAObjectConstructorPrimary,
+            source:'array',
+            frame:(frame & 0xffffffff),
+            target:motion.target,
+            interval:motion.field30,
+            count:motion.points.count,
+            points_pointer:pointer,
+            branch:motion.branch,
+            attach_code:attach.code,
+            attach_detail:OTAOCText(attach.detail),
+            return_value:0,
+            blocked:(attach.blocked == 1) ? 1 : 0
+        ];
+        OTAOCLog('0x42B250 frame=' + motion.frame + ' branch=' + motion.branch
+            + ' target=' + motion.target + ' interval=' + motion.field30
+            + ' count=' + motion.points.count + ' attach=' + attach.code
+            + ' detail=' + OTAOCText(attach.detail) + ' return=0');
+        if (attach.blocked == 1)
+        {
+            OTAObjectConstructorBlocked = (0 + OTAObjectConstructorBlocked) + 1;
+            OTAObjectConstructorLastError = OTAOCText(attach.detail);
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_' + OTAOCText(attach.detail));
+        }
+        OTAObjectConstructorDestroy(motion);
+        return 0;
+    }
+    OTAObjectConstructorCreated = (0 + OTAObjectConstructorCreated) + 1;
+    OTAObjectConstructorLast = %[
+        schema:'ota-object-constructor-result/1',
+        address:OTAObjectConstructorPrimary,
+        source:'array',
+        frame:(frame & 0xffffffff),
+        target:motion.target,
+        interval:motion.field30,
+        count:motion.points.count,
+        points_pointer:pointer,
+        branch:motion.branch,
+        attach_code:0,
+        attach_detail:'ATTACHED',
+        return_value:motion.handle,
+        blocked:0
+    ];
+    OTAOCLog('0x42B250 frame=' + motion.frame + ' branch=' + motion.branch
+        + ' target=' + motion.target + ' interval=' + motion.field30
+        + ' count=' + motion.points.count + ' attach=0 handle=' + motion.handle);
+    return motion.handle;
+}
+
+function OTAOCCreate68String(world, frame)
+{
+    OTAObjectConstructorCalls = (0 + OTAObjectConstructorCalls) + 1;
+    var motion = OTAOCCreateMotion(world, frame, 'string', 0x14);
+    var pointer = OTAOCFrame32(world, frame, 8);
+    if (pointer == 0)
+    {
+        OTAObjectConstructorFailed = (0 + OTAObjectConstructorFailed) + 1;
+        motion.last_error = 'STRING_POINTER_NULL';
+        OTAObjectConstructorDestroy(motion);
+        return 0;
+    }
+    var text = OTAOCReadCString(world, pointer, 0x2000);
+    motion.points = OTAOCParsePointsString(text);
+    motion.field40 = motion.points.count;
+    motion.field44 = motion.points;
+    var attach = OTAObjectConstructorAttach(world, motion);
+    if (attach.code != 0)
+    {
+        OTAObjectConstructorFailed = (0 + OTAObjectConstructorFailed) + 1;
+        motion.last_error = OTAOCText(attach.detail);
+        OTAObjectConstructorLast = %[
+            schema:'ota-object-constructor-result/1',
+            address:OTAObjectConstructorString,
+            source:'string',
+            frame:(frame & 0xffffffff),
+            target:motion.target,
+            interval:motion.field30,
+            count:motion.points.count,
+            branch:motion.branch,
+            attach_code:attach.code,
+            attach_detail:OTAOCText(attach.detail),
+            return_value:0,
+            blocked:(attach.blocked == 1) ? 1 : 0
+        ];
+        if (attach.blocked == 1)
+        {
+            OTAObjectConstructorBlocked = (0 + OTAObjectConstructorBlocked) + 1;
+            OTAObjectConstructorLastError = OTAOCText(attach.detail);
+            throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_' + OTAOCText(attach.detail));
+        }
+        OTAObjectConstructorDestroy(motion);
+        return 0;
+    }
+    OTAObjectConstructorCreated = (0 + OTAObjectConstructorCreated) + 1;
+    OTAObjectConstructorLast = %[
+        schema:'ota-object-constructor-result/1',
+        address:OTAObjectConstructorString,
+        source:'string',
+        frame:(frame & 0xffffffff),
+        target:motion.target,
+        interval:motion.field30,
+        count:motion.points.count,
+        branch:motion.branch,
+        attach_code:0,
+        attach_detail:'ATTACHED',
+        return_value:motion.handle,
+        blocked:0
+    ];
+    return motion.handle;
+}
+
+function OTAObjectConstructorHandles(address)
+{
+    var a = OTAOCU32(address);
+    if (a == OTAObjectConstructorPrimary) return 1;
+    if (a == OTAObjectConstructorString) return 1;
+    return 0;
+}
+
+function OTAObjectConstructorInvoke(world, address, frame)
+{
+    var a = OTAOCU32(address);
+    if (a == OTAObjectConstructorPrimary)
+        return OTAOCCreate68Array(world, frame);
+    if (a == OTAObjectConstructorString)
+        return OTAOCCreate68String(world, frame);
+    if (a == OTAObjectConstructorSibling70String || a == OTAObjectConstructorSibling70Array)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_70_UNPROVEN:' + a);
+    return void;
+}
+
+function OTAObjectConstructorUpdateMotion(motion, now)
+{
+    if (OTAOCMissing(motion) || motion.released == 1 || motion.started != 1)
+        return %[updated:0, blocked:0, code:''];
+    if (OTAOCMissing(motion.target_layer))
+        return %[updated:0, blocked:1, code:'TARGET_LAYER_MISSING'];
+    if (motion.field4d_known != 1)
+        return %[updated:0, blocked:1, code:'FLAG_4D_UNPROVEN'];
+    if (motion.easing_known != 1)
+        return %[updated:0, blocked:1, code:'EASING_UNPROVEN'];
+    if (motion.field38_double != 0)
+        return %[updated:0, blocked:1, code:'EASING_NONZERO_UNPROVEN'];
+    if (motion.points.count < 2)
+        return %[updated:0, blocked:0, code:'POINTS_LT2'];
+    var t = 0;
+    if (OTAOCMissing(now))
+    {
+        try { t = 0 + System.getTickCount(); } catch (e0) { t = 0; }
+    }
+    else
+    {
+        t = 0 + now;
+    }
+    if (motion.field50 == 1)
+    {
+        motion.field54 = t;
+        motion.field50 = 0;
+    }
+    var elapsed = t - motion.field54;
+    if (elapsed < 0) elapsed = 0;
+    var duration = motion.field58;
+    if (duration <= 0) return %[updated:0, blocked:0, code:'DURATION_ZERO'];
+    if (elapsed > duration) elapsed = duration;
+    var p = elapsed / motion.field30;
+    var index = Math.floor(p);
+    if (index < 0) index = 0;
+    if (index > motion.points.count - 2) index = motion.points.count - 2;
+    var f = p - index;
+    var a = motion.points[index];
+    var b = motion.points[index + 1];
+    var x = a.x + (b.x - a.x) * f;
+    var y = a.y + (b.y - a.y) * f;
+    var flag = a.flag + (b.flag - a.flag) * f;
+    var ix = Math.floor(x + 0.5);
+    var iy = Math.floor(y + 0.5);
+    var iff = Math.floor(flag + 0.5);
+    try
+    {
+        motion.target_layer.left = ix;
+        motion.target_layer.top = iy;
+    }
+    catch (eSet)
+    {
+        return %[updated:0, blocked:1, code:'LAYER_WRITE_FAILED:' + OTAOCErrorText(eSet)];
+    }
+    motion.last_x = ix;
+    motion.last_y = iy;
+    motion.last_flag = iff;
+    if (elapsed >= duration) motion.finished = 1;
+    OTAObjectConstructorUpdates = (0 + OTAObjectConstructorUpdates) + 1;
+    return %[updated:1, blocked:0, code:''];
+}
+
+function OTAObjectConstructorUpdateAll(manager, now)
+{
+    var updated = 0;
+    var blocked = 0;
+    var released = 0;
+    var code = '';
+    var i = 0;
+    while (i < OTAObjectConstructorRegistry.count)
+    {
+        var motion = OTAObjectConstructorRegistry[i];
+        if (OTAOCMissing(motion))
+        {
+            i = i + 1;
+            continue;
+        }
+        if (motion.released == 1)
+        {
+            released = released + 1;
+            i = i + 1;
+            continue;
+        }
+        if (!OTAOCMissing(manager) && !OTAOCMissing(motion.manager) && motion.manager != manager)
+        {
+            i = i + 1;
+            continue;
+        }
+        var r = OTAObjectConstructorUpdateMotion(motion, now);
+        updated = updated + r.updated;
+        if (r.blocked == 1)
+        {
+            blocked = blocked + 1;
+            motion.update_blocked = 1;
+            motion.last_error = OTAOCText(r.code);
+            if (code == '') code = OTAOCText(r.code);
+        }
+        i = i + 1;
+    }
+    if (blocked > 0)
+    {
+        OTAObjectConstructorUpdateBlocked = (0 + OTAObjectConstructorUpdateBlocked) + blocked;
+        OTAObjectConstructorLastError = code;
+    }
+    return %[updated:updated, blocked:blocked, released:released, code:code];
+}
+
+function OTAObjectConstructorReleaseAll(manager)
+{
+    var n = 0;
+    var i = 0;
+    while (i < OTAObjectConstructorRegistry.count)
+    {
+        var motion = OTAObjectConstructorRegistry[i];
+        if (!OTAOCMissing(motion) && motion.released != 1)
+        {
+            if (OTAOCMissing(manager) || OTAOCMissing(motion.manager) || motion.manager == manager)
+            {
+                n = n + OTAObjectConstructorDestroy(motion);
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+function OTAObjectConstructorGetState(handle)
+{
+    var motion = OTAObjectConstructorResolve(handle);
+    if (OTAOCMissing(motion)) return %[ok:0, code:'OTA_OBJECT_CONSTRUCTOR_HANDLE_UNKNOWN'];
+    return %[
+        ok:1,
+        schema:'ota-object-constructor-state/1',
+        version:OTAObjectConstructorVersion,
+        handle:motion.handle,
+        source:motion.source,
+        branch:motion.branch,
+        struct_size:motion.struct_size,
+        target:motion.target,
+        attached:motion.attached,
+        started:motion.started,
+        finished:motion.finished,
+        released:motion.released,
+        interval:motion.field30,
+        duration:motion.field58,
+        count:motion.points.count,
+        points:motion.points,
+        flags:motion.field48,
+        field30:motion.field30,
+        field34:motion.field34,
+        field38_double:motion.field38_double,
+        field4c:motion.field4c,
+        field4d:motion.field4d,
+        field4e:motion.field4e,
+        field4f:motion.field4f,
+        field2f:motion.field2f,
+        field30_known:motion.field30_known,
+        field34_known:motion.field34_known,
+        field4c_known:motion.field4c_known,
+        field4d_known:motion.field4d_known,
+        field4e_known:motion.field4e_known,
+        field4f_known:motion.field4f_known,
+        field2f_known:motion.field2f_known,
+        easing_known:motion.easing_known,
+        easing_model:motion.easing_model,
+        target_layer_present:(OTAOCMissing(motion.target_layer) ? 0 : 1),
+        target_x:(OTAOCMissing(motion.target_layer) ? 0 : (0 + motion.target_layer.left)),
+        target_y:(OTAOCMissing(motion.target_layer) ? 0 : (0 + motion.target_layer.top)),
+        last_x:motion.last_x,
+        last_y:motion.last_y,
+        last_flag:motion.last_flag,
+        update_blocked:motion.update_blocked,
+        last_error:motion.last_error
+    ];
+}
+
+function OTAObjectConstructorClassify(words)
+{
+    if (OTAOCMissing(words) || words.count < 8)
+        throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_FRAME_WORDS');
+    var target = OTAOCU32(words[0]);
+    var interval = OTAOCU32(words[1]);
+    var count = OTAOCU32(words[2]);
+    var pointer = OTAOCU32(words[3]);
+    var type = OTAOCU32(words[6]);
+    var branch = (type == 0xffff) ? 'short' : 'long';
+    var attach = 0;
+    if (target == 0) attach = 1;
+    else if (count == 0) attach = 1;
+    else if (interval == 0) attach = 0xfffffffe;
+    return %[
+        target:target,
+        interval:interval,
+        count:count,
+        points_pointer:pointer,
+        type:type,
+        branch:branch,
+        expected_attach:attach,
+        expected_return:(attach != 0) ? 0 : -1
+    ];
+}
+
+function OTAObjectConstructorSelfCheck()
+{
+    var checks = [];
+    var failed = 0;
+    var words = [0, 750, 1, 2048926140, 0, 0, 1, 0];
+    var c = OTAObjectConstructorClassify(words);
+    checks.push(%[name:'handles_42b250', ok:(OTAObjectConstructorHandles(0x42b250) == 1) ? 1 : 0, detail:'']);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'handles_42b0e0', ok:(OTAObjectConstructorHandles(0x42b0e0) == 1) ? 1 : 0, detail:'']);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'sibling70_not_claimed', ok:(OTAObjectConstructorHandles(0x42b3d0) == 0 && OTAObjectConstructorHandles(0x42b560) == 0) ? 1 : 0, detail:'']);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'observed_branch_long', ok:(c.branch == 'long') ? 1 : 0, detail:c.branch]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'observed_target_zero', ok:(c.target == 0) ? 1 : 0, detail:'' + c.target]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'observed_interval_750', ok:(c.interval == 750) ? 1 : 0, detail:'' + c.interval]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'observed_count_1', ok:(c.count == 1) ? 1 : 0, detail:'' + c.count]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'observed_attach_null', ok:(c.expected_attach == 1) ? 1 : 0, detail:'' + c.expected_attach]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'observed_return_zero', ok:(c.expected_return == 0) ? 1 : 0, detail:'' + c.expected_return]);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    checks.push(%[name:'struct_size_0x68', ok:(OTAObjectConstructorStructSize == 0x68) ? 1 : 0, detail:'']);
+    if (checks[checks.count - 1].ok != 1) failed = failed + 1;
+    var result = %[ok:(failed == 0) ? 1 : 0, failed:failed, checks:checks,
+        observed_frame:words, observed:c,
+        result_note:'classify-only; no guest memory read and no native execution'];
+    OTAOCLog('selfcheck result=' + ((failed == 0) ? 'PASS' : 'FAIL')
+        + ' failed=' + failed + ' checks=' + checks.count
+        + ' branch=' + c.branch + ' expected_return=' + c.expected_return);
+    return result;
+}
+
+function OTAObjectConstructorFieldContract()
+{
+    return [
+        %[offset:0x00, size:4, name:'vtable', status:'known', evidence:'0x469FE0 writes 0x512B88'],
+        %[offset:0x14, size:1, name:'state14', status:'known-zero', evidence:'0x469FE0 zeroes it'],
+        %[offset:0x18, size:4, name:'counter18', status:'unknown', evidence:'0x469FE0 zeroes; 0x46B500/0x46B920 decrement'],
+        %[offset:0x1c, size:4, name:'field1c', status:'unknown', evidence:'0x469FE0 zeroes; 0x46B500/0x46B920 compare'],
+        %[offset:0x20, size:4, name:'owner20', status:'unknown', evidence:'0x469FE0 zeroes; destructor clears'],
+        %[offset:0x24, size:4, name:'target_first', status:'unknown', evidence:'0x46A910 writes 0; 0x46AA60 reads'],
+        %[offset:0x28, size:4, name:'target_second', status:'unknown', evidence:'0x46A910 stores the target object'],
+        %[offset:0x2c, size:1, name:'target_relation', status:'unknown', evidence:'0x46A910 writes 0x46AA30 result'],
+        %[offset:0x2d, size:1, name:'attach_flag', status:'unknown', evidence:'0x46A910/0x46AA60 use'],
+        %[offset:0x2e, size:1, name:'started', status:'known', evidence:'0x46A910 writes 1 on success'],
+        %[offset:0x2f, size:1, name:'mode2f', status:'unknown', evidence:'constructor reads a stack word outside its nine args; not guessed'],
+        %[offset:0x30, size:4, name:'interval', status:'known', evidence:'0x469FE0 arg1; 0x46B740 divides by it; attach checks zero'],
+        %[offset:0x34, size:4, name:'field34', status:'unknown', evidence:'0x469FE0 arg4; update compares'],
+        %[offset:0x38, size:8, name:'easing_double', status:'unknown', evidence:'0x469FE0 args 6/7; 0x46A110 compares with 0.0'],
+        %[offset:0x40, size:4, name:'point_count', status:'known', evidence:'0x46A420/0x46A260/0x46A910 use'],
+        %[offset:0x44, size:4, name:'points', status:'known', evidence:'0x46A420 allocates 16 bytes per point'],
+        %[offset:0x48, size:4, name:'point_flags', status:'known', evidence:'0x46A420 allocates one byte per point'],
+        %[offset:0x4c, size:1, name:'flag4c', status:'unknown', evidence:'0x469FE0 arg5; 0x46A110 branches'],
+        %[offset:0x4d, size:1, name:'flag4d', status:'unknown', evidence:'0x469FE0 arg8; 0x46A910 compares 2'],
+        %[offset:0x4e, size:1, name:'flag4e', status:'unknown', evidence:'0x469FE0 arg9; 0x46A910 checks point count'],
+        %[offset:0x4f, size:1, name:'flag4f', status:'unknown', evidence:'0x46A910 tail loop flag'],
+        %[offset:0x50, size:1, name:'first_update_latch', status:'known', evidence:'0x46A110 clears after storing +0x54'],
+        %[offset:0x54, size:4, name:'start_tick', status:'known', evidence:'0x46A110/0x46B500 use'],
+        %[offset:0x58, size:4, name:'duration', status:'known', evidence:'0x46A510 sets (count-1)*interval; 0x46A110 compares'],
+        %[offset:0x5c, size:4, name:'temp5c', status:'known', evidence:'0x46A510 allocates; destructor frees'],
+        %[offset:0x60, size:4, name:'temp60', status:'known', evidence:'0x46A510 allocates; destructor frees']
+    ];
+}
+
+function OTAObjectConstructorDescribe()
+{
+    var live = 0;
+    var i = 0;
+    while (i < OTAObjectConstructorRegistry.count)
+    {
+        var m = OTAObjectConstructorRegistry[i];
+        if (!OTAOCMissing(m) && m.released != 1) live = live + 1;
+        i = i + 1;
+    }
+    return %[
+        schema:'ota-object-constructor-native/1',
+        version:OTAObjectConstructorVersion,
+        installed:1,
+        primary:OTAObjectConstructorPrimary,
+        string_overload:OTAObjectConstructorString,
+        sibling70_blocked:[OTAObjectConstructorSibling70String, OTAObjectConstructorSibling70Array],
+        calls:OTAObjectConstructorCalls,
+        created:OTAObjectConstructorCreated,
+        attached:OTAObjectConstructorAttached,
+        failed:OTAObjectConstructorFailed,
+        blocked:OTAObjectConstructorBlocked,
+        live:live,
+        updates:OTAObjectConstructorUpdates,
+        update_blocked:OTAObjectConstructorUpdateBlocked,
+        last:OTAObjectConstructorLast,
+        last_error:OTAObjectConstructorLastError,
+        system_route_installed:OTAObjectConstructorSystemRouteInstalled,
+        handles:[OTAObjectConstructorPrimary, OTAObjectConstructorString],
+        policy:'0x42B250/0x42B0E0 read the raw native frame; null target/empty points/zero interval follows the native failure branch and returns 0; non-null target resolves only the existing R resource state/layer; unknown flags/easing block instead of a guessed mutation',
+        field_contract:OTAObjectConstructorFieldContract()
+    ];
+}
+
+// Optional adapter for a host that cannot add the route to its own system
+// manager module.  It wraps both the handle predicate and the invoke pair so
+// the existing OTA system-manager adapter actually routes 0x42B250 here.
+// Nothing is installed automatically; 39/10 may call this after the system
+// manager globals exist, or use the direct route in support_delta.json.
+function OTAObjectConstructorSystemHandles(address)
+{
+    if (OTAObjectConstructorHandles(address) == 1) return 1;
+    if (OTAOCIsFunction(OTAObjectConstructorOriginalSystemHandles) == 1)
+        return OTAObjectConstructorOriginalSystemHandles(address);
+    return 0;
+}
+
+function OTAObjectConstructorSystemInvoke(world, address, frame)
+{
+    if (OTAObjectConstructorHandles(address) == 1)
+        return OTAObjectConstructorInvoke(world, address, frame);
+    if (OTAOCIsFunction(OTAObjectConstructorOriginalSystemInvoke) == 1)
+        return OTAObjectConstructorOriginalSystemInvoke(world, address, frame);
+    throw new global.Exception('OTA_OBJECT_CONSTRUCTOR_SYSTEM_ORIGINAL_MISSING');
+}
+
+function OTAObjectConstructorInstallSystemRoute()
+{
+    if (OTAObjectConstructorSystemRouteInstalled == 1) return 1;
+    var handles = OTAOCGlobal('OTASystemManagerNativeHandles');
+    var invoke = OTAOCGlobal('OTASystemManagerNativeInvoke');
+    if (OTAOCIsFunction(handles) != 1 || OTAOCIsFunction(invoke) != 1)
+    {
+        OTAObjectConstructorLastError = 'OTA_OBJECT_CONSTRUCTOR_SYSTEM_MANAGER_MISSING';
+        return 0;
+    }
+    OTAObjectConstructorOriginalSystemHandles = handles;
+    OTAObjectConstructorOriginalSystemInvoke = invoke;
+    global.OTASystemManagerNativeHandles = OTAObjectConstructorSystemHandles;
+    global.OTASystemManagerNativeInvoke = OTAObjectConstructorSystemInvoke;
+    OTAObjectConstructorSystemRouteInstalled = 1;
+    OTAOCLog('system route installed handles=0x42B250/0x42B0E0');
+    return 1;
+}
+
+function OTAObjectConstructorInstall()
+{
+    global.OTAObjectConstructorHandles = OTAObjectConstructorHandles;
+    global.OTAObjectConstructorInvoke = OTAObjectConstructorInvoke;
+    global.OTAObjectConstructorResolve = OTAObjectConstructorResolve;
+    global.OTAObjectConstructorGetState = OTAObjectConstructorGetState;
+    global.OTAObjectConstructorDescribe = OTAObjectConstructorDescribe;
+    global.OTAObjectConstructorSelfCheck = OTAObjectConstructorSelfCheck;
+    global.OTAObjectConstructorUpdateAll = OTAObjectConstructorUpdateAll;
+    global.OTAObjectConstructorReleaseAll = OTAObjectConstructorReleaseAll;
+    global.OTAObjectConstructorDestroy = OTAObjectConstructorDestroy;
+    global.OTAObjectConstructorInstall = OTAObjectConstructorInstall;
+    global.OTAObjectConstructorInstallSystemRoute = OTAObjectConstructorInstallSystemRoute;
+    global.OTAObjectConstructorFieldContract = OTAObjectConstructorFieldContract;
+    OTAOCLog('installed version=' + OTAObjectConstructorVersion
+        + ' primary=0x42B250 string=0x42B0E0');
+    return 1;
+}
+
+OTAObjectConstructorInstall();

@@ -1,0 +1,866 @@
+// r_scene_system_manager_source_adapter.tjs
+// -----------------------------------------------------------------------------
+// R manager (0x530C98) source adapter for real 0x88 resource objects.
+//
+// This is an independent adapter around the frozen manager module
+// (r_scene_system_manager_native.tjs) and the resource module
+// (r_scene_system_resource_native.tjs).  It does not modify either module and
+// does not fabricate a second manager or a second resource arena.
+//
+// Proven source facts used here
+//   0x41E740 creates a fresh 0x88 object and writes vtable 0x5197F4
+//   (0x4540B0).  The vtable +0x04 entry is 0x454960 which returns AL=4; the
+//   same type getter is cast by 0x41D860.  The 0x88 +0x24/+0x28 fields are the
+//   resource width/height and +0x18 is the optional owner-link field used by
+//   0x469380.  The catalog offset_x/offset_y are the signed ELG anchor values
+//   decoded by elg2png.Reader type 1/2 (s16 at header +4/+6 or +9/+11); the
+//   resource module carries them as HandleFacts.offset_x/offset_y.
+//
+// Manager callback contract consumed here
+//   RSceneSystemManagerInstall/SetSourceAdapter accept
+//     type(handle) -> u32, position(handle) -> %[x,y], special(handle) -> 0/1.
+//   The manager calls the type resolver first; an unresolved type is the
+//   0xFFFFFFFF sentinel and CreateFromFrame stays fail-closed.  This adapter
+//   deliberately returns the sentinel for foreign vtables and never returns a
+//   guessed/default 0 type.
+//
+// Scope boundary
+//   * The original 0x469260 also invokes source vtable +0x20 and, for mode 2,
+//     source vtable +0x2C and source+0x44/+0x48.  On the 0x88 surface class
+//     +0x20 is the color-key setter (0x4567E0), not a type getter; this adapter
+//     does NOT claim that wrapper-layer interface.  It uses the proven class
+//     type getter (+0x04) and reports the difference in status.
+//   * Mode-2 source positioning is not claimed; position here is the real ELG
+//     anchor carried by the resource facts, for all modes.
+//   * The adapter owns no pixels and no manager list; release is ordered
+//     manager.dependents first, resource object second.
+// -----------------------------------------------------------------------------
+
+var RSceneSystemManagerSourceAdapterVersion = 'r-scene-system-manager-source-adapter/4-container';
+var RSceneSystemManagerSourceAdapterResourceVtable = 0x5197f4;
+var RSceneSystemManagerSourceAdapterWrapperVtable = 0x519854;
+var RSceneSystemManagerSourceAdapterWrapperBitmapOffset = 0x1c;
+var RSceneSystemManagerSourceAdapterWrapperXOffset = 0x0c;
+var RSceneSystemManagerSourceAdapterWrapperYOffset = 0x10;
+var RSceneSystemManagerSourceAdapterWrapperVisibleOffset = 0x08;
+var RSceneSystemManagerSourceAdapterWrapperRectOffset = 0x24;
+var RSceneSystemManagerSourceAdapterWrapperSize = 0xc0;
+var RSceneSystemManagerSourceAdapterResourceType = 4;
+var RSceneSystemManagerSourceAdapterUnresolved = 0xffffffff;
+var RSceneSystemManagerSourceAdapterServices = [];
+
+function RSceneSystemManagerSourceAdapterGlobal(name)
+{
+    try { return global[name]; } catch (e) { return void; }
+}
+
+function RSceneSystemManagerSourceAdapterMissing(value)
+{
+    var t = typeof value;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || value === null);
+}
+
+function RSceneSystemManagerSourceAdapterIsFunction(value)
+{
+    if (RSceneSystemManagerSourceAdapterMissing(value)) return 0;
+    try { if (value instanceof 'Function') return 1; } catch (e) { }
+    var t = typeof value;
+    return (t == 'Function' || t == 'function') ? 1 : 0;
+}
+
+function RSceneSystemManagerSourceAdapterIsObject(value)
+{
+    if (RSceneSystemManagerSourceAdapterMissing(value)) return 0;
+    try { if (value instanceof 'Object') return 1; } catch (e) { }
+    return (typeof value == 'Object');
+}
+
+function RSceneSystemManagerSourceAdapterIsInteger(value)
+{
+    return (typeof value == 'Integer');
+}
+
+function RSceneSystemManagerSourceAdapterIsNumber(value)
+{
+    var t = typeof value;
+    return (t == 'Integer' || t == 'Real');
+}
+
+function RSceneSystemManagerSourceAdapterText(value, fallback)
+{
+    if (RSceneSystemManagerSourceAdapterMissing(value)) return fallback;
+    try { return '' + value; } catch (e) { return fallback; }
+}
+
+function RSceneSystemManagerSourceAdapterExceptionText(e)
+{
+    try { return '' + ((typeof e == 'Object') ? e.message : e); }
+    catch (e2) { return 'exception'; }
+}
+
+function RSceneSystemManagerSourceAdapterLog(code, detail)
+{
+    try { Debug.message('[SYS-MGR-SRC][' + code + '] ' + detail); } catch (e) { }
+}
+
+// The class type is a static property of the proven vtable, not a fixture
+// value.  0x454960 returns AL=4 for vtable 0x5197F4; 0x41D860 accepts the
+// same 4..10 class band.  Unknown vtables stay unresolved.
+function RSceneSystemManagerSourceAdapterTypeFromVtable(vtable)
+{
+    if (!RSceneSystemManagerSourceAdapterIsInteger(vtable))
+        return RSceneSystemManagerSourceAdapterUnresolved;
+    if ((vtable & 0xffffffff) != RSceneSystemManagerSourceAdapterResourceVtable)
+        return RSceneSystemManagerSourceAdapterUnresolved;
+    return RSceneSystemManagerSourceAdapterResourceType;
+}
+
+class RSceneSystemManagerSourceAdapterService
+{
+    var version;
+    var world;
+    var memory;
+    var require_source_resolution;
+    var installs;
+    var type_resolved;
+    var type_unknown;
+    var wrapper_resolved;
+    var wrapper_unknown;
+    var position_resolved;
+    var position_unknown;
+    var layer_resolved;
+    var layer_unknown;
+    var special_true;
+    var special_false;
+    var special_unknown;
+    var releases;
+    var double_release;
+    var last_type;
+    var last_position;
+    var last_layer;
+    var last_kind;
+    var last_wrapper;
+    var last_special;
+    var last_release;
+    var last_error;
+    var released;
+
+    function RSceneSystemManagerSourceAdapterService(world, options)
+    {
+        this.version = RSceneSystemManagerSourceAdapterVersion;
+        this.world = world;
+        this.memory = RSceneSystemManagerSourceAdapterMissing(world) ? void : world.memory;
+        this.require_source_resolution = 1;
+        this.installs = 0;
+        this.type_resolved = 0;
+        this.type_unknown = 0;
+        this.wrapper_resolved = 0;
+        this.wrapper_unknown = 0;
+        this.position_resolved = 0;
+        this.position_unknown = 0;
+        this.layer_resolved = 0;
+        this.layer_unknown = 0;
+        this.special_true = 0;
+        this.special_false = 0;
+        this.special_unknown = 0;
+        this.releases = 0;
+        this.double_release = 0;
+        this.last_type = void;
+        this.last_position = void;
+        this.last_layer = void;
+        this.last_kind = '';
+        this.last_wrapper = 0;
+        this.last_special = void;
+        this.last_release = void;
+        this.last_error = '';
+        this.released = %[];
+        if (!RSceneSystemManagerSourceAdapterMissing(options)
+            && RSceneSystemManagerSourceAdapterIsObject(options)
+            && RSceneSystemManagerSourceAdapterIsInteger(options.require_source_resolution))
+            this.require_source_resolution = options.require_source_resolution ? 1 : 0;
+    }
+
+    function recordError(code, detail)
+    {
+        this.last_error = '' + code + ':' + ('' + detail);
+        RSceneSystemManagerSourceAdapterLog('ERROR', this.last_error);
+    }
+
+    function read32(address)
+    {
+        if (RSceneSystemManagerSourceAdapterMissing(this.memory))
+            return void;
+        try { return global.RMemoryRead32(this.memory, address & 0xffffffff); }
+        catch (e) { return void; }
+    }
+
+    function resourceFacts(handle)
+    {
+        var fn = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemResourceHandleFacts');
+        if (RSceneSystemManagerSourceAdapterIsFunction(fn) != 1)
+            return %[ok:0, code:'SOURCE_RESOURCE_MODULE_MISSING'];
+        try { return fn(this.world, handle & 0xffffffff); }
+        catch (e)
+        {
+            return %[ok:0, code:'SOURCE_RESOURCE_FACTS_EXCEPTION',
+                detail:RSceneSystemManagerSourceAdapterExceptionText(e)];
+        }
+    }
+
+    function objectVtable(handle)
+    {
+        var vtable = this.read32(handle);
+        if (!RSceneSystemManagerSourceAdapterIsInteger(vtable))
+        {
+            this.recordError('SOURCE_OBJECT_UNREADABLE', 'handle=' + handle);
+            return void;
+        }
+        return vtable & 0xffffffff;
+    }
+
+    // Resolve either a direct 0x88 image (vtable 0x5197F4) or the real 0xC0
+    // wrapper child created by 0x424110 (vtable 0x519854).  The wrapper owns
+    // +0x1C bitmap/source, +0x0C/+0x10 destination x/y, +0x24..+0x30 source
+    // rect.  The underlying resource facts remain the only pixel/layer source.
+    function classify(handle)
+    {
+        if (!RSceneSystemManagerSourceAdapterIsInteger(handle))
+            return %[ok:0, code:'SOURCE_HANDLE_NOT_INTEGER'];
+        var h = handle & 0xffffffff;
+        if (h == 0) return %[ok:0, code:'SOURCE_HANDLE_ZERO'];
+        var vtable = this.objectVtable(h);
+        if (RSceneSystemManagerSourceAdapterMissing(vtable))
+            return %[ok:0, code:'SOURCE_OBJECT_UNREADABLE', handle:h];
+        if ((vtable & 0xffffffff) == RSceneSystemManagerSourceAdapterWrapperVtable)
+        {
+            var bitmap = this.read32((h + RSceneSystemManagerSourceAdapterWrapperBitmapOffset) & 0xffffffff);
+            if (RSceneSystemManagerSourceAdapterMissing(bitmap))
+                return %[ok:0, code:'SOURCE_WRAPPER_UNREADABLE', handle:h, vtable:vtable];
+            if (bitmap == 0)
+                return %[ok:0, code:'SOURCE_WRAPPER_BITMAP_ZERO', handle:h, vtable:vtable];
+            var bitmapVtable = this.objectVtable(bitmap & 0xffffffff);
+            if (RSceneSystemManagerSourceAdapterMissing(bitmapVtable)
+                || (bitmapVtable & 0xffffffff) != RSceneSystemManagerSourceAdapterResourceVtable)
+                return %[ok:0, code:'SOURCE_WRAPPER_BITMAP_CLASS_UNKNOWN',
+                    handle:h, wrapper_vtable:vtable, bitmap:bitmap & 0xffffffff,
+                    bitmap_vtable:(RSceneSystemManagerSourceAdapterMissing(bitmapVtable) ? 0 : bitmapVtable)];
+            var facts = this.resourceFacts(bitmap & 0xffffffff);
+            if (facts.ok != 1)
+                return %[ok:0, code:'SOURCE_WRAPPER_BITMAP_FACTS_UNKNOWN',
+                    handle:h, bitmap:bitmap & 0xffffffff, detail:facts.code];
+            var wx = this.read32((h + RSceneSystemManagerSourceAdapterWrapperXOffset) & 0xffffffff);
+            var wy = this.read32((h + RSceneSystemManagerSourceAdapterWrapperYOffset) & 0xffffffff);
+            if (RSceneSystemManagerSourceAdapterMissing(wx)
+                || RSceneSystemManagerSourceAdapterMissing(wy))
+                return %[ok:0, code:'SOURCE_WRAPPER_POSITION_UNREADABLE', handle:h];
+            var wr = [];
+            var i = 0;
+            while (i < 4)
+            {
+                var component = this.read32((h + RSceneSystemManagerSourceAdapterWrapperRectOffset + i * 4) & 0xffffffff);
+                if (RSceneSystemManagerSourceAdapterMissing(component))
+                    return %[ok:0, code:'SOURCE_WRAPPER_RECT_UNREADABLE', handle:h];
+                wr.push(component & 0xffffffff);
+                i = i + 1;
+            }
+            var visible = this.read32((h + RSceneSystemManagerSourceAdapterWrapperVisibleOffset) & 0xffffffff);
+            this.wrapper_resolved = this.wrapper_resolved + 1;
+            this.last_kind = 'wrapper';
+            this.last_wrapper = h;
+            return %[ok:1, kind:'wrapper', handle:h, vtable:vtable & 0xffffffff,
+                wrapper:h, bitmap:bitmap & 0xffffffff, bitmap_vtable:bitmapVtable & 0xffffffff,
+                bitmap_facts:facts, x:(wx | 0), y:(wy | 0),
+                layer:facts.layer, source_rect:wr,
+                visible:(RSceneSystemManagerSourceAdapterMissing(visible) ? 0 : (visible & 0xff))];
+        }
+        if ((vtable & 0xffffffff) != RSceneSystemManagerSourceAdapterResourceVtable)
+            return %[ok:0, code:'SOURCE_VTABLE_UNKNOWN', handle:h, vtable:vtable & 0xffffffff];
+        var facts = this.resourceFacts(h);
+        if (facts.ok != 1)
+            return %[ok:0, code:'SOURCE_RESOURCE_FACTS_UNKNOWN', handle:h, detail:facts.code];
+        this.last_kind = 'bitmap';
+        this.last_wrapper = 0;
+        return %[ok:1, kind:'bitmap', handle:h, vtable:vtable & 0xffffffff,
+            wrapper:0, bitmap:h, bitmap_vtable:vtable & 0xffffffff,
+            bitmap_facts:facts,
+            x:(0 + facts.offset_x) | 0, y:(0 + facts.offset_y) | 0,
+            layer:facts.layer, source_rect:[0, 0, facts.width, facts.height],
+            visible:1];
+    }
+
+
+    function resolveType(handle)
+    {
+        var c = this.classify(handle);
+        if (c.ok != 1)
+        {
+            this.type_unknown = this.type_unknown + 1;
+            if (c.kind == 'wrapper')
+                this.wrapper_unknown = this.wrapper_unknown + 1;
+            this.recordError('SOURCE_TYPE_RESOURCE_UNKNOWN', c.code);
+            return RSceneSystemManagerSourceAdapterUnresolved;
+        }
+        var type = RSceneSystemManagerSourceAdapterResourceType;
+        this.type_resolved = this.type_resolved + 1;
+        this.last_type = %[handle:c.handle, type:type, vtable:c.vtable,
+            kind:c.kind, wrapper:c.wrapper, bitmap:c.bitmap,
+            layer:c.layer,
+            basis:(c.kind == 'wrapper'
+                ? '0x424110 wrapper +0x1C -> 0x88 vtable 0x5197F4 -> class 4'
+                : '0x454960 class type getter (+0x04 = 4)')];
+        return type;
+    }
+
+    // Called by the manager as source_position_resolver(source).  x/y are the
+    // real signed ELG anchor values carried by the resource catalog; a missing
+    // or non-integer value is reported, not replaced with 0.
+    function resolvePosition(handle)
+    {
+        var c = this.classify(handle);
+        if (c.ok != 1)
+        {
+            this.position_unknown = this.position_unknown + 1;
+            this.recordError('SOURCE_POSITION_RESOURCE_UNKNOWN', c.code);
+            return void;
+        }
+        var x = (0 + c.x) | 0;
+        var y = (0 + c.y) | 0;
+        this.position_resolved = this.position_resolved + 1;
+        this.last_position = %[handle:c.handle, x:x, y:y, kind:c.kind,
+            wrapper:c.wrapper, bitmap:c.bitmap, layer:c.layer,
+            basis:(c.kind == 'wrapper'
+                ? '0x424110 wrapper +0x0C/+0x10 destination x/y'
+                : 'ELG signed anchor offset_x/offset_y via HandleFacts')];
+        return %[x:x, y:y];
+    }
+
+    // Manager metadata resolver: gives the descriptor the real wrapper/bitmap
+    // identity without claiming a guest manager field or draw.
+    function resolveMeta(handle)
+    {
+        var c = this.classify(handle);
+        if (c.ok != 1) return %[ok:0, code:c.code];
+        return %[ok:1, kind:c.kind, wrapper:c.wrapper, bitmap:c.bitmap,
+            vtable:c.vtable, bitmap_vtable:c.bitmap_vtable,
+            layer:c.layer, source_rect:c.source_rect,
+            visible:c.visible,
+            owner_kind:(c.kind == 'wrapper' ? 'system_424110_row' : 'resource_object')];
+    }
+
+    // Real pixel layer carried by the underlying 0x88 resource facts.  This is
+    // metadata for the manager consumer; it does not claim manager drawing.
+    function resolveLayer(handle)
+    {
+        var c = this.classify(handle);
+        if (c.ok != 1 || !RSceneSystemManagerSourceAdapterIsInteger(c.layer))
+        {
+            this.layer_unknown = this.layer_unknown + 1;
+            this.recordError('SOURCE_LAYER_UNKNOWN', c.code + ' layer=' + c.layer);
+            return RSceneSystemManagerSourceAdapterUnresolved;
+        }
+        this.layer_resolved = this.layer_resolved + 1;
+        this.last_layer = %[handle:c.handle, layer:c.layer, kind:c.kind,
+            wrapper:c.wrapper, bitmap:c.bitmap,
+            basis:'RSceneSystemResourceHandleFacts.layer'];
+        return c.layer;
+    }
+
+    // Exact read-only form of 0x469380: source+0x18 -> +0x0C -> +0x1C == first
+    // pointer.  A zero/missing owner link returns 0; unreadable memory is
+    // reported as unknown and left to the manager's default.
+    function resolveSpecial(handle)
+    {
+        var c = this.classify(handle);
+        if (c.ok != 1)
+        {
+            this.special_unknown = this.special_unknown + 1;
+            this.recordError('SOURCE_SPECIAL_UNREADABLE', c.code);
+            return void;
+        }
+        var h = c.handle;
+        var owner = this.read32((h + 0x18) & 0xffffffff);
+        if (RSceneSystemManagerSourceAdapterMissing(owner))
+        {
+            this.special_unknown = this.special_unknown + 1;
+            this.recordError('SOURCE_SPECIAL_UNREADABLE', 'handle=' + h + ' field18');
+            return void;
+        }
+        if (owner == 0)
+        {
+            this.special_false = this.special_false + 1;
+            this.last_special = %[handle:h, special:0, kind:c.kind,
+                basis:'0x469380 field18 zero'];
+            return 0;
+        }
+        var link = this.read32((owner & 0xffffffff) + 0x0c);
+        if (RSceneSystemManagerSourceAdapterMissing(link))
+        {
+            this.special_unknown = this.special_unknown + 1;
+            this.recordError('SOURCE_SPECIAL_UNREADABLE', 'handle=' + h + ' owner+0c');
+            return void;
+        }
+        if (link == 0)
+        {
+            this.special_false = this.special_false + 1;
+            this.last_special = %[handle:h, special:0, kind:c.kind,
+                basis:'0x469380 owner+0c zero'];
+            return 0;
+        }
+        var back = this.read32((link & 0xffffffff) + 0x1c);
+        if (RSceneSystemManagerSourceAdapterMissing(back))
+        {
+            this.special_unknown = this.special_unknown + 1;
+            this.recordError('SOURCE_SPECIAL_UNREADABLE', 'handle=' + h + ' link+1c');
+            return void;
+        }
+        var special = ((back & 0xffffffff) == (owner & 0xffffffff)) ? 1 : 0;
+        if (special == 1) this.special_true = this.special_true + 1;
+        else this.special_false = this.special_false + 1;
+        this.last_special = %[handle:h, special:special, kind:c.kind,
+            basis:'0x469380 owner/link backref'];
+        return special;
+    }
+
+    // Lifecycle: manager cancel of dependent effect objects first, then the
+    // resource module releases the 0x88 object.  A second call is refused and
+    // counted; it never double-frees.
+    function releaseHandle(handle)
+    {
+        if (!RSceneSystemManagerSourceAdapterIsInteger(handle))
+            return %[ok:0, code:'SOURCE_RELEASE_HANDLE_INVALID', cancelled:0, release_code:-1];
+        var h = handle & 0xffffffff;
+        if (!RSceneSystemManagerSourceAdapterMissing(this.released['' + h])
+            && this.released['' + h] == 1)
+        {
+            this.double_release = this.double_release + 1;
+            this.recordError('SOURCE_HANDLE_ALREADY_RELEASED', h);
+            return %[ok:0, code:'SOURCE_HANDLE_ALREADY_RELEASED', handle:h,
+                cancelled:0, release_code:-1];
+        }
+        var c = this.classify(h);
+        if (c.ok != 1)
+        {
+            this.recordError('SOURCE_RELEASE_HANDLE_UNKNOWN', c.code);
+            return %[ok:0, code:'SOURCE_RELEASE_HANDLE_UNKNOWN', handle:h,
+                detail:c.code, cancelled:0, release_code:-1];
+        }
+        var cancelled = 0;
+        var managerRelease = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemManagerReleaseSource');
+        if (RSceneSystemManagerSourceAdapterIsFunction(managerRelease) == 1)
+        {
+            try { cancelled = managerRelease(this.world, h); }
+            catch (eManager)
+            {
+                this.recordError('SOURCE_MANAGER_RELEASE_FAILED',
+                    RSceneSystemManagerSourceAdapterExceptionText(eManager));
+                return %[ok:0, code:'SOURCE_MANAGER_RELEASE_FAILED', handle:h,
+                    cancelled:0, release_code:-1];
+            }
+        }
+        var removed = 0;
+        var managerRemove = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemManagerRemoveSource');
+        if (RSceneSystemManagerSourceAdapterIsFunction(managerRemove) == 1)
+        {
+            try { removed = managerRemove(this.world, h); }
+            catch (eRemove)
+            {
+                this.recordError('SOURCE_MANAGER_REMOVE_FAILED',
+                    RSceneSystemManagerSourceAdapterExceptionText(eRemove));
+                return %[ok:0, code:'SOURCE_MANAGER_REMOVE_FAILED', handle:h,
+                    cancelled:cancelled, release_code:-1];
+            }
+        }
+        var releaseCode = -1;
+        if (c.kind == 'wrapper')
+        {
+            // App-container ownership first: the container's +0x284 list owns
+            // the 424110 child membership and invokes the real 424110 release.
+            var containerRelease = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemAppContainerRelease');
+            var containerStatus = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemAppContainerStatus');
+            if (RSceneSystemManagerSourceAdapterIsFunction(containerRelease) == 1
+                && RSceneSystemManagerSourceAdapterIsFunction(containerStatus) == 1)
+            {
+                var cst = void;
+                try { cst = containerStatus(this.world); } catch (eCst) { cst = void; }
+                if (!RSceneSystemManagerSourceAdapterMissing(cst) && cst.ok == 1
+                    && cst.installed == 1)
+                {
+                    var cRelease = void;
+                    try { cRelease = containerRelease(this.world, 'wrapper', h); }
+                    catch (eContainerRelease)
+                    {
+                        this.recordError('SOURCE_CONTAINER_RELEASE_EXCEPTION',
+                            RSceneSystemManagerSourceAdapterExceptionText(eContainerRelease));
+                        return %[ok:0, code:'SOURCE_CONTAINER_RELEASE_EXCEPTION', handle:h,
+                            cancelled:cancelled, release_code:-1];
+                    }
+                    if (!RSceneSystemManagerSourceAdapterMissing(cRelease)
+                        && cRelease.ok == 1)
+                    {
+                        this.released['' + h] = 1;
+                        this.releases = this.releases + 1;
+                        this.last_release = %[handle:h, kind:'wrapper', wrapper:h, bitmap:c.bitmap,
+                            cancelled:cancelled, removed:removed, release_code:0,
+                            release_backend:'app_container',
+                            order:'manager.dependents->app_container.wrapper->424110.release'];
+                        return %[ok:1, code:'SOURCE_WRAPPER_RELEASED', handle:h,
+                            kind:'wrapper', wrapper:h, bitmap:c.bitmap,
+                            cancelled:cancelled, removed:removed, release_code:0,
+                            release_backend:'app_container'];
+                    }
+                    if (RSceneSystemManagerSourceAdapterMissing(cRelease)
+                        || RSceneSystemManagerSourceAdapterMissing(cRelease.code)
+                        || ('' + cRelease.code) != 'APP_CONTAINER_RELEASE_ABSENT')
+                    {
+                        this.recordError('SOURCE_CONTAINER_RELEASE_FAILED',
+                            RSceneSystemManagerSourceAdapterMissing(cRelease)
+                                ? 'no-result' : ('' + cRelease.code));
+                        return %[ok:0, code:'SOURCE_CONTAINER_RELEASE_FAILED', handle:h,
+                            cancelled:cancelled, release_code:-1];
+                    }
+                }
+            }
+            // Draw-aware release: the object-family layer owner hides/removes
+            // the target Layer and detaches the child before retiring the
+            // 424110 row.  The wrapped 0x88 bitmap is NOT released here.
+            var objectRelease = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemEyecatchObjectReleaseHandle');
+            if (RSceneSystemManagerSourceAdapterIsFunction(objectRelease) == 1)
+            {
+                try { releaseCode = objectRelease(this.world, h); }
+                catch (eObjRelease)
+                {
+                    this.recordError('SOURCE_DRAW_RELEASE_EXCEPTION',
+                        RSceneSystemManagerSourceAdapterExceptionText(eObjRelease));
+                    return %[ok:0, code:'SOURCE_DRAW_RELEASE_EXCEPTION', handle:h,
+                        cancelled:cancelled, release_code:-1];
+                }
+                if (releaseCode != 0)
+                {
+                    this.recordError('SOURCE_DRAW_RELEASE_FAILED', releaseCode);
+                    return %[ok:0, code:'SOURCE_DRAW_RELEASE_FAILED', handle:h,
+                        cancelled:cancelled, release_code:releaseCode];
+                }
+                this.released['' + h] = 1;
+                this.releases = this.releases + 1;
+                this.last_release = %[handle:h, kind:'wrapper', wrapper:h, bitmap:c.bitmap,
+                    cancelled:cancelled, removed:removed, release_code:releaseCode,
+                    release_backend:'eyecatch_objects',
+                    order:'manager.dependents->eyecatch.layer.child->424110.row'];
+                return %[ok:1, code:'SOURCE_WRAPPER_RELEASED', handle:h,
+                    kind:'wrapper', wrapper:h, bitmap:c.bitmap,
+                    cancelled:cancelled, removed:removed, release_code:releaseCode,
+                    release_backend:'eyecatch_objects'];
+            }
+            // Fallback only when the draw/object-family backend is absent.
+            var wrapperRelease = RSceneSystemManagerSourceAdapterGlobal('RSceneSystem424110Release');
+            if (RSceneSystemManagerSourceAdapterIsFunction(wrapperRelease) != 1)
+            {
+                this.recordError('SOURCE_WRAPPER_RELEASE_MISSING', 'RSceneSystem424110Release');
+                return %[ok:0, code:'SOURCE_WRAPPER_RELEASE_MISSING', handle:h,
+                    cancelled:cancelled, release_code:-1];
+            }
+            try { releaseCode = wrapperRelease(this.world, h); }
+            catch (eWrapper)
+            {
+                this.recordError('SOURCE_WRAPPER_RELEASE_EXCEPTION',
+                    RSceneSystemManagerSourceAdapterExceptionText(eWrapper));
+                return %[ok:0, code:'SOURCE_WRAPPER_RELEASE_EXCEPTION', handle:h,
+                    cancelled:cancelled, release_code:-1];
+            }
+            if (releaseCode != 0)
+            {
+                this.recordError('SOURCE_WRAPPER_RELEASE_FAILED', releaseCode);
+                return %[ok:0, code:'SOURCE_WRAPPER_RELEASE_FAILED', handle:h,
+                    cancelled:cancelled, release_code:releaseCode];
+            }
+            this.released['' + h] = 1;
+            this.releases = this.releases + 1;
+            this.last_release = %[handle:h, kind:'wrapper', wrapper:h, bitmap:c.bitmap,
+                cancelled:cancelled, removed:removed, release_code:releaseCode,
+                order:'manager.dependents->424110.child'];
+            return %[ok:1, code:'SOURCE_WRAPPER_RELEASED', handle:h,
+                kind:'wrapper', wrapper:h, bitmap:c.bitmap,
+                cancelled:cancelled, removed:removed, release_code:releaseCode];
+        }
+        var releaseFn = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemResourceReleaseHandle');
+        if (RSceneSystemManagerSourceAdapterIsFunction(releaseFn) != 1)
+        {
+            this.recordError('SOURCE_RESOURCE_MODULE_MISSING', 'release');
+            return %[ok:0, code:'SOURCE_RESOURCE_MODULE_MISSING', handle:h,
+                cancelled:cancelled, release_code:-1];
+        }
+        try { releaseCode = releaseFn(this.world, h); }
+        catch (eRelease)
+        {
+            this.recordError('SOURCE_RESOURCE_RELEASE_EXCEPTION',
+                RSceneSystemManagerSourceAdapterExceptionText(eRelease));
+            return %[ok:0, code:'SOURCE_RESOURCE_RELEASE_EXCEPTION', handle:h,
+                cancelled:cancelled, release_code:-1];
+        }
+        if (releaseCode != 0)
+        {
+            this.recordError('SOURCE_RESOURCE_RELEASE_FAILED', releaseCode);
+            return %[ok:0, code:'SOURCE_RESOURCE_RELEASE_FAILED', handle:h,
+                cancelled:cancelled, release_code:releaseCode];
+        }
+        this.released['' + h] = 1;
+        this.releases = this.releases + 1;
+        this.last_release = %[handle:h, kind:'bitmap', cancelled:cancelled, removed:removed,
+            release_code:releaseCode,
+            order:'manager.dependents->resource.handle'];
+        return %[ok:1, code:'SOURCE_RELEASED', handle:h, kind:'bitmap',
+            cancelled:cancelled, removed:removed, release_code:releaseCode];
+    }
+
+    function status()
+    {
+        var managerStatus = void;
+        var managerStatusFn = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemManagerStatus');
+        if (RSceneSystemManagerSourceAdapterIsFunction(managerStatusFn) == 1)
+        {
+            try { managerStatus = managerStatusFn(this.world); } catch (e) { managerStatus = void; }
+        }
+        return %[
+            ok:1,
+            version:this.version,
+            world:this.world,
+            manager:managerStatus,
+            require_source_resolution:this.require_source_resolution,
+            installs:this.installs,
+            type_resolved:this.type_resolved,
+            type_unknown:this.type_unknown,
+            wrapper_resolved:this.wrapper_resolved,
+            wrapper_unknown:this.wrapper_unknown,
+            position_resolved:this.position_resolved,
+            position_unknown:this.position_unknown,
+            layer_resolved:this.layer_resolved,
+            layer_unknown:this.layer_unknown,
+            special_true:this.special_true,
+            special_false:this.special_false,
+            special_unknown:this.special_unknown,
+            releases:this.releases,
+            double_release:this.double_release,
+            last_type:this.last_type,
+            last_position:this.last_position,
+            last_layer:this.last_layer,
+            last_kind:this.last_kind,
+            last_wrapper:this.last_wrapper,
+            last_special:this.last_special,
+            last_release:this.last_release,
+            last_error:this.last_error,
+            resource_vtable:RSceneSystemManagerSourceAdapterResourceVtable,
+            wrapper_vtable:RSceneSystemManagerSourceAdapterWrapperVtable,
+            wrapper_size:RSceneSystemManagerSourceAdapterWrapperSize,
+            resource_type:RSceneSystemManagerSourceAdapterResourceType,
+            wrapper_bitmap_offset:RSceneSystemManagerSourceAdapterWrapperBitmapOffset,
+            original_slot_0x20_claimed:0,
+            wrapper_vtable_slot_claimed:0,
+            mode2_position_claimed:0
+        ];
+    }
+}
+
+function RSceneSystemManagerSourceAdapterRegister(service)
+{
+    if (RSceneSystemManagerSourceAdapterMissing(service)) return 0;
+    var i = 0;
+    while (i < RSceneSystemManagerSourceAdapterServices.count)
+    {
+        if (RSceneSystemManagerSourceAdapterServices[i] === service) return 1;
+        i = i + 1;
+    }
+    RSceneSystemManagerSourceAdapterServices.push(service);
+    return 1;
+}
+
+function RSceneSystemManagerSourceAdapterFind(world)
+{
+    var i = RSceneSystemManagerSourceAdapterServices.count - 1;
+    while (i >= 0)
+    {
+        var service = RSceneSystemManagerSourceAdapterServices[i];
+        if (!RSceneSystemManagerSourceAdapterMissing(service) && service.world === world)
+            return service;
+        i = i - 1;
+    }
+    return void;
+}
+
+function RSceneSystemManagerSourceAdapterFacts(world, handle)
+{
+    if (RSceneSystemManagerSourceAdapterMissing(world))
+        return %[ok:0, code:'SOURCE_WORLD_REQUIRED'];
+    if (!RSceneSystemManagerSourceAdapterIsInteger(handle))
+        return %[ok:0, code:'SOURCE_HANDLE_NOT_INTEGER'];
+    var h = handle & 0xffffffff;
+    var service = RSceneSystemManagerSourceAdapterFind(world);
+    if (RSceneSystemManagerSourceAdapterMissing(service))
+        service = new RSceneSystemManagerSourceAdapterService(world, %[]);
+    var c = service.classify(h);
+    if (c.ok != 1)
+        return %[ok:0, code:c.code, handle:h, classification:c];
+    var facts = c.bitmap_facts;
+    var special = void;
+    var specialBasis = '';
+    try
+    {
+        var owner = global.RMemoryRead32(world.memory, (h + 0x18) & 0xffffffff);
+        if (owner == 0)
+        {
+            special = 0;
+            specialBasis = '0x469380 field18 zero';
+        }
+        else
+        {
+            var link = global.RMemoryRead32(world.memory, (owner + 0x0c) & 0xffffffff);
+            if (link == 0)
+            {
+                special = 0;
+                specialBasis = '0x469380 owner+0c zero';
+            }
+            else
+            {
+                var back = global.RMemoryRead32(world.memory, (link + 0x1c) & 0xffffffff);
+                special = ((back & 0xffffffff) == (owner & 0xffffffff)) ? 1 : 0;
+                specialBasis = '0x469380 owner/link backref';
+            }
+        }
+    }
+    catch (eSpecial)
+    {
+        special = void;
+        specialBasis = 'unreadable';
+    }
+    return %[ok:1, handle:h, vtable:c.vtable, type:RSceneSystemManagerSourceAdapterResourceType,
+        kind:c.kind, wrapper:c.wrapper, bitmap:c.bitmap,
+        bitmap_vtable:c.bitmap_vtable,
+        type_basis:(c.kind == 'wrapper'
+            ? '0x424110 wrapper +0x1C -> 0x88 vtable 0x5197F4 -> class 4'
+            : '0x454960 class type getter (+0x04 = 4)'),
+        position:%[x:c.x, y:c.y],
+        position_basis:(c.kind == 'wrapper'
+            ? '0x424110 wrapper +0x0C/+0x10 destination x/y'
+            : 'ELG signed anchor offset_x/offset_y via HandleFacts'),
+        layer:c.layer,
+        layer_basis:'RSceneSystemResourceHandleFacts.layer',
+        source_rect:c.source_rect,
+        visible:c.visible,
+        special:special, special_basis:specialBasis,
+        facts:facts,
+        wrapper_size:RSceneSystemManagerSourceAdapterWrapperSize,
+        wrapper_bitmap_offset:RSceneSystemManagerSourceAdapterWrapperBitmapOffset,
+        owner_kind:(c.kind == 'wrapper' ? 'system_424110_row' : 'resource_object'),
+        original_slot_0x20_claimed:0,
+        wrapper_vtable_slot_claimed:0,
+        mode2_position_claimed:0];
+}
+
+// Install or re-attach.  If the manager is already installed, only the source
+// adapter is replaced; the frozen manager is not reinstalled.  If it is not
+// installed, this creates it with the same fail-closed default (1).
+function RSceneSystemManagerSourceAdapterInstall(world, options)
+{
+    if (RSceneSystemManagerSourceAdapterMissing(world)
+        || !RSceneSystemManagerSourceAdapterIsObject(world))
+        return %[ok:0, code:'SOURCE_WORLD_REQUIRED'];
+    if (RSceneSystemManagerSourceAdapterMissing(world.memory))
+        return %[ok:0, code:'SOURCE_MEMORY_REQUIRED'];
+    var managerInstall = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemManagerInstall');
+    var managerStatusFn = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemManagerStatus');
+    var managerSetAdapter = RSceneSystemManagerSourceAdapterGlobal('RSceneSystemManagerSetSourceAdapter');
+    if (RSceneSystemManagerSourceAdapterIsFunction(managerInstall) != 1
+        || RSceneSystemManagerSourceAdapterIsFunction(managerStatusFn) != 1
+        || RSceneSystemManagerSourceAdapterIsFunction(managerSetAdapter) != 1)
+        return %[ok:0, code:'SOURCE_MANAGER_MODULE_MISSING'];
+    var requireSource = 1;
+    var defaultEffectType = void;
+    if (!RSceneSystemManagerSourceAdapterMissing(options)
+        && RSceneSystemManagerSourceAdapterIsObject(options))
+    {
+        if (RSceneSystemManagerSourceAdapterIsInteger(options.require_source_resolution))
+            requireSource = options.require_source_resolution ? 1 : 0;
+        if (RSceneSystemManagerSourceAdapterIsInteger(options.default_effect_type))
+            defaultEffectType = options.default_effect_type & 0xffffffff;
+    }
+    var existing = RSceneSystemManagerSourceAdapterFind(world);
+    var service = RSceneSystemManagerSourceAdapterMissing(existing)
+        ? new RSceneSystemManagerSourceAdapterService(world,
+            %[require_source_resolution:requireSource])
+        : existing;
+    service.require_source_resolution = requireSource;
+    var adapter = %[];
+    adapter.type = service.resolveType incontextof service;
+    adapter.position = service.resolvePosition incontextof service;
+    adapter.layer = service.resolveLayer incontextof service;
+    adapter.meta = service.resolveMeta incontextof service;
+    adapter.special = service.resolveSpecial incontextof service;
+    adapter.require_source_resolution = requireSource;
+    var managerStatus = void;
+    try { managerStatus = managerStatusFn(world); }
+    catch (eStatus)
+    {
+        return %[ok:0, code:'SOURCE_MANAGER_STATUS_EXCEPTION',
+            detail:RSceneSystemManagerSourceAdapterExceptionText(eStatus)];
+    }
+    var already = 0;
+    var attached = void;
+    if (!RSceneSystemManagerSourceAdapterMissing(managerStatus) && managerStatus.installed == 1)
+    {
+        already = 1;
+        attached = managerSetAdapter(world, adapter);
+    }
+    else
+    {
+        var installOptions = %[
+            source_type_resolver:adapter.type,
+            source_position_resolver:adapter.position,
+            source_layer_resolver:adapter.layer,
+            source_meta_resolver:adapter.meta,
+            source_special_resolver:adapter.special,
+            require_source_resolution:requireSource
+        ];
+        if (!RSceneSystemManagerSourceAdapterMissing(defaultEffectType))
+            installOptions.default_effect_type = defaultEffectType;
+        attached = managerInstall(world, installOptions);
+    }
+    if (RSceneSystemManagerSourceAdapterMissing(attached) || attached.ok != 1)
+        return %[ok:0, code:'SOURCE_MANAGER_ATTACH_FAILED',
+            already:already, manager:attached];
+    service.installs = service.installs + 1;
+    RSceneSystemManagerSourceAdapterRegister(service);
+    var status = service.status();
+    RSceneSystemManagerSourceAdapterLog('INSTALL', 'already=' + already + ' require=' + requireSource
+        + ' manager=' + ((managerStatus.installed == 1) ? managerStatus.manager : 'new'));
+    return %[ok:1, code:'SOURCE_ADAPTER_INSTALLED', already:already,
+        service:service, adapter:adapter, status:status,
+        manager_attach:attached, manager_status:status.manager];
+}
+
+function RSceneSystemManagerSourceAdapterStatus(world)
+{
+    var service = RSceneSystemManagerSourceAdapterFind(world);
+    if (RSceneSystemManagerSourceAdapterMissing(service))
+        return %[ok:0, code:'SOURCE_ADAPTER_NOT_INSTALLED'];
+    return service.status();
+}
+
+function RSceneSystemManagerSourceAdapterReleaseHandle(world, handle)
+{
+    var service = RSceneSystemManagerSourceAdapterFind(world);
+    if (RSceneSystemManagerSourceAdapterMissing(service))
+    {
+        if (RSceneSystemManagerSourceAdapterMissing(world)
+            || !RSceneSystemManagerSourceAdapterIsObject(world)
+            || RSceneSystemManagerSourceAdapterMissing(world.memory))
+            return %[ok:0, code:'SOURCE_WORLD_REQUIRED'];
+        service = new RSceneSystemManagerSourceAdapterService(world, %[]);
+    }
+    return service.releaseHandle(handle);
+}
+
+// Alias named after the resource-side operation, for callers that do not know
+// the adapter's internal method naming.
+function RSceneSystemManagerSourceAdapterReleaseSource(world, handle)
+{
+    return RSceneSystemManagerSourceAdapterReleaseHandle(world, handle);
+}

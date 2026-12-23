@@ -1,0 +1,89 @@
+// Numeric-profile OTA op49 camera task. Original PE 4A1AA0/4A15E0/4A24E0.
+// Requires the original 512-double trig table supplied by the pinned loader.
+// Renderer/lifetime binding is explicit; this file never installs itself.
+var OTA2911BGVersion='ota-bg49-numeric-camera/1';
+function OTA2911BGTrunc(v) { return v<0?Math.ceil(v):Math.floor(v); }
+function OTA2911BGI32(v) { v=v&0xffffffff;return v>=0x80000000?v-4294967296:v; }
+function OTA2911BGNumber(v,fallback) {
+    if(v===0 || v===void || v===null) return fallback;
+    var type=typeof v;
+    if(type!='String' && type!='string') throw new Exception('OTA2911_BG_NUMERIC_STRING_REQUIRED');
+    var n=OTAEffectsNumberFromText(v);
+    if(OTAEffectsMissing(n)) throw new Exception('OTA2911_BG_POINT_PROFILE_UNSUPPORTED');
+    return 0.0+n;
+}
+function OTA2911BGSample(state,t,alpha,force) {
+    var scale=(state.scale1-state.scale0)*t+state.scale0;
+    if(state.affine) {
+        var index=OTA2911BGTrunc(OTA2911BGI32(state.index1-state.index0)*t+state.index0);
+        if(!force && state.cache_x==index && state.cache_scale===scale) return void;
+        var c=state.trig[index&511],s=state.trig[(index-128)&511];
+        var a=c*scale,b=-s*scale,cc=s*scale,d=a;
+        state.cache_x=index;state.cache_scale=scale;
+        return %[kind:'affine',matrix:[a,b,cc,d,state.x-(a*state.x+cc*state.y),state.y-(b*state.x+d*state.y)],alpha:alpha];
+    }
+    if(!force && state.cache_x==state.x && state.cache_y==state.y && state.cache_scale===scale) return void;
+    // Original stretch evaluator writes Y to +120, leaves prior heap +124.
+    state.cache_x=state.y;state.cache_scale=scale;
+    return %[kind:'stretch',pair:[OTA2911BGTrunc(state.width*scale+0.5),OTA2911BGTrunc(state.height*scale+0.5)],
+        left:state.x-OTA2911BGTrunc(state.x*scale+0.5),top:state.y-OTA2911BGTrunc(state.y*scale+0.5),
+        source_rect:[0,0,state.width,state.height],alpha:alpha];
+}
+function OTA2911BGGeometry(state,hostX=0,hostY=0) {
+    var z=state.scale1;
+    if(z==0) throw new Exception('OTA2911_BG_ZERO_END_SCALE_NATIVE_ERROR1');
+    if(state.angle1==0) {
+        var l=OTA2911BGTrunc(state.x-state.x/z+0.5),t=OTA2911BGTrunc(state.y-state.y/z+0.5);
+        var w=OTA2911BGTrunc(state.width/z+0.5),h=OTA2911BGTrunc(state.height/z+0.5);
+        return %[kind:'crop',left:l,top:t,width:w,height:h,rect:[l,t,l+w,t+h]];
+    }
+    var k=OTA2911BGTrunc(state.angle1*-512),c=state.trig[k&511],s=state.trig[(k-128)&511];
+    var x=state.x-hostX,y=state.y-hostY;
+    return %[kind:'affine',left:OTA2911BGTrunc(x-z*(x*c+y*s)),top:OTA2911BGTrunc(y+z*(x*s-y*c-1)),angle_index:k,scale:z];
+}
+// Original persistent viewport 450040 emits three independent corners plus
+// the fourth corner. It rotates by the NEGATIVE stored index, normalizes its
+// bounding box with trunc(v+0.5), and moves pixel edges by 0.5.
+function OTA2911BGViewportPoints(geometry,trig,width,height,hostX=0,hostY=0) {
+    var z=geometry.scale,k=-geometry.angle_index,c=trig[k&511],s=trig[(k-128)&511];
+    var input=[[0,0],[width*z,0],[0,height*z],[width*z,height*z]],raw=[];
+    var minX=void,minY=void;
+    for(var i=0;i<4;i++) {
+        var x=input[i][0]-hostX*z,y=input[i][1]-hostY*z;
+        var xx=x*c-y*s+hostX*z,yy=x*s+y*c+hostY*z;
+        raw.push([xx,yy]);
+        if(minX===void || xx<minX) minX=xx;
+        if(minY===void || yy<minY) minY=yy;
+    }
+    var dx=OTA2911BGTrunc(hostX-hostX*z+minX+0.5)+geometry.left;
+    var dy=OTA2911BGTrunc(hostY-hostY*z+minY+0.5)+geometry.top,points=[];
+    for(var j=0;j<4;j++) {points.push(raw[j][0]-(minX+0.5)+dx);points.push(raw[j][1]-(minY+0.5)+dy);}
+    return points;
+}
+function OTA2911BGNewCamera(values,trig,width=800,height=600,priorCacheY=void) {
+    if(values.count!=11 || trig.count!=512) throw new Exception('OTA2911_BG_FRAME_TABLE_SHAPE');
+    var state=%[x:OTA2911BGI32(values[0]),y:OTA2911BGI32(values[1]),scale0:OTA2911BGNumber(values[2],1),
+        angle0:OTA2911BGNumber(values[3],0),scale1:OTA2911BGNumber(values[4],1),angle1:OTA2911BGNumber(values[5],0),
+        duration:(values[6]&0xffffffff),alpha:values[7]&255,power:OTA2911BGNumber(values[8],0),blend:values[9]&255,
+        bank:((values[10]&255)!=0)?1:0,width:width,height:height,trig:trig,cache_x:0x7fffffff,cache_y:priorCacheY,
+        cache_scale:void,start_tick:0,done:0,initial:[]];
+    if(state.duration==0) state.duration=1000;
+    state.index0=OTA2911BGTrunc(state.angle0*-512);state.index1=OTA2911BGTrunc(state.angle1*-512);
+    state.affine=(state.index0!=0 || state.index1!=0);
+    if((state.scale0!=1 || state.index0!=0) && state.alpha<255)
+        state.initial.push(OTA2911BGSample(state,0,255,1));
+    state.initial.push(OTA2911BGSample(state,0,state.alpha,1));
+    return state;
+}
+function OTA2911BGStep(state,tick) {
+    if(state.done) return %[result:1,draw:void];
+    tick=tick&0xffffffff;
+    if(state.start_tick==0) state.start_tick=tick;
+    var elapsed=(tick-state.start_tick)&0xffffffff;
+    if(state.alpha!=255 && elapsed<16) return %[result:0,draw:void];
+    if(elapsed>=state.duration) {state.done=1;return %[result:1,draw:void,final:OTA2911BGGeometry(state)];}
+    var t=(0.0+elapsed)/state.duration;
+    if(state.power>0) t=Math.pow(t,state.power);
+    else if(state.power<0) t=1-Math.pow(1-t,-state.power);
+    return %[result:0,draw:OTA2911BGSample(state,t,state.alpha,0)];
+}

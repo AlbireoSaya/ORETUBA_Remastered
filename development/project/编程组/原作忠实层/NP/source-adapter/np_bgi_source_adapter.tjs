@@ -1,0 +1,2522 @@
+// NavelPlus BGI 1.539 source-native stepper.
+// Requires np_bgi_asuka_source_bundle.tjs and np_resource_adapter.tjs before this module.
+// It steps source bytes from a pinned fresh-root constructor or explicitly evidenced caller state; it never replays an event list.
+
+var NPBgiSourceAdapterVersion = 'np-bgi-source-adapter/1';
+var NPBgiSourceProfile = 'np-bgi-1539-asuka-source-v1';
+var NPBgiAudioProfile = 'np-bgi-1539-asuka-audio-v1';
+var NPBgiHexDigits = '0123456789abcdef';
+var NPBgiSourceAdapterRuntimeSerial = 0;
+
+function NPBgiSAIsMissing(v)
+{
+	var t = typeof v;
+	return t == 'void' || t == 'undefined' || t == 'Undefined' || v === null;
+}
+
+function NPBgiSAIsFunction(v)
+{
+	if(NPBgiSAIsMissing(v)) return 0;
+	try { if(v instanceof 'Function') return 1; } catch(eInstance) { }
+	try { if(typeof v == 'Function') return 1; } catch(eType) { }
+	return 0;
+}
+
+function NPBgiSAIsInteger(v)
+{
+	if(NPBgiSAIsMissing(v)) return 0;
+	try { return Math.floor(0 + v) == (0 + v); } catch(e) { return 0; }
+}
+
+function NPBgiSABlock(code, detail, state, extra)
+{
+	var out = %['ok' => 0, 'status' => 'blocked', 'code' => '' + code, 'detail' => '' + detail];
+	if(!NPBgiSAIsMissing(state)) out.state = state;
+	if(!NPBgiSAIsMissing(extra)) out.extra = extra;
+	return out;
+}
+
+function NPBgiSAHex(n, minWidth)
+{
+	var x = Math.floor(0 + n);
+	if(x < 0) return '';
+	var s = '';
+	do
+	{
+		var d = x % 16;
+		s = NPBgiHexDigits.charAt(d) + s;
+		x = Math.floor(x / 16);
+	} while(x > 0);
+	while(s.length < minWidth) s = '0' + s;
+	return s;
+}
+
+function NPBgiSAReadByte(bundle, offset)
+{
+	if(NPBgiSAIsMissing(bundle) || !NPBgiSAIsInteger(offset)) return %['ok' => 0, 'code' => 'SOURCE_OFFSET_INVALID'];
+	var off = 0 + offset;
+	if(off < 0 || off >= (0 + bundle.source_size)) return %['ok' => 0, 'code' => 'SOURCE_READ_OUT_OF_RANGE', 'offset' => off];
+	var h = bundle.source_bytes_hex;
+	var a = NPBgiHexDigits.indexOf(h.charAt(off * 2).toLowerCase());
+	var b = NPBgiHexDigits.indexOf(h.charAt(off * 2 + 1).toLowerCase());
+	if(a < 0 || b < 0) return %['ok' => 0, 'code' => 'SOURCE_HEX_INVALID', 'offset' => off];
+	return %['ok' => 1, 'value' => a * 16 + b];
+}
+
+function NPBgiSAReadU32(bundle, offset)
+{
+	if(!NPBgiSAIsInteger(offset)) return %['ok' => 0, 'code' => 'SOURCE_WORD_OFFSET_INVALID'];
+	var off = 0 + offset;
+	if(off < 0 || off + 4 > (0 + bundle.source_size)) return %['ok' => 0, 'code' => 'SOURCE_WORD_OUT_OF_RANGE', 'offset' => off];
+	var b0 = NPBgiSAReadByte(bundle, off);
+	var b1 = NPBgiSAReadByte(bundle, off + 1);
+	var b2 = NPBgiSAReadByte(bundle, off + 2);
+	var b3 = NPBgiSAReadByte(bundle, off + 3);
+	if(b0.ok != 1 || b1.ok != 1 || b2.ok != 1 || b3.ok != 1) return %['ok' => 0, 'code' => 'SOURCE_WORD_READ_FAILED', 'offset' => off];
+	return %['ok' => 1, 'value' => b0.value + b1.value * 256 + b2.value * 65536 + b3.value * 16777216];
+}
+
+function NPBgiSAReadS32(bundle, offset)
+{
+	var r = NPBgiSAReadU32(bundle, offset);
+	if(r.ok != 1) return r;
+	if(r.value >= 2147483648) r.value = r.value - 4294967296;
+	return r;
+}
+
+function NPBgiSAReadSpanHex(bundle, start, end)
+{
+	if(!NPBgiSAIsInteger(start) || !NPBgiSAIsInteger(end) || start < 0 || end < start || end > bundle.source_size)
+		return %['ok' => 0, 'code' => 'SOURCE_SPAN_INVALID'];
+	var s = '';
+	for(var i = start; i < end; i = i + 1)
+	{
+		var b = NPBgiSAReadByte(bundle, i);
+		if(b.ok != 1) return b;
+		s = s + NPBgiSAHex(b.value, 2);
+	}
+	return %['ok' => 1, 'hex' => s];
+}
+
+function NPBgiSAAsciiCharacter(code)
+{
+	if(!NPBgiSAIsInteger(code) || code < 32 || code > 126)
+		return %['ok' => 0, 'code' => 'SOURCE_ASCII_CHARACTER_UNMAPPED', 'byte' => code];
+	if(code == 32) return %['ok' => 1, 'value' => ' '];
+	if(code >= 48 && code <= 57) return %['ok' => 1, 'value' => '0123456789'.charAt(code - 48)];
+	if(code >= 65 && code <= 90) return %['ok' => 1, 'value' => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.charAt(code - 65)];
+	if(code >= 97 && code <= 122) return %['ok' => 1, 'value' => 'abcdefghijklmnopqrstuvwxyz'.charAt(code - 97)];
+	var value = void;
+	if(code == 33) value = '!';
+	else if(code == 34) value = '"';
+	else if(code == 35) value = '#';
+	else if(code == 36) value = '$';
+	else if(code == 37) value = '%';
+	else if(code == 38) value = '&';
+	else if(code == 39) value = "'";
+	else if(code == 40) value = '(';
+	else if(code == 41) value = ')';
+	else if(code == 42) value = '*';
+	else if(code == 43) value = '+';
+	else if(code == 44) value = ',';
+	else if(code == 45) value = '-';
+	else if(code == 46) value = '.';
+	else if(code == 47) value = '/';
+	else if(code == 58) value = ':';
+	else if(code == 59) value = ';';
+	else if(code == 60) value = '<';
+	else if(code == 61) value = '=';
+	else if(code == 62) value = '>';
+	else if(code == 63) value = '?';
+	else if(code == 64) value = '@';
+	else if(code == 91) value = '[';
+	else if(code == 92) value = '\\';
+	else if(code == 93) value = ']';
+	else if(code == 94) value = '^';
+	else if(code == 95) value = '_';
+	else if(code == 96) value = '`';
+	else if(code == 123) value = '{';
+	else if(code == 124) value = '|';
+	else if(code == 125) value = '}';
+	else if(code == 126) value = '~';
+	if(NPBgiSAIsMissing(value)) return %['ok' => 0, 'code' => 'SOURCE_ASCII_CHARACTER_UNMAPPED', 'byte' => code];
+	return %['ok' => 1, 'value' => value];
+}
+
+function NPBgiSAReadStringBytes(bundle, offset)
+{
+	if(!NPBgiSAIsInteger(offset)) return %['ok' => 0, 'code' => 'STRING_OFFSET_INVALID'];
+	var off = 0 + offset;
+	if(off < 0 || off >= bundle.source_size) return %['ok' => 0, 'code' => 'STRING_OFFSET_OUT_OF_RANGE', 'offset' => off];
+	var s = '';
+	var raw = '';
+	var ascii = 1;
+	for(var i = off; i < bundle.source_size; i = i + 1)
+	{
+		var b = NPBgiSAReadByte(bundle, i);
+		if(b.ok != 1) return b;
+		if(b.value == 0) return %['ok' => 1, 'is_ascii' => ascii, 'value' => (ascii == 1 ? s : void), 'raw_hex' => raw, 'end' => i + 1];
+		raw = raw + NPBgiSAHex(b.value, 2);
+		if(b.value > 127) ascii = 0;
+		else if(ascii == 1)
+		{
+			var charValue = NPBgiSAAsciiCharacter(b.value);
+			if(charValue.ok != 1) return charValue;
+			s = s + charValue.value;
+		}
+	}
+	return %['ok' => 0, 'code' => 'STRING_TERMINATOR_MISSING', 'offset' => off, 'raw_hex' => raw];
+}
+
+function NPBgiSAAsciiCodeForCharacter(character)
+{
+	if(NPBgiSAIsMissing(character)) return -1;
+	var c = '' + character;
+	if(c.length != 1) return -1;
+	if(c == ' ') return 32;
+	var digit = '0123456789'.indexOf(c);
+	if(digit >= 0) return 48 + digit;
+	var upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.indexOf(c);
+	if(upper >= 0) return 65 + upper;
+	var lower = 'abcdefghijklmnopqrstuvwxyz'.indexOf(c);
+	if(lower >= 0) return 97 + lower;
+	if(c == '!') return 33;
+	if(c == '"') return 34;
+	if(c == '#') return 35;
+	if(c == '$') return 36;
+	if(c == '%') return 37;
+	if(c == '&') return 38;
+	if(c == "'") return 39;
+	if(c == '(') return 40;
+	if(c == ')') return 41;
+	if(c == '*') return 42;
+	if(c == '+') return 43;
+	if(c == ',') return 44;
+	if(c == '-') return 45;
+	if(c == '.') return 46;
+	if(c == '/') return 47;
+	if(c == ':') return 58;
+	if(c == ';') return 59;
+	if(c == '<') return 60;
+	if(c == '=') return 61;
+	if(c == '>') return 62;
+	if(c == '?') return 63;
+	if(c == '@') return 64;
+	if(c == '[') return 91;
+	if(c == '\\') return 92;
+	if(c == ']') return 93;
+	if(c == '^') return 94;
+	if(c == '_') return 95;
+	if(c == '`') return 96;
+	if(c == '{') return 123;
+	if(c == '|') return 124;
+	if(c == '}') return 125;
+	if(c == '~') return 126;
+	return -1;
+}
+
+function NPBgiSAHexEndsWithAscii(rawHex, suffix)
+{
+	if(NPBgiSAIsMissing(rawHex) || NPBgiSAIsMissing(suffix)) return 0;
+	var want = '';
+	for(var i = 0; i < ('' + suffix).length; i = i + 1)
+	{
+		var code = NPBgiSAAsciiCodeForCharacter(('' + suffix).charAt(i));
+		if(code < 0) return 0;
+		want = want + NPBgiSAHex(code, 2);
+	}
+	var got = ('' + rawHex).toLowerCase();
+	return got.length >= want.length && got.substr(got.length - want.length) == want;
+}
+
+function NPBgiSAInstructionWidth(op)
+{
+	if(typeof NPBgiSourceOpcodeWidthOf == 'undefined') return 0;
+	return NPBgiSourceOpcodeWidthOf(op);
+}
+
+function NPBgiSABuildBoundaryIndex(bundle)
+{
+	var index = %[];
+	var count = 0;
+	var pc = 0 + bundle.code_start;
+	var end = 0 + bundle.code_end;
+	while(pc < end)
+	{
+		var op = NPBgiSAReadU32(bundle, pc);
+		if(op.ok != 1) return %['ok' => 0, 'code' => op.code, 'source_offset' => pc];
+		var width = NPBgiSAInstructionWidth(op.value);
+		if(width == 0) return %['ok' => 0, 'code' => 'UNKNOWN_OPCODE_WIDTH', 'source_offset' => pc, 'opcode' => op.value];
+		var next = pc + width * 4;
+		if(next > end) return %['ok' => 0, 'code' => 'INSTRUCTION_CROSSES_CODE_END', 'source_offset' => pc, 'opcode' => op.value];
+		index['' + pc] = %[ 'source_offset' => pc, 'opcode' => op.value, 'width_words' => width, 'next_offset' => next ];
+		count = count + 1;
+		pc = next;
+	}
+	if(pc != end) return %['ok' => 0, 'code' => 'CODE_END_NOT_ALIGNED', 'source_offset' => pc];
+	return %['ok' => 1, 'index' => index, 'count' => count];
+}
+
+function NPBgiSourceAdapterRequireIdentity(sourceId, expectedSha)
+{
+	var bundle = NPBgiSourceBundleGet(sourceId);
+	if(NPBgiSAIsMissing(bundle)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'SOURCE_ID_NOT_BUNDLED', 'source_id' => '' + sourceId];
+	if('' + bundle.profile != NPBgiSourceProfile) return %['ok' => 0, 'status' => 'blocked', 'code' => 'SOURCE_PROFILE_MISMATCH', 'source_id' => '' + sourceId];
+	if(NPBgiSAIsMissing(expectedSha) || ('' + expectedSha).toLowerCase() != ('' + bundle.source_sha).toLowerCase())
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'SOURCE_SHA_MISMATCH', 'source_id' => '' + sourceId, 'expected_sha' => expectedSha, 'bundle_sha' => bundle.source_sha];
+	return %['ok' => 1, 'status' => 'pinned', 'bundle' => bundle, 'source_id' => '' + sourceId, 'source_sha' => '' + bundle.source_sha];
+}
+
+function NPBgiSourceAdapterBuildA01A0FreshRootState(sourceId, expectedSha)
+{
+	var pin = NPBgiSourceAdapterRequireIdentity(sourceId, expectedSha);
+	if(pin.ok != 1) return pin;
+	if(('' + sourceId) != 'np_a01_a0' || ('' + pin.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc')
+		return NPBgiSABlock('NP_FRESH_ROOT_PROFILE_UNAVAILABLE', 'the source-proven fresh-root constructor is currently pinned only for np_a01_a0');
+	if((0 + pin.bundle.code_start) != 0x40)
+		return NPBgiSABlock('NP_FRESH_ROOT_CODE_START_MISMATCH', 'pinned a01_a0 loader entry no longer matches the fixed 0x40 source coordinate', void, %[ 'code_start' => pin.bundle.code_start ]);
+	var rootOpcode = NPBgiSAReadU32(pin.bundle, 0x40);
+	var rootImmediate = NPBgiSAReadU32(pin.bundle, 0x44);
+	var rootJump = NPBgiSAReadU32(pin.bundle, 0x48);
+	var f7Opcode = NPBgiSAReadU32(pin.bundle, 0xCA8);
+	var branchOpcode = NPBgiSAReadU32(pin.bundle, 0xCB4);
+	if(rootOpcode.ok != 1 || rootOpcode.value != 0x01) return NPBgiSABlock('NP_FRESH_ROOT_CONTROL_BYTES_MISMATCH', 'the pinned a01 root opcode at 0x40 differs from r5');
+	if(rootImmediate.ok != 1 || rootImmediate.value != 0xC60) return NPBgiSABlock('NP_FRESH_ROOT_CONTROL_BYTES_MISMATCH', 'the pinned a01 root literal at 0x44 differs from r5');
+	if(rootJump.ok != 1 || rootJump.value != 0x18) return NPBgiSABlock('NP_FRESH_ROOT_CONTROL_BYTES_MISMATCH', 'the pinned a01 transfer at 0x48 differs from r5');
+	if(f7Opcode.ok != 1 || f7Opcode.value != 0xF7) return NPBgiSABlock('NP_FRESH_ROOT_CONTROL_BYTES_MISMATCH', 'the pinned a01 F7 at 0xCA8 differs from r5');
+	if(branchOpcode.ok != 1 || branchOpcode.value != 0x19) return NPBgiSABlock('NP_FRESH_ROOT_CONTROL_BYTES_MISMATCH', 'the pinned a01 branch at 0xCB4 differs from r5');
+	return %[
+		'ok' => 1,
+		'status' => 'constructed',
+		'source_id' => pin.source_id,
+		'source_sha' => pin.source_sha,
+		'initial_state' => %[
+			'entry_offset' => 0x40,
+			'call_mode' => 'root_script',
+			'active_script_index' => 0,
+			'root_record_index' => 0,
+			'base_pointer' => 0,
+			'exception_handlers' => [],
+			'exception_pending_flag' => 0,
+			'global_0x16718_first_byte' => 0,
+			'operand_stack' => [],
+			'call_stack' => [],
+			'module_records' => [ %[ 'script_index' => 0, 'source_id' => pin.source_id, 'source_sha' => pin.source_sha, 'entry_offset' => 0x40, 'load_mode' => 'explicit_host_fresh_root' ] ]
+		],
+		'basis' => 'host-explicit empty-frame fresh root: base_pointer=0 and no exception handlers; this is not evidence that native startup clears global+0x664, and not the original menu route'
+	];
+}
+
+function NPBgiSourceAdapterCreate(sourceId, expectedSha, initialState)
+{
+	var pin = NPBgiSourceAdapterRequireIdentity(sourceId, expectedSha);
+	if(pin.ok != 1) return pin;
+	var bundle = pin.bundle;
+	if(NPBgiSAIsMissing(initialState)) return NPBgiSABlock('NP_INITIAL_VM_STATE_REQUIRED', 'caller must provide a source-proven reconstruction or host-observed entry offset, call mode, operand stack, and call stack');
+	if(NPBgiSAIsMissing(initialState.entry_offset) || !NPBgiSAIsInteger(initialState.entry_offset))
+		return NPBgiSABlock('NP_ENTRY_OFFSET_REQUIRED', 'no code_start or candidate address is substituted');
+	if(NPBgiSAIsMissing(initialState.call_mode) || ('' + initialState.call_mode) == '')
+		return NPBgiSABlock('NP_CALL_MODE_REQUIRED', 'caller must provide a script/function/transfer mode supported by source evidence or host observation');
+	if(NPBgiSAIsMissing(initialState.operand_stack) || NPBgiSAIsMissing(initialState.call_stack))
+		return NPBgiSABlock('NP_VM_STACK_SNAPSHOT_REQUIRED', 'operand and call stacks must be supplied explicitly; proven reconstruction is sufficient, empty stacks are not assumed');
+	if(NPBgiSAIsMissing(initialState.operand_stack.count) || NPBgiSAIsMissing(initialState.call_stack.count))
+		return NPBgiSABlock('NP_VM_STACK_SNAPSHOT_INVALID', 'stack snapshots must be arrays');
+	var activeScriptIndex = void;
+	var rootRecordIndex = void;
+	if(!NPBgiSAIsMissing(initialState.active_script_index))
+	{
+		if(!NPBgiSAIsInteger(initialState.active_script_index) || (0 + initialState.active_script_index) < 0)
+			return NPBgiSABlock('NP_ACTIVE_SCRIPT_INDEX_INVALID', 'active script index must be a non-negative integer when supplied');
+		activeScriptIndex = 0 + initialState.active_script_index;
+	}
+	if(!NPBgiSAIsMissing(initialState.root_record_index))
+	{
+		if(!NPBgiSAIsInteger(initialState.root_record_index) || (0 + initialState.root_record_index) != 0)
+			return NPBgiSABlock('NP_ROOT_RECORD_INDEX_INVALID', 'only a source-proven slot-0 root index is supported');
+		rootRecordIndex = 0 + initialState.root_record_index;
+	}
+	var basePointer = void;
+	if(!NPBgiSAIsMissing(initialState.base_pointer))
+	{
+		if(!NPBgiSAIsInteger(initialState.base_pointer) || (0 + initialState.base_pointer) < 0)
+			return NPBgiSABlock('NP_BASE_POINTER_INVALID', 'the explicit BCS global+0x664 base pointer must be a non-negative integer');
+		basePointer = 0 + initialState.base_pointer;
+	}
+	var exceptionHandlers = void;
+	if(!NPBgiSAIsMissing(initialState.exception_handlers))
+	{
+		if(NPBgiSAIsMissing(initialState.exception_handlers.count))
+			return NPBgiSABlock('NP_EXCEPTION_HANDLER_STACK_INVALID', 'exception handler snapshot must be an array');
+		exceptionHandlers = [];
+		for(var eh = 0; eh < initialState.exception_handlers.count; eh = eh + 1) exceptionHandlers[eh] = initialState.exception_handlers[eh];
+	}
+	var exceptionPendingFlag = void;
+	if(!NPBgiSAIsMissing(initialState.exception_pending_flag))
+	{
+		if(!NPBgiSAIsInteger(initialState.exception_pending_flag) || ((0 + initialState.exception_pending_flag) != 0 && (0 + initialState.exception_pending_flag) != 1))
+			return NPBgiSABlock('NP_EXCEPTION_PENDING_FLAG_INVALID', 'exception pending flag must be explicitly 0 or 1');
+		exceptionPendingFlag = 0 + initialState.exception_pending_flag;
+	}
+	var exceptionValue = void;
+	if(!NPBgiSAIsMissing(initialState.exception_value))
+	{
+		if(!NPBgiSAIsInteger(initialState.exception_value))
+			return NPBgiSABlock('NP_EXCEPTION_VALUE_INVALID', 'explicit exception value must be an integer cell');
+		exceptionValue = 0 + initialState.exception_value;
+	}
+	var boundaries = NPBgiSABuildBoundaryIndex(bundle);
+	if(boundaries.ok != 1) return NPBgiSABlock(boundaries.code, 'source width profile did not close', void, boundaries);
+	var entry = 0 + initialState.entry_offset;
+	if(NPBgiSAIsMissing(boundaries.index['' + entry])) return NPBgiSABlock('NP_ENTRY_NOT_INSTRUCTION_BOUNDARY', 'entry offset is not a decoded instruction start', void, %[ 'source_id' => bundle.source_id, 'entry_offset' => entry ]);
+	var operandStack = [];
+	for(var i = 0; i < initialState.operand_stack.count; i = i + 1) operandStack[i] = initialState.operand_stack[i];
+	var callStack = [];
+	for(var j = 0; j < initialState.call_stack.count; j = j + 1) callStack[j] = initialState.call_stack[j];
+	var moduleRecords = [];
+	if(!NPBgiSAIsMissing(initialState.module_records))
+	{
+		if(NPBgiSAIsMissing(initialState.module_records.count))
+			return NPBgiSABlock('NP_SCRIPT_MODULE_RECORDS_INVALID', 'module record snapshot must be an array');
+		for(var mr = 0; mr < initialState.module_records.count; mr = mr + 1) moduleRecords[mr] = initialState.module_records[mr];
+	}
+	var global16718FirstByte = void;
+	if(!NPBgiSAIsMissing(initialState.global_0x16718_first_byte))
+	{
+		if(!NPBgiSAIsInteger(initialState.global_0x16718_first_byte))
+			return NPBgiSABlock('NP_GLOBAL_0X16718_BYTE_INVALID', 'the explicit first byte of global buffer 0x16718 must be an integer in the byte range');
+		if((0 + initialState.global_0x16718_first_byte) < 0 || (0 + initialState.global_0x16718_first_byte) > 255)
+			return NPBgiSABlock('NP_GLOBAL_0X16718_BYTE_INVALID', 'the explicit first byte of global buffer 0x16718 must be an integer in the byte range');
+		global16718FirstByte = 0 + initialState.global_0x16718_first_byte;
+	}
+	var vmWord0x10 = void;
+	if(!NPBgiSAIsMissing(initialState.vm_word_0x10))
+	{
+		if(!NPBgiSAIsInteger(initialState.vm_word_0x10) || (0 + initialState.vm_word_0x10) < 0 || (0 + initialState.vm_word_0x10) > 65535)
+			return NPBgiSABlock('NP_VM_WORD_0X10_INVALID', '0x7F requires an explicitly supplied unsigned 16-bit VM word at address 0x10 when concrete branch state is requested');
+		vmWord0x10 = 0 + initialState.vm_word_0x10;
+	}
+	var vmWord45C08 = void;
+	if(!NPBgiSAIsMissing(initialState.vm_word_0x45C08))
+	{
+		if(!NPBgiSAIsInteger(initialState.vm_word_0x45C08) || (0 + initialState.vm_word_0x45C08) < 0 || (0 + initialState.vm_word_0x45C08) > 65535)
+			return NPBgiSABlock('NP_VM_WORD_0X45C08_INVALID', 'the explicit word at VM address 0x45C08 must be an unsigned 16-bit integer');
+		vmWord45C08 = 0 + initialState.vm_word_0x45C08;
+	}
+	var global169C0Base = void;
+	if(!NPBgiSAIsMissing(initialState.global_0x169C0_base))
+	{
+		if(!NPBgiSAIsInteger(initialState.global_0x169C0_base) || (0 + initialState.global_0x169C0_base) < 0)
+			return NPBgiSABlock('NP_GLOBAL_0X169C0_BASE_INVALID', 'the explicit pointer base at global+0x169C0 must be a non-negative integer');
+		global169C0Base = 0 + initialState.global_0x169C0_base;
+	}
+	var state = %[
+		'ok' => 1,
+		'version' => NPBgiSourceAdapterVersion,
+		'profile' => NPBgiSourceProfile,
+		'bundle' => bundle,
+		'boundaries' => boundaries.index,
+		'instruction_count' => boundaries.count,
+		'pc' => entry,
+		'call_mode' => '' + initialState.call_mode,
+		'active_script_index' => activeScriptIndex,
+		'root_record_index' => rootRecordIndex,
+		'module_records' => moduleRecords,
+		'base_pointer' => basePointer,
+		'exception_handlers' => exceptionHandlers,
+		'exception_pending_flag' => exceptionPendingFlag,
+		'exception_value' => exceptionValue,
+		'global_0x16718_first_byte' => global16718FirstByte,
+		'vm_word_0x10' => vmWord0x10,
+		'vm_word_0x45C08' => vmWord45C08,
+		'global_0x169C0_base' => global169C0Base,
+		'global_0x20C' => initialState.global_0x20C,
+		'global_0x204' => initialState.global_0x204,
+		'global_0x208' => initialState.global_0x208,
+		'deferred_vm_writes' => [],
+		'operand_stack' => operandStack,
+		'call_stack' => callStack,
+		'source_location' => void,
+		'pending_call' => void,
+		'pending_transfer' => void,
+		'pending_visual' => void,
+		'frame_local_cells' => %[],
+		'framework_named_call_receipts' => [],
+		'source_model_wrapper_return_observed' => false,
+		'original_bgi_wrapper_return_observed' => false,
+		'terminal' => 'ready',
+		'steps' => 0,
+		'events' => 0,
+		'transfers' => 0,
+		'last_block' => void
+	];
+	return %['ok' => 1, 'status' => 'ready', 'state' => state, 'source_id' => bundle.source_id, 'source_sha' => bundle.source_sha, 'entry_offset' => entry, 'call_mode' => state.call_mode];
+}
+
+function NPBgiSABuildExplicitRootScriptRequest(state, context, transferRequest)
+{
+	if(NPBgiSAIsMissing(context) || NPBgiSAIsMissing(context.script_root) || ('' + context.script_root) == '')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_EXPLICIT_SCRIPT_ROOT_REQUIRED'];
+	if(!NPBgiSAIsFunction(context.script_manager_lookup))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_SCRIPT_MANAGER_PROVIDER_REQUIRED'];
+	var req = %[
+		'profile' => NPBgiSourceProfile,
+		'event_id' => '' + transferRequest.event_id,
+		'source_id' => '' + state.bundle.source_id,
+		'source_sha' => '' + state.bundle.source_sha,
+		'source_ref' => transferRequest.source_ref,
+		'source_record' => transferRequest.source_record,
+		'operation' => 'F0_named_script_transfer',
+		'source_offset' => 0 + transferRequest.caller_source_offset,
+		'requested_name' => '' + transferRequest.requested_name,
+		'archive_alias' => 'data01xxx.arc',
+		'manager_stack_order' => ['FadeSS', 0, 0, 1, 0],
+		'explicit_root' => '' + context.script_root
+	];
+	return %['ok' => 1, 'request' => req];
+}
+
+function NPBgiSAValidateExplicitRootScriptResponse(req, response)
+{
+	if(NPBgiSAIsMissing(response)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_RESPONSE_REQUIRED'];
+	if(('' + response.status) != 'loaded' || ('' + response.code) != 'NP_HOST_SCRIPT_MEMBER_LOADED')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_HOST_MEMBER_NOT_LOADED', 'provider_status' => response.status, 'provider_code' => response.code, 'provider_response' => response];
+	if(('' + response.schema) != 'np-explicit-root-f0-host-provider-result/1'
+		|| ('' + response.resolution_scope) != 'explicit_root_host_provider'
+		|| ('' + response.native_runtime_equivalence) != 'not_claimed'
+		|| response.native_file_exists_observed != false || response.native_get_file_size_observed != false || response.native_load_file_observed != false
+		|| response.original_menu_root_observed != false)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_SCOPE_INVALID', 'provider_response' => response];
+	if(('' + response.profile) != NPBgiSourceProfile || ('' + response.event_id) != NPBgiSourceProfile + '_np_a01_a0_000098'
+		|| ('' + response.source_id) != 'np_a01_a0'
+		|| ('' + response.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc'
+		|| ('' + response.explicit_root) != ('' + req.explicit_root)
+		|| ('' + response.requested_name) != 'FadeSS' || ('' + response.archive_alias) != 'data01xxx.arc')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_REQUEST_IDENTITY_MISMATCH', 'provider_response' => response];
+	if(NPBgiSAIsMissing(req.source_record) || NPBgiSAIsMissing(response.source_record)
+		|| (0 + req.source_record.source_offset) != 0x98 || (0 + req.source_record.length) != 24
+		|| (0 + req.source_record.command_anchor_offset) != 0x98 || (0 + req.source_record.dispatch_offset) != 0xAC
+		|| ('' + req.source_record.raw_hex).toLowerCase() != ('' + response.source_record.raw_hex).toLowerCase()
+		|| ('' + req.source_record.raw_hex).toLowerCase() != '03000000010d00000000000000000000f6000000f0000000'
+		|| ('' + req.source_record.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc'
+		|| NPBgiSAIsMissing(req.manager_stack_order) || NPBgiSAIsMissing(response.manager_stack_order)
+		|| req.manager_stack_order.count != 5 || response.manager_stack_order.count != 5
+		|| req.manager_stack_order[0] != 'FadeSS' || req.manager_stack_order[1] != 0 || req.manager_stack_order[2] != 0
+		|| req.manager_stack_order[3] != 1 || req.manager_stack_order[4] != 0
+		|| response.manager_stack_order[0] != req.manager_stack_order[0]
+		|| response.manager_stack_order[1] != req.manager_stack_order[1]
+		|| response.manager_stack_order[2] != req.manager_stack_order[2]
+		|| response.manager_stack_order[3] != req.manager_stack_order[3]
+		|| response.manager_stack_order[4] != req.manager_stack_order[4])
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_SOURCE_CALL_MISMATCH', 'provider_response' => response];
+	if(NPBgiSAIsMissing(response.source_ref) || ('' + response.source_ref.profile) != NPBgiSourceProfile
+		|| ('' + response.source_ref.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc'
+		|| (0 + response.source_ref.source_offset) != 0x98 || (0 + response.source_ref.length) != 24 || ('' + response.source_ref.kind) != 'bgi_transfer'
+		|| (0 + response.caller_source_offset) != 0xAC
+		|| NPBgiSAIsMissing(response.source_record) || (0 + response.source_record.source_offset) != 0x98
+		|| (0 + response.source_record.length) != 24 || (0 + response.source_record.command_anchor_offset) != 0x98
+		|| (0 + response.source_record.dispatch_offset) != 0xAC
+		|| ('' + response.source_record.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_SOURCE_REF_MISMATCH', 'provider_response' => response];
+	if(NPBgiSAIsMissing(response.archive) || ('' + response.archive.basename).toLowerCase() != 'data01100.arc'
+		|| ('' + response.archive.sha256).toLowerCase() != 'cc5f09a52e0fe91f776ae506cc8c16e2c4728448818c0f0da1e6e1ba79a5b1a4'
+		|| (0 + response.archive.alias_group_index) != 0 || (0 + response.archive.bytes) != 546541
+		|| (0 + response.archive.entry_count) != 82
+		|| NPBgiSAIsMissing(response.member) || (0 + response.member.entry_index) != 30
+		|| ('' + response.member.normalized_name) != 'fadess' || (0 + response.member.archive_offset) != 0x219F5
+		|| (0 + response.member.packed_size) != 662 || (0 + response.member.decoded_size) != 216)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_ARCHIVE_MEMBER_IDENTITY_MISMATCH', 'provider_response' => response];
+	if(NPBgiSAIsMissing(response.v1) || (0 + response.size_bytes) != 216 || (0 + response.member.decoded_size) != (0 + response.size_bytes)
+		|| ('' + response.payload_sha256).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| NPBgiSAIsMissing(response.payload_hex) || ('' + response.payload_hex).length != 432
+		|| response.file_exists != true || ('' + response.size_basis) != 'decoded byte length returned by the pinned archive reader; not an original-process getFileSize return'
+		|| response.v1.magic_ok != true || (0 + response.v1.code_start) != 0x40
+		|| (0 + response.v1.code_end) != 0xA8 || (0 + response.v1.command_count) != 17)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_PAYLOAD_IDENTITY_MISMATCH', 'provider_response' => response];
+	var magic = '427572696b6f436f6d70696c6564536372697074566572312e303000';
+	if(('' + response.payload_hex).substr(0, magic.length).toLowerCase() != magic)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_V1_MAGIC_MISMATCH', 'provider_response' => response];
+	if(NPBgiSAIsMissing(response.lookup_trace) || NPBgiSAIsMissing(response.lookup_trace.count)
+		|| NPBgiSAIsMissing(response.payload_path) || ('' + response.load_status) != 'loaded'
+		|| ('' + response.resolution_kind) != 'archive_member' || ('' + response.file_exists_scope) != 'explicit_root_host_provider_only'
+		|| ('' + req.profile) != NPBgiSourceProfile || ('' + req.event_id) != NPBgiSourceProfile + '_np_a01_a0_000098'
+		|| ('' + req.source_id) != 'np_a01_a0' || ('' + req.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc'
+		|| (0 + req.source_offset) != 0xAC || ('' + req.requested_name) != 'FadeSS'
+		|| ('' + req.archive_alias) != 'data01xxx.arc' || ('' + req.explicit_root) != ('' + response.explicit_root))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_TRACE_INCOMPLETE', 'provider_response' => response];
+	return %['ok' => 1, 'status' => 'loaded', 'provider_response' => response];
+}
+
+function NPBgiSABuildLoadedScriptBundle(response)
+{
+	var bundle = %[
+		'profile' => NPBgiSourceProfile,
+		'source_id' => 'np_fadess',
+		'source_path' => '' + response.payload_path,
+		'source_sha' => '' + response.payload_sha256,
+		'archive_sha' => '' + response.archive.sha256,
+		'archive_name' => '' + response.archive.basename,
+		'archive_entry_index' => 0 + response.member.entry_index,
+		'archive_offset' => 0 + response.member.archive_offset,
+		'archive_packed_size' => 0 + response.member.packed_size,
+		'source_size' => 0 + response.size_bytes,
+		'code_start' => 0 + response.v1.code_start,
+		'code_end' => 0 + response.v1.code_end,
+		'source_bytes_hex' => ('' + response.payload_hex).toLowerCase()
+	];
+	var boundaries = NPBgiSABuildBoundaryIndex(bundle);
+	if(boundaries.ok != 1) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_BCS_BOUNDARIES_INVALID', 'detail' => boundaries];
+	if((0 + boundaries.count) != 17) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_F0_PROVIDER_BCS_COMMAND_COUNT_MISMATCH', 'count' => boundaries.count];
+	return %['ok' => 1, 'status' => 'parsed', 'bundle' => bundle, 'boundaries' => boundaries];
+}
+
+function NPBgiSourceAdapterBlockAt(state, rec, code, detail)
+{
+	var raw = NPBgiSAReadSpanHex(state.bundle, rec.source_offset, rec.next_offset);
+	var block = %['ok' => 0, 'status' => 'blocked', 'code' => '' + code, 'detail' => '' + detail, 'source_offset' => rec.source_offset, 'opcode' => rec.opcode, 'raw_hex' => (raw.ok == 1 ? raw.hex : '')];
+	state.terminal = 'blocked';
+	state.last_block = block;
+	return block;
+}
+
+function NPBgiSourceAdapterSourceRef(state, start, end, kind, profile)
+{
+	return %[
+		'profile' => (NPBgiSAIsMissing(profile) ? NPBgiAudioProfile : '' + profile),
+		'source_sha' => '' + state.bundle.source_sha,
+		'source_offset' => 0 + start,
+		'length' => 0 + (end - start),
+		'kind' => '' + kind
+	];
+}
+
+function NPBgiSourceAdapterBuildFadeSceneSkippingRingSnapshot(state, args, start, dispatchOffset, end)
+{
+	if(NPBgiSAIsMissing(state) || NPBgiSAIsMissing(state.bundle) || ('' + state.bundle.source_id) != 'np_fadess'
+		|| ('' + state.bundle.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| start != 0x6C || dispatchOffset != 0x7C || end != 0x80 || state.pc != 0x7C)
+		return %['ok' => 0, 'code' => 'NP_FADE_SCENE_RING_SOURCE_SITE_UNAVAILABLE'];
+	if(NPBgiSAIsMissing(args) || args.count != 1 || NPBgiSAIsMissing(state.operand_stack) || state.operand_stack.count != 2)
+		return %['ok' => 0, 'code' => 'NP_FADE_SCENE_RING_ROOT_STACK_UNPROVEN'];
+	if(NPBgiSAIsMissing(state.active_script_index) || (0 + state.active_script_index) != 1
+		|| NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer) || (0 + state.base_pointer) != 16
+		|| NPBgiSAIsMissing(state.call_stack) || state.call_stack.count != 1
+		|| NPBgiSAIsMissing(state.exception_handlers) || state.exception_handlers.count != 1
+		|| NPBgiSAIsMissing(state.module_records) || NPBgiSAIsMissing(state.module_records[1])
+		|| ('' + state.module_records[1].source_id) != 'np_fadess'
+		|| ('' + state.module_records[1].source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| NPBgiSAIsMissing(state.module_records[1].entry_offset) || (0 + state.module_records[1].entry_offset) != 0x40)
+		return %['ok' => 0, 'code' => 'NP_FADE_SCENE_WRAPPER_SOURCE_STATE_UNPROVEN'];
+	var sourceArg = state.operand_stack[0];
+	var nameToken = state.operand_stack[1];
+	if(NPBgiSAIsMissing(sourceArg) || sourceArg.kind != 'integer' || NPBgiSAIsMissing(sourceArg.value)
+		|| !NPBgiSAIsInteger(sourceArg.value) || (0 + sourceArg.value) != 300 || sourceArg.source_offset != 0x6C
+		|| NPBgiSAIsMissing(nameToken) || nameToken.kind != 'string' || nameToken.value != '_FadeSceneSkipping' || nameToken.source_offset != 0x74
+		|| NPBgiSAIsMissing(args[0]) || args[0].kind != 'integer' || NPBgiSAIsMissing(args[0].value)
+		|| (0 + args[0].value) != (0 + sourceArg.value) || args[0].source_offset != sourceArg.source_offset)
+		return %['ok' => 0, 'code' => 'NP_FADE_SCENE_RING_SOURCE_ARGUMENT_MISMATCH'];
+
+	// Model the pinned source operations in order. This is not an observation of the original BGI process memory.
+	// The symbolic frame-local pointer token deliberately has no invented numeric value.
+	var ringTrace = [];
+	var sourcePrefixDepth = 0;
+	var ringDepth = sourcePrefixDepth;
+	var modeledBasePointer = 0 + state.base_pointer;
+	ringTrace[ringTrace.count] = %[ 'step' => 'source_push_dword_300', 'owner' => 'fadess BCS source 0x00@0x6C', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'pushed_kind' => 'dword32', 'pushed_value' => 0 + sourceArg.value, 'source_offset' => 0x6C ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'source_push_named_target', 'owner' => 'fadess BCS source 0x03@0x74', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'pushed_kind' => 'string_token', 'pushed_value' => '_FadeSceneSkipping', 'source_offset' => 0x74 ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'named_call_pop_name', 'owner' => 'scrctrl 0x1C named-call dispatch', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'popped' => 'string_token:_FadeSceneSkipping' ];
+	ringDepth = ringDepth - 1;
+	var afterNamePopDepth = ringDepth;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_load_base', 'owner' => 'framework _FadeSceneSkipping prologue', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'pushed_kind' => 'dword32', 'pushed_value' => modeledBasePointer ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_push_dword_8', 'owner' => 'framework _FadeSceneSkipping prologue', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'pushed_kind' => 'dword32', 'pushed_value' => 8 ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_add_base_delta', 'owner' => 'BCS opcode 0x20', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'result_kind' => 'dword32', 'result_value' => modeledBasePointer + 8 ];
+	ringDepth = ringDepth - 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_store_base', 'owner' => 'BCS opcode 0x11', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'new_modeled_base_pointer' => modeledBasePointer + 8 ];
+	ringDepth = ringDepth - 1;
+	modeledBasePointer = modeledBasePointer + 8;
+	var afterWrapperPrologueDepth = ringDepth;
+	var localAddressToken = %[ 'kind' => 'frame_local_address_token', 'raw_numeric_value' => 'unknown_not_materialized', 'frame_base_after_prologue' => modeledBasePointer, 'local_offset' => 4, 'target_identity' => 'framework._FadeSceneSkipping.local+4' ];
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_push_base_offset_4_for_move_arg', 'owner' => 'BCS opcode 0x02 -> scrctrl sub_000008B8 at 0x915 direct-call sub_0000067A', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'pushed_token' => localAddressToken ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'move_arg_2_pop_destination_token', 'owner' => 'BCS opcode 0x0A mode 2 -> scrctrl sub_00000B42 -> 14EFC/sub_0000062A', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'popped_kind' => 'frame_local_address_token', 'target_identity' => 'framework._FadeSceneSkipping.local+4' ];
+	ringDepth = ringDepth - 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'move_arg_2_pop_argument_dword', 'owner' => 'BCS opcode 0x0A mode 2 -> scrctrl sub_00000B42 -> 14EFC/sub_0000062A', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'popped_kind' => 'dword32', 'popped_value' => 0 + sourceArg.value ];
+	ringDepth = ringDepth - 1;
+	var wrapperLocal = %[ 'offset' => 4, 'width_bits' => 32, 'storage_kind' => 'dword32', 'source_value_kind' => 'integer', 'semantic_type' => 'unknown', 'value' => 0 + sourceArg.value,
+		'source_id' => '' + state.bundle.source_id, 'source_sha' => '' + state.bundle.source_sha,
+		'source_offset' => 0 + sourceArg.source_offset, 'source_end' => 0 + sourceArg.source_end,
+		'address_token' => localAddressToken,
+		'origin' => 'fadess push_dword(300) -> framework move_arg(2) mode-2 dword store' ];
+	ringTrace[ringTrace.count] = %[ 'step' => 'move_arg_2_store_local_dword', 'owner' => 'BCS opcode 0x0A mode 2', 'depth_before' => ringDepth, 'depth_after' => ringDepth, 'local' => wrapperLocal ];
+	var afterMoveArgDepth = ringDepth;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_push_offset_exception_target', 'owner' => 'framework _FadeSceneSkipping exception prologue', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'target_identity' => 'framework.L06c3c', 'numeric_target_representation' => 'module-relative pointer not materialized in the source adapter model' ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_register_exception_handler', 'owner' => 'BCS opcode 0x1E -> scrctrl sub_00000FAB', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'registered_operand_depth' => ringDepth - 1, 'target_identity' => 'framework.L06c3c' ];
+	ringDepth = ringDepth - 1;
+	var afterExceptionRegistrationDepth = ringDepth;
+	ringTrace[ringTrace.count] = %[ 'step' => 'wrapper_push_base_offset_4_for_load', 'owner' => 'BCS opcode 0x02 -> scrctrl sub_000008B8 at 0x915 direct-call sub_0000067A', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'pushed_token' => localAddressToken ];
+	ringDepth = ringDepth + 1;
+	ringTrace[ringTrace.count] = %[ 'step' => 'load_2_pop_local_address_token', 'owner' => 'BCS opcode 0x08 mode 2 -> scrctrl sub_0000095F -> 14EFC/sub_0000062A', 'depth_before' => ringDepth, 'depth_after' => ringDepth - 1, 'popped_kind' => 'frame_local_address_token', 'target_identity' => 'framework._FadeSceneSkipping.local+4' ];
+	ringDepth = ringDepth - 1;
+	var depthBeforeLoadPush = ringDepth;
+	var ringCellsAfterLoad = [ %[ 'index' => 0, 'kind' => 'dword32', 'source_value_kind' => 'integer', 'value' => 0 + wrapperLocal.value,
+		'raw_dword' => 0 + wrapperLocal.value, 'raw_hex_be' => NPBgiSAHex(wrapperLocal.value, 8),
+		'origin' => 'framework load(2) local+4 read -> opcode 0x08 mode 2 -> scrctrl sub_0000095F at 0xA40 direct-call sub_0000067A append' ] ];
+	ringTrace[ringTrace.count] = %[ 'step' => 'load_2_direct_push_dword', 'owner' => 'BCS opcode 0x08 mode 2 -> scrctrl sub_0000095F at 0xA40 direct-call sub_0000067A', 'depth_before' => ringDepth, 'depth_after' => ringDepth + 1, 'written_cell_index' => 0, 'written_kind' => 'dword32', 'written_value' => 0 + wrapperLocal.value, 'written_address_offset' => 0x16C2C, 'written_cell' => ringCellsAfterLoad[0] ];
+	ringDepth = ringDepth + 1;
+	var afterLoadDepth = ringDepth;
+	return %[
+		'ok' => 1,
+		'status' => 'modeled_source_wrapper_ring_before_cross_vm_call',
+		'evidence_kind' => 'pinned_source_execution_state_plus_static_bcs_handler_dataflow_model',
+		'runtime_observed' => false,
+		'original_bgi_process_memory_observed' => false,
+		'consumer_execution' => 'not_run',
+		'original_bgi_ring_observation' => 'not_observed',
+		'evidence_pins' => %[
+			'fadess_raw_sha256' => '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e',
+			'framework_disassembly_sha256' => '29dfb6fdd4af502d5ce047d569351608f123a5d6994879b044044ec07aeebd02',
+			'scrctrl_disassembly_sha256' => 'ec225d1034c871242a47fc2b9816ad5f5b620ff733264a325da4c34ae2996eb7',
+			'shared_operand_callback_abi_r6_sha256' => '24e5782c2d47b17edfb7ec7d7452267545577ac94ced086f1bf71e9900dfa985',
+			'shared_ring_source_flow_r1_sha256' => '5da48500d4f2c8b0f0aac5fe2311c8dce05ba77ca54eefa9bc4ae3570172f735',
+			'source_state_execution_receipt_r21_sha256' => '0833757f791c76e9dae76c6f5f1ff57068b96aebd24b4497c992d3d810d53936',
+			'source_state_receipt_scope' => 'R21 executed the adapter source prefix through this 0x1C boundary; it did not execute the framework wrapper or observe original BGI global memory',
+			'prior_bridge_r1_typing_note' => 'the r2 source-flow profile supersedes the prior 16-bit formal wording; mode 2 stores a dword and high-level formal type remains unknown'
+		],
+		'source_caller' => %[
+			'profile' => NPBgiSourceProfile,
+			'source_id' => '' + state.bundle.source_id,
+			'source_sha' => '' + state.bundle.source_sha,
+			'source_offset' => 0 + start,
+			'source_length' => 0 + (end - start),
+			'dispatch_offset' => 0 + dispatchOffset,
+			'pc_at_dispatch' => 0 + state.pc,
+			'active_script_index' => 0 + state.active_script_index,
+			'base_pointer_at_dispatch' => 0 + state.base_pointer,
+			'argument_source_offset' => 0 + sourceArg.source_offset,
+			'argument_value' => 0 + sourceArg.value,
+			'argument_storage_kind' => 'dword32',
+			'argument_source_kind' => 'integer',
+			'argument_semantic_type' => 'unknown'
+		],
+		'wrapper' => %[
+			'module_name' => 'framework',
+			'module_sha' => 'bd36809703ad4ff4aeef5fdbca87e0e0c113509541051cd40c0a79fb3427e8e9',
+			'disassembly_sha' => '29dfb6fdd4af502d5ce047d569351608f123a5d6994879b044044ec07aeebd02',
+			'export' => '_FadeSceneSkipping',
+			'entry_offset' => 0x6BE0,
+			'move_arg_mode' => 2,
+			'load_mode' => 2,
+			'frame_prologue_base_delta' => 8,
+			'base_pointer_before_prologue' => 0 + state.base_pointer,
+			'base_pointer_after_prologue_model' => 0 + modeledBasePointer,
+			'local_offset' => 4,
+			'local_width_bits' => 32,
+			'local_storage_kind' => 'dword32',
+			'local_semantic_type' => 'unknown',
+			'pointer_token_numeric_value' => 'unknown_not_materialized',
+			'callee_script_index' => void,
+			'callee_script_index_status' => 'not_observed'
+		],
+		'named_call_frame' => %[
+			'kind' => 'framework_named_export',
+			'return_cursor' => 0x80,
+			'saved_script_index' => state.active_script_index,
+			'return_flag' => 0,
+			'callee_export' => '_FadeSceneSkipping',
+			'callee_module_index' => void,
+			'callee_module_index_status' => 'not_observed',
+			'source_call_returned' => 0
+		],
+		'operand_flow' => %[
+			'pre_dispatch_source_adapter_stack_depth' => 0 + state.operand_stack.count,
+			'after_1c_name_pop_model_depth' => afterNamePopDepth,
+			'after_wrapper_prologue_model_depth' => afterWrapperPrologueDepth,
+			'after_move_arg_model_depth' => afterMoveArgDepth,
+			'after_exception_registration_model_depth' => afterExceptionRegistrationDepth,
+			'after_load_model_depth' => afterLoadDepth,
+			'prefix_depth' => sourcePrefixDepth,
+			'prefix_status' => 'zero source prefix: exact source cells at this boundary are the pinned 0x6C dword and 0x74 name token after the fresh-root F0 frame',
+			'wrapper_local' => wrapperLocal,
+			'ring_trace' => ringTrace
+		],
+		'producer' => %[
+			'load_bcs_mode' => 2,
+			'load_value_kind' => 'dword32',
+			'write_path' => ['BCS opcode 0x08', 'scrctrl sub_0000095F valid local-load branch', 'scrctrl.txt@0xA40 direct-call sub_0000067A'],
+			'global_base_offset' => 0x169D0,
+			'depth_offset' => 0x254,
+			'depth_address_offset' => 0x16C24,
+			'operand_array_offset' => 0x25C,
+			'operand_array_address_offset' => 0x16C2C,
+			'depth_before_load' => depthBeforeLoadPush,
+			'cell_index' => 0,
+			'cell_address_offset' => 0x16C2C,
+			'depth_after_load' => afterLoadDepth,
+			'cell_kind' => 'dword32',
+			'cell_semantic_type' => 'unknown',
+			'cell_value' => 0 + wrapperLocal.value,
+			'cell_raw_dword' => 0 + wrapperLocal.value,
+			'cell_raw_hex_be' => NPBgiSAHex(wrapperLocal.value, 8),
+			'cells_after_load' => ringCellsAfterLoad,
+			'global_depth_source' => 'derived by replaying the pinned source pushes and each wrapper/helper pop/push in order; not copied from RNI stack length',
+			'write_effect_scope' => 'source-adapter host mapping; original BGI process address was not observed'
+		],
+		'consumer' => %[
+			'sysvm_group' => 0x80,
+			'sysvm_selector' => 0x16E,
+			'BCS_operand_pop' => '14EFC decrements depth then reads ring[depth-1]',
+			'expected_depth_after_pop' => 0,
+			'expected_cell_value' => 0 + wrapperLocal.value,
+			'consumer_execution' => 'not_run'
+		],
+		'continuation' => %[
+			'caller_next_offset_if_returned' => 0x80,
+			'BCS_to_SystemVM_return_mapping' => 'typed-pending',
+			'source_call_returned' => 0
+		]
+	];
+}
+
+function NPBgiSourceAdapterCallEvent(state, context, command, args, start, dispatchOffset)
+{
+	var end = dispatchOffset + 4;
+	if(command == '_DrawFilm' || command == '_DrawBG' || command == '_WaveBG' || command == '_FadeFilm')
+		return NPBgiSourceAdapterBuildPendingVisual(state, command, args, start, dispatchOffset);
+	if(command == '_FadeSceneSkipping')
+	{
+		var sourceRef = NPBgiSourceAdapterSourceRef(state, start, end, 'bgi_call', NPBgiSourceProfile);
+		var raw = NPBgiSAReadSpanHex(state.bundle, start, end);
+		var ringSnapshot = NPBgiSourceAdapterBuildFadeSceneSkippingRingSnapshot(state, args, start, dispatchOffset, end);
+		return %[
+			'ok' => 0,
+			'status' => 'blocked',
+			'code' => 'NP_FADE_SCENE_SKIPPING_CROSS_VM_BRIDGE_UNPROVEN',
+			'source_ref' => sourceRef,
+			'pending_call' => %[
+				'event_id' => NPBgiSourceProfile + '_' + state.bundle.source_id + '_' + NPBgiSAHex(dispatchOffset, 6),
+				'source_sha' => state.bundle.source_sha,
+				'command' => command,
+				'ordered_args' => [args[0]],
+				'source_offset' => start,
+				'length' => end - start,
+				'dispatch_offset' => dispatchOffset,
+				'raw_hex' => (raw.ok == 1 ? raw.hex : ''),
+				'pc_at_dispatch' => state.pc,
+				'candidate_next_offset' => end,
+				'operand_stack_retained' => state.operand_stack,
+				'call_stack_retained' => state.call_stack,
+				'source_wrapper_input' => (ringSnapshot.ok == 1 ? ringSnapshot : void),
+				'source_wrapper_input_status' => (ringSnapshot.ok == 1 ? 'modeled_before_cross_vm_boundary' : 'typed_blocked'),
+				'source_wrapper_input_block_code' => (ringSnapshot.ok == 1 ? void : '' + ringSnapshot.code),
+				'bridge_status' => 'pending_cross_vm_contract'
+			]
+		];
+	}
+	if(command == '_SetTimeZone')
+	{
+		var sourceRef = NPBgiSourceAdapterSourceRef(state, start, end, 'bgi_call', NPBgiSourceProfile);
+		var eventId = NPBgiSourceProfile + '_' + state.bundle.source_id + '_' + NPBgiSAHex(start, 6);
+		if(('' + state.bundle.source_id) != 'np_a01_a0' || start != 0x68 || dispatchOffset != 0x78 || end != 0x7C)
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_TIMEZONE_CALL_PROFILE_UNAVAILABLE', 'source_ref' => sourceRef];
+		if(args.count != 1 || NPBgiSAIsMissing(args[0]) || args[0].kind != 'integer' || NPBgiSAIsMissing(args[0].value) || !NPBgiSAIsInteger(args[0].value))
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_TIMEZONE_ARGUMENT_SHAPE_UNPROVEN', 'source_ref' => sourceRef];
+		var timezoneValue = 0 + args[0].value;
+		if(timezoneValue < 0 || timezoneValue >= 3)
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_TIMEZONE_VALUE_OUT_OF_RANGE', 'value' => timezoneValue, 'source_ref' => sourceRef];
+		state.global_169D0_1FC = timezoneValue;
+		return %[
+			'ok' => 1,
+			'status' => 'returned',
+			'source_call' => %[
+				'event_id' => eventId,
+				'source_ref' => sourceRef,
+				'command' => command,
+				'ordered_args' => [timezoneValue],
+				'vm_global_write' => %['base' => 0x169D0, 'offset' => 0x1FC, 'value' => timezoneValue],
+				'handler_status' => 0
+			],
+			'completion' => 'scrsys 0x11D accepted the value in [0,3), wrote the VM global field, and returned status 0; no host media/UI action'
+		];
+	}
+	var sourceRef = NPBgiSourceAdapterSourceRef(state, start, end, 'se');
+	var eventId = NPBgiAudioProfile + '_' + state.bundle.source_id + '_' + NPBgiSAHex(start, 6);
+	if(command == '_StopSE')
+	{
+		if(args.count != 1 || args[0].kind != 'integer') return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_STOPSE_ARGUMENT_SHAPE_UNPROVEN', 'source_ref' => sourceRef];
+		var selector = 0 + args[0].value;
+		if(selector < 0 || selector > 1) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_STOPSE_SELECTOR_UNMAPPED', 'selector' => selector, 'source_ref' => sourceRef];
+		if(NPBgiSAIsMissing(context) || NPBgiSAIsMissing(context.task_id) || NPBgiSAIsMissing(context.logical_time) || !NPBgiSAIsInteger(context.logical_time) || (0 + context.logical_time) < 0 || NPBgiSAIsMissing(context.commit_group))
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MEDIA_RUNTIME_FIELDS_REQUIRED', 'detail' => 'task_id/logical_time(ms)/commit_group must come from caller', 'source_ref' => sourceRef];
+		if(!NPBgiSAIsFunction(context.media_event_sink))
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MEDIA_EVENT_SINK_REQUIRED', 'source_ref' => sourceRef];
+		var event = %[
+			'event_id' => eventId,
+			'source_ref' => sourceRef,
+			'task_id' => '' + context.task_id,
+			'logical_time' => 0 + context.logical_time,
+			'object_or_channel' => %[ 'kind' => 'se', 'channel' => 'se' + selector ],
+			'typed_args' => %[],
+			'commit_group' => '' + context.commit_group,
+			'action' => 'stop'
+		];
+		var sinkResult = void;
+		try { sinkResult = context.media_event_sink(event); }
+		catch(e) { return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MEDIA_EVENT_SINK_EXCEPTION', 'detail' => '' + e, 'event' => event]; }
+		if(NPBgiSAIsMissing(sinkResult) || NPBgiSAIsMissing(sinkResult.ok) || sinkResult.ok != 1)
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MEDIA_EVENT_SINK_REJECTED', 'event' => event, 'sink_result' => sinkResult];
+		return %['ok' => 1, 'status' => 'returned', 'event' => event, 'sink_result' => sinkResult, 'completion' => 'wrapper call boundary returned; physical media completion remains unobserved'];
+	}
+	if(command == '_PlaySE')
+	{
+		var projection = %[
+			'event_id' => eventId,
+			'source_ref' => sourceRef,
+			'action' => 'se',
+			'object_or_channel' => %[ 'kind' => 'se', 'channel' => void ],
+			'typed_args' => %[],
+			'status' => 'blocked',
+			'blocked_reason' => 'SE_SELECTOR_AND_CONTROLS_UNPROVEN'
+		];
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_PLAYSE_CHANNEL_CONTROLS_UNPROVEN', 'projection' => projection];
+	}
+	return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_COMMAND_PROFILE_UNAVAILABLE', 'command' => command, 'source_ref' => sourceRef];
+}
+
+function NPBgiSourceAdapterBuildPendingVisual(state, command, args, start, dispatchOffset)
+{
+	if(NPBgiSAIsMissing(state) || NPBgiSAIsMissing(state.bundle) || ('' + state.bundle.source_id) != 'np_a01_a0'
+		|| ('' + state.bundle.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_VISUAL_CALL_PROFILE_UNAVAILABLE', 'command' => command];
+	var eventId = '';
+	var expectedStart = -1;
+	var expectedDispatch = -1;
+	var expectedEnd = -1;
+	var spanSha = '';
+	var expectedArgs = [];
+	var route = void;
+	if(command == '_DrawFilm')
+	{
+		eventId = 'np_a01_a0_0000CC_drawfilm'; expectedStart = 0xCC; expectedDispatch = 0x104; expectedEnd = 0x108;
+		spanSha = 'ab4fc4c7f8b0284a4a00dd67dee2f5f6a51f39f5a6faa7f2ab18d1a96beccd17';
+		expectedArgs = [0, 0, 256, 0, 0, 0];
+		route = %['numeric_opcode' => '0x380', 'module' => 'scrgrp1._bp', 'handler' => 'sub_000021D4'];
+	}
+	else if(command == '_DrawBG')
+	{
+		eventId = 'np_a01_a0_000124_drawbg'; expectedStart = 0x124; expectedDispatch = 0x184; expectedEnd = 0x188;
+		spanSha = '662e995a738def48842cafcd94cf5bdcc3e494ed8258657fd0d664f5f7d98d5c';
+		expectedArgs = ['EF05A', 0, 2, -1, -1, 0, 300, 0];
+		route = %['numeric_opcode' => '0x242', 'module' => 'scrgrp3._bp', 'handler' => 'sub_000007EC'];
+	}
+	else if(command == '_WaveBG')
+	{
+		eventId = 'np_a01_a0_0001A4_wavebg'; expectedStart = 0x1A4; expectedDispatch = 0x200; expectedEnd = 0x204;
+		spanSha = 'f29bfdc3d906e7ccbeb9f854f5f01297d96b92d0caf853f03c8f3537cd9e71c6';
+		expectedArgs = [1, 0, -300, 500, 35, 0, 0, 1, 0];
+		route = %['system_opcode' => '0x129', 'system_module' => 'scrsys._bp', 'system_handler' => 'sub_0000199B', 'conditional_bcs_opcode' => '0x24E', 'conditional_module' => 'scrgrp3._bp', 'conditional_handler' => 'sub_00001AA1'];
+	}
+	else if(command == '_FadeFilm')
+	{
+		eventId = 'np_a01_a0_000220_fadefilm'; expectedStart = 0x220; expectedDispatch = 0x230; expectedEnd = 0x234;
+		spanSha = '8f5eaf5ac2ff8d5271da48fb626ee963077786b5998ca2041c38cde456bc9b17';
+		expectedArgs = [1000];
+		route = %['numeric_opcode' => '0x388', 'module' => 'scrgrp1._bp', 'handler' => 'sub_00002322'];
+	}
+	if(start != expectedStart || dispatchOffset != expectedDispatch || (dispatchOffset + 4) != expectedEnd || NPBgiSAIsMissing(args) || args.count != expectedArgs.count)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_VISUAL_CALL_SPAN_MISMATCH', 'command' => command, 'source_offset' => start, 'dispatch_offset' => dispatchOffset, 'expected_event_id' => eventId];
+	var typedArgs = [];
+	for(var ai = 0; ai < expectedArgs.count; ai = ai + 1)
+	{
+		var arg = args[ai];
+		if(NPBgiSAIsMissing(arg) || NPBgiSAIsMissing(arg.kind) || NPBgiSAIsMissing(arg.source_offset))
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_VISUAL_ARGUMENT_PROVENANCE_MISSING', 'event_id' => eventId, 'argument_index' => ai];
+		if(typeof expectedArgs[ai] == 'String')
+		{
+			if(arg.kind != 'string' || NPBgiSAIsMissing(arg.value) || ('' + arg.value) != ('' + expectedArgs[ai]))
+				return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_VISUAL_ARGUMENT_VALUE_MISMATCH', 'event_id' => eventId, 'argument_index' => ai];
+		}
+		else if(arg.kind != 'integer' || NPBgiSAIsMissing(arg.value) || !NPBgiSAIsInteger(arg.value) || (0 + arg.value) != (0 + expectedArgs[ai]))
+			return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_VISUAL_ARGUMENT_VALUE_MISMATCH', 'event_id' => eventId, 'argument_index' => ai];
+		typedArgs[ai] = %[ 'kind' => '' + arg.kind, 'value' => arg.value, 'source_offset' => 0 + arg.source_offset, 'source_end' => arg.source_end, 'raw_hex' => arg.raw_hex ];
+	}
+	var raw = NPBgiSAReadSpanHex(state.bundle, expectedStart, expectedEnd);
+	if(raw.ok != 1) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_VISUAL_SOURCE_SPAN_UNREADABLE', 'event_id' => eventId];
+	var continuation = %[
+		'source_resume_file_offset' => expectedEnd,
+		'candidate_path' => 'normal wrapper/BCS return path if every required native action returns',
+		'source_call_returned' => 0,
+		'visual_completion' => 'not observed; never infer from host presentation'
+	];
+	var nestedContractRef = %[
+		'path' => '子代理工作区\\ISSUE-20261011-02\\v3-20261111\\np-backend\\thread1145\\r14-pending-visual-contract\\pending_visual_contract_candidate_r14.json',
+		'sha256' => '86abfe4a707bfa134e5290cf1dffa3daa3fe6206805c5dcd3784fa9a781f9560',
+		'event_id' => eventId,
+		'use' => 'exact nested ordered cells and branch conditions; do not synthesize runtime values'
+	];
+	var sourceRef = %[
+		'profile' => NPBgiSourceProfile,
+		'source_id' => state.bundle.source_id,
+		'source_sha' => state.bundle.source_sha,
+		'source_offset' => expectedStart,
+		'length' => expectedEnd - expectedStart,
+		'kind' => 'visual',
+		'path' => '工程\\涅布＊普拉斯\\解包\\data01100.arc\\a01_a0',
+		'offset_basis' => 'absolute file byte offset; code starts at 0x40',
+		'span_start' => '0x' + NPBgiSAHex(expectedStart, 2).toUpperCase(),
+		'span_end_exclusive' => '0x' + NPBgiSAHex(expectedEnd, 2).toUpperCase(),
+		'span_sha256' => spanSha
+	];
+	var event = %[
+		'event_id' => eventId,
+		'status' => 'pending_visual',
+		'source_ref' => sourceRef,
+		'span' => %[ 'start' => sourceRef.span_start, 'end_exclusive' => sourceRef.span_end_exclusive, 'length_bytes' => expectedEnd - expectedStart, 'sha256' => spanSha ],
+		'raw_hex' => raw.hex,
+		'wrapper' => %[ 'name' => command, 'numeric_opcode' => route.numeric_opcode, 'system_opcode' => route.system_opcode, 'module' => route.module, 'system_module' => route.system_module, 'handler' => route.handler, 'system_handler' => route.system_handler, 'conditional_bcs_opcode' => route.conditional_bcs_opcode, 'conditional_module' => route.conditional_module, 'conditional_handler' => route.conditional_handler, 'route' => route ],
+		'selector' => %[ 'source_opcode' => 'BCS 0x1C named call', 'target_name' => command, 'route' => route ],
+		'ordered_cells' => %[ 'source_arguments_left_to_right' => typedArgs, 'nested_call_contract_ref' => nestedContractRef ],
+		'return_cell_count' => %[ 'outer_named_call' => %[ 'count' => void, 'status' => 'not established as a source-level result-cell contract' ], 'nested_contract_ref' => nestedContractRef ],
+		'continuation' => continuation,
+		'pending_reason' => 'native visual call effects/return are not executed by the source adapter'
+	];
+	return %[ 'ok' => 0, 'status' => 'pending_visual', 'code' => 'NP_VISUAL_SOURCE_CALL_RETURN_UNOBSERVED', 'pending_visual' => event, 'source_call_returned' => 0 ];
+}
+
+function NPBgiSourceAdapterCompleteFadeNamedCallReturn(state, frame, rec)
+{
+	if(NPBgiSAIsMissing(state) || NPBgiSAIsMissing(frame) || NPBgiSAIsMissing(rec)
+		|| frame.kind != 'bcs_named_call_candidate' || frame.wrapper_export != '_FadeSceneSkipping'
+		|| ('' + state.bundle.source_id) != 'np_framework'
+		|| ('' + state.bundle.source_sha).toLowerCase() != 'bd36809703ad4ff4aeef5fdbca87e0e0c113509541051cd40c0a79fb3427e8e9'
+		|| (0 + rec.source_offset) != 0x7344 || (0 + frame.wrapper_entry_offset) != 0x72D0
+		|| (0 + frame.helper_slot) != 0x16E || frame.helper_completion_observed != true)
+		return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_RETURN_PROFILE_UNAVAILABLE', 'the pinned framework _FadeSceneSkipping wrapper must reach its actual BCS 0x1B instruction after helper completion');
+	var expectedPriorPcs = [0x72D0, 0x72D4, 0x72DC, 0x72E0, 0x72E4, 0x72EC, 0x72F4, 0x72FC, 0x7300, 0x730C, 0x7314, 0x731C, 0x7320, 0x732C, 0x7330, 0x7334, 0x733C, 0x7340];
+	if(NPBgiSAIsMissing(frame.wrapper_execution_trace) || frame.wrapper_execution_trace.count != expectedPriorPcs.count)
+		return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_TRACE_INCOMPLETE', 'every pinned wrapper instruction through cleanup must have completed in this source-model run');
+	for(var ti = 0; ti < expectedPriorPcs.count; ti = ti + 1)
+	{
+		var traceRow = frame.wrapper_execution_trace[ti];
+		if(NPBgiSAIsMissing(traceRow) || NPBgiSAIsMissing(traceRow.source_offset) || (0 + traceRow.source_offset) != (0 + expectedPriorPcs[ti]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_TRACE_ORDER_MISMATCH', 'wrapper trace does not follow the pinned source-byte instruction order');
+	}
+	if(NPBgiSAIsMissing(state.active_script_index) || (0 + state.active_script_index) != (0 + frame.wrapper_script_index)
+		|| NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer) || (0 + state.base_pointer) != (0 + frame.saved_base_pointer)
+		|| NPBgiSAIsMissing(state.exception_handlers) || NPBgiSAIsMissing(state.exception_handlers.count)
+		|| (0 + state.exception_handlers.count) != (0 + frame.saved_exception_handler_count)
+		|| NPBgiSAIsMissing(state.exception_pending_flag) || (0 + state.exception_pending_flag) != 0
+		|| NPBgiSAIsMissing(frame.next_argument_index) || (0 + frame.next_argument_index) != 1
+		|| NPBgiSAIsMissing(state.frame_local_cells['4']) || state.frame_local_cells['4'].kind != 'integer'
+		|| NPBgiSAIsMissing(state.frame_local_cells['4'].value) || (0 + state.frame_local_cells['4'].value) != 300
+		|| NPBgiSAIsMissing(state.operand_stack) || NPBgiSAIsMissing(frame.caller_operand_stack_prefix)
+		|| state.operand_stack.count != frame.caller_operand_stack_prefix.count
+		|| NPBgiSAIsMissing(state.call_stack) || state.call_stack.count != (0 + frame.record_depth_after_push))
+		return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_RETURN_STATE_MISMATCH', 'the wrapper frame, moved argument, base restoration, exception cleanup, or 12-byte return depth differs');
+	for(var oi = 0; oi < state.operand_stack.count; oi = oi + 1)
+	{
+		var actualCell = state.operand_stack[oi];
+		var callerCell = frame.caller_operand_stack_prefix[oi];
+		if(NPBgiSAIsMissing(actualCell) || NPBgiSAIsMissing(callerCell) || actualCell.kind != callerCell.kind
+			|| NPBgiSAIsMissing(actualCell.value) || NPBgiSAIsMissing(callerCell.value) || ('' + actualCell.value) != ('' + callerCell.value)
+			|| NPBgiSAIsMissing(actualCell.source_offset) || NPBgiSAIsMissing(callerCell.source_offset) || (0 + actualCell.source_offset) != (0 + callerCell.source_offset)
+			|| NPBgiSAIsMissing(actualCell.source_end) || NPBgiSAIsMissing(callerCell.source_end) || (0 + actualCell.source_end) != (0 + callerCell.source_end))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_OPERAND_PREFIX_CHANGED', 'the wrapper return must retain the same source caller operand prefix captured after the 0x1C name pop');
+	}
+	if(NPBgiSAIsMissing(frame.saved_cursor) || (0 + frame.saved_cursor) != 0x80
+		|| NPBgiSAIsMissing(frame.saved_script_index) || (0 + frame.saved_script_index) != 1
+		|| NPBgiSAIsMissing(frame.record_size_bytes) || (0 + frame.record_size_bytes) != 12
+		|| NPBgiSAIsMissing(frame.pending_source_call) || ('' + frame.pending_source_call.event_id) != 'np-bgi-1539-asuka-source-v1_np_fadess_00007c'
+		|| NPBgiSAIsMissing(frame.pending_source_call.source_sha) || ('' + frame.pending_source_call.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| NPBgiSAIsMissing(frame.helper_completion_receipt) || NPBgiSAIsMissing(frame.helper_completion_receipt.receipt_sha256)
+		|| NPBgiSAIsMissing(frame.vm_call_id) || ('' + frame.vm_call_id) == '')
+		return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_RETURN_EVIDENCE_INCOMPLETE', 'the actual slot completion and same event call frame must be retained before 0x1B');
+	if(NPBgiSAIsMissing(frame.caller_boundaries['' + frame.saved_cursor]) || NPBgiSAIsMissing(frame.caller_bundle)
+		|| ('' + frame.caller_bundle.source_id) != 'np_fadess'
+		|| ('' + frame.caller_bundle.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e')
+		return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_NAMED_CALL_CALLER_CURSOR_INVALID', 'saved caller PC 0x80 must remain a boundary in the pinned np_fadess source');
+	var beforeState = %[
+		'source_id' => '' + frame.source_id,
+		'source_sha256' => '' + frame.source_sha,
+		'pc' => 0x7C,
+		'operand_stack' => frame.saved_operand_stack,
+		'call_stack_depth' => frame.record_depth_before
+	];
+	var wrapperSteps = [];
+	for(var wi = 0; wi < frame.wrapper_execution_trace.count; wi = wi + 1) wrapperSteps[wi] = frame.wrapper_execution_trace[wi];
+	wrapperSteps[wrapperSteps.count] = %[ 'source_offset' => rec.source_offset, 'opcode' => rec.opcode, 'next_offset' => frame.saved_cursor, 'actual_execution' => true ];
+	var returnFrame = %[
+		'record_size_bytes' => 12,
+		'depth_before' => frame.record_depth_before,
+		'depth_after_push' => frame.record_depth_after_push,
+		'depth_after_pop' => frame.record_depth_before,
+		'saved_caller_script_index' => frame.saved_script_index,
+	'saved_cursor' => frame.saved_cursor,
+		'restored_script_index' => frame.saved_script_index,
+		'restored_cursor' => frame.saved_cursor,
+		'observed_opcode' => 0x1B,
+		'return_handler' => 'scrctrl.sub_00000D3B'
+	];
+	var sourceReceipt = %[
+		'claim_class' => 'host_bootstrap_runnable_candidate_not_original_route_equivalence',
+		'bridge_run_id' => frame.bridge_run_id,
+		'source_event_id' => '' + frame.event_id,
+		'source_id' => '' + frame.source_id,
+		'source_sha256' => '' + frame.source_sha,
+		'source_offset' => 0x6C,
+		'dispatch_offset' => 0x7C,
+		'caller_next_offset' => 0x80,
+		'wrapper_member_sha256' => '' + frame.wrapper_member_sha256,
+		'wrapper_export' => '' + frame.wrapper_export,
+		'wrapper_entry_offset' => 0x72D0,
+		'wrapper_steps' => wrapperSteps,
+		'helper_completion_receipt_ref' => '' + frame.helper_completion_receipt_ref,
+		'helper_completion_receipt_sha256' => '' + frame.helper_completion_receipt_sha256,
+		'vm_call_id' => '' + frame.vm_call_id,
+		'helper_slot_or_selector' => frame.helper_slot,
+		'helper_actual_entry_pc' => frame.helper_actual_entry_pc,
+		'helper_actual_exit_pc' => frame.helper_actual_exit_pc,
+		'helper_completion_status' => '' + frame.helper_completion_receipt.completion_status,
+		'return_frame' => returnFrame,
+		'source_state_before' => beforeState,
+		'source_state_after' => void,
+		'source_model_wrapper_return_observed' => true,
+		'original_bgi_wrapper_return_observed' => false,
+		'sink_request_accepted' => false,
+		'visual_completion_observed' => 'unobserved',
+		'helper_result_as_source_result' => false,
+		'original_route_state_equivalence_proven' => false
+	];
+	var restoredCallStack = [];
+	for(var ci = 0; ci < state.call_stack.count - 1; ci = ci + 1) restoredCallStack[ci] = state.call_stack[ci];
+	var restoredOperandStack = [];
+	for(var oi = 0; oi < state.operand_stack.count; oi = oi + 1) restoredOperandStack[oi] = state.operand_stack[oi];
+	state.call_stack = restoredCallStack;
+	state.bundle = frame.caller_bundle;
+	state.boundaries = frame.caller_boundaries;
+	state.instruction_count = frame.caller_instruction_count;
+	state.source_location = frame.caller_source_location;
+	state.pc = 0x80;
+	state.active_script_index = 0 + frame.saved_script_index;
+	state.call_mode = '' + frame.saved_call_mode;
+	state.base_pointer = 0 + frame.saved_base_pointer;
+	state.operand_stack = restoredOperandStack;
+	state.frame_local_cells = frame.saved_frame_local_cells;
+	state.pending_call = void;
+	state.pending_transfer = void;
+	state.pending_visual = void;
+	state.source_call_returned = 1;
+	state.source_model_wrapper_return_observed = true;
+	state.original_bgi_wrapper_return_observed = false;
+	state.terminal = 'ready';
+	state.last_block = void;
+	var afterState = %[
+		'source_id' => '' + state.bundle.source_id,
+		'source_sha256' => '' + state.bundle.source_sha,
+		'pc' => 0 + state.pc,
+		'operand_stack' => state.operand_stack,
+		'call_stack_depth' => state.call_stack.count,
+		'active_script_index' => state.active_script_index
+	];
+	sourceReceipt.source_state_after = afterState;
+	state.framework_named_call_receipts[state.framework_named_call_receipts.count] = sourceReceipt;
+	return %[
+		'ok' => 1,
+		'status' => 'source_model_named_wrapper_return_observed',
+		'opcode' => rec.opcode,
+		'source_offset' => rec.source_offset,
+		'event_id' => '' + frame.event_id,
+		'source_call_returned' => 1,
+		'source_model_wrapper_return_observed' => true,
+		'original_bgi_wrapper_return_observed' => false,
+		'return_frame' => returnFrame,
+		'source_receipt' => sourceReceipt,
+		'state' => state
+	];
+}
+
+function NPBgiSourceAdapterStep(state, context)
+{
+	if(NPBgiSAIsMissing(state) || state.ok != 1) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_STATE_REQUIRED'];
+	if(!NPBgiSAIsMissing(state.pending_visual)) return %['ok' => 0, 'status' => 'pending_visual', 'code' => 'NP_SOURCE_VISUAL_RETURN_UNOBSERVED', 'pending_visual' => state.pending_visual, 'state' => state];
+	if(!NPBgiSAIsMissing(state.pending_call)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_CALL_RETURN_UNPROVEN', 'pending_call' => state.pending_call, 'state' => state];
+	if(!NPBgiSAIsMissing(state.pending_transfer)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_TRANSFER_RESULT_UNOBSERVED', 'pending_transfer' => state.pending_transfer, 'state' => state];
+	if(state.terminal == 'blocked') return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_BLOCKED', 'first_block' => state.last_block, 'state' => state];
+	var rec = state.boundaries['' + state.pc];
+	if(NPBgiSAIsMissing(rec)) return NPBgiSABlock('NP_SOURCE_CURSOR_NOT_INSTRUCTION', '' + state.pc, state);
+	state.steps = state.steps + 1;
+	if(rec.opcode == 0x02)
+	{
+		if(('' + state.bundle.source_id) != 'np_framework' || NPBgiSAIsMissing(state.call_stack) || state.call_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_ADDRESS_PROFILE_UNAVAILABLE', '0x02 is modeled only inside the pinned framework named-call wrapper');
+		var localFrame = state.call_stack[state.call_stack.count - 1];
+		if(NPBgiSAIsMissing(localFrame) || localFrame.kind != 'bcs_named_call_candidate' || NPBgiSAIsMissing(localFrame.frame_size_bytes)
+			|| NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_CALL_CONTEXT_REQUIRED', '0x02 requires the active pinned named-call frame');
+		var localOffset = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		if(localOffset.ok != 1) return NPBgiSourceAdapterBlockAt(state, rec, localOffset.code, 'push_base_offset immediate unavailable');
+		if(localOffset.value <= 0 || localOffset.value >= (0 + localFrame.frame_size_bytes) || (localOffset.value % 4) != 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_OFFSET_UNSUPPORTED', 'the pinned wrapper local must be an aligned cell inside its allocated frame');
+		state.operand_stack[state.operand_stack.count] = %[
+			'kind' => 'frame_local_address_token',
+			'raw_numeric_value' => 'unknown_not_materialized',
+			'frame_base' => 0 + state.base_pointer,
+			'local_offset' => 0 + localOffset.value,
+			'target_identity' => 'framework.' + localFrame.wrapper_export + '.local+' + NPBgiSAHex(localOffset.value, 1),
+			'source_offset' => state.pc,
+			'source_end' => rec.next_offset
+		];
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'local_offset' => localOffset.value, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x0A)
+	{
+		if(('' + state.bundle.source_id) != 'np_framework' || NPBgiSAIsMissing(state.call_stack) || state.call_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_MOVE_ARGUMENT_PROFILE_UNAVAILABLE', '0x0A is modeled only inside the pinned framework named-call wrapper');
+		var moveFrame = state.call_stack[state.call_stack.count - 1];
+		var moveMode = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		if(NPBgiSAIsMissing(moveFrame) || moveFrame.kind != 'bcs_named_call_candidate' || moveFrame.wrapper_export != '_FadeSceneSkipping'
+			|| moveMode.ok != 1 || (0 + moveMode.value) != 2 || state.pc != 0x72EC)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_MOVE_ARGUMENT_MODE_UNSUPPORTED', 'only framework._FadeSceneSkipping move_arg(2) at the pinned wrapper PC is closed');
+		if(NPBgiSAIsMissing(state.operand_stack) || state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_MOVE_ARGUMENT_ADDRESS_UNDERFLOW', 'move_arg(2) consumes its explicit local-address token');
+		var destination = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(destination) || destination.kind != 'frame_local_address_token'
+			|| NPBgiSAIsMissing(destination.local_offset) || (0 + destination.local_offset) != 4
+			|| NPBgiSAIsMissing(destination.frame_base) || (0 + destination.frame_base) != (0 + state.base_pointer))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_MOVE_ARGUMENT_DESTINATION_MISMATCH', 'move_arg(2) must target framework._FadeSceneSkipping local+4 in the current frame');
+		if(NPBgiSAIsMissing(moveFrame.source_argument_cells) || NPBgiSAIsMissing(moveFrame.next_argument_index)
+			|| (0 + moveFrame.next_argument_index) >= moveFrame.source_argument_cells.count)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_MOVE_ARGUMENT_SOURCE_CELL_REQUIRED', 'the named-call frame has no remaining source-proven argument cell');
+		var movedArgument = moveFrame.source_argument_cells[0 + moveFrame.next_argument_index];
+		if(NPBgiSAIsMissing(movedArgument) || movedArgument.kind != 'integer' || NPBgiSAIsMissing(movedArgument.value)
+			|| !NPBgiSAIsInteger(movedArgument.value) || (0 + movedArgument.value) != 300)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_MOVE_ARGUMENT_SOURCE_VALUE_UNSUPPORTED', 'this wrapper profile accepts only the pinned integer argument 300');
+		var moveStackAfter = [];
+		for(var mi = 0; mi < state.operand_stack.count - 1; mi = mi + 1) moveStackAfter[mi] = state.operand_stack[mi];
+		state.operand_stack = moveStackAfter;
+		state.frame_local_cells['4'] = %[ 'kind' => 'integer', 'value' => 0 + movedArgument.value, 'source_offset' => movedArgument.source_offset, 'source_end' => movedArgument.source_end, 'origin' => 'named_call_argument_move_arg_2' ];
+		moveFrame.frame_local_cells['4'] = state.frame_local_cells['4'];
+		moveFrame.next_argument_index = (0 + moveFrame.next_argument_index) + 1;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'local_offset' => 4, 'moved_argument' => state.frame_local_cells['4'], 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x08)
+	{
+		if(('' + state.bundle.source_id) != 'np_framework' || NPBgiSAIsMissing(state.call_stack) || state.call_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_LOAD_PROFILE_UNAVAILABLE', '0x08 is modeled only inside the pinned framework named-call wrapper');
+		var loadFrame = state.call_stack[state.call_stack.count - 1];
+		var loadMode = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		if(NPBgiSAIsMissing(loadFrame) || loadFrame.kind != 'bcs_named_call_candidate' || loadFrame.wrapper_export != '_FadeSceneSkipping'
+			|| loadMode.ok != 1 || (0 + loadMode.value) != 2 || state.pc != 0x7314)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_LOAD_MODE_UNSUPPORTED', 'only framework._FadeSceneSkipping load(2) at the pinned wrapper PC is closed');
+		if(NPBgiSAIsMissing(state.operand_stack) || state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_LOAD_ADDRESS_UNDERFLOW', 'load(2) consumes its explicit local-address token');
+		var loadAddress = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(loadAddress) || loadAddress.kind != 'frame_local_address_token'
+			|| NPBgiSAIsMissing(loadAddress.local_offset) || (0 + loadAddress.local_offset) != 4
+			|| NPBgiSAIsMissing(loadAddress.frame_base) || (0 + loadAddress.frame_base) != (0 + state.base_pointer))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_LOAD_ADDRESS_MISMATCH', 'load(2) must read framework._FadeSceneSkipping local+4 in the current frame');
+		var loadedCell = state.frame_local_cells['4'];
+		if(NPBgiSAIsMissing(loadedCell) || loadedCell.kind != 'integer' || NPBgiSAIsMissing(loadedCell.value) || !NPBgiSAIsInteger(loadedCell.value))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_FRAME_LOCAL_CELL_UNINITIALIZED', 'the local cell must be written by the pinned source argument move before load(2)');
+		var loadStackAfter = [];
+		for(var li = 0; li < state.operand_stack.count - 1; li = li + 1) loadStackAfter[li] = state.operand_stack[li];
+		state.operand_stack = loadStackAfter;
+		state.operand_stack[state.operand_stack.count] = %[ 'kind' => 'integer', 'value' => 0 + loadedCell.value, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'origin' => 'framework_named_wrapper_local_load', 'local_offset' => 4 ];
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'local_offset' => 4, 'value' => loadedCell.value, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x16E)
+	{
+		if(('' + state.bundle.source_id) != 'np_framework' || state.pc != 0x731C || NPBgiSAIsMissing(state.call_stack) || state.call_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_SLOT_16E_PROFILE_UNAVAILABLE', 'slot 0x16E is modeled only at the pinned _FadeSceneSkipping framework wrapper call');
+		var slotFrame = state.call_stack[state.call_stack.count - 1];
+		if(NPBgiSAIsMissing(slotFrame) || slotFrame.kind != 'bcs_named_call_candidate' || slotFrame.wrapper_export != '_FadeSceneSkipping'
+			|| ('' + slotFrame.event_id) != 'np-bgi-1539-asuka-source-v1_np_fadess_00007c'
+			|| ('' + slotFrame.wrapper_member_sha256).toLowerCase() != 'bd36809703ad4ff4aeef5fdbca87e0e0c113509541051cd40c0a79fb3427e8e9'
+			|| (0 + slotFrame.helper_slot) != 0x16E)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_SLOT_16E_CALL_FRAME_MISMATCH', 'the active named-call frame does not match the pinned FadeSceneSkipping event');
+		if(NPBgiSAIsMissing(state.operand_stack) || state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_SLOT_16E_ARGUMENT_UNDERFLOW', 'the wrapper must load its explicit local+4 argument before slot 0x16E');
+		var slotArgument = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(slotArgument) || slotArgument.kind != 'integer' || NPBgiSAIsMissing(slotArgument.value)
+			|| !NPBgiSAIsInteger(slotArgument.value) || (0 + slotArgument.value) != 300)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FRAMEWORK_SLOT_16E_ARGUMENT_MISMATCH', 'the pinned slot input ring must contain the source-proven integer 300');
+		if(NPBgiSAIsMissing(context) || NPBgiSAIsMissing(context.retained_backend_session_id)
+			|| ('' + context.retained_backend_session_id) == '' || NPBgiSAIsMissing(context.retained_backend_session)
+			|| !NPBgiSAIsFunction(context.retained_backend_slot_executor))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_RETAINED_BACKEND_SLOT_SESSION_REQUIRED', 'slot 0x16E requires the live retained backend session and its source-event-driven slot executor');
+	if(NPBgiSAIsMissing(slotFrame.backend_session_id) || ('' + slotFrame.backend_session_id) != ('' + context.retained_backend_session_id))
+		return NPBgiSourceAdapterBlockAt(state, rec, 'NP_RETAINED_BACKEND_SESSION_ID_MISMATCH', 'the wrapper frame and runtime context must reference the same retained backend session');
+		var slotRequest = %[
+			'event_id' => '' + slotFrame.event_id,
+			'source_id' => '' + slotFrame.source_id,
+			'source_sha256' => '' + slotFrame.source_sha,
+			'source_offset' => 0 + slotFrame.source_span_start,
+			'dispatch_offset' => 0 + slotFrame.dispatch_offset,
+			'caller_next_offset' => 0 + slotFrame.caller_next_offset,
+			'wrapper_member_sha256' => '' + slotFrame.wrapper_member_sha256,
+			'wrapper_export' => '' + slotFrame.wrapper_export,
+			'wrapper_entry_offset' => 0 + slotFrame.wrapper_entry_offset,
+			'slot_or_selector' => 0x16E,
+			'ring_cells_bottom_to_top' => [0 + slotArgument.value],
+			'backend_session_id' => '' + context.retained_backend_session_id,
+			'source_call_record_size_bytes' => 12,
+			'source_call_record_depth_before' => slotFrame.record_depth_before,
+			'source_call_record_depth_after_push' => slotFrame.record_depth_after_push
+		];
+		var helperReceipt = slotFrame.helper_attempt_receipt;
+		if(slotFrame.helper_attempted != true)
+		{
+			slotFrame.helper_attempted = true;
+			try { helperReceipt = context.retained_backend_slot_executor(context.retained_backend_session, slotRequest); }
+			catch(slotError) { slotFrame.helper_attempt_error = '' + slotError; return NPBgiSourceAdapterBlockAt(state, rec, 'NP_RETAINED_BACKEND_SLOT_EXECUTOR_EXCEPTION', '' + slotError); }
+			slotFrame.helper_attempt_receipt = helperReceipt;
+		}
+		if(NPBgiSAIsMissing(helperReceipt) || helperReceipt.ok != 1 || helperReceipt.status != 'completed'
+			|| NPBgiSAIsMissing(helperReceipt.backend_session_id) || ('' + helperReceipt.backend_session_id) != ('' + slotFrame.backend_session_id)
+			|| NPBgiSAIsMissing(helperReceipt.event_id) || ('' + helperReceipt.event_id) != ('' + slotFrame.event_id)
+			|| NPBgiSAIsMissing(helperReceipt.slot_or_selector) || (0 + helperReceipt.slot_or_selector) != 0x16E
+			|| NPBgiSAIsMissing(helperReceipt.ring_cells_bottom_to_top) || helperReceipt.ring_cells_bottom_to_top.count != 1
+			|| NPBgiSAIsMissing(helperReceipt.ring_cells_bottom_to_top[0]) || (0 + helperReceipt.ring_cells_bottom_to_top[0]) != 300
+			|| NPBgiSAIsMissing(helperReceipt.actual_entry_pc) || !NPBgiSAIsInteger(helperReceipt.actual_entry_pc)
+			|| NPBgiSAIsMissing(helperReceipt.actual_exit_pc) || !NPBgiSAIsInteger(helperReceipt.actual_exit_pc)
+			|| NPBgiSAIsMissing(helperReceipt.completion_status) || helperReceipt.completion_status != 'normal'
+			|| NPBgiSAIsMissing(helperReceipt.session_continuity) || helperReceipt.session_continuity != 'same_retained_backend_session'
+			|| NPBgiSAIsMissing(helperReceipt.session_bootstrap_receipt_ref) || ('' + helperReceipt.session_bootstrap_receipt_ref) == ''
+			|| helperReceipt.original_bgi_runtime_observed != false)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_RETAINED_BACKEND_HELPER_COMPLETION_UNPROVEN', 'the slot result must be an event-matched normal completion in the same initialized retained session');
+		var slotStackAfter = [];
+		for(var si = 0; si < state.operand_stack.count - 1; si = si + 1) slotStackAfter[si] = state.operand_stack[si];
+		state.operand_stack = slotStackAfter;
+		slotFrame.helper_completion_observed = true;
+		slotFrame.helper_completion_receipt = helperReceipt;
+		slotFrame.helper_completion_receipt_ref = helperReceipt.receipt_path;
+		slotFrame.helper_completion_receipt_sha256 = helperReceipt.receipt_sha256;
+		slotFrame.vm_call_id = helperReceipt.vm_call_id;
+		slotFrame.helper_actual_entry_pc = helperReceipt.actual_entry_pc;
+		slotFrame.helper_actual_exit_pc = helperReceipt.actual_exit_pc;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		state.last_block = void;
+		return %['ok' => 1, 'status' => 'helper_completed', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'slot_or_selector' => 0x16E, 'helper_completion_observed' => true, 'helper_receipt' => helperReceipt, 'source_call_returned' => false, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x10)
+	{
+		if(NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer) || (0 + state.base_pointer) < 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_BASE_POINTER_REQUIRED', '0x10 reads the explicit raw global+0x664 frame pointer');
+		state.operand_stack[state.operand_stack.count] = %[ 'kind' => 'integer', 'value' => 0 + state.base_pointer, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'origin' => 'raw_global_0x664_base_pointer' ];
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'base_pointer' => 0 + state.base_pointer, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x11)
+	{
+		if(state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_BASE_POINTER_STACK_UNDERFLOW', '0x11 pops one dword and writes it to raw global+0x664');
+		var baseValue = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(baseValue) || baseValue.kind != 'integer' || NPBgiSAIsMissing(baseValue.value) || !NPBgiSAIsInteger(baseValue.value) || (0 + baseValue.value) < 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_BASE_POINTER_VALUE_UNSUPPORTED', '0x11 requires an explicit non-negative integer base-pointer cell');
+		var stackAfterBaseStore = [];
+		for(var bsi = 0; bsi < state.operand_stack.count - 1; bsi = bsi + 1) stackAfterBaseStore[bsi] = state.operand_stack[bsi];
+		state.operand_stack = stackAfterBaseStore;
+		state.base_pointer = 0 + baseValue.value;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'base_pointer' => state.base_pointer, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x20 || rec.opcode == 0x21)
+	{
+		if(state.operand_stack.count < 2)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_ARITHMETIC_STACK_UNDERFLOW', '0x20/0x21 pop two integer cells');
+		var arithmeticTop = state.operand_stack[state.operand_stack.count - 1];
+		var arithmeticBelow = state.operand_stack[state.operand_stack.count - 2];
+		if(NPBgiSAIsMissing(arithmeticTop) || arithmeticTop.kind != 'integer' || NPBgiSAIsMissing(arithmeticTop.value) || !NPBgiSAIsInteger(arithmeticTop.value)
+			|| NPBgiSAIsMissing(arithmeticBelow) || arithmeticBelow.kind != 'integer' || NPBgiSAIsMissing(arithmeticBelow.value) || !NPBgiSAIsInteger(arithmeticBelow.value))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_ARITHMETIC_INTEGER_CELLS_REQUIRED', 'this source profile executes 0x20/0x21 only for explicit integer operands');
+		var arithmeticResult = (rec.opcode == 0x20 ? (0 + arithmeticBelow.value) + (0 + arithmeticTop.value) : (0 + arithmeticBelow.value) - (0 + arithmeticTop.value));
+		if(arithmeticResult < -2147483648 || arithmeticResult > 2147483647)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_ARITHMETIC_OVERFLOW_UNMODELED', 'the fixed integer profile does not emulate out-of-range dword wrap');
+		var stackAfterArithmetic = [];
+		for(var asi = 0; asi < state.operand_stack.count - 2; asi = asi + 1) stackAfterArithmetic[asi] = state.operand_stack[asi];
+		stackAfterArithmetic[stackAfterArithmetic.count] = %[ 'kind' => 'integer', 'value' => arithmeticResult, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'operation' => (rec.opcode == 0x20 ? 'add' : 'subtract') ];
+		state.operand_stack = stackAfterArithmetic;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'value' => arithmeticResult, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x1E)
+	{
+		if(NPBgiSAIsMissing(state.exception_handlers) || NPBgiSAIsMissing(state.exception_handlers.count))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_STATE_REQUIRED', '0x1E registers into the explicit global+0x6C70 handler table');
+		if(NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_BASE_POINTER_REQUIRED', '0x1E stores raw global+0x664 in its handler row');
+		if(state.exception_handlers.count >= 0x100)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_TABLE_FULL', 'native overflow path reports an error and returns status 4; no source continuation is applied');
+		if(state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_TARGET_UNDERFLOW', '0x1E pops one handler target cell');
+		var exceptionTarget = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(exceptionTarget) || exceptionTarget.kind != 'integer' || NPBgiSAIsMissing(exceptionTarget.value) || !NPBgiSAIsInteger(exceptionTarget.value))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_TARGET_UNSUPPORTED', '0x1E requires an explicit integer source cursor');
+		var targetOffset = 0 + exceptionTarget.value;
+		if(targetOffset < state.bundle.code_start || targetOffset >= state.bundle.code_end || NPBgiSAIsMissing(state.boundaries['' + targetOffset]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_TARGET_INVALID', '0x1E handler target must be a source instruction boundary');
+		var stackAfterRegister = [];
+		for(var eri = 0; eri < state.operand_stack.count - 1; eri = eri + 1) stackAfterRegister[eri] = state.operand_stack[eri];
+		var handlerRow = %[ 'handler_type' => 0, 'target_offset' => targetOffset, 'operand_depth' => stackAfterRegister.count, 'base_pointer' => 0 + state.base_pointer ];
+		state.exception_handlers[state.exception_handlers.count] = handlerRow;
+		state.operand_stack = stackAfterRegister;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'handler_row' => handlerRow, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x1F)
+	{
+		if(NPBgiSAIsMissing(state.exception_handlers) || NPBgiSAIsMissing(state.exception_handlers.count))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_STATE_REQUIRED', '0x1F removes an explicit global+0x6C70 handler-table row');
+		if(state.exception_handlers.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_UNDERFLOW', 'native empty-table path reports an error and returns status 4');
+		if(NPBgiSAIsMissing(state.exception_pending_flag) || !NPBgiSAIsInteger(state.exception_pending_flag))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_PENDING_STATE_REQUIRED', '0x1F checks the explicit global+0x65C pending flag');
+		var unregistered = state.exception_handlers[state.exception_handlers.count - 1];
+		if(NPBgiSAIsMissing(unregistered) || NPBgiSAIsMissing(unregistered.handler_type) || NPBgiSAIsMissing(unregistered.operand_depth)
+			|| !NPBgiSAIsInteger(unregistered.operand_depth) || (0 + unregistered.operand_depth) < 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_ROW_INVALID', '0x1F requires the row created by a proven 0x1E registration');
+		if((0 + unregistered.handler_type) != 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_CALLBACK_UNPROVEN', 'nonzero handler-type rows call an unmodeled native callback');
+		if(state.operand_stack.count < (0 + unregistered.operand_depth))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_HANDLER_STACK_RESTORE_UNAVAILABLE', 'the handler row depth exceeds retained source operand cells');
+		var restoredOperandStack = [];
+		for(var rsi = 0; rsi < (0 + unregistered.operand_depth); rsi = rsi + 1) restoredOperandStack[rsi] = state.operand_stack[rsi];
+		if((0 + state.exception_pending_flag) != 0 && (0 + state.exception_pending_flag) != 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_PENDING_FLAG_INVALID', '0x1F pending flag must be 0 or 1');
+		if((0 + state.exception_pending_flag) == 1)
+		{
+			if(NPBgiSAIsMissing(state.exception_value) || !NPBgiSAIsInteger(state.exception_value))
+				return NPBgiSourceAdapterBlockAt(state, rec, 'NP_EXCEPTION_VALUE_REQUIRED', '0x1F pushes global+0x660 when global+0x65C is set');
+			restoredOperandStack[restoredOperandStack.count] = %[ 'kind' => 'integer', 'value' => 0 + state.exception_value, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'origin' => 'raw_global_0x660_exception_value' ];
+			state.exception_pending_flag = 0;
+		}
+		var remainingHandlers = [];
+		for(var rhi = 0; rhi < state.exception_handlers.count - 1; rhi = rhi + 1) remainingHandlers[rhi] = state.exception_handlers[rhi];
+		state.exception_handlers = remainingHandlers;
+		state.operand_stack = restoredOperandStack;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'restored_operand_depth' => restoredOperandStack.count, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x01)
+	{
+		var relative = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		if(relative.ok != 1) return NPBgiSourceAdapterBlockAt(state, rec, relative.code, 'root-reference immediate unavailable');
+		var target = (0 + state.bundle.code_start) + (0 + relative.value);
+		if(target < (0 + state.bundle.code_start) || target >= (0 + state.bundle.code_end) || NPBgiSAIsMissing(state.boundaries['' + target]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SOURCE_REFERENCE_TARGET_NOT_INSTRUCTION', 'code_start plus the pinned immediate is not a decoded instruction boundary');
+		state.operand_stack[state.operand_stack.count] = %[ 'kind' => 'integer', 'value' => target, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'reference_base' => state.bundle.code_start, 'relative_immediate' => relative.value ];
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'relative_immediate' => relative.value, 'reference_base' => state.bundle.code_start, 'target_offset' => target, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x18)
+	{
+		if(state.operand_stack.count < 1) return NPBgiSourceAdapterBlockAt(state, rec, 'NP_TRANSFER_STACK_UNDERFLOW', 'the proved 0x18 transfer consumes one pushed cursor word');
+		var targetValue = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(targetValue) || targetValue.kind != 'integer' || NPBgiSAIsMissing(targetValue.value) || !NPBgiSAIsInteger(targetValue.value))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_TRANSFER_TARGET_NOT_INTEGER', '0x18 requires one explicit integer cursor word');
+		var target = 0 + targetValue.value;
+		if(target < (0 + state.bundle.code_start) || target >= (0 + state.bundle.code_end) || NPBgiSAIsMissing(state.boundaries['' + target]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_TRANSFER_TARGET_NOT_INSTRUCTION', '0x18 target is outside the pinned code or not an instruction boundary');
+		var stackAfterTransfer = [];
+		for(var i = 0; i < state.operand_stack.count - 1; i = i + 1) stackAfterTransfer[i] = state.operand_stack[i];
+		state.operand_stack = stackAfterTransfer;
+		state.pc = target;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'target_offset' => target, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x00)
+	{
+		var literal = NPBgiSAReadS32(state.bundle, state.pc + 4);
+		if(literal.ok != 1) return NPBgiSourceAdapterBlockAt(state, rec, literal.code, 'push_dword operand unavailable');
+		state.operand_stack[state.operand_stack.count] = %[ 'kind' => 'integer', 'value' => literal.value, 'source_offset' => state.pc, 'source_end' => rec.next_offset ];
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'next_offset' => state.pc, 'value' => literal.value, 'state' => state];
+	}
+	if(rec.opcode == 0x7F)
+	{
+		var markerIsFadess = (('' + state.bundle.source_id) == 'np_fadess' && ('' + state.bundle.source_sha).toLowerCase() == '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+			&& ((rec.source_offset == 0x60 && rec.next_offset == 0x6C) || (rec.source_offset == 0x80 && rec.next_offset == 0x8C)));
+		var markerIsFramework = (('' + state.bundle.source_id) == 'np_framework' && ('' + state.bundle.source_sha).toLowerCase() == 'bd36809703ad4ff4aeef5fdbca87e0e0c113509541051cd40c0a79fb3427e8e9'
+			&& NPBgiSAIsMissing(state.call_stack) == 0 && state.call_stack.count > 0
+			&& state.call_stack[state.call_stack.count - 1].kind == 'bcs_named_call_candidate'
+			&& state.call_stack[state.call_stack.count - 1].wrapper_export == '_FadeSceneSkipping'
+			&& ((rec.source_offset == 0x7300 && rec.next_offset == 0x730C) || (rec.source_offset == 0x7320 && rec.next_offset == 0x732C)));
+		if(!markerIsFadess && !markerIsFramework)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_7F_PROFILE_UNAVAILABLE', 'only the pinned Fadess and framework named-wrapper line markers have a closed contract');
+		var markerOffset = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		var markerLine = NPBgiSAReadU32(state.bundle, state.pc + 8);
+		var expectedMarkerLine = (markerIsFadess ? (rec.source_offset == 0x60 ? 6 : 7) : (rec.source_offset == 0x7300 ? 355 : 356));
+		var expectedMarkerOffset = (markerIsFadess ? 0x68 : 0xC4AC);
+		if(markerOffset.ok != 1 || markerOffset.value != expectedMarkerOffset || markerLine.ok != 1 || markerLine.value != expectedMarkerLine)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_7F_OPERANDS_MISMATCH', 'the pinned source line marker has an unexpected filename offset or line number');
+		if(NPBgiSAIsMissing(state.module_records) || NPBgiSAIsMissing(state.active_script_index) || !NPBgiSAIsInteger(state.active_script_index)
+			|| (0 + state.active_script_index) < 0 || NPBgiSAIsMissing(state.module_records[0 + state.active_script_index]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_FADESS_7F_ACTIVE_RECORD_REQUIRED', '0x7F reads the active module record at global+0x6670 + index*0x30');
+		var markerRecord = state.module_records[0 + state.active_script_index];
+		var expectedMarkerSourceId = (markerIsFadess ? 'np_fadess' : 'np_framework');
+		var expectedMarkerSourceSha = (markerIsFadess ? '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e' : 'bd36809703ad4ff4aeef5fdbca87e0e0c113509541051cd40c0a79fb3427e8e9');
+		var expectedMarkerCodeBase = (markerIsFadess ? 0x40 : 0x6F0);
+		if(NPBgiSAIsMissing(markerRecord.source_id) || ('' + markerRecord.source_id) != expectedMarkerSourceId
+			|| NPBgiSAIsMissing(markerRecord.source_sha) || ('' + markerRecord.source_sha).toLowerCase() != expectedMarkerSourceSha
+			|| NPBgiSAIsMissing(markerRecord.entry_offset) || !NPBgiSAIsInteger(markerRecord.entry_offset) || (0 + markerRecord.entry_offset) != expectedMarkerCodeBase)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_7F_RECORD_CODE_BASE_REQUIRED', 'the source line-marker filename expression requires the pinned active module record code-base field');
+		var markerNameOffset = (0 + markerRecord.entry_offset) + (0 + markerOffset.value);
+		var markerName = NPBgiSAReadStringBytes(state.bundle, markerNameOffset);
+		var expectedMarkerName = (markerIsFadess ? 'FadeSS.bsc' : 'framework.bsc');
+		if(markerName.ok != 1 || markerName.is_ascii != 1 || markerName.value != expectedMarkerName)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_7F_MARKER_NAME_NOT_AT_CODE_BASE', 'the computed active-record-relative pointer does not identify the pinned source filename string');
+		var nextGlobal208 = void;
+		if(!NPBgiSAIsMissing(state.global_0x169C0_base))
+		{
+			if(!NPBgiSAIsInteger(state.global_0x169C0_base) || (0 + state.global_0x169C0_base) < 0)
+				return NPBgiSourceAdapterBlockAt(state, rec, 'NP_GLOBAL_0X169C0_BASE_INVALID', 'global+0x169C0 must be an explicit non-negative pointer base');
+			nextGlobal208 = (0 + state.global_0x169C0_base) + markerNameOffset;
+		}
+		else
+			nextGlobal208 = %['kind' => 'address_expression', 'base' => 'global_0x169C0', 'offset' => markerNameOffset, 'resolved' => 0];
+		var nextDeferredWrites = [];
+		for(var dwi = 0; dwi < state.deferred_vm_writes.count; dwi = dwi + 1) nextDeferredWrites[dwi] = state.deferred_vm_writes[dwi];
+		var branchState = 'unknown';
+		if(!NPBgiSAIsMissing(state.vm_word_0x10))
+		{
+			if(!NPBgiSAIsInteger(state.vm_word_0x10) || (0 + state.vm_word_0x10) < 0 || (0 + state.vm_word_0x10) > 65535)
+				return NPBgiSourceAdapterBlockAt(state, rec, 'NP_VM_WORD_0X10_INVALID', '0x7F reads an unsigned 16-bit word at VM address 0x10');
+			branchState = ((0 + state.vm_word_0x10) != 0 ? 'nonzero' : 'zero');
+			if((0 + state.vm_word_0x10) != 0) state.vm_word_0x45C08 = 1;
+		}
+		else
+		{
+			nextDeferredWrites[nextDeferredWrites.count] = %[
+				'kind' => 'conditional_vm_word_write',
+				'condition' => 'u16(vm_address_0x10) != 0',
+				'address' => 0x45C08,
+				'value' => 1,
+				'source_offset' => rec.source_offset,
+				'source_sha' => state.bundle.source_sha,
+				'status' => 'condition_unobserved'
+			];
+		}
+		state.global_0x20C = 0 + markerLine.value;
+		state.global_0x204 = markerNameOffset;
+		state.global_0x208 = nextGlobal208;
+		state.deferred_vm_writes = nextDeferredWrites;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		state.last_block = void;
+		return %[
+			'ok' => 1,
+			'status' => (branchState == 'unknown' || NPBgiSAIsMissing(state.global_0x169C0_base) ? 'stepped_symbolic' : 'stepped'),
+			'opcode' => rec.opcode,
+			'source_offset' => rec.source_offset,
+			'next_offset' => state.pc,
+			'marker_line' => state.global_0x20C,
+			'marker_name_file_offset' => state.global_0x204,
+			'marker_name' => markerName.value,
+			'marker_name_pointer' => state.global_0x208,
+			'vm_word_0x10_branch' => branchState,
+			'deferred_vm_writes' => state.deferred_vm_writes,
+			'source_status' => 'BCS handler effects represented; unresolved address base/VM flag remain explicit',
+			'state' => state
+		];
+	}
+	if(rec.opcode == 0xF7)
+	{
+		if(('' + state.bundle.source_id) != 'np_a01_a0' || rec.source_offset != 0xCA8 || rec.next_offset != 0xCAC)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F7_PROFILE_UNAVAILABLE', 'only the pinned a01_a0 F7 at 0xCA8 has a closed source/runtime contract');
+		if(state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F7_OPERAND_STACK_UNDERFLOW', 'the pinned F7 handler pops one operand before testing the global string buffer');
+		if(NPBgiSAIsMissing(state.global_0x16718_first_byte) || !NPBgiSAIsInteger(state.global_0x16718_first_byte))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_GLOBAL_0X16718_BYTE_REQUIRED', 'F7 requires a startup-proven or caller-supplied first byte of global buffer 0x16718');
+		if((0 + state.global_0x16718_first_byte) < 0 || (0 + state.global_0x16718_first_byte) > 255)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_GLOBAL_0X16718_BYTE_REQUIRED', 'F7 requires a startup-proven or caller-supplied first byte of global buffer 0x16718');
+		var token = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(token) || token.kind != 'integer' || (0 + token.value) != 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F7_TOKEN_CONVERSION_UNPROVEN', 'this F7 profile covers only the pinned integer-zero operand path');
+		var stackAfterF7 = [];
+		for(var fi = 0; fi < state.operand_stack.count - 1; fi = fi + 1) stackAfterF7[fi] = state.operand_stack[fi];
+		var f7Value = ((0 + state.global_0x16718_first_byte) == 0 ? 1 : 0);
+		stackAfterF7[stackAfterF7.count] = %[ 'kind' => 'boolean', 'value' => f7Value, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'global_byte_offset' => 0x16718 ];
+		state.operand_stack = stackAfterF7;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'next_offset' => state.pc, 'value' => f7Value, 'global_byte_offset' => 0x16718, 'global_first_byte' => 0 + state.global_0x16718_first_byte, 'inline_words_read' => 0, 'state' => state];
+	}
+	if(rec.opcode == 0xF6)
+	{
+		if(('' + state.bundle.source_id) != 'np_a01_a0' || ('' + state.bundle.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc' || rec.source_offset != 0xA8 || rec.next_offset != 0xAC)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F6_PROFILE_UNAVAILABLE', 'only the pinned a01_a0 F6 at 0xA8 has a closed source/runtime contract');
+		if(state.operand_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F6_OPERAND_STACK_UNDERFLOW', 'the pinned F6 handler pops one source operand before clearing the string buffer');
+		var clearToken = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(clearToken) || clearToken.kind != 'integer' || NPBgiSAIsMissing(clearToken.value) || !NPBgiSAIsInteger(clearToken.value) || (0 + clearToken.value) != 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F6_TOKEN_CONVERSION_UNPROVEN', 'this F6 profile covers only the pinned integer-zero operand converted to null through 14F00');
+		var stackAfterF6 = [];
+		for(var f6i = 0; f6i < state.operand_stack.count - 1; f6i = f6i + 1) stackAfterF6[f6i] = state.operand_stack[f6i];
+		var f6Start = 0xA0;
+		var f6End = rec.next_offset;
+		var f6SourceRef = NPBgiSourceAdapterSourceRef(state, f6Start, f6End, 'bgi_call', NPBgiSourceProfile);
+		var f6SourceRecord = NPBgiSAReadSpanHex(state.bundle, f6Start, f6End);
+		state.operand_stack = stackAfterF6;
+		state.global_0x16718_first_byte = 0;
+		state.pc = rec.next_offset;
+		state.events = state.events + 1;
+		state.terminal = 'ready';
+		state.last_block = void;
+		return %[
+			'ok' => 1,
+			'status' => 'stepped',
+			'opcode' => rec.opcode,
+			'source_offset' => rec.source_offset,
+			'source_record' => %[
+				'source_offset' => f6Start,
+				'length' => f6End - f6Start,
+				'dispatch_offset' => rec.source_offset,
+				'raw_hex' => (f6SourceRecord.ok == 1 ? f6SourceRecord.hex : ''),
+				'source_sha' => state.bundle.source_sha
+			],
+			'source_call_returned' => 1,
+			'source_call' => %[
+				'event_id' => NPBgiSourceProfile + '_' + state.bundle.source_id + '_' + NPBgiSAHex(f6Start, 6),
+				'source_ref' => f6SourceRef,
+				'command' => 'F6_clear_source_string_buffer',
+				'ordered_args' => [0],
+				'argument_conversion' => 'integer_zero_to_null_through_14F00',
+				'vm_global_write' => %['base' => 0x16718, 'length' => 0x100, 'value' => 0],
+				'handler_status' => 0
+			],
+			'next_offset' => state.pc,
+			'state' => state
+		];
+	}
+	if(rec.opcode == 0xF0)
+	{
+		if(('' + state.bundle.source_id) != 'np_a01_a0' || ('' + state.bundle.source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc' || rec.source_offset != 0xAC || rec.next_offset != 0xB0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F0_PROFILE_UNAVAILABLE', 'only the pinned a01_a0 FadeSS F0 at 0xAC has a fixed transfer request profile');
+		if(state.call_mode != 'root_script' || state.active_script_index != 0 || state.root_record_index != 0
+			|| NPBgiSAIsMissing(state.module_records) || state.module_records.count != 1
+			|| NPBgiSAIsMissing(state.module_records[0]) || state.module_records[0].source_id != 'np_a01_a0'
+			|| ('' + state.module_records[0].source_sha).toLowerCase() != 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc')
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F0_ROOT_MANAGER_RECORD_UNPROVEN', 'this implementation accepts only the explicit slot-0 fresh-root record before the first nested transfer');
+		if(state.operand_stack.count != 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F0_ROOT_STACK_SHAPE_UNPROVEN', 'the pinned fresh-root caller reaches FadeSS with exactly one name token and no lower operands');
+		var transferName = state.operand_stack[0];
+		if(NPBgiSAIsMissing(transferName) || transferName.kind != 'string' || transferName.value != 'FadeSS' || transferName.source_offset != 0x98)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F0_TARGET_TOKEN_UNPROVEN', 'the pinned transfer requires the original FadeSS string token from file offset 0x98');
+		var transferRef = NPBgiSourceAdapterSourceRef(state, 0x98, rec.next_offset, 'bgi_transfer', NPBgiSourceProfile);
+		var transferRaw = NPBgiSAReadSpanHex(state.bundle, 0x98, rec.next_offset);
+		var transferRequest = %[
+			'event_id' => NPBgiSourceProfile + '_' + state.bundle.source_id + '_' + NPBgiSAHex(0x98, 6),
+			'source_ref' => transferRef,
+			'source_record' => %['source_offset' => 0x98, 'length' => rec.next_offset - 0x98, 'command_anchor_offset' => 0x98, 'dispatch_offset' => rec.source_offset, 'raw_hex' => (transferRaw.ok == 1 ? transferRaw.hex : ''), 'source_sha' => state.bundle.source_sha],
+			'operation' => 'F0_named_script_transfer',
+			'requested_name' => 'FadeSS',
+			'archive_alias' => 'data01xxx.arc',
+			'caller_source_offset' => rec.source_offset,
+			'explicit_root' => (NPBgiSAIsMissing(context) || NPBgiSAIsMissing(context.script_root) ? void : '' + context.script_root),
+			'manager_stack_order' => ['FadeSS', 0, 0, 1, 0],
+			'target_candidate' => %['archive_entry' => 'fadess', 'source_sha' => '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e', 'extra_import' => 'FadeSS'],
+			'target_resolution_status' => 'pending_explicit_root_provider',
+			'expected_continuation' => %['source_offset' => 0xB0, 'active_script_index' => state.active_script_index, 'return_flag' => 1],
+			'required_before_transfer' => ['explicit-root provider member identity', 'decoded V1 payload and instruction boundaries', 'source-proven F0 return frame']
+		];
+		state.pending_transfer = transferRequest;
+		var providerReq = NPBgiSABuildExplicitRootScriptRequest(state, context, transferRequest);
+		if(providerReq.ok != 1)
+		{
+			var providerBlock = NPBgiSourceAdapterBlockAt(state, rec, providerReq.code, 'F0 is held until the explicit-root script manager provider is available');
+			providerBlock.transfer_request = transferRequest;
+			state.pending_transfer = transferRequest;
+			return providerBlock;
+		}
+		transferRequest.explicit_root = providerReq.request.explicit_root;
+		var managerResponse = void;
+		try { managerResponse = context.script_manager_lookup(providerReq.request); }
+		catch(eManager) 
+		{
+			var managerException = NPBgiSourceAdapterBlockAt(state, rec, 'NP_F0_PROVIDER_EXCEPTION', '' + eManager);
+			managerException.transfer_request = transferRequest;
+			state.pending_transfer = transferRequest;
+			return managerException;
+		}
+		transferRequest.provider_request = providerReq.request;
+		transferRequest.provider_response = managerResponse;
+		var responseCheck = NPBgiSAValidateExplicitRootScriptResponse(providerReq.request, managerResponse);
+		if(responseCheck.ok != 1)
+		{
+			var responseBlock = NPBgiSourceAdapterBlockAt(state, rec, responseCheck.code, 'F0 provider result did not satisfy the fixed explicit-root archive/member contract');
+			responseBlock.transfer_request = transferRequest;
+			responseBlock.provider_result = responseCheck;
+			state.pending_transfer = transferRequest;
+			return responseBlock;
+		}
+		var loaded = NPBgiSABuildLoadedScriptBundle(managerResponse);
+		if(loaded.ok != 1)
+		{
+			var parseBlock = NPBgiSourceAdapterBlockAt(state, rec, loaded.code, 'the provider payload did not parse as the pinned Fadess V1 source module');
+			parseBlock.transfer_request = transferRequest;
+			parseBlock.provider_result = responseCheck;
+			parseBlock.payload_parse = loaded;
+			state.pending_transfer = transferRequest;
+			return parseBlock;
+		}
+		var moduleIndex = state.module_records.count;
+		if(moduleIndex != 1 || state.active_script_index != 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_F0_MANAGER_ROW_INDEX_UNSUPPORTED', 'the fixed fresh-root proof covers root slot 0 followed by the first loaded script row at slot 1');
+		if(NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer) || (0 + state.base_pointer) < 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_BASE_POINTER_REQUIRED', 'F0 advances the current global+0x664 BCS frame pointer by its fixed 12-byte script-transfer record');
+		if((0 + state.base_pointer) > 2147483635)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_BCS_BASE_POINTER_OVERFLOW', 'F0 12-byte frame advance exceeds the supported signed pointer range');
+		var sourceStackPrefix = [];
+		for(var si = 0; si < state.operand_stack.count - 1; si = si + 1) sourceStackPrefix[si] = state.operand_stack[si];
+		var savedFrame = %[
+			'kind' => 'script_transfer',
+			'return_flag' => 1,
+			'saved_cursor' => rec.next_offset,
+			'saved_script_index' => state.active_script_index,
+			'saved_base_pointer' => 0 + state.base_pointer,
+			'callee_base_pointer' => (0 + state.base_pointer) + 12,
+			'saved_call_mode' => state.call_mode,
+			'saved_module_record_count' => state.module_records.count,
+			'caller_bundle' => state.bundle,
+			'caller_boundaries' => state.boundaries,
+			'caller_instruction_count' => state.instruction_count,
+			'caller_source_location' => state.source_location,
+			'callee_script_index' => moduleIndex,
+			'transfer_event_id' => transferRequest.event_id,
+			'transfer_source_ref' => transferRequest.source_ref
+		];
+		state.call_stack[state.call_stack.count] = savedFrame;
+		var managerRow = %[
+			'script_index' => moduleIndex,
+			'source_id' => loaded.bundle.source_id,
+			'source_sha' => loaded.bundle.source_sha,
+			'requested_name' => transferRequest.requested_name,
+			'record_name' => managerResponse.member.normalized_name,
+			'entry_offset' => loaded.bundle.code_start,
+			'code_end' => loaded.bundle.code_end,
+			'archive_name' => managerResponse.archive.basename,
+			'archive_sha' => managerResponse.archive.sha256,
+			'archive_entry_index' => managerResponse.member.entry_index,
+			'archive_offset' => managerResponse.member.archive_offset,
+			'packed_size' => managerResponse.member.packed_size,
+			'size_bytes' => managerResponse.size_bytes,
+			'payload_path' => managerResponse.payload_path,
+			'load_scope' => managerResponse.resolution_scope,
+			'native_runtime_equivalence' => managerResponse.native_runtime_equivalence,
+			'provider_response' => managerResponse,
+			'bundle' => loaded.bundle
+		];
+		state.module_records[moduleIndex] = managerRow;
+		state.operand_stack = sourceStackPrefix;
+		state.bundle = loaded.bundle;
+		state.boundaries = loaded.boundaries.index;
+		state.instruction_count = loaded.boundaries.count;
+		state.active_script_index = moduleIndex;
+		state.call_mode = 'script_transfer';
+		state.base_pointer = 0 + savedFrame.callee_base_pointer;
+		state.source_location = void;
+		state.pc = loaded.bundle.code_start;
+		state.pending_transfer = void;
+		state.terminal = 'ready';
+		state.last_block = void;
+		state.transfers = (NPBgiSAIsMissing(state.transfers) ? 1 : state.transfers + 1);
+		return %[
+			'ok' => 1,
+			'status' => 'transfer_entered',
+			'source_transfer_entered' => 1,
+			'source_call_returned' => 0,
+			'source_offset' => rec.source_offset,
+			'next_offset' => state.pc,
+			'callee_source_id' => state.bundle.source_id,
+			'callee_source_sha' => state.bundle.source_sha,
+			'callee_entry_offset' => state.pc,
+			'active_script_index' => moduleIndex,
+			'call_frame' => savedFrame,
+			'manager_row' => managerRow,
+			'provider_request' => providerReq.request,
+			'provider_response' => managerResponse,
+			'call_completion' => 'F0 created the loaded script row and entered the callee; the original native-manager equivalence is not claimed',
+			'state' => state
+		];
+	}
+	if(rec.opcode == 0x1B)
+	{
+		if(state.call_stack.count < 1)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_ROOT_RETURN_CONTRACT_UNAVAILABLE', 'no source-proven root termination contract is available for an empty call stack');
+		var frame = state.call_stack[state.call_stack.count - 1];
+		if(!NPBgiSAIsMissing(frame) && frame.kind == 'bcs_named_call_candidate')
+			return NPBgiSourceAdapterCompleteFadeNamedCallReturn(state, frame, rec);
+		if(NPBgiSAIsMissing(frame) || frame.kind != 'script_transfer' || (0 + frame.return_flag) != 1
+			|| NPBgiSAIsMissing(frame.caller_bundle) || NPBgiSAIsMissing(frame.caller_boundaries)
+			|| NPBgiSAIsMissing(frame.saved_cursor) || NPBgiSAIsMissing(frame.saved_script_index)
+			|| NPBgiSAIsMissing(frame.saved_base_pointer) || NPBgiSAIsMissing(frame.callee_base_pointer)
+			|| (0 + frame.callee_script_index) != (0 + state.active_script_index)
+			|| state.bundle.source_id != 'np_fadess'
+			|| ('' + state.bundle.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e')
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SCRIPT_TRANSFER_RETURN_FRAME_INVALID', 'this return handler accepts only the source-proven Fadess module-return flag-1 frame');
+		if(NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer) || (0 + state.base_pointer) != (0 + frame.callee_base_pointer))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SCRIPT_TRANSFER_RETURN_BASE_POINTER_MISMATCH', 'Fadess must restore its local base frame before the flag-1 12-byte transfer return');
+		if(NPBgiSAIsMissing(state.exception_handlers) || NPBgiSAIsMissing(state.exception_handlers.count) || state.exception_handlers.count != 0
+			|| NPBgiSAIsMissing(state.exception_pending_flag) || (0 + state.exception_pending_flag) != 0)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SCRIPT_TRANSFER_RETURN_EXCEPTION_STATE_UNCLOSED', 'the pinned normal Fadess return requires its registered handler removed and no pending exception');
+		var callerPc = 0 + frame.saved_cursor;
+		if(NPBgiSAIsMissing(frame.caller_boundaries['' + callerPc]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SCRIPT_TRANSFER_RETURN_CURSOR_INVALID', 'saved caller cursor is not an instruction boundary');
+		var afterReturn = [];
+		for(var ci = 0; ci < state.call_stack.count - 1; ci = ci + 1) afterReturn[ci] = state.call_stack[ci];
+		var restoredRows = [];
+		if(NPBgiSAIsMissing(frame.saved_module_record_count) || (0 + frame.saved_module_record_count) < 1
+			|| NPBgiSAIsMissing(state.module_records[frame.saved_script_index]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SCRIPT_TRANSFER_RETURN_ROWS_INVALID', 'caller manager row is unavailable for flag-1 return cleanup');
+		for(var ri = 0; ri < frame.saved_module_record_count; ri = ri + 1) restoredRows[ri] = state.module_records[ri];
+		state.call_stack = afterReturn;
+		state.module_records = restoredRows;
+		state.bundle = frame.caller_bundle;
+		state.boundaries = frame.caller_boundaries;
+		state.instruction_count = frame.caller_instruction_count;
+		state.source_location = frame.caller_source_location;
+		state.pc = callerPc;
+		state.active_script_index = 0 + frame.saved_script_index;
+		state.call_mode = (NPBgiSAIsMissing(frame.saved_call_mode) ? 'root_script' : '' + frame.saved_call_mode);
+		state.base_pointer = 0 + frame.saved_base_pointer;
+		state.global_0x16718_first_byte = 0;
+		state.pending_transfer = void;
+		state.terminal = 'ready';
+		state.last_block = void;
+		return %[
+			'ok' => 1,
+			'status' => 'returned',
+			'opcode' => rec.opcode,
+			'source_offset' => rec.source_offset,
+			'return_flag' => 1,
+			'restored_source_id' => state.bundle.source_id,
+			'restored_script_index' => state.active_script_index,
+			'next_offset' => state.pc,
+			'module_records' => state.module_records.count,
+			'operand_stack_effect' => 'preserved by the 1B handler contract; no depth snapshot is restored',
+			'cleanup' => 'removed the active Fadess module row and cleared global buffer 0x16718',
+			'state' => state
+		];
+	}
+	if(rec.opcode == 0x19)
+	{
+		var selector = NPBgiSAReadS32(state.bundle, state.pc + 4);
+		if(selector.ok != 1) return NPBgiSourceAdapterBlockAt(state, rec, selector.code, 'conditional selector immediate unavailable');
+		if(state.operand_stack.count < 2)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_STACK_UNDERFLOW', '0x19 pops a target and a condition');
+		var branchTargetValue = state.operand_stack[state.operand_stack.count - 1];
+		var branchCondition = state.operand_stack[state.operand_stack.count - 2];
+		if(NPBgiSAIsMissing(branchTargetValue) || branchTargetValue.kind != 'integer')
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_TARGET_NOT_INTEGER', '0x19 target must be an explicit integer cursor');
+		if(NPBgiSAIsMissing(branchTargetValue.value) || !NPBgiSAIsInteger(branchTargetValue.value))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_TARGET_NOT_INTEGER', '0x19 target must be an explicit integer cursor');
+		if(NPBgiSAIsMissing(branchCondition))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_VALUE_UNSUPPORTED', '0x19 condition supports only source-proven integer/boolean values');
+		if(branchCondition.kind != 'integer' && branchCondition.kind != 'boolean')
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_VALUE_UNSUPPORTED', '0x19 condition supports only source-proven integer/boolean values');
+		if(NPBgiSAIsMissing(branchCondition.value) || !NPBgiSAIsInteger(branchCondition.value))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_VALUE_UNSUPPORTED', '0x19 condition supports only source-proven integer/boolean values');
+		var target = 0 + branchTargetValue.value;
+		if(target < (0 + state.bundle.code_start) || target >= (0 + state.bundle.code_end)
+			|| NPBgiSAIsMissing(state.boundaries['' + target]))
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_CONDITIONAL_TARGET_NOT_INSTRUCTION', '0x19 target is not a pinned source instruction boundary');
+		var stackAfterBranch = [];
+		for(var bi = 0; bi < state.operand_stack.count - 2; bi = bi + 1) stackAfterBranch[bi] = state.operand_stack[bi];
+		var branchTaken = ((0 + selector.value) == 0) == ((0 + branchCondition.value) == 0);
+		state.operand_stack = stackAfterBranch;
+		state.pc = (branchTaken ? target : rec.next_offset);
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'selector' => selector.value, 'condition' => branchCondition.value, 'target_offset' => target, 'branch_taken' => branchTaken, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x03)
+	{
+		var relative = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		if(relative.ok != 1) return NPBgiSourceAdapterBlockAt(state, rec, relative.code, 'push_string operand unavailable');
+		var stringOffset = 0 + state.bundle.code_start + relative.value;
+		var stringValue = NPBgiSAReadStringBytes(state.bundle, stringOffset);
+		if(stringValue.ok != 1) return NPBgiSourceAdapterBlockAt(state, rec, stringValue.code, 'string terminator/source bounds unavailable');
+		state.operand_stack[state.operand_stack.count] = %[ 'kind' => (stringValue.is_ascii == 1 ? 'string' : 'string_bytes'), 'value' => stringValue.value, 'string_offset' => stringOffset, 'source_offset' => state.pc, 'source_end' => rec.next_offset, 'raw_hex' => stringValue.raw_hex ];
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'stepped', 'opcode' => rec.opcode, 'source_offset' => rec.source_offset, 'next_offset' => state.pc, 'value' => stringValue.value, 'raw_hex' => stringValue.raw_hex, 'state' => state];
+	}
+	if(rec.opcode == 0x3F)
+	{
+		var nargs = NPBgiSAReadU32(state.bundle, state.pc + 4);
+		var fe = state.boundaries['' + rec.next_offset];
+		if(nargs.ok != 1 || nargs.value != 2 || state.operand_stack.count < 2 || NPBgiSAIsMissing(fe) || fe.opcode != 0xFE)
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SOURCE_LOCATION_CALL_SHAPE_UNPROVEN', 'expected push .bs5 path, push line, nargs(2), 0xFE');
+		var pathValue = state.operand_stack[state.operand_stack.count - 2];
+		var lineValue = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(pathValue) || !NPBgiSAHexEndsWithAscii(pathValue.raw_hex, '.bs5') || NPBgiSAIsMissing(lineValue) || lineValue.kind != 'integer')
+			return NPBgiSourceAdapterBlockAt(state, rec, 'NP_SOURCE_LOCATION_CALL_SHAPE_UNPROVEN', 'source-location arguments do not match the pinned .bs5/line form');
+		var stackAfter = [];
+		for(var s = 0; s < state.operand_stack.count - 2; s = s + 1) stackAfter[s] = state.operand_stack[s];
+		state.operand_stack = stackAfter;
+		state.source_location = %[ 'source_path_raw_hex' => pathValue.raw_hex, 'line' => 0 + lineValue.value, 'source_path_offset' => pathValue.string_offset, 'script_source_id' => state.bundle.source_id, 'report_opcode_offset' => fe.source_offset ];
+		state.pc = fe.next_offset;
+		state.terminal = 'ready';
+		return %['ok' => 1, 'status' => 'source_location', 'source_offset' => pathValue.source_offset, 'line' => 0 + lineValue.value, 'raw_path_hex' => pathValue.raw_hex, 'next_offset' => state.pc, 'state' => state];
+	}
+	if(rec.opcode == 0x1C)
+	{
+		if(state.operand_stack.count < 1) return NPBgiSourceAdapterBlockAt(state, rec, 'NP_COMMAND_NAME_STACK_UNDERFLOW', '0x1C has no preceding command name');
+		var nameValue = state.operand_stack[state.operand_stack.count - 1];
+		if(NPBgiSAIsMissing(nameValue) || nameValue.kind != 'string') return NPBgiSourceAdapterBlockAt(state, rec, 'NP_COMMAND_NAME_NOT_STRING', '0x1C command name is not a decoded string');
+		var command = '' + nameValue.value;
+		var arity = (command == '_SetTimeZone' ? 1 : (command == '_StopSE' ? 1 : (command == '_FadeSceneSkipping' ? 1 : (command == '_PlaySE' ? 6 : (command == '_DrawFilm' ? 6 : (command == '_DrawBG' ? 8 : (command == '_WaveBG' ? 9 : (command == '_FadeFilm' ? 1 : 0))))))));
+		if(arity < 1) return NPBgiSourceAdapterBlockAt(state, rec, 'NP_COMMAND_ARITY_UNAVAILABLE', command);
+		if(state.operand_stack.count < arity + 1) return NPBgiSourceAdapterBlockAt(state, rec, 'NP_COMMAND_ARGUMENT_STACK_UNDERFLOW', command);
+		var args = [];
+		var start = nameValue.source_offset;
+		for(var i = 0; i < arity; i = i + 1)
+		{
+			var item = state.operand_stack[state.operand_stack.count - arity - 1 + i];
+			if(NPBgiSAIsMissing(item) || NPBgiSAIsMissing(item.source_offset)) return NPBgiSourceAdapterBlockAt(state, rec, 'NP_COMMAND_ARGUMENT_PROVENANCE_MISSING', command);
+			if(item.source_offset < start) start = item.source_offset;
+			args[i] = item;
+		}
+		var projected = NPBgiSourceAdapterCallEvent(state, context, command, args, start, rec.source_offset);
+		if(projected.ok != 1)
+		{
+			if(projected.status == 'pending_visual' && !NPBgiSAIsMissing(projected.pending_visual))
+			{
+				state.pending_visual = projected.pending_visual;
+				state.terminal = 'blocked';
+				var visualBlock = %[
+					'ok' => 0,
+					'status' => 'pending_visual',
+					'code' => '' + projected.code,
+					'pending_visual' => state.pending_visual,
+					'source_call_returned' => 0,
+					'pc_retained' => state.pc,
+					'operand_stack_retained' => state.operand_stack,
+					'call_stack_retained' => state.call_stack
+				];
+				state.last_block = visualBlock;
+				return %[
+					'ok' => visualBlock.ok,
+					'status' => visualBlock.status,
+					'code' => visualBlock.code,
+					'pending_visual' => visualBlock.pending_visual,
+					'source_call_returned' => visualBlock.source_call_returned,
+					'pc_retained' => visualBlock.pc_retained,
+					'operand_stack_retained' => visualBlock.operand_stack_retained,
+					'call_stack_retained' => visualBlock.call_stack_retained,
+					'state' => state
+				];
+			}
+			state.terminal = 'blocked';
+			if(!NPBgiSAIsMissing(projected.pending_call))
+			{
+				state.pending_call = projected.pending_call;
+				projected.source_call_returned = 0;
+				projected.pc_retained = state.pc;
+				projected.operand_stack_retained = state.operand_stack;
+				projected.call_stack_retained = state.call_stack;
+			}
+			state.last_block = projected;
+			return projected;
+		}
+		var sourceRecord = NPBgiSAReadSpanHex(state.bundle, start, rec.next_offset);
+		var stackAfterCall = [];
+		for(var si = 0; si < state.operand_stack.count - arity - 1; si = si + 1) stackAfterCall[si] = state.operand_stack[si];
+		state.operand_stack = stackAfterCall;
+		state.pc = rec.next_offset;
+		state.terminal = 'ready';
+		state.events = state.events + 1;
+		state.last_block = void;
+		return %[
+			'ok' => 1,
+			'status' => 'stepped',
+			'event' => projected.event,
+			'source_call' => projected.source_call,
+			'sink_result' => projected.sink_result,
+			'source_record' => %[ 'source_offset' => start, 'length' => rec.next_offset - start, 'command_anchor_offset' => nameValue.source_offset, 'dispatch_offset' => rec.source_offset, 'raw_hex' => (sourceRecord.ok == 1 ? sourceRecord.hex : ''), 'source_sha' => state.bundle.source_sha ],
+			'source_call_returned' => 1,
+			'call_completion' => (NPBgiSAIsMissing(projected.completion) ? 'sink returned; physical media completion remains unobserved' : '' + projected.completion),
+			'next_offset' => state.pc,
+			'state' => state
+		];
+	}
+	return NPBgiSourceAdapterBlockAt(state, rec, 'NP_OPCODE_SEMANTICS_UNPROVEN', 'opcode has a known width but no NavelPlus 1.539 execution semantics in this profile');
+}
+
+function NPBgiSourceAdapterResumeObservedReturn(state, observation)
+{
+	if(NPBgiSAIsMissing(state) || state.ok != 1 || NPBgiSAIsMissing(state.pending_call)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_PENDING_SOURCE_CALL_REQUIRED'];
+	if(NPBgiSAIsMissing(observation) || NPBgiSAIsMissing(observation.return_observed) || observation.return_observed != 1)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RETURN_OBSERVATION_REQUIRED', 'pending_call' => state.pending_call];
+	if(('' + observation.event_id) != ('' + state.pending_call.event_id) || ('' + observation.source_sha).toLowerCase() != ('' + state.pending_call.source_sha).toLowerCase() || (0 + observation.source_offset) != (0 + state.pending_call.source_offset))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RETURN_IDENTITY_MISMATCH', 'pending_call' => state.pending_call];
+	if(NPBgiSAIsMissing(observation.next_offset) || !NPBgiSAIsInteger(observation.next_offset) || NPBgiSAIsMissing(observation.operand_stack) || NPBgiSAIsMissing(observation.call_stack))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RETURN_STATE_INCOMPLETE', 'pending_call' => state.pending_call];
+	if(NPBgiSAIsMissing(observation.operand_stack.count) || NPBgiSAIsMissing(observation.call_stack.count))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RETURN_STACK_INVALID', 'pending_call' => state.pending_call];
+	var next = 0 + observation.next_offset;
+	if(NPBgiSAIsMissing(state.boundaries['' + next]) && next != state.bundle.code_end)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RETURN_CURSOR_NOT_BOUNDARY', 'next_offset' => next];
+	var newOperandStack = [];
+	for(var i = 0; i < observation.operand_stack.count; i = i + 1) newOperandStack[i] = observation.operand_stack[i];
+	var newCallStack = [];
+	for(var j = 0; j < observation.call_stack.count; j = j + 1) newCallStack[j] = observation.call_stack[j];
+	var previous = state.pending_call;
+	state.pending_call = void;
+	state.pc = next;
+	state.operand_stack = newOperandStack;
+	state.call_stack = newCallStack;
+	state.terminal = 'ready';
+	state.last_block = void;
+	return %['ok' => 1, 'status' => 'resumed_from_observation', 'event_id' => previous.event_id, 'next_offset' => next, 'state' => state];
+}
+
+function NPBgiSourceAdapterSessionEnterFrameworkNamedCallCandidate(session, candidate)
+{
+	if(NPBgiSAIsMissing(session) || NPBgiSAIsMissing(session.runtime) || session.runtime.ok != 1 || NPBgiSAIsMissing(session.runtime.source_state))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RUNTIME_REQUIRED'];
+	var state = session.runtime.source_state;
+	if(session.status != 'blocked' || session.runtime.status != 'blocked' || NPBgiSAIsMissing(state.pending_call))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_PENDING_SOURCE_CALL_REQUIRED', 'state' => state];
+	if(NPBgiSAIsMissing(candidate) || candidate.claim_class != 'host_bootstrap_runnable_candidate_not_original_route_equivalence')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_HOST_BOOTSTRAP_CANDIDATE_REQUIRED', 'pending_call' => state.pending_call];
+	var call = state.pending_call;
+	if(('' + state.bundle.source_id) != 'np_fadess'
+		|| ('' + state.bundle.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| (0 + state.pc) != 0x7C
+		|| ('' + call.event_id) != 'np-bgi-1539-asuka-source-v1_np_fadess_00007c'
+		|| call.command != '_FadeSceneSkipping'
+		|| (0 + call.source_offset) != 0x6C || (0 + call.dispatch_offset) != 0x7C || (0 + call.candidate_next_offset) != 0x80
+		|| ('' + call.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_FRAMEWORK_NAMED_CALL_SOURCE_IDENTITY_MISMATCH', 'pending_call' => call];
+	if(NPBgiSAIsMissing(state.operand_stack) || state.operand_stack.count != 2
+		|| NPBgiSAIsMissing(state.operand_stack[0]) || state.operand_stack[0].kind != 'integer'
+		|| NPBgiSAIsMissing(state.operand_stack[0].value) || (0 + state.operand_stack[0].value) != 300
+		|| NPBgiSAIsMissing(state.operand_stack[1]) || state.operand_stack[1].kind != 'string'
+		|| state.operand_stack[1].value != '_FadeSceneSkipping'
+		|| NPBgiSAIsMissing(call.ordered_args) || call.ordered_args.count != 1
+		|| NPBgiSAIsMissing(call.ordered_args[0]) || call.ordered_args[0].kind != 'integer'
+		|| NPBgiSAIsMissing(call.ordered_args[0].value) || (0 + call.ordered_args[0].value) != 300)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_FRAMEWORK_NAMED_CALL_ARGUMENT_STATE_MISMATCH', 'pending_call' => call];
+	if(NPBgiSAIsMissing(state.active_script_index) || !NPBgiSAIsInteger(state.active_script_index)
+		|| NPBgiSAIsMissing(state.base_pointer) || !NPBgiSAIsInteger(state.base_pointer)
+		|| NPBgiSAIsMissing(state.call_stack) || NPBgiSAIsMissing(state.call_stack.count)
+		|| NPBgiSAIsMissing(state.exception_handlers) || NPBgiSAIsMissing(state.exception_handlers.count)
+		|| state.call_stack.count != 1)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_FRAMEWORK_NAMED_CALL_FRAME_STATE_UNAVAILABLE', 'pending_call' => call];
+	// The pinned 0x1C handler pops only the function-name token; source arguments
+	// remain as the caller's lower operand prefix while move_arg reads the call args.
+	var frameworkPin = NPBgiSourceAdapterRequireIdentity('np_framework', 'bd36809703ad4ff4aeef5fdbca87e0e0c113509541051cd40c0a79fb3427e8e9');
+	if(frameworkPin.ok != 1) return frameworkPin;
+	var framework = frameworkPin.bundle;
+	if(NPBgiSAIsMissing(framework.source_kind) || framework.source_kind != 'bcs_library_member'
+		|| NPBgiSAIsMissing(framework.export_code_offsets) || NPBgiSAIsMissing(framework.export_code_offsets['_FadeSceneSkipping'])
+		|| (0 + framework.export_code_offsets['_FadeSceneSkipping']) != 0x6BE0)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_FRAMEWORK_EXPORT_PIN_UNAVAILABLE', 'source_sha' => framework.source_sha];
+	var frameworkEntry = (0 + framework.code_start) + (0 + framework.export_code_offsets['_FadeSceneSkipping']);
+	var frameworkBoundaries = NPBgiSABuildBoundaryIndex(framework);
+	if(frameworkBoundaries.ok != 1 || NPBgiSAIsMissing(frameworkBoundaries.index['' + frameworkEntry])
+		|| (0 + frameworkEntry) != 0x72D0)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_FRAMEWORK_EXPORT_ENTRY_NOT_INSTRUCTION', 'entry_offset' => frameworkEntry];
+	var callerStackPrefix = [];
+	var wrapperOperandStack = [];
+	for(var si = 0; si < state.operand_stack.count - 1; si = si + 1)
+	{
+		callerStackPrefix[si] = state.operand_stack[si];
+		wrapperOperandStack[si] = state.operand_stack[si];
+	}
+	var sourceArguments = [];
+	for(var ai = 0; ai < call.ordered_args.count; ai = ai + 1) sourceArguments[ai] = call.ordered_args[ai];
+	var callerBundle = state.bundle;
+	var callerBoundaries = state.boundaries;
+	var callerModuleCount = (NPBgiSAIsMissing(state.module_records) ? 0 : state.module_records.count);
+	var frameworkScriptIndex = callerModuleCount;
+	var callerIndex = 0 + state.active_script_index;
+	var callerBase = 0 + state.base_pointer;
+	var frame = %[
+		'kind' => 'bcs_named_call_candidate',
+		'return_flag' => 0,
+		'record_size_bytes' => 12,
+		'record_depth_before' => state.call_stack.count,
+		'record_depth_after_push' => state.call_stack.count + 1,
+		'event_id' => '' + call.event_id,
+		'source_id' => 'np_fadess',
+		'source_sha' => '' + call.source_sha,
+		'source_span_start' => 0x6C,
+		'dispatch_offset' => 0x7C,
+		'caller_next_offset' => 0x80,
+		'caller_bundle' => callerBundle,
+		'caller_boundaries' => callerBoundaries,
+		'caller_instruction_count' => state.instruction_count,
+		'caller_source_location' => state.source_location,
+		'saved_cursor' => 0x80,
+		'saved_script_index' => callerIndex,
+		'saved_call_mode' => state.call_mode,
+		'saved_base_pointer' => callerBase,
+		'saved_exception_handler_count' => state.exception_handlers.count,
+		'saved_module_record_count' => callerModuleCount,
+		'saved_frame_local_cells' => state.frame_local_cells,
+		'saved_operand_stack' => callerStackPrefix,
+		'caller_operand_stack_prefix' => callerStackPrefix,
+		'source_argument_cells' => sourceArguments,
+		'next_argument_index' => 0,
+		'frame_size_bytes' => 8,
+		'frame_local_cells' => %[],
+		'wrapper_module' => 'framework',
+		'wrapper_member_sha256' => '' + framework.source_sha,
+		'wrapper_export' => '_FadeSceneSkipping',
+		'wrapper_entry_offset' => frameworkEntry,
+		'wrapper_script_index' => frameworkScriptIndex,
+		'wrapper_pc' => frameworkEntry,
+		'wrapper_execution_trace' => [],
+		'backend_session_id' => candidate.retained_backend_session_id,
+		'bridge_run_id' => candidate.bridge_run_id,
+		'helper_slot' => 0x16E,
+		'helper_completion_observed' => false,
+		'source_model_wrapper_return_observed' => false,
+		'original_bgi_wrapper_return_observed' => false,
+		'pending_source_call' => call
+	];
+	state.call_stack[state.call_stack.count] = frame;
+	if(NPBgiSAIsMissing(state.module_records)) state.module_records = [];
+	state.module_records[frameworkScriptIndex] = %[
+		'script_index' => frameworkScriptIndex,
+		'source_id' => 'np_framework',
+		'source_sha' => '' + framework.source_sha,
+		'requested_name' => 'framework',
+		'record_name' => 'framework',
+		'entry_offset' => 0 + framework.code_start,
+		'code_end' => 0 + framework.code_end,
+		'load_mode' => 'host_bootstrap_candidate_library_bundle'
+	];
+	state.bundle = framework;
+	state.boundaries = frameworkBoundaries.index;
+	state.instruction_count = frameworkBoundaries.count;
+	state.pc = frameworkEntry;
+	// TJS arrays are reference objects. Keep wrapper temporaries out of the saved caller-prefix snapshot.
+	state.operand_stack = wrapperOperandStack;
+	state.active_script_index = frameworkScriptIndex;
+	state.call_mode = 'named_call';
+	state.base_pointer = callerBase;
+	state.frame_local_cells = %[];
+	state.pending_call = void;
+	state.pending_visual = void;
+	state.terminal = 'ready';
+	state.last_block = void;
+	state.source_model_wrapper_return_observed = false;
+	state.original_bgi_wrapper_return_observed = false;
+	session.runtime.retained_backend_session = candidate.retained_backend_session;
+	session.runtime.retained_backend_session_id = candidate.retained_backend_session_id;
+	session.runtime.retained_backend_slot_executor = candidate.retained_backend_slot_executor;
+	session.runtime.status = 'ready';
+	session.runtime.last_block = void;
+	session.status = 'ready';
+	session.last_result = void;
+	return %[
+		'ok' => 1,
+		'status' => 'named_call_wrapper_entered',
+		'event_id' => '' + call.event_id,
+		'wrapper_module' => 'framework',
+		'wrapper_export' => '_FadeSceneSkipping',
+		'wrapper_entry_offset' => frameworkEntry,
+		'record_size_bytes' => 12,
+		'record_depth_before' => frame.record_depth_before,
+		'record_depth_after_push' => frame.record_depth_after_push,
+		'caller_script_index' => callerIndex,
+		'caller_next_offset' => 0x80,
+		'source_model_wrapper_return_observed' => false,
+		'original_bgi_wrapper_return_observed' => false,
+		'session' => session,
+		'frame' => frame
+	];
+}
+
+function NPBgiSourceAdapterSessionResumeHostBootstrapCandidate(session, candidate)
+{
+	if(NPBgiSAIsMissing(session) || NPBgiSAIsMissing(session.runtime) || session.runtime.ok != 1 || NPBgiSAIsMissing(session.runtime.source_state))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RUNTIME_REQUIRED'];
+	var state = session.runtime.source_state;
+	if(session.status != 'blocked' || session.runtime.status != 'blocked' || NPBgiSAIsMissing(state.pending_call))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_PENDING_SOURCE_CALL_REQUIRED', 'state' => state];
+	if(NPBgiSAIsMissing(candidate) || candidate.claim_class != 'host_bootstrap_runnable_candidate_not_original_route_equivalence')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_HOST_BOOTSTRAP_CANDIDATE_REQUIRED', 'pending_call' => state.pending_call];
+	var call = state.pending_call;
+	if(('' + state.bundle.source_id) != 'np_fadess'
+		|| ('' + state.bundle.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| (0 + state.pc) != 0x7C
+		|| call.command != '_FadeSceneSkipping'
+		|| ('' + call.source_sha).toLowerCase() != '01e07b4176a52a27b19b2fc2d7b37a85ec26377024f68e60740a47b9652f451e'
+		|| (0 + call.source_offset) != 0x6C
+		|| (0 + call.dispatch_offset) != 0x7C
+		|| (0 + call.candidate_next_offset) != 0x80
+		|| ('' + call.event_id) != 'np-bgi-1539-asuka-source-v1_np_fadess_00007c')
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_HOST_BOOTSTRAP_SOURCE_IDENTITY_MISMATCH', 'pending_call' => call];
+	if(NPBgiSAIsMissing(call.source_wrapper_input) || call.source_wrapper_input.ok != 1
+		|| NPBgiSAIsMissing(call.source_wrapper_input.producer)
+		|| NPBgiSAIsMissing(call.source_wrapper_input.producer.depth_before_load)
+		|| NPBgiSAIsMissing(call.source_wrapper_input.producer.depth_after_load)
+		|| NPBgiSAIsMissing(call.source_wrapper_input.producer.cell_value)
+		|| (0 + call.source_wrapper_input.producer.depth_before_load) != 0
+		|| (0 + call.source_wrapper_input.producer.depth_after_load) != 1
+		|| (0 + call.source_wrapper_input.producer.cell_value) != 300
+		|| NPBgiSAIsMissing(state.operand_stack) || state.operand_stack.count != 2
+		|| NPBgiSAIsMissing(state.operand_stack[0]) || state.operand_stack[0].kind != 'integer'
+		|| (0 + state.operand_stack[0].value) != 300 || (0 + state.operand_stack[0].source_offset) != 0x6C
+		|| NPBgiSAIsMissing(state.operand_stack[1]) || state.operand_stack[1].kind != 'string'
+		|| state.operand_stack[1].value != '_FadeSceneSkipping' || (0 + state.operand_stack[1].source_offset) != 0x74
+		|| NPBgiSAIsMissing(state.call_stack) || state.call_stack.count != 1)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_HOST_BOOTSTRAP_SOURCE_STATE_MISMATCH', 'pending_call' => call];
+	if(NPBgiSAIsMissing(candidate.case_id) || candidate.case_id != 'NP-SYS80-70-HOST-BOOTSTRAP-2382-20261112-02'
+		|| NPBgiSAIsMissing(candidate.source_snapshot_sha256)
+		|| ('' + candidate.source_snapshot_sha256).toLowerCase() != '42ff42338e6ead5df41e7df2dd03ff2909feed9b17a434cee2bbf7b86e599ef8'
+		|| NPBgiSAIsMissing(candidate.source_input_pin_sha256)
+		|| ('' + candidate.source_input_pin_sha256).toLowerCase() != '8e9af90bda56449a2b4a65060a0ddf3f225f5c438166f7d653d4fdaf0be543ea'
+		|| NPBgiSAIsMissing(candidate.runtime_input_pin_sha256)
+		|| ('' + candidate.runtime_input_pin_sha256).toLowerCase() != 'f2cd8a1c56014b1fae5e553199106d4f01e7325e6df2a29271b0d27f551a5477'
+		|| NPBgiSAIsMissing(candidate.runtime_receipt_sha256)
+		|| ('' + candidate.runtime_receipt_sha256).toLowerCase() != '8c1292211aefd71be38540a9ca750f952033066b08f8efc7bb0a7fe26c912e43'
+		|| NPBgiSAIsMissing(candidate.stdout_trace_sha256)
+		|| ('' + candidate.stdout_trace_sha256).toLowerCase() != '98d6030fa392866bc39209af75f03b183fd094a6f06d683a693296a837e27122'
+		|| NPBgiSAIsMissing(candidate.build_receipt_sha256)
+		|| ('' + candidate.build_receipt_sha256).toLowerCase() != '835d87f8c049c9b717149dd1b9eb5a3c9be4aac2d4cd5dd9be950312cb0ecf8f'
+		|| NPBgiSAIsMissing(candidate.core_commit)
+		|| ('' + candidate.core_commit) != '3ee43dab43854e2f9c614dd1d26213e17911d877'
+		|| NPBgiSAIsMissing(candidate.native_api)
+		|| ('' + candidate.native_api) != 'target-1.539 SysCall 80:70'
+		|| NPBgiSAIsMissing(candidate.exponent) || !NPBgiSAIsInteger(candidate.exponent)
+		|| (0 + candidate.exponent) != 5
+		|| candidate.same_vm_real_program_initializers != true
+		|| candidate.same_vm_ring_consumer_pop != true
+		|| NPBgiSAIsMissing(candidate.ring_depth_before) || NPBgiSAIsMissing(candidate.ring_cell0_before)
+		|| NPBgiSAIsMissing(candidate.ring_depth_after)
+		|| (0 + candidate.ring_depth_before) != 1 || (0 + candidate.ring_cell0_before) != 300
+		|| (0 + candidate.ring_depth_after) != 0
+		|| NPBgiSAIsMissing(candidate.bp_gate_pc) || NPBgiSAIsMissing(candidate.bp_gate_signed_value)
+		|| NPBgiSAIsMissing(candidate.bp_zero_branch_target) || NPBgiSAIsMissing(candidate.bp_helper_return_pc)
+		|| NPBgiSAIsMissing(candidate.bp_helper_return_value)
+		|| (0 + candidate.bp_gate_pc) != 0x4867 || (0 + candidate.bp_gate_signed_value) != 0
+		|| (0 + candidate.bp_zero_branch_target) != 0x486C
+		|| (0 + candidate.bp_helper_return_pc) != 0x487F || (0 + candidate.bp_helper_return_value) != 0
+		|| NPBgiSAIsMissing(candidate.vm_steps) || NPBgiSAIsMissing(candidate.terminal_exit_code)
+		|| (0 + candidate.vm_steps) != 766 || (0 + candidate.terminal_exit_code) != 0
+		|| candidate.vm_completed != true
+		|| NPBgiSAIsMissing(candidate.source_call_returned)
+		|| candidate.source_call_returned != false
+		|| NPBgiSAIsMissing(candidate.bcs_wrapper_body_executed)
+		|| candidate.bcs_wrapper_body_executed != false
+		|| NPBgiSAIsMissing(candidate.bcs_wrapper_return_observed)
+		|| candidate.bcs_wrapper_return_observed != false
+		|| NPBgiSAIsMissing(candidate.original_bgi_runtime_observed)
+		|| candidate.original_bgi_runtime_observed != false
+		|| NPBgiSAIsMissing(candidate.original_route_state_equivalence_proven)
+		|| candidate.original_route_state_equivalence_proven != false)
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_HOST_BOOTSTRAP_CANDIDATE_PROOF_MISMATCH', 'pending_call' => call];
+	var next = 0x80;
+	if(NPBgiSAIsMissing(state.boundaries['' + next]))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_HOST_BOOTSTRAP_NEXT_BOUNDARY_INVALID', 'next_offset' => next, 'pending_call' => call];
+	var afterCall = [];
+	for(var i = 0; i < state.operand_stack.count - 2; i = i + 1) afterCall[i] = state.operand_stack[i];
+	state.pending_call = void;
+	state.pc = next;
+	state.operand_stack = afterCall;
+	state.terminal = 'ready';
+	state.last_block = void;
+	state.source_call_returned = 0;
+	state.host_bootstrap_candidate_resume = %[
+		'claim_class' => 'host_bootstrap_runnable_candidate_not_original_route_equivalence',
+		'event_id' => '' + call.event_id,
+		'source_id' => 'np_fadess',
+		'source_sha' => '' + call.source_sha,
+		'source_span_start' => 0x6C,
+		'dispatch_offset' => 0x7C,
+		'candidate_next_offset' => next,
+		'runtime_receipt_sha256' => '' + candidate.runtime_receipt_sha256,
+		'runtime_input_pin_sha256' => '' + candidate.runtime_input_pin_sha256,
+		'stdout_trace_sha256' => '' + candidate.stdout_trace_sha256,
+		'bp_helper_returned' => true,
+		'bcs_wrapper_body_executed' => false,
+		'bcs_wrapper_return_observed' => false,
+		'source_call_returned' => false,
+		'original_bgi_runtime_observed' => false,
+		'original_route_state_equivalence_proven' => false,
+		'continuation_policy' => 'candidate-only: consume the pinned named-call operands and continue at the candidate source cursor; does not assert a BCS wrapper/source-call return'
+	];
+	session.status = 'ready';
+	session.runtime.status = 'ready';
+	session.runtime.last_block = void;
+	session.last_result = void;
+	return %[
+		'ok' => 1,
+		'status' => 'host_bootstrap_candidate_continuation_ready',
+		'claim_class' => 'host_bootstrap_runnable_candidate_not_original_route_equivalence',
+		'event_id' => '' + call.event_id,
+		'source_span_start' => 0x6C,
+		'dispatch_offset' => 0x7C,
+		'next_offset' => next,
+		'consumed_candidate_operand_count' => 2,
+		'bp_helper_returned' => true,
+		'bcs_wrapper_body_executed' => false,
+		'bcs_wrapper_return_observed' => false,
+		'source_call_returned' => false,
+		'original_bgi_runtime_observed' => false,
+		'original_route_state_equivalence_proven' => false,
+		'session' => session,
+		'state' => state
+	];
+}
+
+function NPBgiSourceAdapterStatus(state)
+{
+	if(NPBgiSAIsMissing(state)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_STATE_REQUIRED'];
+	return %[
+		'ok' => 1,
+		'status' => '' + state.terminal,
+		'source_id' => '' + state.bundle.source_id,
+		'source_sha' => '' + state.bundle.source_sha,
+		'source_offset' => 0 + state.pc,
+		'call_mode' => '' + state.call_mode,
+		'active_script_index' => state.active_script_index,
+		'root_record_index' => state.root_record_index,
+		'base_pointer' => state.base_pointer,
+		'exception_handler_count' => (NPBgiSAIsMissing(state.exception_handlers) ? void : state.exception_handlers.count),
+		'exception_pending_flag' => state.exception_pending_flag,
+		'steps' => 0 + state.steps,
+		'events' => 0 + state.events,
+		'global_0x16718_first_byte' => state.global_0x16718_first_byte,
+		'global_169D0_1FC' => state.global_169D0_1FC,
+		'global_0x20C' => state.global_0x20C,
+		'global_0x204' => state.global_0x204,
+		'global_0x208' => state.global_0x208,
+		'vm_word_0x10' => state.vm_word_0x10,
+		'vm_word_0x45C08' => state.vm_word_0x45C08,
+		'deferred_vm_writes' => state.deferred_vm_writes,
+		'source_call_returned' => state.source_call_returned,
+		'host_bootstrap_candidate_resume' => state.host_bootstrap_candidate_resume,
+		'pending_call' => state.pending_call,
+		'pending_transfer' => state.pending_transfer,
+		'pending_visual' => state.pending_visual,
+		'last_block' => state.last_block
+	];
+}
+
+function NPBgiSAReadMonotonicMilliseconds()
+{
+	var now = void;
+	try { now = 0 + System.getTickCount(); }
+	catch(e) { return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MONOTONIC_MILLISECOND_CLOCK_UNAVAILABLE', 'detail' => '' + e]; }
+	if(!NPBgiSAIsInteger(now)) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MONOTONIC_MILLISECOND_CLOCK_INVALID', 'value' => now];
+	if(now < 0 && now >= -2147483648) now = now + 4294967296;
+	if(now < 0) return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MONOTONIC_MILLISECOND_CLOCK_INVALID', 'value' => now];
+	return %['ok' => 1, 'value' => now];
+}
+
+function NPBgiSourceAdapterCreateRuntime(sourceId, expectedSha, initialState, mediaEventSink, scriptRoot, scriptManagerLookup)
+{
+	var created = NPBgiSourceAdapterCreate(sourceId, expectedSha, initialState);
+	if(created.ok != 1) return created;
+	if(!NPBgiSAIsFunction(mediaEventSink))
+		return NPBgiSABlock('NP_MEDIA_EVENT_SINK_REQUIRED', 'caller must inject uiAudioDispatchSourceMediaEvent as a function reference', created.state);
+	var tick = NPBgiSAReadMonotonicMilliseconds();
+	if(tick.ok != 1)
+	{
+		tick.state = created.state;
+		return tick;
+	}
+	NPBgiSourceAdapterRuntimeSerial = NPBgiSourceAdapterRuntimeSerial + 1;
+	var taskId = 'np-bgi-task_' + NPBgiSAHex(tick.value, 8) + '_' + NPBgiSourceAdapterRuntimeSerial + '_' + created.source_id;
+	var runtime = %[
+		'ok' => 1,
+		'status' => 'ready',
+		'profile' => NPBgiSourceProfile,
+		'source_state' => created.state,
+		'task_id' => taskId,
+		'logical_time' => tick.value,
+		'last_tick' => tick.value,
+		'media_event_sink' => mediaEventSink,
+		'script_root' => (NPBgiSAIsMissing(scriptRoot) ? void : '' + scriptRoot),
+		'script_manager_lookup' => scriptManagerLookup,
+		'events' => 0,
+		'transfers' => 0,
+		'last_block' => void
+	];
+	return %['ok' => 1, 'status' => 'ready', 'runtime' => runtime, 'source_id' => created.source_id, 'source_sha' => created.source_sha, 'task_id' => taskId, 'logical_time' => tick.value];
+}
+
+function NPBgiSourceAdapterCreateProductSession(sourceId, expectedSha, initialState, assetRoot, mediaEventSink, scriptRoot, scriptManagerLookup)
+{
+	var pin = NPBgiSourceAdapterRequireIdentity(sourceId, expectedSha);
+	if(pin.ok != 1) return pin;
+	if(NPBgiSAIsMissing(assetRoot) || ('' + assetRoot) == '')
+		return NPBgiSABlock('NP_ASSET_ROOT_REQUIRED', 'the product/runtime asset root must be supplied by the caller');
+	if(!NPBgiSAIsFunction(mediaEventSink))
+		return NPBgiSABlock('NP_MEDIA_EVENT_SINK_REQUIRED', 'the caller must inject uiAudioDispatchSourceMediaEvent as a function reference');
+	if(!NPBgiSAIsFunction(NPResourceAdapterCreateResolverData) || !NPBgiSAIsFunction(NPResourceAdapterResolve))
+		return NPBgiSABlock('NP_RESOURCE_ADAPTER_MODULE_REQUIRED', 'load np_resource_adapter.tjs before creating an NP product session');
+	var resolverData = void;
+	try { resolverData = NPResourceAdapterCreateResolverData('' + assetRoot); }
+	catch(e) { return NPBgiSABlock('NP_RESOURCE_RESOLVER_DATA_FAILED', '' + e); }
+	if(NPBgiSAIsMissing(resolverData) || ('' + resolverData.version) != 'np-resource-adapter/1'
+		|| ('' + resolverData.profile) != NPBgiAudioProfile || ('' + resolverData.asset_root) != ('' + assetRoot)
+		|| NPBgiSAIsMissing(resolverData.bindings) || NPBgiSAIsMissing(resolverData.bindings.count))
+		return NPBgiSABlock('NP_RESOURCE_RESOLVER_DATA_INVALID', 'the fixed NP resolver data did not match its pinned profile and caller root');
+	var session = %[
+		'ok' => 0,
+		'status' => 'preparing',
+		'profile' => NPBgiSourceProfile,
+		'source_key' => pin.source_id,
+		'source_id' => pin.source_id,
+		'source_sha' => pin.source_sha,
+		'asset_root' => '' + assetRoot,
+		'resolver_data' => resolverData,
+		'resource_resolver' => NPResourceAdapterResolve,
+		'media_event_sink' => mediaEventSink,
+		'script_root' => (NPBgiSAIsMissing(scriptRoot) ? void : '' + scriptRoot),
+		'script_manager_lookup' => scriptManagerLookup,
+		'runtime' => void,
+		'entry_result' => void,
+		'last_result' => void
+	];
+	var created = NPBgiSourceAdapterCreateRuntime(sourceId, expectedSha, initialState, mediaEventSink, scriptRoot, scriptManagerLookup);
+	if(created.ok != 1)
+	{
+		session.status = 'blocked';
+		session.code = '' + created.code;
+		session.entry_result = created;
+		session.last_result = created;
+		return session;
+	}
+	var runtime = created.runtime;
+	runtime.source_key = pin.source_id;
+	runtime.source_id = pin.source_id;
+	runtime.source_sha = pin.source_sha;
+	runtime.asset_root = '' + assetRoot;
+	runtime.resolver_data = resolverData;
+	runtime.resource_resolver = NPResourceAdapterResolve;
+	runtime.script_root = (NPBgiSAIsMissing(scriptRoot) ? void : '' + scriptRoot);
+	runtime.script_manager_lookup = scriptManagerLookup;
+	session.ok = 1;
+	session.status = 'ready';
+	session.runtime = runtime;
+	session.entry_result = created;
+	return session;
+}
+
+function NPBgiSourceAdapterCreateA01A0FreshRootSession(assetRoot, mediaEventSink, scriptRoot, scriptManagerLookup)
+{
+	var sourceId = 'np_a01_a0';
+	var sourceSha = 'dfe40042656295ab5fe66c80259b5cebc94cc68daa8c3ec9d90abe576ecba7bc';
+	var root = NPBgiSourceAdapterBuildA01A0FreshRootState(sourceId, sourceSha);
+	if(root.ok != 1) return root;
+	return NPBgiSourceAdapterCreateProductSession(sourceId, sourceSha, root.initial_state, assetRoot, mediaEventSink, scriptRoot, scriptManagerLookup);
+}
+
+function NPBgiSourceAdapterSessionStep(session)
+{
+	if(NPBgiSAIsMissing(session)) return NPBgiSABlock('NP_SOURCE_SESSION_REQUIRED', 'create an NP source product session before stepping');
+	if(session.status != 'ready' || NPBgiSAIsMissing(session.runtime))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => (NPBgiSAIsMissing(session.code) ? 'NP_SOURCE_SESSION_NOT_READY' : '' + session.code), 'entry_result' => session.entry_result, 'session' => session];
+	var result = NPBgiSourceAdapterRuntimeStep(session.runtime);
+	session.last_result = result;
+	if(result.ok != 1) session.status = 'blocked';
+	else session.status = session.runtime.status;
+	return %['ok' => result.ok, 'status' => result.status, 'code' => result.code, 'result' => result, 'session' => session];
+}
+
+function NPBgiSourceAdapterRuntimeStep(runtime)
+{
+	if(NPBgiSAIsMissing(runtime) || runtime.ok != 1 || NPBgiSAIsMissing(runtime.source_state))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RUNTIME_REQUIRED'];
+	var tick = NPBgiSAReadMonotonicMilliseconds();
+	if(tick.ok != 1)
+	{
+		runtime.last_block = tick;
+		runtime.status = 'blocked';
+		return tick;
+	}
+	var delta = 0;
+	if(tick.value >= runtime.last_tick) delta = tick.value - runtime.last_tick;
+	else if(runtime.last_tick < 4294967296 && tick.value < 4294967296)
+		delta = 4294967296 - runtime.last_tick + tick.value;
+	else
+	{
+		var clockBlock = %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_MONOTONIC_MILLISECOND_CLOCK_REGRESSION', 'previous_tick' => runtime.last_tick, 'current_tick' => tick.value];
+		runtime.last_block = clockBlock;
+		runtime.status = 'blocked';
+		return clockBlock;
+	}
+	runtime.logical_time = runtime.logical_time + delta;
+	runtime.last_tick = tick.value;
+	var commitGroup = runtime.task_id + '_cg' + runtime.source_state.events;
+	var context = %[
+		'task_id' => runtime.task_id,
+		'logical_time' => runtime.logical_time,
+		'commit_group' => commitGroup,
+		'media_event_sink' => runtime.media_event_sink,
+		'source_key' => runtime.source_key,
+		'source_id' => runtime.source_id,
+		'source_sha' => runtime.source_sha,
+		'asset_root' => runtime.asset_root,
+		'resolver_data' => runtime.resolver_data,
+		'resource_resolver' => runtime.resource_resolver,
+		'script_root' => runtime.script_root,
+		'script_manager_lookup' => runtime.script_manager_lookup,
+		'retained_backend_session' => runtime.retained_backend_session,
+		'retained_backend_session_id' => runtime.retained_backend_session_id,
+		'retained_backend_slot_executor' => runtime.retained_backend_slot_executor
+	];
+	var traceFrame = void;
+	var traceSourceId = '' + runtime.source_state.bundle.source_id;
+	var tracePc = 0 + runtime.source_state.pc;
+	var traceRec = runtime.source_state.boundaries['' + tracePc];
+	if(!NPBgiSAIsMissing(runtime.source_state.call_stack) && runtime.source_state.call_stack.count > 0)
+	{
+		var traceTop = runtime.source_state.call_stack[runtime.source_state.call_stack.count - 1];
+		if(!NPBgiSAIsMissing(traceTop) && traceTop.kind == 'bcs_named_call_candidate') traceFrame = traceTop;
+	}
+	var result = NPBgiSourceAdapterStep(runtime.source_state, context);
+	if(result.ok == 1)
+	{
+		if(!NPBgiSAIsMissing(traceFrame) && traceSourceId == 'np_framework' && !NPBgiSAIsMissing(traceRec))
+			traceFrame.wrapper_execution_trace[traceFrame.wrapper_execution_trace.count] = %[ 'source_offset' => tracePc, 'opcode' => traceRec.opcode, 'next_offset' => runtime.source_state.pc, 'status' => '' + result.status ];
+		if(result.source_call_returned == 1) runtime.events = runtime.events + 1;
+		if(result.source_transfer_entered == 1) runtime.transfers = runtime.transfers + 1;
+		runtime.status = runtime.source_state.terminal;
+		runtime.last_block = void;
+		return %['ok' => 1, 'status' => result.status, 'result' => result, 'task_id' => runtime.task_id, 'logical_time' => runtime.logical_time, 'commit_group' => commitGroup, 'runtime' => runtime];
+	}
+	runtime.status = result.status;
+	runtime.last_block = result;
+	return %['ok' => 0, 'status' => result.status, 'result' => result, 'task_id' => runtime.task_id, 'logical_time' => runtime.logical_time, 'commit_group' => commitGroup, 'runtime' => runtime];
+}
+
+function NPBgiSourceAdapterRuntimeStatus(runtime)
+{
+	if(NPBgiSAIsMissing(runtime) || runtime.ok != 1 || NPBgiSAIsMissing(runtime.source_state))
+		return %['ok' => 0, 'status' => 'blocked', 'code' => 'NP_SOURCE_RUNTIME_REQUIRED'];
+	return %[
+		'ok' => 1,
+		'status' => runtime.status,
+		'source' => NPBgiSourceAdapterStatus(runtime.source_state),
+		'task_id' => runtime.task_id,
+		'logical_time' => runtime.logical_time,
+		'events' => runtime.events,
+		'transfers' => runtime.transfers,
+		'last_block' => runtime.last_block
+	];
+}

@@ -1,0 +1,800 @@
+// k09_text_identity_resolver_install.tjs
+// Actual op25 first/second identity resolver for the installed text flow.
+//
+// Load order: after the product composition and any existing installer that
+// has already wrapped K09CompositionOwner.prepare_world, and before K09Boot.
+//
+// The wrapper calls the previous prepare_world first.  Only after that call
+// succeeds does it take the installed flow from
+// K09CompositionState.text_flow.result.flow, attach this resolver to
+// flow.speaker_resolver, and leave the same resolver on
+// session.services.speaker_resolver and session.speaker_resolver for later
+// flows.  It does not install text flow again, create another session, or
+// register any source actions again.
+//
+// op25 first slot: original CP932 bytes.  They are matched exactly against
+// the existing decoded string metadata in world.bundle.records[].items.  The
+// exporter's text field is already decoded and is the only visible speaker
+// value.  op25 second slot: NUL-terminated ASCII resource id.  It is returned
+// unchanged as flow voice.  Missing values stay empty; a real non-empty but
+// unmatched speaker gets an unresolved code instead of raw bytes.
+//
+// This resolver does not play audio.  The existing flow commit path calls
+// RSceneTextFlowPlayVoice with flow.media_state once for the staged sentence.
+//
+// version 2 fixes the three real-first-scene defects:
+//   * a slot is a byte window with a documented limit (17 / 16).  The window
+//     is authoritative here; a payload delivered as a TJS string must not be
+//     counted through String.length and expanded into an arbitrary-length
+//     ASCII string.
+//   * the speaker index is built from the payload fields that really exist
+//     (decoded text + raw hex bytes), not from the exporter's internal kind
+//     label.  A label/field rename made 205 data_hex rows index 0 strings.
+//   * the saved prepare_world is called directly with its binding intact, and
+//     the load-time live session never replaces the attached state.session.
+
+var K09TextIdentityVersion = 'k09-text-identity-resolver/2';
+var K09TextIdentityResolverKind = 'k09_text_identity_speaker_resolver';
+var K09TextIdentityAsciiTable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+var K09TextIdentityHexDigits = '0123456789abcdef';
+
+// Hard ctx-relative windows of the original op18/op25 copies.  They are the
+// only bounds that matter for identity: a slot provider may hand back a
+// longer buffer (whole text block, hex dump or a string), it must still be
+// cut here.
+var K09TextIdentitySlotLimits = %[
+    source18: 41,
+    source25_first: 17,
+    source25_second: 16
+];
+
+var K09TextIdentityInstallOwner = %[
+    kind: 'k09-text-identity-resolver-install',
+    installed: 0,
+    previous_prepare_world: void,
+    composition_owner: void,
+    live_session: void,
+    session: void,
+    world: void,
+    flow: void,
+    resolver: void,
+    bundle_key: '',
+    records: 0,
+    strings: 0
+];
+
+var K09TextIdentityState = %[
+    kind: 'k09-text-identity-resolver-state',
+    version: K09TextIdentityVersion,
+    session: void,
+    world: void,
+    current_source_sha: '',
+    bundles: %[],
+    by_speaker: %[],
+    bundle_count: 0,
+    string_count: 0,
+    conflict_count: 0,
+    calls: 0,
+    speaker_resolved_count: 0,
+    speaker_absent_count: 0,
+    speaker_unresolved_count: 0,
+    voice_resolved_count: 0,
+    voice_absent_count: 0,
+    voice_unresolved_count: 0,
+    last_speaker_status: '',
+    last_voice: '',
+    last_voice_status: '',
+    last_code: ''
+];
+
+var K09TextIdentityResolver = %[
+    kind: K09TextIdentityResolverKind,
+    version: K09TextIdentityVersion,
+    state: K09TextIdentityState,
+    resolve: void
+];
+
+function K09TIMissing(value)
+{
+    var kind = typeof value;
+    return (kind == 'void' || kind == 'undefined' || kind == 'Undefined' || value === null);
+}
+
+function K09TIGlobal(name)
+{
+    try { return global[name]; } catch(error) { return void; }
+}
+
+function K09TIField(obj, name)
+{
+    if(K09TIMissing(obj) || K09TIMissing(name)) return void;
+    try { return obj[name]; } catch(error) { return void; }
+}
+
+function K09TIObject(value)
+{
+    if(K09TIMissing(value)) return 0;
+    var kind = typeof value;
+    return (kind == 'Object' || kind == 'Array' || kind == 'Dictionary'
+        || kind == 'Instance' || kind == 'Class');
+}
+
+function K09TIText(value)
+{
+    if(typeof value == 'String') return '' + value;
+    return '';
+}
+
+function K09TIInt(value, fallback)
+{
+    if(typeof value == 'Integer') return 0 + value;
+    return fallback;
+}
+
+function K09TIFunction(value)
+{
+    if(K09TIMissing(value)) return 0;
+    try
+    {
+        if(value instanceof 'Function') return 1;
+    }
+    catch(error)
+    {
+    }
+    return (typeof value == 'Function') ? 1 : 0;
+}
+
+function K09TIFail(code)
+{
+    throw new global.Exception('' + code);
+}
+
+function K09TILog(code, message)
+{
+    try
+    {
+        global.Debug.message('[K09][TEXT_IDENTITY][' + ('' + code) + '] ' + ('' + message));
+    }
+    catch(error)
+    {
+    }
+}
+
+// Only real containers are countable.  A TJS String also answers length, so
+// accepting length on any value turns a text payload into a several-hundred
+// element "byte array".  Strings are handled explicitly by K09TISlotBytes.
+function K09TIArrayCount(value)
+{
+    if(K09TIMissing(value)) return 0;
+    var kind = typeof value;
+    if(kind != 'Object' && kind != 'Array' && kind != 'Dictionary'
+        && kind != 'Instance' && kind != 'Class' && kind != 'Octet')
+        return 0;
+    var count = K09TIField(value, 'count');
+    if(typeof count == 'Integer') return ((0 + count) > 0) ? (0 + count) : 0;
+    count = K09TIField(value, 'length');
+    if(typeof count == 'Integer') return ((0 + count) > 0) ? (0 + count) : 0;
+    return 0;
+}
+
+function K09TIAsciiByte(ch)
+{
+    if(typeof ch != 'String' || ch == '') return -1;
+    var at = K09TextIdentityAsciiTable.indexOf(ch);
+    if(at < 0) return -1;
+    return (0 + at) + 0x20;
+}
+
+// Documented window first, provider metadata only for unknown slot names.
+function K09TISlotLimit(slot, slotName)
+{
+    var name = K09TIText(slotName);
+    var known = void;
+    if(name != '') known = K09TIField(K09TextIdentitySlotLimits, name);
+    if(typeof known == 'Integer' && (0 + known) > 0) return 0 + known;
+    var limit = K09TIField(slot, 'limit');
+    if(typeof limit == 'Integer' && (0 + limit) > 0) return 0 + limit;
+    return 0;
+}
+
+function K09TISlotReadOk(slot)
+{
+    if(K09TIMissing(slot)) return 0;
+    var ok = K09TIField(slot, 'ok');
+    if(K09TIMissing(ok)) return 1;
+    if(typeof ok == 'Integer') return (((0 + ok) == 1) ? 1 : 0);
+    return 1;
+}
+
+// Returns real bytes only.  A string payload is a byte string (one character
+// per byte) and is cut by the documented window.  A non-Integer element is
+// reported as the -1 sentinel so the speaker/voice paths can say so instead
+// of silently shortening the id.
+function K09TISlotBytes(slot, slotName)
+{
+    var bytes = [];
+    if(K09TIMissing(slot)) return bytes;
+    var limit = K09TISlotLimit(slot, slotName);
+    if(limit <= 0) return bytes;
+    var source = K09TIField(slot, 'bytes');
+    if(K09TIMissing(source)) return bytes;
+
+    var kind = typeof source;
+    if(kind == 'String')
+    {
+        var n = source.length;
+        if(n > limit) n = limit;
+        var si = 0;
+        while(si < n)
+        {
+            var sb = K09TIAsciiByte(source.substring(si, 1));
+            if(sb < 0) { bytes.push(-1); break; }
+            if(sb == 0) break;
+            bytes.push(sb);
+            si = si + 1;
+        }
+        return bytes;
+    }
+
+    var count = K09TIArrayCount(source);
+    if(count > limit) count = limit;
+    var index = 0;
+    while(index < count)
+    {
+        var value = source[index];
+        if(typeof value != 'Integer') { bytes.push(-1); break; }
+        var byteValue = (0 + value) & 0xff;
+        if(byteValue == 0) break;
+        bytes.push(byteValue);
+        index = index + 1;
+    }
+    return bytes;
+}
+
+function K09TIByteKey(bytes, trimNul)
+{
+    var count = K09TIArrayCount(bytes);
+    if(trimNul == 1)
+    {
+        while(count > 0 && (0 + bytes[count - 1]) == 0) count = count - 1;
+    }
+    var key = '';
+    var index = 0;
+    while(index < count)
+    {
+        var byteValue = (0 + bytes[index]) & 0xff;
+        var high = (byteValue >> 4) & 0x0f;
+        var low = byteValue & 0x0f;
+        key = key + K09TextIdentityHexDigits.substring(high, 1)
+            + K09TextIdentityHexDigits.substring(low, 1);
+        index = index + 1;
+    }
+    return key;
+}
+
+function K09TIHexBytes(hexText)
+{
+    var bytes = [];
+    var source = K09TIText(hexText);
+    if(source == '') return bytes;
+    var text = source.toLowerCase();
+    if(text.substring(0, 2) == '0x') text = text.substring(2);
+    var compact = '';
+    var index = 0;
+    while(index < text.length)
+    {
+        var ch = text.substring(index, 1);
+        if(K09TextIdentityHexDigits.indexOf(ch) >= 0) compact = compact + ch;
+        else if(ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+            || ch == ',' || ch == ':' || ch == '-') { }
+        else return bytes;
+        index = index + 1;
+    }
+    if((compact.length % 2) != 0) return bytes;
+    index = 0;
+    while(index < compact.length)
+    {
+        var high = K09TextIdentityHexDigits.indexOf(compact.substring(index, 1));
+        var low = K09TextIdentityHexDigits.indexOf(compact.substring(index + 1, 1));
+        if(high < 0 || low < 0) return bytes;
+        bytes.push((high << 4) | low);
+        index = index + 2;
+    }
+    return bytes;
+}
+
+function K09TIItemText(item)
+{
+    var text = K09TIField(item, 'text');
+    if(typeof text == 'String') return '' + text;
+    text = K09TIField(item, 'decoded_text');
+    if(typeof text == 'String') return '' + text;
+    text = K09TIField(item, 'decoded');
+    if(typeof text == 'String') return '' + text;
+    return '';
+}
+
+function K09TIItemRawHex(item)
+{
+    var hex = K09TIField(item, 'data_hex');
+    if(typeof hex == 'String') return '' + hex;
+    hex = K09TIField(item, 'payload_hex');
+    if(typeof hex == 'String') return '' + hex;
+    return '';
+}
+
+// The decoded text is produced only for selector-1 string parameters, so
+// "decoded text plus raw bytes" is the invariant that identifies a speaker
+// candidate.  The generator's kind label is not runtime data and must not
+// decide whether a row is indexable.
+function K09TIEnsureBundle(bundle)
+{
+    var state = K09TextIdentityState;
+    if(!K09TIObject(bundle)) return void;
+
+    var source = K09TIField(bundle, 'source');
+    var sourceSha = K09TIText(K09TIField(source, 'sha256'));
+    if(sourceSha == '') sourceSha = K09TIText(K09TIField(bundle, 'source_sha256'));
+    if(sourceSha == '') sourceSha = K09TIText(K09TIField(bundle, 'sha256'));
+    var cacheKey = sourceSha;
+    if(cacheKey == '')
+    {
+        var bundleId = K09TIText(K09TIField(bundle, 'id'));
+        if(bundleId != '') cacheKey = 'id:' + bundleId;
+    }
+    if(cacheKey == '') return void;
+
+    var existing = state.bundles[cacheKey];
+    if(!K09TIMissing(existing))
+    {
+        state.current_source_sha = cacheKey;
+        return existing;
+    }
+
+    var cache = %[
+        key: cacheKey,
+        source_sha: sourceSha,
+        bundle_id: K09TIText(K09TIField(bundle, 'id')),
+        by_speaker: %[],
+        records: 0,
+        strings: 0,
+        text_items: 0,
+        items_type: '',
+        first_item_kind: '',
+        conflicts: 0
+    ];
+    state.bundles[cacheKey] = cache;
+    state.bundle_count = (0 + state.bundle_count) + 1;
+    state.current_source_sha = cacheKey;
+
+    var records = K09TIField(bundle, 'records');
+    if(K09TIMissing(records)) return cache;
+    var recordCount = K09TIArrayCount(records);
+    cache.records = recordCount;
+
+    var recordIndex = 0;
+    while(recordIndex < recordCount)
+    {
+        var record = records[recordIndex];
+        var items = K09TIField(record, 'items');
+        if(K09TIMissing(items)) items = K09TIField(record, 'params');
+        var itemCount = K09TIArrayCount(items);
+        if(cache.items_type == '')
+            cache.items_type = K09TIMissing(items) ? 'void' : ('' + typeof items);
+        var itemIndex = 0;
+        while(itemIndex < itemCount)
+        {
+            var item = items[itemIndex];
+            var rawHex = K09TIItemRawHex(item);
+            var decodedText = K09TIItemText(item);
+            if(rawHex != '' && decodedText != '')
+            {
+                cache.text_items = (0 + cache.text_items) + 1;
+                if(cache.first_item_kind == '')
+                {
+                    var rawKind = K09TIField(item, 'kind');
+                    if(K09TIMissing(rawKind)) cache.first_item_kind = 'void';
+                    else cache.first_item_kind = '' + rawKind;
+                }
+
+                var rawBytes = K09TIHexBytes(rawHex);
+                var rawCount = K09TIArrayCount(rawBytes);
+                var rawKey = K09TIByteKey(rawBytes, 1);
+                if(rawCount > 0 && rawKey != '')
+                {
+                    var entry = %[
+                        text: decodedText,
+                        record: recordIndex,
+                        item: itemIndex,
+                        bytes: rawCount,
+                        conflict: 0
+                    ];
+                    var old = cache.by_speaker[rawKey];
+                    if(K09TIMissing(old))
+                    {
+                        cache.by_speaker[rawKey] = entry;
+                        cache.strings = (0 + cache.strings) + 1;
+                    }
+                    else if(K09TIText(K09TIField(old, 'text')) != decodedText)
+                    {
+                        old.conflict = 1;
+                        cache.conflicts = (0 + cache.conflicts) + 1;
+                    }
+
+                    var globalOld = state.by_speaker[rawKey];
+                    if(K09TIMissing(globalOld))
+                    {
+                        state.by_speaker[rawKey] = %[text: decodedText, conflict: 0];
+                    }
+                    else if(K09TIText(K09TIField(globalOld, 'text')) != decodedText)
+                    {
+                        globalOld.conflict = 1;
+                        state.conflict_count = (0 + state.conflict_count) + 1;
+                    }
+                }
+            }
+            itemIndex = itemIndex + 1;
+        }
+        recordIndex = recordIndex + 1;
+    }
+
+    state.string_count = (0 + state.string_count) + (0 + cache.strings);
+    return cache;
+}
+
+function K09TICurrentBundle()
+{
+    var state = K09TextIdentityState;
+    var bundle = K09TIField(state.session, 'bundle');
+    if(!K09TIMissing(bundle)) return bundle;
+    return K09TIField(state.world, 'bundle');
+}
+
+function K09TIEnsureSource(sourceRef)
+{
+    var state = K09TextIdentityState;
+    var requestedSha = K09TIText(K09TIField(sourceRef, 'source_sha'));
+    if(requestedSha != '')
+    {
+        var cached = state.bundles[requestedSha];
+        if(!K09TIMissing(cached)) return cached;
+    }
+
+    var currentBundle = K09TICurrentBundle();
+    if(!K09TIMissing(currentBundle))
+    {
+        var built = K09TIEnsureBundle(currentBundle);
+        if(!K09TIMissing(built))
+        {
+            if(requestedSha == '') return built;
+            if(K09TIText(K09TIField(built, 'source_sha')) == requestedSha) return built;
+            if(K09TIText(K09TIField(built, 'key')) == requestedSha) return built;
+        }
+    }
+
+    if(requestedSha != '') return state.bundles[requestedSha];
+    return state.bundles[state.current_source_sha];
+}
+
+function K09TIResolveSpeaker(sourceRef, speakerBytes)
+{
+    var state = K09TextIdentityState;
+    var byteCount = K09TIArrayCount(speakerBytes);
+    if(byteCount == 0)
+        return %[status: 'absent', text: '', code: '', basis: 'empty'];
+
+    var bad = 0;
+    var bi = 0;
+    while(bi < byteCount)
+    {
+        if(K09TIInt(speakerBytes[bi], -1) < 0) { bad = 1; break; }
+        bi = bi + 1;
+    }
+    if(bad == 1)
+        return %[status: 'unresolved', text: '',
+            code: 'SPEAKER_SLOT_BYTE_INVALID', basis: 'slot'];
+
+    var key = K09TIByteKey(speakerBytes, 1);
+    if(key == '')
+        return %[status: 'absent', text: '', code: '', basis: 'empty'];
+
+    var cache = K09TIEnsureSource(sourceRef);
+    if(!K09TIMissing(cache))
+    {
+        var entry = cache.by_speaker[key];
+        if(!K09TIMissing(entry))
+        {
+            if((0 + K09TIField(entry, 'conflict')) == 1)
+                return %[status: 'unresolved', text: '',
+                    code: 'SPEAKER_SLOT_AMBIGUOUS', basis: 'bundle'];
+            var text = K09TIText(K09TIField(entry, 'text'));
+            if(text != '')
+                return %[status: 'resolved', text: text, code: '', basis: 'bundle'];
+        }
+    }
+
+    var globalEntry = state.by_speaker[key];
+    if(!K09TIMissing(globalEntry))
+    {
+        if((0 + K09TIField(globalEntry, 'conflict')) == 1)
+            return %[status: 'unresolved', text: '',
+                code: 'SPEAKER_SLOT_AMBIGUOUS_CACHE', basis: 'cache'];
+        var globalText = K09TIText(K09TIField(globalEntry, 'text'));
+        if(globalText != '')
+            return %[status: 'resolved', text: globalText, code: '', basis: 'cache'];
+    }
+
+    if(K09TIMissing(cache))
+        return %[status: 'unresolved', text: '',
+            code: 'SPEAKER_BUNDLE_METADATA_MISSING', basis: 'none'];
+    if((0 + cache.records) == 0)
+        return %[status: 'unresolved', text: '',
+            code: 'SPEAKER_BUNDLE_RECORDS_EMPTY', basis: 'bundle'];
+    return %[status: 'unresolved', text: '',
+        code: 'SPEAKER_SLOT_UNMATCHED', basis: 'bundle'];
+}
+
+function K09TIResolveVoice(voiceBytes)
+{
+    var byteCount = K09TIArrayCount(voiceBytes);
+    if(byteCount == 0)
+        return %[status: 'absent', text: '', code: ''];
+
+    var text = '';
+    var index = 0;
+    while(index < byteCount)
+    {
+        var byteValue = K09TIInt(voiceBytes[index], -1);
+        if(byteValue < 0)
+            return %[status: 'unresolved', text: '', code: 'VOICE_SLOT_BYTE_INVALID'];
+        byteValue = byteValue & 0xff;
+        if(byteValue == 0) break;
+        if(byteValue < 0x20 || byteValue > 0x7e)
+            return %[status: 'unresolved', text: '', code: 'VOICE_SLOT_NOT_ASCII'];
+        text = text + K09TextIdentityAsciiTable.substring(byteValue - 0x20, 1);
+        index = index + 1;
+    }
+
+    if(text == '')
+        return %[status: 'absent', text: '', code: ''];
+    return %[status: 'resolved', text: text, code: ''];
+}
+
+function K09TILogResolve(state, speakerStatus, voice, voiceStatus, code)
+{
+    var voiceText = (voice == '') ? '-' : voice;
+    var codeText = (code == '') ? '-' : code;
+    try
+    {
+        global.Debug.message('[K09][TEXT_IDENTITY][SENTENCE] n=' + (0 + state.calls)
+            + ' speaker=' + speakerStatus + ' voice=' + voiceText
+            + ' voice_status=' + voiceStatus + ' code=' + codeText);
+    }
+    catch(error)
+    {
+    }
+}
+
+function K09TextIdentityResolve(ctx, sourceRef, slots, sourceMeta)
+{
+    var G = global;
+    var resolver = this;
+    var state = resolver.state;
+    if(G.K09TIMissing(state))
+    {
+        return %[ok: 0, status: 'unresolved', speaker: '', voice: '',
+            voice_status: 'unresolved', code: 'TEXT_IDENTITY_STATE_MISSING'];
+    }
+
+    state.calls = (0 + state.calls) + 1;
+
+    var speakerSlot = G.K09TIField(slots, 'source25_first');
+    var voiceSlot = G.K09TIField(slots, 'source25_second');
+    var speakerReadOk = G.K09TISlotReadOk(speakerSlot);
+    var voiceReadOk = G.K09TISlotReadOk(voiceSlot);
+
+    var speakerResult = void;
+    if(speakerReadOk == 1)
+        speakerResult = G.K09TIResolveSpeaker(sourceRef,
+            G.K09TISlotBytes(speakerSlot, 'source25_first'));
+    else
+        speakerResult = %[status: 'unresolved', text: '',
+            code: 'SPEAKER_SLOT_READ_FAILED', basis: 'none'];
+
+    var voiceResult = void;
+    if(voiceReadOk == 1)
+        voiceResult = G.K09TIResolveVoice(
+            G.K09TISlotBytes(voiceSlot, 'source25_second'));
+    else
+        voiceResult = %[status: 'unresolved', text: '', code: 'VOICE_SLOT_READ_FAILED'];
+
+    var speaker = G.K09TIText(G.K09TIField(speakerResult, 'text'));
+    var voice = G.K09TIText(G.K09TIField(voiceResult, 'text'));
+    var speakerStatus = G.K09TIText(G.K09TIField(speakerResult, 'status'));
+    var voiceStatus = G.K09TIText(G.K09TIField(voiceResult, 'status'));
+    var speakerCode = G.K09TIText(G.K09TIField(speakerResult, 'code'));
+    var voiceCode = G.K09TIText(G.K09TIField(voiceResult, 'code'));
+
+    if(speakerStatus == 'resolved')
+        state.speaker_resolved_count = (0 + state.speaker_resolved_count) + 1;
+    else if(speakerStatus == 'absent')
+        state.speaker_absent_count = (0 + state.speaker_absent_count) + 1;
+    else
+        state.speaker_unresolved_count = (0 + state.speaker_unresolved_count) + 1;
+
+    if(voiceStatus == 'resolved')
+        state.voice_resolved_count = (0 + state.voice_resolved_count) + 1;
+    else if(voiceStatus == 'absent')
+        state.voice_absent_count = (0 + state.voice_absent_count) + 1;
+    else
+        state.voice_unresolved_count = (0 + state.voice_unresolved_count) + 1;
+
+    var ok = 1;
+    var code = '';
+    if(speakerStatus == 'unresolved')
+    {
+        ok = 0;
+        code = speakerCode;
+    }
+    if(voiceStatus == 'unresolved')
+    {
+        if(speakerStatus != 'resolved') ok = 0;
+        if(code == '') code = voiceCode;
+    }
+
+    var status = 'empty';
+    if(speakerStatus == 'resolved' && voiceStatus == 'resolved') status = 'resolved';
+    else if(speakerStatus == 'resolved') status = 'speaker_only';
+    else if(voiceStatus == 'resolved') status = 'voice_only';
+    else if(speakerStatus == 'unresolved' || voiceStatus == 'unresolved') status = 'unresolved';
+
+    var sourceSha = G.K09TIText(G.K09TIField(sourceRef, 'source_sha'));
+    if(sourceSha == '') sourceSha = state.current_source_sha;
+
+    var result = %[
+        ok: ok,
+        status: status,
+        speaker: speaker,
+        voice: voice,
+        voice_status: voiceStatus,
+        speaker_status: speakerStatus,
+        code: code,
+        speaker_code: speakerCode,
+        voice_code: voiceCode,
+        source: 'k09_text_identity_resolver',
+        source_sha: sourceSha
+    ];
+
+    state.last_speaker_status = speakerStatus;
+    state.last_voice = voice;
+    state.last_voice_status = voiceStatus;
+    state.last_code = code;
+    G.K09TILogResolve(state, speakerStatus, voice, voiceStatus, code);
+    return result;
+}
+
+K09TextIdentityResolver.resolve = K09TextIdentityResolve incontextof K09TextIdentityResolver;
+
+function K09TextIdentityAttach(session, world)
+{
+    var G = global;
+    if(K09TIMissing(session) || K09TIMissing(world))
+        K09TIFail('K09_TEXT_IDENTITY_SESSION_OR_WORLD_MISSING');
+
+    var composition = G.K09CompositionState;
+    if(K09TIMissing(composition))
+        K09TIFail('K09_TEXT_IDENTITY_COMPOSITION_STATE_MISSING');
+    var textFlow = G.K09TIField(composition, 'text_flow');
+    if(K09TIMissing(textFlow) || !G.K09TIObject(textFlow))
+        K09TIFail('K09_TEXT_IDENTITY_TEXT_FLOW_BOX_MISSING');
+    var flowResult = G.K09TIField(textFlow, 'result');
+    var flow = G.K09TIField(flowResult, 'flow');
+    if(K09TIMissing(flow) || !G.K09TIObject(flow))
+        K09TIFail('K09_TEXT_IDENTITY_INSTALLED_FLOW_MISSING');
+
+    var services = G.K09TIField(session, 'services');
+    if(K09TIMissing(services) || !G.K09TIObject(services))
+        K09TIFail('K09_TEXT_IDENTITY_SESSION_SERVICES_MISSING');
+
+    var resolver = K09TextIdentityResolver;
+    var state = resolver.state;
+    state.session = session;
+    state.world = world;
+
+    var bundle = G.K09TIField(world, 'bundle');
+    var cache = G.K09TIEnsureBundle(bundle);
+
+    flow.speaker_resolver = resolver;
+    services.speaker_resolver = resolver;
+    session.speaker_resolver = resolver;
+
+    textFlow.speaker_resolver_present = 1;
+    textFlow.speaker_attached = 1;
+    textFlow.resolver_attached = 1;
+
+    var bundleKey = '';
+    var recordCount = 0;
+    var stringCount = 0;
+    var textItems = 0;
+    var itemsType = '';
+    var firstItemKind = '';
+    if(!K09TIMissing(cache))
+    {
+        bundleKey = G.K09TIText(G.K09TIField(cache, 'key'));
+        recordCount = G.K09TIInt(G.K09TIField(cache, 'records'), 0);
+        stringCount = G.K09TIInt(G.K09TIField(cache, 'strings'), 0);
+        textItems = G.K09TIInt(G.K09TIField(cache, 'text_items'), 0);
+        itemsType = G.K09TIText(G.K09TIField(cache, 'items_type'));
+        firstItemKind = G.K09TIText(G.K09TIField(cache, 'first_item_kind'));
+    }
+
+    K09TextIdentityInstallOwner.installed = 1;
+    K09TextIdentityInstallOwner.session = session;
+    K09TextIdentityInstallOwner.world = world;
+    K09TextIdentityInstallOwner.flow = flow;
+    K09TextIdentityInstallOwner.resolver = resolver;
+    K09TextIdentityInstallOwner.bundle_key = bundleKey;
+    K09TextIdentityInstallOwner.records = recordCount;
+    K09TextIdentityInstallOwner.strings = stringCount;
+
+    K09TILog('ATTACH', 'flow=1 services=1 session=1 media_state='
+        + ((K09TIMissing(G.K09TIField(flow, 'media_state'))) ? 0 : 1)
+        + ' bundles=' + (0 + state.bundle_count)
+        + ' records=' + recordCount + ' strings=' + stringCount
+        + ' text_items=' + textItems
+        + ' items_type=' + ((itemsType == '') ? '-' : itemsType)
+        + ' item0_kind=' + ((firstItemKind == '') ? '-' : firstItemKind));
+    return resolver;
+}
+
+function K09TextIdentityPrepareWorld(session, world)
+{
+    var owner = K09TextIdentityInstallOwner;
+    var previous = owner.previous_prepare_world;
+    if(K09TIFunction(previous) != 1)
+        K09TIFail('K09_TEXT_IDENTITY_PREVIOUS_PREPARE_WORLD_MISSING');
+
+    // The saved prepare_world is already bound to the installer that owns it.
+    // Call it directly to preserve that context; re-binding it here replaces
+    // `this` and can leave the installer's saved owner void.
+    var result = previous(session, world);
+    if(result === false) return result;
+    if(K09TIObject(result))
+    {
+        var ok = K09TIField(result, 'ok');
+        if(!K09TIMissing(ok) && (0 + ok) != 1) return result;
+    }
+
+    K09TextIdentityAttach(session, world);
+    return result;
+}
+
+var K09TextIdentityCompositionOwner = K09TIGlobal('K09CompositionOwner');
+if(K09TIMissing(K09TextIdentityCompositionOwner) || !K09TIObject(K09TextIdentityCompositionOwner))
+    K09TIFail('K09_TEXT_IDENTITY_LOAD_ORDER_COMPOSITION_FIRST');
+var K09TextIdentityCompositionState = K09TIGlobal('K09CompositionState');
+if(K09TIMissing(K09TextIdentityCompositionState) || !K09TIObject(K09TextIdentityCompositionState))
+    K09TIFail('K09_TEXT_IDENTITY_LOAD_ORDER_COMPOSITION_STATE_FIRST');
+
+var K09TextIdentityPreviousPrepare = K09TIField(K09TextIdentityCompositionOwner, 'prepare_world');
+if(K09TIFunction(K09TextIdentityPreviousPrepare) != 1)
+    K09TIFail('K09_TEXT_IDENTITY_PREPARE_WORLD_NOT_FUNCTION');
+K09TextIdentityInstallOwner.previous_prepare_world = K09TextIdentityPreviousPrepare;
+K09TextIdentityInstallOwner.composition_owner = K09TextIdentityCompositionOwner;
+K09TextIdentityCompositionOwner.prepare_world = K09TextIdentityPrepareWorld;
+
+var K09TextIdentityLiveSession = K09TIGlobal('K09ProductSession');
+if(!K09TIMissing(K09TextIdentityLiveSession))
+{
+    var K09TextIdentityLiveServices = K09TIField(K09TextIdentityLiveSession, 'services');
+    if(!K09TIMissing(K09TextIdentityLiveServices)
+        && K09TIField(K09TextIdentityLiveServices, 'prepare_world') === K09TextIdentityPreviousPrepare)
+        K09TextIdentityLiveServices.prepare_world = K09TextIdentityPrepareWorld;
+    // Recorded for diagnostics only.  Never substituted into the resolver
+    // state: the attached world's session/bundle is the only identity source.
+    K09TextIdentityInstallOwner.live_session = K09TextIdentityLiveSession;
+}
+
+K09TextIdentityInstallOwner.installed = 1;
+K09TILog('LOAD', 'prepare_world_wrapped=1 composition_state=1 live_session='
+    + ((K09TIMissing(K09TextIdentityLiveSession)) ? 0 : 1));

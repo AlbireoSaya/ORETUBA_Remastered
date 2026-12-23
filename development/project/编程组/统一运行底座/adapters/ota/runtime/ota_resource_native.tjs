@@ -1,0 +1,285 @@
+// OTA After Story independent resource backend (H39).
+//
+// This module owns the *host-side* resource object for the OTA visual object
+// family.  The original OTA bitmap loader consumes the source path stored in
+// object+0x00 (for the representative record: "PIC\BG18B.ELG").  KiriKiri
+// cannot open Lucifen ELG directly, so the candidate carries a lossless
+// pre-converted PNG and an explicit path registry.  The registry entry records
+// both the real ELG identity and the PNG identity; no path is fabricated and a
+// missing entry fails explicitly.
+//
+// Public API:
+//   OTAResourceInstall(data)
+//   OTAResourceResolve(path)                 -> entry | void
+//   OTAResourceLoad(win, host, path)         -> handle (%[ok:1/0 ...])
+//   OTAResourceSaveLayer(handle, label)      -> storage name | ''
+//   OTAResourceRelease(handle)               -> 1
+//   OTAResourceDescribe(handle)              -> dictionary
+//
+// The handle is TJS-owned.  No native pointer is written into guest memory.
+
+var OTAResourceVersion = 'ota-resource-native/1';
+var OTAResourceData = void;
+var OTAResourceLoadCount = 0;
+var OTAResourceFailCount = 0;
+var OTAResourceLastError = '';
+
+function OTAResMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAResText(v) {
+    if (OTAResMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAResErrorText(e) {
+    if (OTAResMissing(e)) return 'void';
+    try { if (!OTAResMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAResLog(line) {
+    try { Debug.message(line); } catch (e) {}
+}
+
+function OTAResNormalizePath(path) {
+    var p = OTAResText(path);
+    p = p.split('\\').join('/');
+    while (p.indexOf('//') >= 0) p = p.split('//').join('/');
+    return p;
+}
+
+function OTAResPathKey(path) {
+    var p = OTAResNormalizePath(path);
+    var out = '';
+    for (var i = 0; i < p.length; i = i + 1) {
+        var c = p.charAt(i);
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z'))
+            out = out + c;
+        else
+            out = out + '_';
+    }
+    return out;
+}
+
+function OTAResourceInstall(data) {
+    if (OTAResMissing(data) || OTAResMissing(data.entries))
+        throw new global.Exception('OTA_RESOURCE_DATA_MISSING');
+    OTAResourceData = data;
+    var n = 0;
+    for (var i = 0; i < data.entries.count; i = i + 1) {
+        var e = data.entries[i];
+        if (OTAResMissing(e) || OTAResMissing(e.path) || OTAResMissing(e.png))
+            throw new global.Exception('OTA_RESOURCE_ENTRY_INVALID:' + i);
+        n = n + 1;
+    }
+    OTAResLog('[OTA][RESOURCE] registry installed entries=' + n +
+        ' schema=' + OTAResText(data.schema));
+    return n;
+}
+
+function OTAResourceResolve(path) {
+    if (OTAResMissing(OTAResourceData) || OTAResMissing(OTAResourceData.entries))
+        return void;
+    var key = OTAResNormalizePath(path);
+    for (var i = 0; i < OTAResourceData.entries.count; i = i + 1) {
+        var e = OTAResourceData.entries[i];
+        if (OTAResNormalizePath(e.path) == key) return e;
+    }
+    return void;
+}
+
+function OTAResHostWindow() {
+    var w = void;
+    try { w = global.UIStoryWin; } catch (e) { w = void; }
+    if (OTAResMissing(w)) {
+        try { w = global.UIStoryWindow; } catch (e2) { w = void; }
+    }
+    return w;
+}
+
+function OTAResHostLayer(win) {
+    var h = void;
+    if (OTAResMissing(win)) return void;
+    try { h = win.primLayer; } catch (e) { h = void; }
+    if (OTAResMissing(h)) {
+        try { h = win.stageLayer; } catch (e2) { h = void; }
+    }
+    return h;
+}
+
+// Load a registered resource into a fresh, hidden KiriKiri layer.
+// A missing registry entry or missing window is an explicit failure; it is
+// never replaced by a blank layer or a synthetic image.
+function OTAResourceLoad(win, host, path) {
+    var key = OTAResNormalizePath(path);
+    var e = OTAResourceResolve(path);
+    if (OTAResMissing(e)) {
+        OTAResourceFailCount = OTAResourceFailCount + 1;
+        OTAResourceLastError = 'OTA_RESOURCE_NOT_REGISTERED:' + key;
+        OTAResLog('[OTA][RESOURCE] fail code=NOT_REGISTERED path=' + key);
+        return %[ok: 0, code: 'OTA_RESOURCE_NOT_REGISTERED', path: key];
+    }
+    if (OTAResMissing(win)) win = OTAResHostWindow();
+    if (OTAResMissing(win)) {
+        OTAResourceFailCount = OTAResourceFailCount + 1;
+        OTAResourceLastError = 'OTA_RESOURCE_WINDOW_MISSING';
+        OTAResLog('[OTA][RESOURCE] fail code=WINDOW_MISSING path=' + key);
+        return %[ok: 0, code: 'OTA_RESOURCE_WINDOW_MISSING', path: key];
+    }
+    if (OTAResMissing(host)) host = OTAResHostLayer(win);
+    if (OTAResMissing(host)) {
+        OTAResourceFailCount = OTAResourceFailCount + 1;
+        OTAResourceLastError = 'OTA_RESOURCE_HOST_MISSING';
+        OTAResLog('[OTA][RESOURCE] fail code=HOST_MISSING path=' + key);
+        return %[ok: 0, code: 'OTA_RESOURCE_HOST_MISSING', path: key];
+    }
+
+    var storage = OTAResText(e.png);
+    var exist = false;
+    try { exist = UOTAExistsStorage(storage); } catch (eExist) { exist = false; }
+    if (!exist) {
+        OTAResourceFailCount = OTAResourceFailCount + 1;
+        OTAResourceLastError = 'OTA_RESOURCE_PNG_MISSING:' + storage;
+        OTAResLog('[OTA][RESOURCE] fail code=PNG_MISSING path=' + key +
+            ' png=' + storage);
+        return %[ok: 0, code: 'OTA_RESOURCE_PNG_MISSING', path: key,
+                  png: storage, entry: e];
+    }
+
+    var layer = void;
+    var err = '';
+    try {
+        layer = UOTANewLayer(win, host);
+        layer.visible = false;
+        layer.type = ltAlpha;
+        layer.loadImages(UOTAStorageName(storage));
+        layer.setSizeToImageSize();
+    } catch (eLoad) {
+        err = OTAResErrorText(eLoad);
+        if (!OTAResMissing(layer)) UOTAReleaseLayer(layer, 'failed_resource_load');
+        OTAResourceFailCount = OTAResourceFailCount + 1;
+        OTAResourceLastError = 'OTA_RESOURCE_LOAD_FAILED:' + err;
+        OTAResLog('[OTA][RESOURCE] fail code=LOAD_FAILED path=' + key +
+            ' png=' + storage + ' detail=' + err);
+        return %[ok: 0, code: 'OTA_RESOURCE_LOAD_FAILED', path: key,
+                  png: storage, detail: err, entry: e];
+    }
+
+    var w = 0;
+    var h = 0;
+    try { w = 0 + layer.imageWidth; h = 0 + layer.imageHeight; } catch (eSize) { w = 0; h = 0; }
+    if (w <= 0 || h <= 0) {
+        UOTAReleaseLayer(layer, 'empty_resource');
+        OTAResourceFailCount = OTAResourceFailCount + 1;
+        OTAResourceLastError = 'OTA_RESOURCE_EMPTY:' + storage;
+        OTAResLog('[OTA][RESOURCE] fail code=EMPTY path=' + key +
+            ' png=' + storage);
+        return %[ok: 0, code: 'OTA_RESOURCE_EMPTY', path: key,
+                  png: storage, entry: e];
+    }
+
+    var handle = %[
+        ok: 1,
+        path: OTAResText(e.path),
+        path_key: OTAResPathKey(e.path),
+        png: storage,
+        width: w,
+        height: h,
+        expected_width: 0 + e.width,
+        expected_height: 0 + e.height,
+        png_sha256: OTAResText(e.png_sha256),
+        original: OTAResText(e.original),
+        original_sha256: OTAResText(e.original_sha256),
+        original_size: 0 + e.original_size,
+        layer: layer,
+        win: win,
+        host: host,
+        visible: 0,
+        dump: ''
+    ];
+    OTAResourceLoadCount = OTAResourceLoadCount + 1;
+    OTAResLog('[OTA][RESOURCE] load OK path=' + handle.path +
+        ' png=' + storage + ' surface=' + w + 'x' + h +
+        ' expected=' + handle.expected_width + 'x' + handle.expected_height +
+        ' png_sha256=' + handle.png_sha256 +
+        ' original_sha256=' + handle.original_sha256 +
+        ' original_size=' + handle.original_size);
+    return handle;
+}
+
+// Copy the layer's main image to a PNG in the engine log directory.  This is
+// a real decoded-surface artifact, not a re-encoded source file.  The verifier
+// compares it pixel-for-pixel with the registered PNG.
+function OTAResourceSaveLayer(handle, label) {
+    if (OTAResMissing(handle) || handle.ok != 1 || OTAResMissing(handle.layer))
+        return '';
+    var dir = '';
+    try { dir = '' + Debug.logLocation; } catch (e) { dir = ''; }
+    if (dir == '') {
+        OTAResLog('[OTA][RESOURCE] dump fail code=NO_LOG_DIR path=' +
+            OTAResText(handle.path));
+        return '';
+    }
+    var last = dir.charAt(dir.length - 1);
+    if (last != '/' && last != '\\') dir = dir + '/';
+    var name = 'ota_object_' + OTAResText(handle.path_key) + '_' +
+        OTAResText(label) + '.png';
+    var out = dir + name;
+    var bmp = void;
+    try {
+        bmp = new Bitmap();
+        handle.layer.copyToBitmapFromMainImage(bmp);
+        bmp.save(out, 'png');
+        handle.dump = out;
+        OTAResLog('[OTA][RESOURCE] dump OK path=' + OTAResText(handle.path) +
+            ' file=' + out + ' label=' + OTAResText(label));
+        return out;
+    } catch (eDump) {
+        OTAResLog('[OTA][RESOURCE] dump fail code=DUMP_FAILED path=' +
+            OTAResText(handle.path) + ' detail=' + OTAResErrorText(eDump));
+        return '';
+    }
+}
+
+function OTAResourceRelease(handle) {
+    if (OTAResMissing(handle)) return 0;
+    var layer = handle.layer;
+    if (!OTAResMissing(layer)) {
+        UOTAReleaseLayer(layer, 'ota_resource_native.tjs');
+    }
+    handle.layer = void;
+    handle.visible = 0;
+    return 1;
+}
+
+function OTAResourceDescribe(handle) {
+    if (OTAResMissing(handle)) return %[ok: 0];
+    var d = %[
+        ok: 0 + handle.ok,
+        path: OTAResText(handle.path),
+        png: OTAResText(handle.png),
+        width: 0 + handle.width,
+        height: 0 + handle.height,
+        expected_width: 0 + handle.expected_width,
+        expected_height: 0 + handle.expected_height,
+        png_sha256: OTAResText(handle.png_sha256),
+        original: OTAResText(handle.original),
+        original_sha256: OTAResText(handle.original_sha256),
+        original_size: 0 + handle.original_size,
+        dump: OTAResText(handle.dump),
+        layer_present: (OTAResMissing(handle.layer) ? 0 : 1),
+        layer_visible: 0,
+        layer_left: 0,
+        layer_top: 0
+    ];
+    if (!OTAResMissing(handle.layer)) {
+        try { d.layer_visible = (handle.layer.visible == true) ? 1 : 0; } catch (e1) {}
+        try { d.layer_left = 0 + handle.layer.left; } catch (e2) {}
+        try { d.layer_top = 0 + handle.layer.top; } catch (e3) {}
+    }
+    return d;
+}

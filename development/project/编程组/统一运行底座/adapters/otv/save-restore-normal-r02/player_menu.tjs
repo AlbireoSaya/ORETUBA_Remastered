@@ -1,0 +1,349 @@
+/* Ordinary PSV-inspired SAVEs and LOADs for the two validated M01 positions.
+ * UI storage and the trusted route anchor are supplied by a versioned profile.
+ */
+var OtvMenu = null;
+var OtvMenuReplay = null;
+var OtvMenuScope = null;
+var OtvMenuAnchor = null;
+
+function OtvMenuChoices(task)
+{
+    if(task == 170) return [100];
+    if(task == 240) return [100,170,190,200,210,220,230];
+    return null;
+}
+
+function OtvMenuValidate(slotData)
+{
+    if(slotData === null) return false;
+    var expected = OtvMenuChoices(slotData.task);
+    if(expected === null) return false;
+    var index = 0, sawReveal = false;
+    for(var i = 0; i < slotData.steps.count; i++)
+    {
+        var row = slotData.steps[i], atTarget = index == expected.count;
+        var id = atTarget ? slotData.task : expected[index];
+        if(row.task != id || row.kind != (id == 100 ? "choice" : "message")) return false;
+        if(row.action == "advance")
+        {
+            if(atTarget) return false;
+            index++;
+            sawReveal = false;
+        }
+        else
+        {
+            if(row.kind != "message" || sawReveal) return false;
+            sawReveal = true;
+        }
+    }
+    return index == expected.count;
+}
+
+function OtvMenuCanSave()
+{
+    return OtvSlotState !== null && OtvSlotInScope() && OTV_STATE == "waiting"
+        && OTV_WAIT !== null && OTV_WAIT.kind == "message"
+        && OTV_MSG !== null && OTV_MSG.done == true
+        && OtvMenuChoices(OtvSlotSourceTask()) !== null
+        && OtvMenuValidate(%[task:OtvSlotSourceTask(),steps:OtvSlotState.rows]);
+}
+
+function OtvMenuAllowTask(t)
+{
+    if(OtvMenuReplay === null) return true;
+    if(OTV_SCENE.id != OtvMenuScope.scene || OTV_SCENE.source.sha256 != OtvMenuScope.sourceSha)
+        return false;
+    var id = OtvSlotInteger(t.name.substring(4),99999999);
+    return t.name.substring(0,4) == "Task" && id >= 100 && id <= OtvMenuReplay.target
+        && id % 10 == 0 && (t.task_type == "SceneJumpDialog" || t.task_type == "Tag"
+        || t.task_type == "SpriteBG" || t.task_type == "SpriteBS" || t.task_type == "EffectStart"
+        || t.task_type == "InOut" || t.task_type == "SceneJumpDialogEnd"
+        || t.task_type == "Message" || t.task_type == "BgmPlay");
+}
+
+function OtvMenuDeferAudio(t, kind, path)
+{
+    var replay = OtvMenuReplay;
+    if(replay === null) return false;
+    var id = OtvSlotInteger(t.name.substring(4),99999999);
+    if(kind == "bgm") replay.bgm = path;
+    else if(kind == "voice" && id == replay.target) replay.voice = path;
+    OtvMenu.host.services.log("OTV_LOAD_PREFIX_AUDIO_HELD",
+        "task="+id+" kind="+kind+" opened=0 scene_visible="+OtvMenu.host.stage.visible);
+    return true;
+}
+
+function OtvMenuPlayRestored()
+{
+    var replay = OtvMenuReplay, host = OtvMenu.host;
+    if(host.stage.visible || OtvSlotSourceTask() != replay.target || !OTV_MSG.done)
+        throw new Exception("OTV_PLAYER_LOAD_BOUNDARY");
+    if(replay.voice == "" || (replay.target == 240 && replay.bgm == ""))
+        throw new Exception("OTV_PLAYER_LOAD_UNBOUND_AUDIO");
+    if(replay.bgm != "" && uiAudioPlayBgm(replay.bgm) != true)
+        throw new Exception("OTV_PLAYER_LOAD_BGM");
+    if(uiAudioPlayVoice(replay.voice) != true)
+    {
+        if(replay.bgm != "") uiAudioStopBgm();
+        throw new Exception("OTV_PLAYER_LOAD_VOICE");
+    }
+    host.services.log("OTV_LOAD_AUDIO_COMMIT",
+        "task="+replay.target+" voice="+replay.voice+" bgm="+replay.bgm);
+    OtvMenuReplay = null;
+    OtvMenu.mode = "playing";
+    OtvMenu.layer.visible = false;
+    host.stage.visible = true;
+    host.services.log("OTV_LOAD_PRESENTED","task="+OtvSlotSourceTask()+" slot="+OtvMenu.lastSlot);
+}
+
+function OtvMenuPaintChoices(lines)
+{
+    var m = OtvMenu, l = m.layer;
+    for(var i=0; i<lines.count; i++)
+    {
+        var y=200+52*i;
+        l.fillRect(140,y,998,43,i==m.index?0xff395165:0xff252f3a);
+        l.drawText(165,y+7,lines[i],0xebeef5,255,true,0,0,0);
+    }
+}
+
+function OtvMenuPaint()
+{
+    var m = OtvMenu, l = m.layer;
+    l.visible = m.mode != "playing";
+    if(!l.visible) return;
+    l.fillRect(0,0,1280,720,0xff151d25);
+    l.font.height=36;
+    var title = m.mode=="title" ? "我们没有翅膀" : (m.mode=="system" ? "游戏菜单" :
+        (m.mode=="save" ? "保存进度" : (m.mode=="load" ? "读取进度" :
+        (m.mode=="overwrite" ? "确认覆盖" : "正在读取"))));
+    l.drawText(140,84,title,0xf1f4f7,255,true,0,0,0);
+    l.font.height=24;
+    if(m.mode=="title") OtvMenuPaintChoices(["开始", "读档"]);
+    else if(m.mode=="system") OtvMenuPaintChoices([OtvMenuCanSave() ? "存档" : "存档（当前不可用）", "读档", "返回剧情"]);
+    else if(m.mode=="save" || m.mode=="load")
+    {
+        var rows=[], page=int(m.slot/6), first=page*6+1;
+        for(var i=0; i<6; i++)
+        {
+            var slot=first+i;
+            var item=OtvSlotRead(m.root,slot,OtvMenuScope);
+            rows.push("档位 "+slot+"    "+(item===null ? "空" :
+                      (OtvMenuValidate(item) ? (OtvMenuScope.scene+"  /  Task"+item.task) : "暂不可读取")));
+        }
+        OtvMenuPaintChoices(rows);
+        l.drawText(1030,149,""+(page+1)+" / 10",0xc1d5e4,255,true,0,0,0);
+    }
+    else if(m.mode=="overwrite") OtvMenuPaintChoices(["覆盖档位 "+m.lastSlot,"返回档位列表"]);
+    if(m.notice!="") l.drawText(145,557,m.notice,0xeec283,255,true,0,0,0);
+    if(m.mode!="loading") l.drawText(145,625,"↑ ↓ 选择　Enter 确认　Backspace 返回",0xaabecf,255,true,0,0,0);
+}
+
+function OtvMenuSwitch(mode)
+{
+    var m=OtvMenu;
+    m.mode=mode;
+    m.index=0;
+    m.notice="";
+    OtvMenuPaint();
+}
+
+function OtvMenuReturnToStory()
+{
+    OtvMenuSwitch("playing");
+    OtvMenu.host.stage.visible=true;
+    OTV_TIMER.enabled=true;
+}
+
+function OtvMenuBeginScene(slot, selected)
+{
+    var m=OtvMenu, host=m.host, cp=OtvMenuAnchor;
+    if(slot != 0 && !OtvMenuValidate(selected))
+        throw new Exception("OTV_PLAYER_LOAD_INVALID");
+    var scene=OtvSceneLoadForEntry(cp.scene);
+    if(scene===null || scene.source.sha256 != OtvMenuScope.sourceSha)
+        throw new Exception("OTV_PLAYER_SOURCE");
+    host.stage.visible=false;
+    OtvMenuSwitch("loading");
+    otvCancelAll("player_menu_load");
+    OTV_SCENES=[scene];
+    otvLoadScene(0,false);
+    if(OtvStoryRouteCheckpointRestoreLoadedScene(cp)!=1)
+        throw new Exception("OTV_PLAYER_ANCHOR_NOT_RESTORED");
+    OTV_CG_FLAGS = %[];
+    OTV_CG_LIST = [];
+    for(var i=0;i<cp.cg_list.count;i++)
+    {
+        var flag=cp.cg_list[i];
+        OTV_CG_FLAGS[""+flag]=1;
+        OTV_CG_LIST.push(flag);
+    }
+    OTV_WAIT=null; OTV_MSG=null; OTV_STATE="running";
+    // Read once through the ordinary two-generation slot consumer.
+    OtvSlotInit(m.root,OtvMenuScope,0);
+    OtvSlotState.selected=selected;
+    m.lastSlot=slot;
+    if(slot==0) OtvMenuReturnToStory();
+    else
+    {
+        OtvMenuReplay = %[target:selected.task,voice:"",bgm:""];
+        host.services.log("OTV_LOAD_PREFIX_BEGIN",
+            "slot="+slot+" target="+selected.task+" scene_visible="+host.stage.visible);
+        OTV_TIMER.enabled=true;
+    }
+}
+
+function OtvMenuStart(host,request)
+{
+    host.stage.visible=false;
+    OtvUnifiedStart(host,request);
+    OTV_TIMER.enabled=false;
+    var cp=Scripts.evalStorage(request.controlCheckpoint);
+    var scope=request.scope;
+    if(scope.scene!="M01_01" || cp.scene!=scope.scene || cp.task_index!=0 || cp.from!="S01_14J2")
+        throw new Exception("OTV_PLAYER_ROUTE_ANCHOR");
+    OtvMenuScope=scope; OtvMenuAnchor=cp;
+    var l=host.services.own(new Layer(host.window,host.window.primary),"layer");
+    l.setImageSize(1280,720); l.setSizeToImageSize(); l.type=ltAlpha;
+    l.font.face="Microsoft YaHei"; l.bringToFront();
+    OtvMenu=%[host:host,root:host.resourceRoots.playerSlots,layer:l,mode:"title",from:"title",
+              notice:"",index:0,slot:0,lastSlot:0,lastWritten:0,lastRevision:0];
+    OtvMenuPaint();
+    return %[state:"waiting"];
+}
+
+function OtvMenuStore(slot)
+{
+    if(!OtvMenuCanSave())
+    {
+        OtvMenu.notice="当前剧情位置不可保存。";
+        OtvMenuPaint();
+        return;
+    }
+    var out=OtvSlotSave(slot);
+    var m=OtvMenu;
+    m.lastWritten=slot; m.lastRevision=out.revision;
+    m.host.services.log("OTV_PLAYER_SLOT_WRITTEN","slot="+slot+" revision="+out.revision+" task="+out.task);
+    OtvMenuReturnToStory();
+}
+
+function OtvMenuConfirm()
+{
+    var m=OtvMenu;
+    if(m.mode=="title")
+    {
+        if(m.index==0) OtvMenuBeginScene(0,null);
+        else { m.from="title"; m.slot=0; OtvMenuSwitch("load"); }
+    }
+    else if(m.mode=="system")
+    {
+        if(m.index==2) OtvMenuReturnToStory();
+        else if(m.index==0 && !OtvMenuCanSave())
+        { m.notice="当前剧情位置不可保存。"; OtvMenuPaint(); }
+        else
+        {
+            m.from="system"; m.slot=0;
+            OtvMenuSwitch(m.index==0 ? "save" : "load");
+        }
+    }
+    else if(m.mode=="save" || m.mode=="load")
+    {
+        var slot=m.slot+1, selected=OtvSlotRead(m.root,slot,OtvMenuScope);
+        if(m.mode=="load")
+        {
+            if(!OtvMenuValidate(selected))
+            {
+                m.notice=selected===null ? "这个档位是空的。" : "这个存档与当前剧情不匹配。";
+                m.host.services.log("OTV_PLAYER_SLOT_LOAD_REFUSED","slot="+slot+" task_preserved=1");
+                OtvMenuPaint();
+            }
+            else OtvMenuBeginScene(slot,selected);
+        }
+        else if(selected === null) OtvMenuStore(slot);
+        else { m.lastSlot=slot; OtvMenuSwitch("overwrite"); }
+    }
+    else if(m.mode=="overwrite")
+    {
+        if(m.index==0) OtvMenuStore(m.lastSlot);
+        else OtvMenuBack();
+    }
+}
+
+function OtvMenuBack()
+{
+    var m=OtvMenu, before=m.mode;
+    if(before=="overwrite")
+    {
+        m.mode="save"; m.notice=""; m.index=m.slot%6; OtvMenuPaint();
+    }
+    else if(before=="save" || before=="load") OtvMenuSwitch(m.from);
+    else if(before=="system") OtvMenuReturnToStory();
+    if(before!=m.mode) m.host.services.log("OTV_PLAYER_MENU_CANCEL",before+" -> "+m.mode);
+}
+
+function OtvMenuInput(host,event)
+{
+    var m=OtvMenu;
+    if(m.mode=="loading") return;
+    if(m.mode=="playing")
+    {
+        if(event.kind=="keyDown" && event.key==77)
+        {
+            if(OTV_STATE!="waiting" || OTV_WAIT===null || OTV_WAIT.kind!="message")
+            {
+                m.host.services.log("OTV_PLAYER_MENU_REFUSED","not_in_supported_message");
+                return;
+            }
+            OTV_TIMER.enabled=false;
+            // The original system-menu entry cancels the current Message
+            // voice. Its BGM channels are independent of this UI action.
+            uiAudioStopVoice();
+            OtvMenuSwitch("system");
+            return;
+        }
+        OtvSlotInput(host,event);
+        return;
+    }
+    var listing=m.mode=="save" || m.mode=="load";
+    var count=listing ? 6 : (m.mode=="system" ? 3 : 2);
+    if(event.kind=="mouseUp" && event.button==0 && event.x>=140 && event.x<1138 && event.y>=200)
+    {
+        var row=int((event.y-200)/52);
+        if(row>=count || (event.y-200)%52>=43) return;
+        m.index=row;
+        if(listing) m.slot=int(m.slot/6)*6+row;
+        OtvMenuConfirm();
+        return;
+    }
+    if(event.kind!="keyDown") return;
+    var key=event.key;
+    if(key==8) { OtvMenuBack(); return; }
+    if(key==13) { OtvMenuConfirm(); return; }
+    if(listing)
+    {
+        var delta=key==40 ? 1 : (key==38 ? -1 : (key==34 ? 6 : (key==33 ? -6 : 0)));
+        if(delta==0) return;
+        m.slot=(m.slot+delta+60)%60;
+        m.index=m.slot%6;
+    }
+    else
+    {
+        if(key!=38 && key!=40) return;
+        m.index=(m.index+(key==40?1:-1)+count)%count;
+    }
+    OtvMenuPaint();
+}
+
+function OtvMenuPoll(host)
+{
+    var m=OtvMenu;
+    if(m.mode=="loading")
+    {
+        if(OTV_STATE=="blocked") return OtvUnifiedPoll(host);
+        if(OtvSlotPollRestore(host)) OtvMenuPlayRestored();
+        else return %[state:"waiting",position:"loading"];
+    }
+    if(m.mode!="playing") return %[state:"waiting",position:m.mode];
+    OtvSlotPollRestore(host);
+    return OtvUnifiedPoll(host);
+}

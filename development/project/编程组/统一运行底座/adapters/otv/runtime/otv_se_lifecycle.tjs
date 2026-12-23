@@ -1,0 +1,278 @@
+// S2905-r03: exact original ADX [L,E) via immutable N-frame WAV+SLI.
+// S2905 SE Task family: original PCSG00299 ELF factories/dispatch define
+// native slots 6/7. Target buffer slots 0/1 retain the normal-entry /2 API.
+// Initialization alone does not define Wait: native per-frame handlers
+// 0x810257F8/0x8102584E determine continuation. Never use a fixed delay.
+// Div>0 selects backend fade, floor(Div*1000/60) ms; curve/CRI waveform
+// equivalence is unproven. No source route, choice or task PC is rewritten.
+var OTV_SE_IDS = [-1, -1];
+var OTV_SE_FADES = [null, null];
+var OTV_SE_READY = false;
+var OTV_SE_LAST_LANE = -1;
+var OTV_SE_LAST_ERROR = "";
+var OTV_SE_WAIT = null;
+var OTV_SE_FADE_OWNER = -1;
+var OTV_SE_RESOURCE_IDS = %[];
+var OTV_SE_LOOP_PROFILES = %[];
+
+function OtvSeLog(code, detail) { otvLog("SE_NATIVE " + code + " " + detail + " tick=" + OTV_TICK); }
+function OtvSeError(code)
+{
+	OTV_SE_LAST_ERROR = code;
+	OtvSeLog("blocked", "reason=" + code);
+	return -1;
+}
+function OtvSeNow() { return 0 + System.getTickCount(); }
+function OtvSeDuration(div) { return div > 0 ? Math.floor(div * 1000 / 60) : 0; }
+function OtvSeDictGet(data, key)
+{
+	// Native TJS Dictionary raises on a missing member (including "");
+	// JavaScript boundary doubles do not. Keep absence an explicit value.
+	try { return data[key]; } catch(e) { return void; }
+}
+function OtvSeInit()
+{
+	OtvUExec("otv_se_resource_ids.tjs");
+	OtvUExec("otv_se_loop_profiles_r03.tjs");
+	OTV_SE_IDS = [-1, -1]; OTV_SE_FADES = [null, null];
+	OTV_SE_LAST_LANE = -1; OTV_SE_LAST_ERROR = ""; OTV_SE_READY = true;
+	OTV_SE_WAIT = null; OTV_SE_FADE_OWNER = -1;
+	OtvSeLog("ready", "native_slots=6,7 target_slots=0,1 wait=original_frame_handler source=original_elf");
+}
+function OtvSeStatus(lane)
+{
+	var b = UIAudioSe[lane];
+	if(b === null || b === void) return "unload";
+	var state = "" + b.status;
+	if(state != "play" && state != "stop" && state != "unload") throw "se_buffer_status_unknown:" + state;
+	return state;
+}
+function OtvSeField(t, key, fallback)
+{
+	var raw = otvTaskProp(t, key);
+	if(raw == "") return fallback;
+	return otvInt(raw, fallback);
+}
+function OtvSePendingCount()
+{
+	var n = 0;
+	for(var i = 0; i < 2; i++) if(OTV_SE_FADES[i] !== null) n++;
+	return n;
+}
+function OtvSeStopLane(lane, reason, preserveOwner)
+{
+	var b = UIAudioSe[lane];
+	if(b !== null && b !== void) { b.stopFade(); b.stop(); }
+	UIAudioSeCur[lane] = ""; OTV_SE_FADES[lane] = null; OTV_SE_IDS[lane] = -1;
+	if(preserveOwner != true) OTV_SE_FADE_OWNER = -1;
+	OtvSeLog("stop", "lane=" + lane + " native_lane=" + (lane + 6) + " reason=" + reason);
+}
+function OtvSeCancel(reason)
+{
+	if(!OTV_SE_READY) return;
+	for(var i = 0; i < 2; i++) OtvSeStopLane(i, reason);
+	OTV_SE_WAIT = null; OTV_SE_FADE_OWNER = -1;
+}
+function OtvSeTick()
+{
+	if(!OTV_SE_READY) return;
+	for(var i = 0; i < 2; i++)
+	{
+		var fade = OTV_SE_FADES[i];
+		if(fade === null) continue;
+		if(OtvSeStatus(i) != "play")
+		{
+			if(fade.kind == "out") OtvSeStopLane(i, "ended_during_fade", true);
+			else OTV_SE_FADES[i] = null;
+			continue;
+		}
+		if(OtvSeNow() < fade.until_ms) continue;
+		if(fade.kind == "out") OtvSeStopLane(i, "fade_complete", true);
+		else { OTV_SE_FADES[i] = null; OtvSeLog("fade_complete", "lane=" + i + " kind=in"); }
+	}
+}
+
+function OtvSeMediaStorage(profile, fallback)
+{
+	if(profile.mode != "exact_region") return OtvUPath(fallback);
+	var root = OtvSeDictGet(OTVU_ROOTS, "seLoopMedia");
+	if(root === void || root === null || root == "") throw "se_exact_media_root_missing";
+	var storage = OTVU_HOST.services.resolve("seLoopMedia", profile.storage);
+	var sli = OTVU_HOST.services.resolve("seLoopMedia", profile.storage + ".sli");
+	if(!Storages.isExistentStorage(storage) || !Storages.isExistentStorage(sli)) throw "se_exact_media_pair_missing";
+	return storage;
+}
+
+function OtvSePlay(t)
+{
+	OTV_SE_LAST_ERROR = "";
+	try
+	{
+		if(!OTV_SE_READY) return OtvSeError("se_family_not_initialized");
+		OtvSeTick();
+		if(otvTaskProp(t, "SoundPosition") != "") return OtvSeError("se_sound_position_not_implemented");
+		var id = OtvSeField(t, "SE", -1);
+		if(id < 0 || otvStr(t.se_res) == "") return OtvSeError("se_resource_unbound");
+		var loop = OtvSeDictGet(OTV_SE_LOOP_PROFILES, "" + id);
+		if(loop === void || loop === null) return OtvSeError("se_loop_metadata_missing:" + id);
+		if(loop.mode != "exact_region" && loop.mode != "one_shot") return OtvSeError("se_segment_loop_unimplemented:" + id);
+		var div = OtvSeField(t, "Div", 0);
+		var wait = OtvSeField(t, "Wait", 0) == 1 ? 1 : 0;
+		var lane = OtvSeStatus(0) == "play" ? 1 : 0;
+		if(lane == 1) OtvSeStopLane(1, "native_busy6_replace7", true);
+		var b = uiAudioSeEnsure(lane);
+		if(b === null || b === void) return OtvSeError("se_buffer_unavailable");
+		var storage = OtvSeMediaStorage(loop, otvResourcePath(t.se_res));
+		if(!Storages.isExistentStorage(storage)) return OtvSeError("se_storage_missing");
+		var volume = uiAudioScaleVol(uiAudioVol("vol_se"));
+		var duration = OtvSeDuration(div);
+		b.stopFade(); b.stop(); b.open(storage);
+		b.looping = false; // unconditional sample-exact SLI link owns all looped SE
+		b.volume = duration > 0 ? 0 : volume;
+		b.play();
+		OTV_SE_FADES[lane] = null;
+		if(duration > 0)
+		{
+			b.fade(volume, duration, 0);
+			OTV_SE_FADES[lane] = %[kind:"in", until_ms:OtvSeNow() + duration];
+		}
+		OTV_SE_IDS[lane] = id; OTV_SE_LAST_LANE = lane;
+		UIAudioSeCur[lane] = storage; UIAudioSeLast = storage; UIAudioSeCount++;
+		OtvSeLog("play", "task=" + t.id + " se=" + id + " lane=" + lane + " native_lane=" + (lane + 6)
+			+ " div=" + div + " fade_ms=" + duration + " wait_field=" + wait + " task_wait=" + wait
+			+ " loop=" + loop.mode
+			+ " ids=" + OTV_SE_IDS[0] + "," + OTV_SE_IDS[1]);
+		return OtvSeBeginWait("SePlay", t, lane);
+	}
+	catch(e) { return OtvSeError("se_play_exception:" + e); }
+}
+function OtvSeStop(t)
+{
+	OTV_SE_LAST_ERROR = "";
+	try
+	{
+		if(!OTV_SE_READY) return OtvSeError("se_family_not_initialized");
+		OtvSeTick();
+		var selected = OtvSeField(t, "SE", -1);
+		var wait = OtvSeField(t, "Wait", 0) == 1 ? 1 : 0;
+		var div = OtvSeField(t, "Div", 0);
+		var duration = OtvSeDuration(div);
+		var count = 0;
+		for(var i = 0; i < 2; i++)
+		{
+			// Native case tests resource id for selected stop; Wait is only
+			// read in the negative/omitted selector branch, where 1 is no-stop.
+			if(selected >= 0 ? OTV_SE_IDS[i] != selected : wait == 1) continue;
+			count++; OTV_SE_IDS[i] = -1;
+			var b = UIAudioSe[i];
+			if(duration > 0 && b !== null && b !== void && OtvSeStatus(i) == "play")
+			{
+				b.stopFade(); b.fade(0, duration, 0);
+				OTV_SE_FADES[i] = %[kind:"out", until_ms:OtvSeNow() + duration];
+			}
+			else OtvSeStopLane(i, "task_stop");
+			if(duration > 0) OTV_SE_FADE_OWNER = i;
+		}
+		// Original all-stop helper clears its single cached fade owner after
+		// configuring both lanes; selected stop retains the last match.
+		if(selected < 0 && wait != 1) OTV_SE_FADE_OWNER = -1;
+		OtvSeLog("stop_task", "task=" + t.id + " selector=" + selected + " wait_field=" + wait
+			+ " div=" + div + " fade_ms=" + duration + " selected_count=" + count
+			+ " fade_owner=" + OTV_SE_FADE_OWNER + " ids=" + OTV_SE_IDS[0] + "," + OTV_SE_IDS[1]);
+		return OtvSeBeginWait("SeStop", t, -1);
+	}
+	catch(e) { return OtvSeError("se_stop_exception:" + e); }
+}
+
+function OtvSeBeginWait(type, t, lane)
+{
+	var wait = OtvSeField(t, "Wait", 0) == 1;
+	var selected = OtvSeField(t, "SE", -1) >= 0;
+	OTV_SE_WAIT = null;
+	// Both native constructors set Task+8=0. In normal mode the outer
+	// interpreter yields after initialization, then the next frame handler
+	// advances even the nonwaiting modes. Preserve that one phase boundary.
+	var immediate = (type == "SePlay" && !wait) || (type == "SeStop" && selected && !wait);
+	var kind = immediate ? "advance" : type == "SePlay" ? "play" : selected ? "selected" : wait ? "all_natural" : "all_idle";
+	OTV_SE_WAIT = %[kind:kind, lane:lane, task:t.id];
+	OtvSeLog("wait_begin", "task=" + t.id + " kind=" + kind + " lane=" + lane + " fade_owner=" + OTV_SE_FADE_OWNER);
+	return 0;
+}
+function OtvSeWaitPoll()
+{
+	if(OTV_SE_WAIT === null) return 1;
+	try
+	{
+		OtvSeTick();
+		var w = OTV_SE_WAIT;
+		var done = false;
+		if(w.kind == "advance") done = true;
+		else if(w.kind == "play") done = OtvSeStatus(w.lane) != "play";
+		else if(w.kind == "selected")
+		{
+			done = OTV_SE_FADE_OWNER < 0 || OtvSeStatus(OTV_SE_FADE_OWNER) != "play";
+			if(done && OTV_SE_FADE_OWNER >= 0) OtvSeStopLane(OTV_SE_FADE_OWNER, "selected_wait_done");
+		}
+		else if(w.kind == "all_idle" || w.kind == "all_natural")
+		{
+			// KRKR has no separate observable CRI error-state4 here. Any
+			// unknown provider state is typed-blocked by OtvSeStatus, rather
+			// than fabricated as native idle. stop/unload map to idle0/3.
+			done = OtvSeStatus(0) != "play" && OtvSeStatus(1) != "play";
+			if(done) OtvSeCancel("all_wait_done");
+		}
+		else return OtvSeError("se_wait_mode_unknown");
+		if(!done) return 0;
+		OtvSeLog("wait_done", "task=" + w.task + " kind=" + w.kind + " lane=" + w.lane);
+		OTV_SE_WAIT = null;
+		return 1;
+	}
+	catch(e) { return OtvSeError("se_wait_exception:" + e); }
+}
+
+function OtvSeResourceIdentity(path)
+{
+	var s = otvStr(path).toLowerCase();
+	if(s == "") return -1;
+	var begin = 0;
+	for(var i = 0; i < s.length; i++) if(s.charAt(i) == "/" || s.charAt(i) == "\\") begin = i + 1;
+	var name = s.substring(begin);
+	var id = OtvSeDictGet(OTV_SE_RESOURCE_IDS, name);
+	if(id === void || id === null) id = OtvSeDictGet(OTV_SE_EXACT_NAME_IDS, name);
+	return id === void || id === null ? -1 : otvInt(id, -1);
+}
+function OtvSeRestoreIdentityPlan(rows)
+{
+	var ids = [-1, -1];
+	for(var i = 0; i < rows.count; i++)
+	{
+		var row = rows[i];
+		if(i >= 2 && row.status == "play")
+		{ OtvNormalEntryStateSetError("normal_entry_se_outside_native_pair:" + i); return null; }
+		if(i >= 2) continue;
+		ids[i] = OtvSeResourceIdentity(row.path);
+		if(ids[i] < 0 && row.status == "play")
+		{ OtvNormalEntryStateSetError("normal_entry_se_restore_identity_unknown:" + i); return null; }
+		if(row.status == "play")
+		{
+			var loop = OtvSeDictGet(OTV_SE_LOOP_PROFILES, "" + ids[i]);
+			if(loop === void || loop === null || (loop.mode != "exact_region" && loop.mode != "one_shot"))
+			{ OtvNormalEntryStateSetError("normal_entry_se_restore_loop_unimplemented:" + i); return null; }
+			try { row.path = OtvSeMediaStorage(loop, row.path); }
+			catch(eMedia) { OtvNormalEntryStateSetError("normal_entry_se_restore_exact_media:" + i + ":" + eMedia); return null; }
+		}
+	}
+	return ids;
+}
+function OtvSeCommitRestore(ids)
+{
+	OTV_SE_IDS = ids; OTV_SE_FADES = [null, null];
+	OTV_SE_WAIT = null; OTV_SE_FADE_OWNER = -1;
+	for(var i = 0; i < 2; i++)
+	{
+		var b = UIAudioSe[i];
+		var loop = OtvSeDictGet(OTV_SE_LOOP_PROFILES, "" + ids[i]);
+		if(b !== null && b !== void) b.looping = false; // loaded .sli owns repeat region
+	}
+	OtvSeLog("restored", "ids=" + ids[0] + "," + ids[1] + " identity=source_catalogue pending_fades=0");
+}

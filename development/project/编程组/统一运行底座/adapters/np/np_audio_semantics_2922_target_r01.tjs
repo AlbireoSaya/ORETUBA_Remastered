@@ -1,0 +1,102 @@
+// Source audio extension of the same U window/owned audio lifecycle.
+// A/B resources are shared read-only. No source PC/frame or second VM here.
+var NPAudio2922Host=void, NPAudio2922Slots=%[], NPAudio2922List=[], NPAudio2922Events=[];
+function NPAudio2922Now(){return 0+System.getTickCount();}
+function NPAudio2922Assert(ok,code){if(!ok)throw new Exception('NP_AUDIO2922:'+code);}
+function NPAudio2922Emit(code,detail){
+ var row=%[code:code,tick:NPAudio2922Now(),detail:detail];NPAudio2922Events.push(row);
+ NPAudio2922Host.services.log('NP_AUDIO2922',code+'|'+detail);
+}
+function NPAudio2922Install(host){
+ NPAudio2922Assert(NPAudio2922Host===void,'ALREADY_INSTALLED');NPAudio2922Host=host;
+ return %[version:'np-audio-target/2922-r01',scope:'shared U audio extension; no BCS source return'];
+}
+function NPAudio2922Slot(kind,channel){
+ NPAudio2922Assert((kind=='bgm'&&channel>=0&&channel<4)||(kind=='voice'&&channel>=0&&channel<8),'CHANNEL_DOMAIN');
+ var id=kind+':'+channel;var s=NPAudio2922Slots[id];
+ if(s===void){
+  s=%[kind:kind,channel:channel,nativeLane:kind=='voice'?24+channel:channel,
+    buffer:NPAudio2922Host.services.own(new WaveSoundBuffer(NPAudio2922Host.window),'audio'),
+    phase:'empty',ramp:void,lastPosition:0,maxPosition:0,loopCount:0];
+  NPAudio2922Slots[id]=s;NPAudio2922List.push(s);
+ }
+ return s;
+}
+function NPAudio2922Gain(s){
+ var sum=s.banks[0]+s.banks[1]+s.banks[2]+s.banks[3];
+ // Native47C870 ->47E960: index trunc(0.3750000009375*(512-sum)),
+ // index>=48 becomes128; device attenuation=max(-10000,-100*index).
+ var index=((512-sum)*0.3750000009375)|0;if(index>=48)index=128;
+ var db100=Math.max(-10000,-100*index);
+ var volume=db100<=-10000?0:Math.floor(Math.pow(10,db100/2000)*100000);
+ s.buffer.volume=volume;s.attenuationIndex=index;s.targetVolume=s.buffer.volume;
+ // KRKR's DirectSound path quantizes this volume to integer percent. Keep
+ // that target limitation explicit instead of claiming exact dB parity.
+ return %[index:index,nativeDb100:db100,requested:volume,readback:s.buffer.volume];
+}
+function NPAudio2922Open(s,relative,loop){
+ var path=NPAudio2922Host.services.resolve('npAudioAssets',relative);
+ s.buffer.stop();s.buffer.open(path);s.buffer.looping=loop===true;
+ NPAudio2922Gain(s);s.buffer.play();
+ s.storage=relative;s.openedAt=NPAudio2922Now();s.lastPosition=0;s.maxPosition=0;
+ NPAudio2922Assert(s.buffer.totalTime>0 && ''+s.buffer.status=='play','OPEN_OR_PLAY_FAILED:'+relative);
+ NPAudio2922Emit('OPEN',s.kind+':'+s.channel+' lane='+s.nativeLane+' '+relative+' duration='+s.buffer.totalTime+' volume='+s.buffer.volume+' looping='+s.buffer.looping);
+}
+function NPAudio2922Bgm(channel,a,b,loop,sourceVolume,fadeTime,otherBanks){
+ NPAudio2922Assert(sourceVolume>=0&&sourceVolume<=128&&fadeTime>=0,'BGM_ARGUMENT_DOMAIN');
+ NPAudio2922Assert(otherBanks!==void&&otherBanks.scope=='controlled_sandbox'&&otherBanks.master>=0&&otherBanks.master<=128&&otherBanks.secondary>=0&&otherBanks.secondary<=128,'CONFIG_BANKS_REQUIRED');
+ var s=NPAudio2922Slot('bgm',channel);s.a=a;s.b=b;s.loop=loop;s.banks=[otherBanks.master,otherBanks.secondary,fadeTime>0?0:sourceVolume,128];
+ s.phase='A';s.ramp=void;NPAudio2922Open(s,a,false);
+ if(fadeTime>0)NPAudio2922Ramp(channel,sourceVolume,fadeTime);
+ return s;
+}
+function NPAudio2922Voice(channel,token,relative,sourceVolume,messageLink,config){
+ NPAudio2922Assert(messageLink==-1,'MESSAGE_LINK_REQUIRES_ORIGINAL_MSG_SERVICE');
+ NPAudio2922Assert(sourceVolume>=0&&sourceVolume<=128,'VOICE_SOURCE_VOLUME');
+ NPAudio2922Assert(config!==void&&config.scope=='controlled_sandbox'&&config.enable===true&&config.words!==void,'VOICE_CONFIG_REQUIRED');
+ var lower=(''+token).toLowerCase(),prefixes=['skr','asu','hiy','tub','sak','x','y'],ci=-1;
+ for(var i=0;i<prefixes.count;i++)if(lower.substr(0,prefixes[i].length)==prefixes[i]){ci=i;break;}
+ NPAudio2922Assert(ci>=0&&config.words.count==7,'CHARACTER_CONFIG_REQUIRED');
+ var effective=config.words[ci];NPAudio2922Assert(effective>=0&&effective<=128,'CHARACTER_VOLUME_DOMAIN');
+ var s=NPAudio2922Slot('voice',channel);s.phase='voice';s.banks=[128,128,effective,128];s.ramp=void;
+ s.sourceVolume=sourceVolume;s.characterVolume=effective;s.characterConfigAddress=160+ci*2;s.configScope=config.scope;
+ NPAudio2922Open(s,relative,false);
+ NPAudio2922Emit('VOICE_CONFIG','lane='+s.nativeLane+' source='+sourceVolume+' address='+s.characterConfigAddress+' controlledWord='+effective+' readback='+s.buffer.volume);
+ return s;
+}
+function NPAudio2922Ramp(channel,to,duration){
+ var s=NPAudio2922Slot('bgm',channel);NPAudio2922Assert(to>=0&&to<=128,'RAMP_TARGET');
+ var now=NPAudio2922Now();s.ramp=%[start:now,end:now+duration,from:s.banks[2],to:to,current:s.banks[2]];
+ NPAudio2922Emit('RAMP_SCHEDULE','from='+s.banks[2]+' to='+to+' duration='+duration+' immediate='+s.buffer.volume);
+}
+function NPAudio2922Pause(kind,channel,paused){
+ var s=NPAudio2922Slot(kind,channel);s.buffer.paused=paused;
+ NPAudio2922Assert(s.buffer.paused===paused,'PAUSE_READBACK');
+ NPAudio2922Emit('PAUSE',kind+':'+channel+' paused='+s.buffer.paused+' position='+s.buffer.position);
+}
+function NPAudio2922Stop(kind,channel){
+ var s=NPAudio2922Slot(kind,channel);s.phase='stopped';s.ramp=void;s.buffer.stop();
+ NPAudio2922Assert(''+s.buffer.status=='stop','STOP_READBACK');
+ NPAudio2922Emit('STOP',kind+':'+channel+' status='+s.buffer.status+' position='+s.buffer.position);
+}
+function NPAudio2922Tick(){
+ var now=NPAudio2922Now();
+ for(var si=0;si<NPAudio2922List.count;si++){
+  var s=NPAudio2922List[si],pos=0+s.buffer.position;
+  if(s.phase=='A' && ''+s.buffer.status=='stop' && !s.buffer.paused){
+   NPAudio2922Assert(s.maxPosition>=s.buffer.totalTime-600&&now-s.openedAt>=s.buffer.totalTime-250,'A_STOPPED_BEFORE_EOF');
+   var eof=%[lastObservedPosition:s.maxPosition,totalTime:s.buffer.totalTime,elapsed:now-s.openedAt];
+   s.phase='B';NPAudio2922Open(s,s.b,s.loop);s.eof=eof;
+   NPAudio2922Emit('A_EOF_TO_B','last='+eof.lastObservedPosition+' duration='+eof.totalTime+' elapsed='+eof.elapsed+' bPosition='+s.buffer.position);
+   pos=0+s.buffer.position;
+  }
+  if(s.phase=='B'&&''+s.buffer.status=='play'&&!s.buffer.paused&&pos+250<s.lastPosition){s.loopCount++;NPAudio2922Emit('B_WRAP','from='+s.lastPosition+' to='+pos);}
+  s.lastPosition=pos;if(pos>s.maxPosition)s.maxPosition=pos;
+  if(s.ramp!==void){
+   var r=s.ramp,d=r.end-r.start;var x=(d<=0||now>=r.end)?r.to:(((now-r.start)*(r.to-r.from)/d+r.from)|0);
+   s.banks[2]=x;r.current=x;NPAudio2922Gain(s);
+   if(d<=0||now>=r.end){s.ramp=void;NPAudio2922Emit('RAMP_END','current='+x+' volume='+s.buffer.volume+' status='+s.buffer.status);}
+  }
+ }
+}
+function NPAudio2922Shutdown(){for(var si=0;si<NPAudio2922List.count;si++){var s=NPAudio2922List[si];s.phase='stopped';s.ramp=void;s.buffer.stop();}}

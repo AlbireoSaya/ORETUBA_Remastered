@@ -1,0 +1,269 @@
+// ota_extended_actions_native.tjs
+// OTA long-tail non-control presentation/resource action provider.
+//
+// Selected family (derived from the frozen 26-unmapped list):
+//   op99  : object-1 image resource set + commit
+//   op100 : object-1 image resource set + SYS\RULE%03d.ELG rule overlay + commit
+//
+// Contract evidence (derived facts; the native addresses and full call chain
+// are recorded in H/evidence/action_contract.json and are not used as provider
+// semantics):
+//   op99 : [param+4] -> native name setter (object index 1); prepare
+//          params 2..5; reset; commit.
+//   op100: [param+4] -> native name setter (object index 1); prepare
+//          params 4..7; reset; rule path formats SYS\RULE%03d.ELG from
+//          [param+0xc].
+//   Both native handlers return 0; the OTA object/resource services are the
+//   existing consumers.  No R address, R ctx constant, IR, VM or renderer is
+//   copied into this provider.
+//
+// The provider never returns a synthetic success: a missing registered resource
+// or a failed layer load raises an explicit exception and the player blocks.
+
+var OTAExtNativeVersion = 'ota-extended-actions-native/1';
+var OTAExtNativeStatus = 'op99_op100_resource_presentation';
+var OTAExtDispatchCount = 0;
+var OTAExtLastAction = '';
+var OTAExtLastError = '';
+var OTAExtRuleHandle = void;
+var OTAExtRulePath = '';
+var OTAExtRuleNumber = -1;
+var OTAExtOriginalActionFor = void;
+var OTAExtInstallCount = 0;
+
+function OTAExtMissing(v) {
+    var t = typeof v;
+    return (t == 'void' || t == 'undefined' || t == 'Undefined' || v === null);
+}
+
+function OTAExtText(v) {
+    if (OTAExtMissing(v)) return '';
+    return '' + v;
+}
+
+function OTAExtErrorText(e) {
+    if (OTAExtMissing(e)) return 'void';
+    try { if (!OTAExtMissing(e.message)) return '' + e.message; } catch (e2) {}
+    return '' + e;
+}
+
+function OTAExtLog(line) {
+    try { Debug.message('[OTA][EXT] ' + line); } catch (eLog) {}
+}
+
+function OTAExtByteChar(b) {
+    var fn = void;
+    try { fn = global.OTAObjByteChar; } catch (e0) { fn = void; }
+    if (OTAExtMissing(fn))
+        throw new global.Exception('OTA_EXT_BYTE_CHAR_MISSING');
+    return fn(b);
+}
+
+function OTAExtRead8(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead8; } catch (e0) { fn = void; }
+    if (OTAExtMissing(fn)) fn = global.RSourceTextRecordMemRead8;
+    if (OTAExtMissing(fn)) throw new global.Exception('OTA_EXT_READ8_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xff;
+}
+
+function OTAExtRead32(world, address) {
+    var fn = void;
+    try { fn = global.RSceneMemRead32; } catch (e0) { fn = void; }
+    if (OTAExtMissing(fn)) fn = global.RSourceTextRecordMemRead32;
+    if (OTAExtMissing(fn)) throw new global.Exception('OTA_EXT_READ32_MISSING');
+    return fn(world.memory, address & 0xffffffff) & 0xffffffff;
+}
+
+function OTAExtReadString(world, address, limit) {
+    var out = '';
+    if (address == 0) return out;
+    for (var i = 0; i < limit; i = i + 1) {
+        var b = OTAExtRead8(world, (address + i) & 0xffffffff);
+        if (b == 0) break;
+        out = out + OTAExtByteChar(b);
+    }
+    return out;
+}
+
+function OTAExtFrameContext(a, b, c, d, e) {
+    var frame = a;
+    if (!OTAExtMissing(frame) && !OTAExtMissing(frame.param_base) &&
+        !OTAExtMissing(frame.world))
+        return frame;
+    var fn = void;
+    try { fn = global.RSourceTextRecordCallContext; } catch (e0) { fn = void; }
+    if (OTAExtMissing(fn))
+        throw new global.Exception('OTA_EXT_CALL_CONTEXT_MISSING');
+    return fn(a, b, c, d, e);
+}
+
+function OTAExtCheckOpcode(cx, expected) {
+    var op = -1;
+    if (!OTAExtMissing(cx) && !OTAExtMissing(cx.frame)) {
+        try {
+            if (!OTAExtMissing(cx.frame.opcode)) op = 0 + cx.frame.opcode;
+        } catch (e) { op = -1; }
+    }
+    if (op >= 0 && (op & 0xffffffff) != expected)
+        throw new global.Exception('OTA_EXT_OPCODE_MISMATCH:' + op);
+    return op;
+}
+
+function OTAExtPad3(number) {
+    var s = '' + (0 + number);
+    while (s.length < 3) s = '0' + s;
+    return s;
+}
+
+function OTAExtCommit(manager, index) {
+    var vis = OTAObjectSetVisible(manager, index, 1);
+    try { OTAObjectUpdate(manager, void); } catch (eUpd) {
+        OTAExtLastError = 'UPDATE:' + OTAExtErrorText(eUpd);
+    }
+    return vis;
+}
+
+function OTAExtObjectImage(op, a, b, c, d, e) {
+    var cx = OTAExtFrameContext(a, b, c, d, e);
+    OTAExtCheckOpcode(cx, op);
+    var world = cx.world;
+    if (OTAExtMissing(world) || OTAExtMissing(world.memory))
+        throw new global.Exception('OTA_EXT_WORLD_MEMORY_MISSING');
+    var pb = cx.param_base & 0xffffffff;
+    var src = OTAExtRead32(world, (pb + 4) & 0xffffffff);
+    var name = OTAExtReadString(world, src, 0x40);
+    if (name == '')
+        throw new global.Exception('OTA_EXT_SOURCE_NAME_EMPTY');
+
+    var mgr = OTAObjectManagerForWorld(world);
+    var setResult = OTAObjectSetName(mgr, 1, name);
+    if (OTAExtText(setResult.resource_status) != 'loaded')
+        throw new global.Exception('OTA_EXT_OBJECT_RESOURCE_FAILED:' +
+            OTAExtText(setResult.resource_status) + ':' + name);
+
+    var ruleStatus = 'none';
+    var ruleWidth = 0;
+    var ruleHeight = 0;
+    var ruleSha = '';
+    var ruleDump = '';
+    var aux1 = 0;
+    var aux2 = 0;
+    if (op == 100) {
+        var number = OTAExtRead32(world, (pb + 0x0c) & 0xffffffff);
+        aux1 = OTAExtRead32(world, (pb + 0x14) & 0xffffffff);
+        aux2 = OTAExtRead32(world, (pb + 0x1c) & 0xffffffff);
+        var rulePath = 'SYS\\RULE' + OTAExtPad3(number) + '.ELG';
+        var rr = OTAResourceLoad(void, void, rulePath);
+        if (OTAExtMissing(rr) || rr.ok != 1) {
+            ruleStatus = OTAExtMissing(rr) ? 'NO_RESULT' : OTAExtText(rr.code);
+            throw new global.Exception('OTA_EXT_RULE_RESOURCE_FAILED:' +
+                ruleStatus + ':' + rulePath);
+        }
+        OTAExtRuleHandle = rr;
+        OTAExtRulePath = rulePath;
+        OTAExtRuleNumber = 0 + number;
+        ruleStatus = 'loaded';
+        ruleWidth = 0 + rr.width;
+        ruleHeight = 0 + rr.height;
+        ruleSha = OTAExtText(rr.png_sha256);
+        try {
+            rr.layer.visible = true;
+            rr.layer.left = 0;
+            rr.layer.top = 0;
+            rr.layer.opacity = 255;
+        } catch (eLayer) {
+            OTAExtLastError = 'RULE_LAYER:' + OTAExtErrorText(eLayer);
+        }
+        ruleDump = OTAResourceSaveLayer(rr, 'ext100_rule');
+        OTAExtLog('[OTA][EXT][100] name=' + name +
+            ' object=1 resource_status=' + OTAExtText(setResult.resource_status) +
+            ' surface=' + setResult.state.surface_width + 'x' +
+            setResult.state.surface_height +
+            ' png_sha256=' + setResult.state.resource_png_sha256 +
+            ' rule=' + rulePath + ' rule_status=' + ruleStatus +
+            ' rule_surface=' + ruleWidth + 'x' + ruleHeight +
+            ' rule_png_sha256=' + ruleSha +
+            ' aux1=' + aux1 + ' aux2=' + aux2 +
+            ' dump=' + setResult.dump + ' rule_dump=' + ruleDump);
+    } else {
+        var hint = OTAExtRead32(world, (pb + 0x0c) & 0xffffffff);
+        OTAExtLog('[OTA][EXT][99] name=' + name +
+            ' object=1 resource_status=' + OTAExtText(setResult.resource_status) +
+            ' surface=' + setResult.state.surface_width + 'x' +
+            setResult.state.surface_height +
+            ' png_sha256=' + setResult.state.resource_png_sha256 +
+            ' commit_hint=' + hint +
+            ' dump=' + setResult.dump);
+    }
+    var vis = OTAExtCommit(mgr, 1);
+    OTAExtDispatchCount = OTAExtDispatchCount + 1;
+    OTAExtLastAction = 'op' + op + ' name=' + name;
+    OTAExtLog('[OTA][EXT][COMMIT] op=' + op + ' object=1 visible=' +
+        OTAExtText(vis.visible) + ' x=' + OTAExtText(vis.state.x) +
+        ' y=' + OTAExtText(vis.state.y) +
+        ' dispatch=' + OTAExtDispatchCount);
+    return 0;
+}
+
+function OTAExtAction99(a, b, c, d, e) {
+    return OTAExtObjectImage(99, a, b, c, d, e);
+}
+
+function OTAExtAction100(a, b, c, d, e) {
+    return OTAExtObjectImage(100, a, b, c, d, e);
+}
+
+function OTAExtActionForOpcode(op) {
+    var code = (0 + op) & 0xffffffff;
+    if (code == 99) return OTAExtAction99;
+    if (code == 100) return OTAExtAction100;
+    return void;
+}
+
+function OTAExtActionWrapper(op) {
+    var fn = OTAExtActionForOpcode(op);
+    if (!OTAExtMissing(fn)) return fn;
+    if (OTAExtMissing(OTAExtOriginalActionFor))
+        throw new global.Exception('OTA_EXT_ACTION_FALLBACK_MISSING');
+    return OTAExtOriginalActionFor(0 + op);
+}
+
+function OTAExtInstall(register) {
+    var reg = register;
+    if (OTAExtMissing(reg)) {
+        try { reg = global.RSceneEngineHostRegisterAction; } catch (e) { reg = void; }
+    }
+    if (OTAExtMissing(global.OTAActionForOpcode))
+        throw new global.Exception('OTA_EXT_ACTION_MAP_MISSING');
+    if (OTAExtMissing(OTAExtOriginalActionFor)) {
+        OTAExtOriginalActionFor = global.OTAActionForOpcode;
+        global.OTAActionForOpcode = OTAExtActionWrapper;
+    }
+    if (!OTAExtMissing(reg)) {
+        var rc99 = reg('ota99_object_image_commit', OTAExtAction99);
+        var rc100 = reg('ota100_object_image_rule', OTAExtAction100);
+        if (rc99 == 0 || rc100 == 0)
+            throw new global.Exception('OTA_EXT_ACTION_REGISTER_FAILED');
+    }
+    OTAExtInstallCount = OTAExtInstallCount + 1;
+    OTAExtLog('[OTA][EXT][INSTALL] actions=99,100 count=' + OTAExtInstallCount +
+        ' wrapped=' + (OTAExtMissing(OTAExtOriginalActionFor) ? 0 : 1) +
+        ' register=' + (OTAExtMissing(reg) ? 0 : 1));
+    return 1;
+}
+
+function OTAExtDescribe() {
+    return %[
+        schema: 'ota-extended-actions-native/1',
+        version: OTAExtNativeVersion,
+        status: OTAExtNativeStatus,
+        actions: [99, 100],
+        dispatch_count: OTAExtDispatchCount,
+        last_action: OTAExtLastAction,
+        last_error: OTAExtLastError,
+        rule_path: OTAExtRulePath,
+        rule_number: OTAExtRuleNumber,
+        install_count: OTAExtInstallCount
+    ];
+}

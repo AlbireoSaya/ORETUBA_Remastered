@@ -1,0 +1,270 @@
+// Decode live native parameter frames and hydrate the selected scene object.
+// record_desc/param_numbers are static source metadata; only world.memory is
+// used for the values consumed by the native handlers.
+var RSceneBusinessFamilyAdapterVersion = 'r-scene-business-family-adapter/1';
+
+function RSceneBusinessFamilyAdapterFail(code, detail)
+{
+    return %[ok:0, blocked:1, code:'' + code, detail:'' + detail];
+}
+
+function RSceneBusinessFamilyAdapterSlotCount(opcode)
+{
+    if (opcode == 73) return 5;
+    if (opcode == 81) return 6;
+    if (opcode == 85) return 4;
+    return 0;
+}
+
+function RSceneBusinessFamilyAdapterFrame(payload, opcode)
+{
+    var count = RSceneBusinessFamilyAdapterSlotCount(opcode);
+    if (count == 0) return RSceneBusinessFamilyAdapterFail('BUSINESS_OPCODE_UNSUPPORTED', '' + opcode);
+    if (RSceneSharedBusinessNativeMissing(payload) || RSceneSharedBusinessNativeMissing(payload.world)
+        || RSceneSharedBusinessNativeMissing(payload.world.memory) || RSceneSharedBusinessNativeMissing(payload.items)
+        || RSceneSharedBusinessNativeMissing(payload.args) || payload.items.count != count)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_LIVE_FRAME_REQUIRED', '' + opcode);
+
+    // The normal RSceneCbInvoke path supplies args=[param_base].  The active
+    // opcode-91/helper435430 re-entry also supplies the same live frame base
+    // directly as an Integer.  Both shapes identify the native inline frame;
+    // neither is static record metadata or a reason to fabricate a new frame.
+    var paramBase = 0;
+    if (typeof payload.args == 'Integer')
+    {
+        paramBase = payload.args;
+    }
+    else
+    {
+        var argCount = -1;
+        try { argCount = payload.args.count; }
+        catch (eArgs) { return RSceneBusinessFamilyAdapterFail('BUSINESS_LIVE_FRAME_REQUIRED', '' + opcode); }
+        if (typeof argCount != 'Integer' || argCount != 1)
+            return RSceneBusinessFamilyAdapterFail('BUSINESS_LIVE_FRAME_REQUIRED', '' + opcode);
+        if (typeof payload.args[0] != 'Integer')
+            return RSceneBusinessFamilyAdapterFail('BUSINESS_PARAM_BASE_INVALID', '' + payload.args[0]);
+        paramBase = payload.args[0];
+    }
+    if (paramBase <= 0)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_PARAM_BASE_INVALID', '' + paramBase);
+    if (typeof payload.ctx != 'Integer' || payload.ctx != payload.world.ctx)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_PAYLOAD_CONTEXT_MISMATCH', '' + payload.ctx);
+    return %[ok:1, memory:payload.world.memory, base:paramBase, count:count,
+        ctx:payload.ctx, world:payload.world];
+}
+
+function RSceneBusinessFamilyAdapterSourceTag(payload, slot)
+{
+    if (RSceneSharedBusinessNativeMissing(payload)
+        || RSceneSharedBusinessNativeMissing(payload.items)
+        || RSceneSharedBusinessNativeMissing(payload.items.count)
+        || slot < 0 || slot >= payload.items.count)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_SOURCE_ARGUMENT_DESCRIPTOR_REQUIRED', '' + slot);
+    var item = payload.items[slot];
+    if (RSceneSharedBusinessNativeMissing(item)
+        || RSceneSharedBusinessNativeMissing(item.tag))
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_SOURCE_ARGUMENT_TAG_REQUIRED', '' + slot);
+    var selector = RSceneSharedBusinessNativeMissing(item.selector) ? void : item.selector;
+    var kind = RSceneSharedBusinessNativeMissing(item.kind) ? void : item.kind;
+    return %[ok:1, value:RSceneSharedBusinessNativeU32(item.tag),
+        selector:selector, kind:kind];
+}
+
+function RSceneBusinessFamilyAdapterTag(frame, slot)
+{
+    var read32 = global.RMemoryRead32;
+    if (!(read32 instanceof 'Function'))
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_MEMORY_READ32_MISSING', 'RMemoryRead32');
+    try { return %[ok:1, value:RSceneSharedBusinessNativeU32(read32(frame.memory, frame.base + slot * 8))]; }
+    catch (e) { return RSceneBusinessFamilyAdapterFail('BUSINESS_ARGUMENT_TAG_UNMAPPED', '' + slot); }
+}
+
+function RSceneBusinessFamilyAdapterWord(frame, slot)
+{
+    var read32 = global.RMemoryRead32;
+    if (!(read32 instanceof 'Function'))
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_MEMORY_READ32_MISSING', 'RMemoryRead32');
+    try { return %[ok:1, value:RSceneSharedBusinessNativeU32(read32(frame.memory, frame.base + 4 + slot * 8))]; }
+    catch (e) { return RSceneBusinessFamilyAdapterFail('BUSINESS_ARGUMENT_VALUE_UNMAPPED', '' + slot); }
+}
+
+function RSceneBusinessFamilyAdapterByte(frame, slot)
+{
+    var read8 = global.RMemoryRead8;
+    if (!(read8 instanceof 'Function'))
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_MEMORY_READ8_MISSING', 'RMemoryRead8');
+    try { return %[ok:1, value:read8(frame.memory, frame.base + 4 + slot * 8)]; }
+    catch (e) { return RSceneBusinessFamilyAdapterFail('BUSINESS_ARGUMENT_BYTE_UNMAPPED', '' + slot); }
+}
+
+function RSceneBusinessFamilyAdapterInlineString(frame, pointer)
+{
+    if (RSceneSharedBusinessNativeMissing(frame) || RSceneSharedBusinessNativeMissing(frame.world)
+        || RSceneSharedBusinessNativeMissing(frame.memory))
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_FRAME_REQUIRED', 'world/memory');
+    if (typeof pointer != 'Integer')
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_POINTER_INVALID', '' + pointer);
+    // RRecordLivePayload's selector 1 stores a pointer to bytes and places the
+    // little-endian u16 byte length immediately before that pointer.  A zero
+    // value is the parser's representation of a present, empty inline string.
+    if (pointer == 0)
+        return %[ok:1, value:'', length:0, pointer:0, terminated:0];
+
+    var sourceBase = frame.world.source_base;
+    var sourceEnd = frame.world.source_end;
+    if (typeof sourceBase != 'Integer' || typeof sourceEnd != 'Integer'
+        || sourceBase < 0 || sourceEnd < sourceBase)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_SOURCE_BOUNDS_REQUIRED', 'world.source_base/source_end');
+    if (pointer < sourceBase + 2 || pointer > sourceEnd)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_POINTER_OUTSIDE_SOURCE', '' + pointer);
+
+    var read8 = global.RMemoryRead8;
+    if (!(read8 instanceof 'Function'))
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_MEMORY_READ8_MISSING', 'RMemoryRead8');
+    var length = 0;
+    try
+    {
+        var lo = read8(frame.memory, pointer - 2) & 0xff;
+        var hi = read8(frame.memory, pointer - 1) & 0xff;
+        length = lo | (hi << 8);
+    }
+    catch (eLength)
+    {
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_LENGTH_UNMAPPED', '' + (pointer - 2));
+    }
+    if (length > sourceEnd - pointer)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_OUTSIDE_SOURCE', '' + pointer + ':' + length);
+
+    var value = '';
+    var valueLength = length;
+    var terminated = 0;
+    try
+    {
+        // The exporter preserves a final source NUL in data_size, while its
+        // CP932 text view removes that terminator.  Treat only a final NUL as
+        // a terminator; embedded/control bytes remain unsupported.
+        if (length > 0 && (read8(frame.memory, pointer + length - 1) & 0xff) == 0)
+        {
+            valueLength = length - 1;
+            terminated = 1;
+        }
+        for (var i = 0; i < valueLength; i++)
+        {
+            var b = read8(frame.memory, pointer + i) & 0xff;
+            if (b < 0x20 || b > 0x7e)
+                return RSceneBusinessFamilyAdapterFail('BUSINESS_ARGUMENT_PATH_ENCODING_UNSUPPORTED', '' + (pointer + i));
+            value += $(b);
+        }
+    }
+    catch (eData)
+    {
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_INLINE_STRING_DATA_UNMAPPED', '' + pointer + ':' + length);
+    }
+    return %[ok:1, value:value, length:valueLength, pointer:pointer, terminated:terminated];
+}
+
+function RSceneBusinessFamilyAdapterPath(frame, slot)
+{
+    var tag = RSceneBusinessFamilyAdapterTag(frame, slot);
+    if (tag.ok != 1) return tag;
+    if (tag.value == 0) return %[ok:1, present:0, value:'', length:0, terminated:1,
+        path_bounded:1, tag:tag.value];
+    if (tag.value != 1 && tag.value != 3)
+        return RSceneBusinessFamilyAdapterFail('BUSINESS_ARGUMENT_PATH_TAG_UNSUPPORTED', '' + tag.value);
+    var word = RSceneBusinessFamilyAdapterWord(frame, slot);
+    if (word.ok != 1) return word;
+    var path = (tag.value == 3)
+        ? RSceneBusinessFamilyAdapterInlineString(frame, word.value)
+        : RSceneSharedBusinessNativeReadCString(frame.memory, word.value, 0x100);
+    if (path.ok != 1) return path;
+    // C strings are bounded only when a terminator was found.  Inline strings
+    // have an authoritative length prefix and source-image bounds, so callers
+    // can safely construct their own NUL-terminated target buffer from value.
+    var bounded = (tag.value == 3 || path.terminated == 1) ? 1 : 0;
+    return %[ok:1, present:1, value:path.value, length:path.length,
+        terminated:path.terminated, path_bounded:bounded,
+        pointer:word.value, tag:tag.value];
+}
+
+function RSceneBusinessFamilyAdapterDecode(payload, opcode)
+{
+    var frame = RSceneBusinessFamilyAdapterFrame(payload, opcode);
+    if (frame.ok != 1) return frame;
+    var p0 = RSceneBusinessFamilyAdapterWord(frame, 0);
+    if (p0.ok != 1) return p0;
+    var id = p0.value;
+
+    if (opcode == 73)
+    {
+        var path73 = RSceneBusinessFamilyAdapterPath(frame, 1);
+        if (path73.ok != 1) return path73;
+        var p2 = RSceneBusinessFamilyAdapterWord(frame, 2);
+        var p3 = RSceneBusinessFamilyAdapterWord(frame, 3);
+        var p4 = RSceneBusinessFamilyAdapterWord(frame, 4);
+        if (p2.ok != 1) return p2;
+        if (p3.ok != 1) return p3;
+        if (p4.ok != 1) return p4;
+        return %[ok:1, opcode:73, id:id, path_present:path73.present, path:path73.value,
+            path_pointer:path73.pointer, path_length:path73.length, path_terminated:path73.terminated,
+            path_bounded:path73.path_bounded,
+            mode:RSceneSharedBusinessNativeS32(p2.value), mode_raw:p2.value,
+            bank:(p3.value != 0) ? 1 : 0, bank_raw:p3.value, kind:p4.value,
+            native_frame_base:frame.base, native_slot_count:frame.count];
+    }
+
+    if (opcode == 81)
+    {
+        var path81 = RSceneBusinessFamilyAdapterPath(frame, 1);
+        if (path81.ok != 1) return path81;
+        if (path81.present != 1)
+            return RSceneBusinessFamilyAdapterFail('BUSINESS_OP81_PATH_REQUIRED', 'native slot 1');
+        var p2tag = RSceneBusinessFamilyAdapterTag(frame, 2);
+        var p2value = RSceneBusinessFamilyAdapterWord(frame, 2);
+        var p2sourceTag = RSceneBusinessFamilyAdapterSourceTag(payload, 2);
+        var p3byte = RSceneBusinessFamilyAdapterByte(frame, 3);
+        var p4 = RSceneBusinessFamilyAdapterWord(frame, 4);
+        var p5 = RSceneBusinessFamilyAdapterWord(frame, 5);
+        if (p2tag.ok != 1) return p2tag;
+        if (p2value.ok != 1) return p2value;
+        if (p2sourceTag.ok != 1) return p2sourceTag;
+        if (p3byte.ok != 1) return p3byte;
+        if (p4.ok != 1) return p4;
+        if (p5.ok != 1) return p5;
+        if (p2sourceTag.value == 0 && (p2tag.value != 0 || p2value.value != 0))
+            return RSceneBusinessFamilyAdapterFail('BUSINESS_OP81_OMITTED_MODE_FRAME_MISMATCH',
+                'source tag 0 must produce live tag/value 0/0');
+        if (p2sourceTag.value == 2 && p2tag.value != 0)
+            return RSceneBusinessFamilyAdapterFail('BUSINESS_OP81_INTEGER_MODE_FRAME_MISMATCH',
+                'source integer tag 2 must produce live frame tag 0');
+        // RRecordLiveItemPrefix maps a source integer tag 2 to native frame
+        // tag 0, then RRecordLiveItem writes its evaluated value to slot+4.
+        // Therefore the live frame tag alone cannot distinguish an omitted
+        // slot (source tag 0/value 0) from an explicit integer (source tag 2,
+        // including explicit zero). Use the current record's source tag only
+        // for presence; the effective value always comes from this live frame.
+        var modeDefaulted = (p2sourceTag.value == 0) ? 1 : 0;
+        var mode = modeDefaulted ? 0x1f4 : p2value.value;
+        return %[ok:1, opcode:81, id:id, path_present:path81.present,
+            path:path81.value, path_pointer:path81.pointer,
+            path_length:path81.length, path_terminated:path81.terminated,
+            path_bounded:path81.path_bounded,
+            mode:mode, mode_tag:p2tag.value, mode_source_tag:p2sourceTag.value,
+            mode_source_selector:p2sourceTag.selector, mode_source_kind:p2sourceTag.kind,
+            mode_live_value:p2value.value, mode_defaulted:modeDefaulted,
+            bank:((p3byte.value & 0xff) != 0) ? 1 : 0, bank_raw:p3byte.value,
+            kind:p4.value, relative:((p5.value & 0xffffffff) != 0) ? 1 : 0,
+            relative_raw:p5.value, native_frame_base:frame.base, native_slot_count:frame.count];
+    }
+
+    // Opcode 85 reads the low byte of slot 1 and the full dword of slots 2/3,
+    // although source records classify slots 1 and 2 as empty.
+    var p1byte = RSceneBusinessFamilyAdapterByte(frame, 1);
+    var p2 = RSceneBusinessFamilyAdapterWord(frame, 2);
+    var p3 = RSceneBusinessFamilyAdapterWord(frame, 3);
+    if (p1byte.ok != 1) return p1byte;
+    if (p2.ok != 1) return p2;
+    if (p3.ok != 1) return p3;
+    return %[ok:1, opcode:85, id:id, bank:((p1byte.value & 0xff) != 0) ? 1 : 0,
+        bank_raw:p1byte.value, kind:p2.value, control:(p3.value != 0) ? 1 : 0,
+        control_raw:p3.value, native_frame_base:frame.base, native_slot_count:frame.count];
+}

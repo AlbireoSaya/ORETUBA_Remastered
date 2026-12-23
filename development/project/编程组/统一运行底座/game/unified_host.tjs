@@ -1,0 +1,364 @@
+// U2801 common KRKR host. Source VMs are explicit adapters, never startups.
+var UHVersion = "unified-krkr-host/1.0-r06";
+var UHConfig = %[];
+var UHAdapter = void;
+var UHHost = void;
+var UHDriver = void;
+var UHOwned = [];
+var UHCleanupErrors = [];
+var UHEvents = [];
+var UHSequence = 0;
+var UHStarted = 0;
+var UHBusy = false;
+var UHClosing = false;
+var UHStopping = false;
+var UHStarting = false;
+var UHStartToken = %[];
+var UHCloseAt = 0;
+var UHCurrent = %[state:"created", phase:"boot", reason:"", position:void];
+var UHAudio = %[];
+var UHTextCache = void;
+
+function UHGet(o, k, d) { if(o === void || o === null) return d; var v = o[k]; return v === void ? d : v; }
+function UHNow() { return System.getTickCount(); }
+function UHLog(code, detail) {
+    var line = "[UH] " + UHGet(UHConfig,"runId","") + "|" + UHGet(UHConfig,"source","") + "|" + code + "|" + detail;
+    Debug.message(line);
+    UHEvents.push(%[tick:UHNow(), code:""+code, detail:""+detail]);
+    if(UHEvents.count > 256) UHEvents.shift();
+}
+function UHError(e) { try { return "" + e.message; } catch(e2) { return ""+e; } }
+function UHIsTerminal(s) { return s == "completed" || s == "blocked" || s == "failed" || s == "stopped"; }
+function UHState() { return UHCurrent; }
+function UHJSONString(v) {
+    var s=""+v,out="\"";
+    for(var i=0;i<s.length;i++) {
+        var c=s.charAt(i),n=#c;
+        if(c=="\"") out+="\\\"";
+        else if(c=="\\") out+="\\\\";
+        else if(c=="\n") out+="\\n";
+        else if(c=="\r") out+="\\r";
+        else if(c=="\t") out+="\\t";
+        else if(n<32) { var digits="0123456789abcdef"; out+="\\u00"+digits.charAt(Math.floor(n/16))+digits.charAt(n%16); }
+        else out+=c;
+    }
+    return out+"\"";
+}
+function UHWriteJSONResult() {
+    var path=UHGet(UHConfig,"jsonResultPath","");
+    if(path=="") return;
+    var j="{\"schema\":\"unified-krkr-result/1\",\"hostVersion\":"+UHJSONString(UHVersion)
+        +",\"runId\":"+UHJSONString(UHGet(UHConfig,"runId",""))+",\"source\":"+UHJSONString(UHGet(UHConfig,"source",""))
+        +",\"adapterVersion\":"+UHJSONString(UHGet(UHAdapter,"version",""))+",\"isolation\":"+UHJSONString(UHGet(UHAdapter,"isolation","process"))
+        +",\"sequence\":"+UHSequence+",\"state\":"+UHJSONString(UHCurrent.state)+",\"phase\":"+UHJSONString(UHCurrent.phase)
+        +",\"reason\":"+UHJSONString(UHCurrent.reason)+",\"position\":"+UHJSONString(UHCurrent.position)
+        +",\"stopError\":"+UHJSONString(UHGet(UHCurrent,"stopError",""))+",\"ownedRemaining\":"+UHOwned.count
+        +",\"cleanupErrorCount\":"+UHCleanupErrors.count+",\"windowShared\":true,\"inputShared\":true,\"eventCount\":"+UHEvents.count
+        +",\"textFontHeight\":"+(UHTextCache===void?"null":""+UHTextCache.fontHeight)+"}";
+    try { var lines=[j]; lines.save(path,"w"); }
+    catch(e) { Debug.message("[UH] JSON_RESULT_WRITE_FAILED|"+UHError(e)); }
+}
+function UHWriteResult() {
+    UHWriteJSONResult();
+    var path = UHGet(UHConfig,"resultPath","");
+    if(path == "") return;
+    var result = %[schema:"unified-krkr-result/1", hostVersion:UHVersion,
+        runId:UHGet(UHConfig,"runId",""), source:UHGet(UHConfig,"source",""),
+        adapterVersion:UHGet(UHAdapter,"version",""), isolation:UHGet(UHAdapter,"isolation","process"),
+        sequence:UHSequence, state:UHCurrent, events:UHEvents,
+        ownedRemaining:UHOwned.count, cleanupErrors:UHCleanupErrors, windowShared:true, inputShared:true,
+        capabilities:UHGet(UHAdapter,"capabilities",%[]),textFontHeight:UHTextCache===void?void:UHTextCache.fontHeight];
+    try { (Dictionary.saveStruct incontextof result)(path,"w"); }
+    catch(e) { Debug.message("[UH] RESULT_WRITE_FAILED|"+UHError(e)); }
+}
+function UHRegisterAdapter(d) {
+    if(UHAdapter !== void) throw new Exception("ADAPTER_ALREADY_REGISTERED");
+    if(UHGet(d,"id","") != UHGet(UHConfig,"source","")) throw new Exception("ADAPTER_SOURCE_MISMATCH");
+    var names = ["prepare","start","poll","stop"];
+    for(var i=0;i<names.count;i++) if(typeof d[names[i]] != "Object") throw new Exception("ADAPTER_METHOD_MISSING:"+names[i]);
+    UHAdapter = d;
+    UHLog("REGISTER",d.id+"@"+UHGet(d,"version","unknown"));
+}
+function UHOwn(object, kind) {
+    if(object === void || object === null) throw new Exception("OWN_REQUIRES_OBJECT");
+    if(UHStopping || UHIsTerminal(UHCurrent.state)) throw new Exception("OWN_AFTER_STOP");
+    UHOwned.push(%[object:object,kind:""+kind]);
+    return object;
+}
+function UHCleanup() {
+    var count = UHOwned.count, remaining=[];
+    for(var i=count-1;i>=0;i--) {
+        var item=UHOwned[i], o=item.object, kind=item.kind;
+        try {
+            if(isvalid o) {
+                if(kind=="timer") o.enabled=false;
+                else if(kind=="audio") o.stop();
+                else if(kind=="video") { o.stop(); o.close(); o.visible=false; }
+                else if(kind=="layer") { try{o.stopTransition();}catch(e0){} o.visible=false; }
+            }
+        } catch(e) { UHCleanupErrors.push(kind+":"+UHError(e)); UHLog("CLEANUP_ERROR",kind+":"+UHError(e)); }
+        // Always try invalidation even when a source resource's stop failed.
+        try { if(isvalid o) invalidate o; }
+        catch(e2) { UHCleanupErrors.push(kind+":invalidate:"+UHError(e2)); UHLog("CLEANUP_ERROR",kind+":invalidate:"+UHError(e2)); }
+        if(isvalid o) remaining.push(item);
+    }
+    UHOwned=remaining; UHAudio=%[];
+    UHLog("CLEANUP", "released="+count+" remaining="+UHOwned.count);
+}
+function UHFinish(state, reason, detail) {
+    if(UHStopping || UHIsTerminal(UHCurrent.state)) return UHCurrent;
+    if(!UHIsTerminal(state)) throw new Exception("INVALID_TERMINAL_STATE:"+state);
+    UHStopping=true;
+    var oldPhase=UHCurrent.phase;
+    UHCurrent=%[state:state,phase:oldPhase,reason:""+reason,position:UHCurrent.position,detail:detail];
+    try { if(UHAdapter !== void) UHAdapter.stop(UHHost,reason); }
+    catch(e) { UHCurrent.state="failed"; UHCurrent.stopError=UHError(e); UHLog("STOP_ERROR",UHError(e)); }
+    UHCleanup();
+    if(UHCleanupErrors.count>0 || UHOwned.count>0) { UHCurrent.state="failed"; UHCurrent.cleanupError="COMMON_CLEANUP_FAILED"; }
+    UHStopping=false;
+    UHLog("TERMINAL",UHCurrent.state+"|"+UHCurrent.phase+"|"+UHCurrent.reason);
+    UHWriteResult();
+    if(UHGet(UHConfig,"exitOnTerminal",true)) UHCloseAt=UHNow()+100;
+    return UHCurrent;
+}
+function UHStop(reason) { return UHFinish("stopped",reason,%[]); }
+function UHFail(phase,e) { UHCurrent.phase=phase; return UHFinish("failed",UHError(e),%[phase:phase]); }
+function UHResolve(ns, relative) {
+    var roots=UHGet(UHConfig,"resourceRoots",%[]), root=UHGet(roots,ns,"");
+    var rel=""+relative;
+    if(root=="") throw new Exception("RESOURCE_NAMESPACE_NOT_BOUND:"+ns);
+    if(rel.indexOf("..")>=0 || rel.indexOf(":")>=0 || rel.indexOf("#")>=0 || rel.indexOf("\\")>=0 || rel.charAt(0)=="/")
+        throw new Exception("RESOURCE_RELATIVE_PATH_REJECTED:"+rel);
+    var path=root+((root.charAt(root.length-1)=="/")?"":"/")+rel;
+    // Roots and directory prefixes are assembler-validated bindings, not files.
+    if(rel=="" || rel.charAt(rel.length-1)=="/") return path;
+    if(!Storages.isExistentStorage(path)) throw new Exception("RESOURCE_NOT_FOUND:"+ns+":"+rel);
+    return path;
+}
+// Same font-measurement approach as the existing ui_theme.tjs wrapper, without
+// maxLines/ellipsis: dialogue must never silently lose its tail. Original text
+// is retained, and CRLF/LF/CR plus empty paragraphs remain explicit breaks.
+function UHLayoutText(layer, text, maxWidth) {
+    var src=""+text,lines=[],widths=[],starts=[],ends=[],line="",start=0,breaks=0,content=0;
+    for(var i=0;i<src.length;i++) {
+        var charStart=i,ch=src.charAt(i);
+        if(ch=="\r" || ch=="\n") {
+            lines.push(line);widths.push(layer.font.getTextWidth(line));starts.push(start);ends.push(i);line="";breaks++;
+            if(ch=="\r" && i+1<src.length && src.charAt(i+1)=="\n") i++;
+            start=i+1;
+            continue;
+        }
+        var n=#ch;
+        if(n>=0xd800 && n<=0xdbff && i+1<src.length) {
+            var next=#(src.charAt(i+1));
+            if(next>=0xdc00 && next<=0xdfff) { ch+=src.charAt(i+1);i++; }
+        }
+        content+=ch.length;
+        if(layer.font.getTextWidth(ch)>maxWidth) throw new Exception("TEXT_GLYPH_EXCEEDS_WIDTH");
+        var candidate=line+ch;
+        if(line!="" && layer.font.getTextWidth(candidate)>maxWidth) {
+            lines.push(line);widths.push(layer.font.getTextWidth(line));starts.push(start);ends.push(charStart);start=charStart;line=ch;
+        } else line=candidate;
+    }
+    lines.push(line);widths.push(layer.font.getTextWidth(line));starts.push(start);ends.push(src.length);
+    return %[text:src,lines:lines,widths:widths,lineStarts:starts,lineEnds:ends,explicitBreaks:breaks,contentChars:content,renderedChars:lines.join("").length,complete:true];
+}
+function UHRefreshText() {
+    if(UHHost===void) return;
+    // TJS native order is .order; .orderIndex would be an unrelated dynamic
+    // field. Raise only at source redraw; a later source fade may cover.
+    UHHost.text.bringToFront();
+    if(UHTextCache!==void) UHTextCache.orderIndex=UHHost.text.order;
+    return UHTextCache;
+}
+function UHPresentText(text, options) {
+    if(UHHost === void) return;
+    var requestedHeight=22,src=""+text,measureSrc=src;
+    if(options!==void && options!==null) {
+        if(typeof options!="Object") throw new Exception("TEXT_OPTIONS_INVALID");
+        requestedHeight=UHGet(options,"fontHeight",22);
+        measureSrc=UHGet(options,"measureText",src);
+    }
+    if((typeof requestedHeight!="Integer" && typeof requestedHeight!="Real") || requestedHeight!=requestedHeight
+        || requestedHeight<1 || requestedHeight>256 || Math.floor(requestedHeight)!=requestedHeight)
+        throw new Exception("TEXT_FONT_HEIGHT_INVALID");
+    if(typeof measureSrc!="String") throw new Exception("TEXT_MEASURE_TEXT_INVALID");
+    if(src.length>measureSrc.length || measureSrc.substr(0,src.length)!=src)
+        throw new Exception("TEXT_MEASURE_PREFIX_INVALID");
+    var l=UHHost.text;
+    l.font.height=requestedHeight;
+    var fontHeight=l.font.height;
+    if(UHTextCache!==void && UHTextCache.text==src && UHTextCache.measureText==measureSrc && UHTextCache.width==UHHost.width && UHTextCache.height==UHHost.height && UHTextCache.face==l.font.face && UHTextCache.fontHeight==fontHeight)
+        return UHRefreshText();
+    var layout=UHLayoutText(l,measureSrc,UHHost.width-48);
+    var lineHeight=Math.max(28,l.font.getTextHeight("国")+6),glyphHeight=l.font.getTextHeight("国");
+    var blockHeight=glyphHeight+(layout.lines.count-1)*lineHeight;
+    var y=Math.min(UHHost.height-130,UHHost.height-24-blockHeight);
+    if(y<24 || layout.renderedChars!=layout.contentChars) throw new Exception("TEXT_LAYOUT_OVERFLOW:lines="+layout.lines.count);
+    layout.measureText=measureSrc;layout.measureLines=layout.lines;layout.measureWidths=layout.widths;
+    layout.measureContentChars=layout.contentChars;layout.measuredExplicitBreaks=layout.explicitBreaks;
+    var drawn=[],drawWidths=[],visibleContent=0,visibleBreaks=0;
+    for(var i=0;i<layout.measureLines.count;i++) {
+        var count=Math.max(0,Math.min(layout.lineEnds[i],src.length)-layout.lineStarts[i]);
+        var line=layout.measureLines[i].substr(0,count);
+        drawn.push(line);drawWidths.push(l.font.getTextWidth(line));visibleContent+=line.length;
+    }
+    for(var i=0;i<src.length;i++) if(src.charAt(i)=="\r" || src.charAt(i)=="\n") {
+        visibleBreaks++;if(src.charAt(i)=="\r" && i+1<src.length && src.charAt(i+1)=="\n") i++;
+    }
+    layout.text=src;layout.lines=drawn;layout.widths=drawWidths;layout.contentChars=visibleContent;
+    layout.renderedChars=visibleContent;layout.explicitBreaks=visibleBreaks;
+    l.fillRect(0,0,UHHost.width,UHHost.height,0x00000000);
+    for(var i=0;i<layout.lines.count;i++) l.drawText(24,y+i*lineHeight,layout.lines[i],0xffffff,255,true,0,0,0);
+    layout.width=UHHost.width;layout.height=UHHost.height;layout.face=l.font.face;layout.fontHeight=fontHeight;
+    layout.x=24;layout.y=y;layout.lineHeight=lineHeight;layout.glyphHeight=glyphHeight;layout.blockHeight=blockHeight;layout.maxWidth=UHHost.width-48;
+    UHTextCache=layout;UHHost.textLayout=layout;
+    return UHRefreshText();
+}
+function UHAudioStop(kind) { var o=UHGet(UHAudio,kind,void); if(o !== void) o.stop(); }
+function UHAudioPlay(kind,storage,loop) {
+    if(kind!="bgm" && kind!="voice" && kind!="se") throw new Exception("AUDIO_KIND_UNSUPPORTED:"+kind);
+    var o=UHGet(UHAudio,kind,void);
+    if(o === void) { o=UHOwn(new WaveSoundBuffer(UHHost.window),"audio"); UHAudio[kind]=o; }
+    o.stop(); o.open(storage); o.looping=loop===true; o.play();
+    UHLog("AUDIO_PLAY",kind+"|"+storage);
+    return o;
+}
+function UHSnapshot() {
+    if(!UHGet(UHGet(UHAdapter,"capabilities",%[]),"save",false)) throw new Exception("SNAPSHOT_UNSUPPORTED");
+    if(UHIsTerminal(UHCurrent.state)) throw new Exception("SNAPSHOT_AFTER_STOP");
+    return UHAdapter.snapshot(UHHost);
+}
+function UHRestore(payload) {
+    if(!UHGet(UHGet(UHAdapter,"capabilities",%[]),"restore",false)) throw new Exception("RESTORE_UNSUPPORTED");
+    if(UHIsTerminal(UHCurrent.state)) throw new Exception("RESTORE_AFTER_STOP");
+    return UHAdapter.restore(UHHost,payload);
+}
+// Internal only: the public lifecycle entry is UHRestart. The token is an API
+// guard in trusted TJS globals, not a security boundary against arbitrary code.
+function UHStart(request, token) {
+    if(UHStarting) throw new Exception("HOST_START_REENTRANT");
+    if(UHClosing || UHStopping) throw new Exception("HOST_START_DURING_STOP");
+    if(UHCurrent.state!="created" && !UHIsTerminal(UHCurrent.state)) throw new Exception("HOST_START_ACTIVE");
+    if(token!==UHStartToken) throw new Exception("HOST_START_INTERNAL_ONLY");
+    if(UHCurrent.state=="failed" || UHGet(UHCurrent,"stopError","")!="" || UHGet(UHCurrent,"cleanupError","")!="" || UHCleanupErrors.count>0)
+        throw new Exception("HOST_START_AFTER_FAILURE");
+    if(UHOwned.count>0) throw new Exception("RESTART_WITH_OWNED_RESIDUE");
+    if(UHCurrent.state!="created" && UHGet(UHAdapter,"isolation","process")!="restartable") throw new Exception("HOST_START_REQUIRES_NEW_PROCESS");
+    UHStarting=true;
+    try {
+        UHSequence++; UHStarted=UHNow(); UHCloseAt=0; UHCleanupErrors=[];
+        UHHost.request=request; UHHost.source=%[];
+        UHHost.text.fillRect(0,0,UHHost.width,UHHost.height,0x00000000);
+        UHTextCache=void;UHHost.textLayout=void;
+        UHCurrent=%[state:"preparing",phase:"prepare",reason:"",position:void];
+        UHAdapter.prepare(UHHost,request);
+        if(UHIsTerminal(UHCurrent.state)) { UHStarting=false; return; }
+        UHCurrent.phase="start"; UHCurrent.state="starting";
+        UHAdapter.start(UHHost,request);
+        if(UHIsTerminal(UHCurrent.state)) { UHStarting=false; return; }
+        UHCurrent.phase="poll"; UHCurrent.state="running";
+        UHLog("STARTED","sequence="+UHSequence+" window="+UHHost.width+"x"+UHHost.height);
+    } catch(e) { UHStarting=false; UHFail(UHCurrent.phase,e); }
+    UHStarting=false;
+}
+function UHRestart(request) {
+    if(UHStarting || UHStopping || UHClosing) {
+        UHLog("RESTART_REJECTED","lifecycle_in_progress");
+        return %[state:"restart_rejected",reason:"lifecycle_in_progress"];
+    }
+    if(UHGet(UHAdapter,"isolation","process")!="restartable") {
+        UHLog("RESTART_REQUIRES_NEW_PROCESS",UHGet(UHAdapter,"id",""));
+        return %[state:"requires_new_process",source:UHGet(UHAdapter,"id","")];
+    }
+    if(!UHIsTerminal(UHCurrent.state)) UHStop("restart");
+    // A failed stop cannot authorize a new epoch. Preserve the exact failed
+    // state/errors and its sequence instead of resetting them inside UHStart.
+    if(UHCurrent.state=="failed" || UHGet(UHCurrent,"stopError","")!="" || UHGet(UHCurrent,"cleanupError","")!="" || UHCleanupErrors.count>0 || UHOwned.count>0) {
+        UHLog("RESTART_REJECTED","failed_or_owned_residue");
+        UHWriteResult();
+        return UHCurrent;
+    }
+    UHStart(request,UHStartToken);
+    return UHCurrent;
+}
+function UHDispatch(event) {
+    if(UHHost === void || UHIsTerminal(UHCurrent.state)) return;
+    if(event.kind=="keyDown" && event.key==27) {
+        if(UHGet(UHGet(UHAdapter,"capabilities",%[]),"escapeInput",false)) {
+            try {
+                var result=UHAdapter.input(UHHost,event);
+                if(UHGet(result,"handled",0)==1) return;
+            } catch(e) { UHFail("input",e); return; }
+        }
+        UHStop("escape");
+        return;
+    }
+    try { if(UHGet(UHAdapter,"input",void)!==void) UHAdapter.input(UHHost,event); }
+    catch(e) { UHFail("input",e); }
+}
+function UHTick() {
+    if(UHBusy || UHClosing) return;
+    UHBusy=true;
+    try {
+        if(UHCloseAt>0 && UHNow()>=UHCloseAt) { UHCloseAt=0; UHHost.window.close(); }
+        else if(!UHIsTerminal(UHCurrent.state)) {
+            var timeout=UHGet(UHConfig,"timeoutMs",30000);
+            if(timeout>0 && UHNow()-UHStarted>=timeout) UHFinish("blocked","HOST_DEADLINE",%[elapsed:UHNow()-UHStarted]);
+            else {
+                var sequence=UHSequence,result=UHAdapter.poll(UHHost);
+                if(sequence==UHSequence && !UHIsTerminal(UHCurrent.state)) {
+                    var s=UHGet(result,"state","");
+                    if(s!="running" && s!="waiting" && !UHIsTerminal(s)) throw new Exception("ADAPTER_POLL_INVALID_STATE:"+s);
+                    UHCurrent.position=UHGet(result,"position",UHCurrent.position);
+                    if(UHIsTerminal(s)) UHFinish(s,UHGet(result,"reason",""),result);
+                    else { UHCurrent.state=s; UHCurrent.reason=UHGet(result,"reason",""); }
+                }
+            }
+        }
+    } catch(e) { UHFail("poll",e); }
+    UHBusy=false;
+}
+class UHWindow extends Window {
+    var primary, stage, text;
+    function UHWindow(w,h) {
+        super.Window();
+        caption="我们没有翅膀 · 统一运行底座 · "+UHGet(UHConfig,"source","");
+        setInnerSize(w,h);
+        add(primary=new Layer(this,null)); primary.setImageSize(w,h); primary.setSizeToImageSize(); primary.type=ltOpaque; primary.fillRect(0,0,w,h,0xff10151d);
+        add(stage=new Layer(this,primary)); stage.setImageSize(w,h); stage.setSizeToImageSize(); stage.type=ltAlpha; stage.visible=true;
+        add(text=new Layer(this,stage)); text.setImageSize(w,h); text.setSizeToImageSize(); text.type=ltAlpha; text.visible=true; text.bringToFront();
+        visible=UHGet(UHConfig,"visible",true);
+    }
+    function canvasX(x) { return Math.floor(x*UHHost.width/innerWidth); }
+    function canvasY(y) { return Math.floor(y*UHHost.height/innerHeight); }
+    function onKeyDown(key,shift) { UHDispatch(%[kind:"keyDown",key:key,shift:shift]); }
+    function onKeyUp(key,shift) { UHDispatch(%[kind:"keyUp",key:key,shift:shift]); }
+    function onMouseDown(x,y,button,shift) { UHDispatch(%[kind:"mouseDown",x:canvasX(x),y:canvasY(y),button:button,shift:shift]); }
+    function onMouseUp(x,y,button,shift) { UHDispatch(%[kind:"mouseUp",x:canvasX(x),y:canvasY(y),button:button,shift:shift]); }
+    function onMouseMove(x,y,shift) { UHDispatch(%[kind:"mouseMove",x:canvasX(x),y:canvasY(y),shift:shift]); }
+    function onCloseQuery(canClose) {
+        if(canClose) {
+            if(!UHIsTerminal(UHCurrent.state)) UHStop("window_close");
+            UHClosing=true;
+            if(UHDriver!==void) UHDriver.enabled=false;
+        }
+        super.onCloseQuery(canClose);
+    }
+}
+function UHBoot() {
+    var config=System.getArgument("-unified-config");
+    if(config===void || config=="") throw new Exception("UNIFIED_CONFIG_REQUIRED");
+    Scripts.execStorage(config);
+    UHLog("BOOT",UHVersion);
+    var w=UHGet(UHConfig,"width",800),h=UHGet(UHConfig,"height",600);
+    if(w<1 || h<1 || w>3840 || h>2160) throw new Exception("HOST_CANVAS_INVALID");
+    var win=new UHWindow(w,h);
+    UHHost=%[window:win,stage:win.stage,text:win.text,width:w,height:h,runId:UHGet(UHConfig,"runId",""),resourceRoots:UHGet(UHConfig,"resourceRoots",%[]),request:UHGet(UHConfig,"request",%[]),source:%[],
+        services:%[log:UHLog,resolve:UHResolve,own:UHOwn,presentText:UHPresentText,refreshText:UHRefreshText,finish:UHFinish,audioPlay:UHAudioPlay,audioStop:UHAudioStop]];
+    UHPresentText("Unified KRKR host: "+UHGet(UHConfig,"source",""));
+    Scripts.execStorage(UHGet(UHConfig,"adapter",""));
+    if(UHAdapter===void) throw new Exception("ADAPTER_NOT_REGISTERED");
+    UHStart(UHHost.request,UHStartToken);
+    UHDriver=new Timer(UHTick,""); UHDriver.interval=16; UHDriver.enabled=true;
+}

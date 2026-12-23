@@ -1,0 +1,110 @@
+func _stage_review()->void:
+	var root:String=setup.game.path_join("prelude-source")
+	var manifest:String=root.path_join("resource-review/full-flow-shell-next/registry.json")
+	var shell=load("res://prelude_full_flow_shell.gd")
+	var stage=load("res://fast/stage_program.gd")
+	var old=shell.new()
+	if not _check(old.configure(root,manifest),"manifest"):return
+	# Keep the same adapter loaded for both timed paths. The first stage
+	# would otherwise pay for GDScript compilation on every iteration.
+	var scripts:=[]
+	for adapter:String in old.registry.adapter_groups:
+		scripts.append(load("res://candidate_stage_"+adapter+".gd"))
+		if not _check(scripts.back()!=null,"adapter presence"):return
+	var stats:={"loaded":0,"adapters":{},"rows":0,"steps":0,"checkpoints":0,"abort":0,"declined":0,"plain_us":0,"ready_us":0}
+	result.stage=stats
+	for scene:String in old.scene_index:
+		var checkpoint:={"reference":{"scene":scene}}
+		var owner=shell.new()
+		owner.start_directory_read(root,checkpoint)
+		var pending=owner._early_read
+		var program=owner._early_stage
+		var ok:bool=pending!=null and program!=null and owner.configure(root,manifest)
+		if ok:
+			owner.start_checkpoint_read(scene)
+			ok=is_same(owner._checkpoint_read,pending) and owner._early_read==null
+		if not ok:
+			owner.discard_checkpoint_read()
+			owner.finish_directory_read()
+			_check(false,"read not owned "+scene)
+			return
+		var registration:Dictionary=owner.register(scene)
+		var prepared:bool=is_same(pending.store,owner.store) and owner._early_stage==null and is_same(program,owner._stage_copy)
+		var begin:=Time.get_ticks_usec()
+		var node:Control=owner.new_candidate_stage()
+		stats.ready_us+=Time.get_ticks_usec()-begin
+		owner.finish_directory_read()
+		owner.discard_checkpoint_read()
+		var direct:Dictionary=old.register(scene)
+		begin=Time.get_ticks_usec()
+		var normal:Control=old.new_candidate_stage()
+		stats.plain_us+=Time.get_ticks_usec()-begin
+		if not _check(registration.get("ok")==true and direct==registration and prepared and is_instance_valid(node) and is_instance_valid(normal),"adopt "+scene+" "+str(registration).left(100)):
+			if is_instance_valid(node):node.free()
+			if is_instance_valid(normal):normal.free()
+			return
+		var rows:Dictionary=node.get("rows")
+		var serial:Dictionary=normal.get("rows")
+		ok=program._stage.is_empty() and program._registration.is_empty() and serial==rows and rows==owner.stage_rows and serial==old.stage_rows
+		ok=ok and var_to_bytes(owner.document)==var_to_bytes(old.document) and owner.stage_bindings==old.stage_bindings
+		if not rows.is_empty():
+			var sample=rows.keys()[0]
+			rows[sample]["local_probe"]=true
+			ok=ok and not owner.stage_rows[sample].has("local_probe") and not serial[sample].has("local_probe")
+		node.free()
+		normal.free()
+		if not _check(ok,"matching instruction, independent stage "+scene):return
+		stats.loaded+=1
+		stats.adapters[registration.stage_adapter]=stats.adapters.get(registration.stage_adapter,0)+1
+		stats.rows+=rows.size()
+		stats.steps+=owner.steps.size()
+		if stats.loaded%11==1:
+			owner.start_directory_read(root,checkpoint)
+			owner.finish_directory_read()
+			_check(owner._early_stage==null and owner._early_read==null,"aborted")
+			stats.abort+=1
+			owner.start_directory_read(root,checkpoint)
+			owner._early_read.manifest_sha="invalid"
+			var prior=owner._early_read
+			owner.start_checkpoint_read(scene)
+			_check(owner._checkpoint_read!=null and not is_same(prior,owner._checkpoint_read),"manifest mismatch")
+			owner.finish_directory_read()
+			owner.discard_checkpoint_read()
+			stats.declined+=1
+			if old.scene_index[scene].stage_adapter in ["p01","p020304","02","03"]:
+				var reread:Control=owner.new_checkpoint_stage()
+				_check(is_instance_valid(reread) and reread.get("rows")==old.stage_rows,"checkpoint stage")
+				if is_instance_valid(reread):reread.free()
+				stats.checkpoints+=1
+	var path:=output.path_join("program.fixture")
+	var sample:=JSON.stringify({"schema":"prelude-source-stage-program/1","rows":[{"pc":4}]})
+	var raw:=sample.to_utf8_buffer()
+	var checksum:String=data.sha(raw)
+	for i in 5:
+		var file:=FileAccess.open(path,FileAccess.WRITE)
+		file.store_buffer(raw)
+		file.close()
+		var work=stage.new()
+		work.begin(path,checksum+"1" if i==0 else checksum)
+		work.join()
+		if i in [1,2]:
+			file=FileAccess.open(path,FileAccess.WRITE)
+			file.store_buffer((sample.replace("4","5") if i==1 else "{}").to_utf8_buffer())
+			file.close()
+		var doc:Variant=work.registration(path,checksum)
+		if i<=2:
+			_check(doc==null,"changed before owner "+str(i))
+		else:
+			_check(doc is Dictionary and doc.rows[0].pc==4,"fixture")
+			if i==3:
+				file=FileAccess.open(path,FileAccess.WRITE)
+				file.store_buffer(sample.replace("4","6").to_utf8_buffer())
+				file.close()
+			_check(work.stage(path if i==3 else path+"-other")==null,"changed before stage")
+		stats.declined+=1
+	for wrong:Dictionary in [{},{"reference":"bad"},{"reference":{"scene":"../path"}},{"reference":{"scene":45}}]:
+		old.start_directory_read(root,wrong)
+		_check(old._early_read==null and old._early_stage==null,"unlisted scene")
+		old.finish_directory_read()
+		stats.declined+=1
+	_check(stats.loaded==55 and stats.adapters.size()==10,"all routes")

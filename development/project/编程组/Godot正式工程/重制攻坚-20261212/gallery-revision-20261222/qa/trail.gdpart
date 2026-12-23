@@ -1,0 +1,180 @@
+# Private chapter traversal through the product UI. No progress injection, stage mutation or frame controls.
+const TRAIL:=__TRAIL__
+const TARGETS:=__TARGETS__
+const TAGS:=__TAGS__
+var held:=false
+func control(down:bool)->void:
+	if held==down:return
+	var event:=InputEventKey.new()
+	event.keycode=KEY_CTRL
+	event.physical_keycode=KEY_CTRL
+	event.pressed=down
+	event.ctrl_pressed=down
+	get_window().push_input(event)
+	held=down
+	if down:data.presses+=1
+
+func line()->Array:
+	if not game._playing or game._state.get("kind")!="line" or game._overlay!=null or not game._prelude_active() or game._prelude_confirm_inflight:return []
+	var ref:Dictionary=game._reference(game._state)
+	if ref.get("source")!="Prelude":return []
+	var step:String=ref.get("step","")
+	if not step.begins_with("prelude:"+ref.scene+":") or step.get_slice(":",2) not in ["pc","text"]:return []
+	return [ref.scene,int(step.get_slice(":",3))]
+
+func visible() -> Array:
+	var service=game.get_node_or_null("MotionBridge/events")
+	var list:=[]
+	if service==null:return list
+	for key:int in service._live:
+		var record:Dictionary=service._live[key]
+		var layer=record.layer.get_ref()
+		if is_instance_valid(layer) and layer.is_visible_in_tree():
+			list.append(record.marker.get("prelude","unidentified"))
+	return list
+
+func sample(key:String,pc:int)->bool:
+	var entry:Dictionary=TARGETS[key]
+	var stage=game._prelude_opening._stage
+	var service=game.get_node_or_null("MotionBridge/events")
+	var detail:={"pc":pc,"cue":key,"stage":stage.get_script().resource_path,"visible":visible(),"sha":entry.sha,"frames":[]}
+	data.views[key]=detail
+	report()
+	if line()!=[TRAIL.scene,pc] or not await wait_until(func()->bool:return visible()==[key],1800):return false
+	var page:Control=stage.page_nodes[stage.front]
+	var pic:=page.get_child(0) as TextureRect
+	if service==null or pic==null or not service._live.has(pic.get_instance_id()):return false
+	var record:Dictionary=service._live[pic.get_instance_id()]
+	var layer=record.layer.get_ref()
+	var bg:Dictionary=stage.pages[stage.front].background
+	if not service._same(record.entry,entry) or bg.get("sha256")!=entry.sha or bg.texture!=pic.texture or layer._mesh.texture!=pic.texture:return false
+	detail.title=TAGS[key]
+	detail.shader=layer._mat.shader.resource_path
+	detail.background=bg.asset_key
+	detail.marker=record.marker.prelude
+	detail.front=stage.front
+	detail.actors=stage.pages[stage.front].actors.size()
+	detail.count=page.get_child_count()
+	detail.geometry=str(pic.size)
+	if detail.marker!=key or detail.background!=entry.request.asset_key or detail.actors!=0 or detail.count!=1:return false
+	for i:int in 12:
+		await RenderingServer.frame_post_draw
+		if not game.all_ages_enabled() or line()!=[TRAIL.scene,pc] or visible()!=[key] or not stage.transition.is_empty() or not stage.quake.is_empty():return false
+		var frame:={"draw":Engine.get_frames_drawn(),"t":record.time,"state":layer.details()}
+		detail.frames.append(frame)
+		if i in [1,10]:
+			var image:Image=get_window().get_texture().get_image()
+			if image==null or image.get_size()!=Vector2i(1920,1080):return false
+			var name:="%s-at-%d-%02d.png"%[TAGS[key],pc,i]
+			var path:=folder.path_join(name)
+			if FileAccess.file_exists(path) or image.save_png(path)!=OK:return false
+			frame.file=name
+			data.screens[name]=FileAccess.get_sha256(path)
+	return detail.frames.back().t>detail.frames.front().t
+
+func watch()->bool:
+	var stage=game._prelude_opening._stage
+	if not is_instance_valid(stage) or stage.pages.size()!=2 or stage.SourceSha!=TRAIL["hash"]:return true
+	var v:=visible()
+	var front:int=stage.front
+	var next:Dictionary=stage.pages[1-front].background
+	var current:Dictionary=stage.pages[front].background
+	var spare:String=next.get("sha256","")
+	var active:String=current.get("sha256","")
+	for key:String in TARGETS:
+		var sha:String=TARGETS[key].sha
+		if spare==sha and active!=sha:
+			data.spare+=1
+			if key in v:return false
+		if active==sha and not stage.transition.is_empty():
+			data.fade+=1
+			if key in v:return false
+		if active==sha and not stage.quake.is_empty():
+			data.quake+=1
+			if key in v:return false
+	return true
+
+func run()->bool:
+	await press(game._ui.artwork.get_node("Products"))
+	var product:Button=game._title._buttons.get("prelude-intake")
+	if not check(product!=null and product.is_visible_in_tree() and not product.disabled,"product"):return false
+	await press(product)
+	var chapter:String="PreludeProductChapter%d"%TRAIL.index
+	var ready:=await wait_until(func()->bool:return get_tree().root.find_child(chapter,true,false)!=null,22000)
+	var button:Button=get_tree().root.find_child(chapter,true,false)
+	if not check(ready and button.is_visible_in_tree() and not button.disabled,"chapter"):return false
+	await press(button)
+	if not await wait_until(func()->bool:return not line().is_empty(),28000):return false
+	data.first=line()
+	if not check(data.first[0]==TRAIL.start,"actual-start"):return false
+	var since:=Time.get_ticks_msec()
+	var last:=since
+	var before:=[]
+	var slow:=false
+	var busy_until:=0
+	while deadline and Time.get_ticks_msec()-since < TRAIL.limit and Time.get_ticks_msec()-last<21000:
+		await RenderingServer.frame_post_draw
+		if not deadline:return false
+		if FileAccess.file_exists(folder.path_join("yield-qa")):
+			data.priority_return=true
+			return false
+		if not watch():
+			data.visibility_fault=visible()
+			return false
+		var at:=line()
+		if at.is_empty():continue
+		if at!=before:
+			last=Time.get_ticks_msec()
+			before=at
+			data.last=at
+			data.lines+=1
+			data.elapsed=last-since
+			if data.lines%24==1 or at[0]==TRAIL.scene and at[1]>=TRAIL.pace:report()
+		if TRAIL.index==4 and at[0]=="03_03a.sob" and at[1]>=31620:
+			control(false)
+			if Time.get_ticks_msec()>busy_until:
+				await click(Vector2(640,422))
+				busy_until=Time.get_ticks_msec()+35
+		elif at[0]==TRAIL.scene and at[1]>=TRAIL.pace:
+			if not slow:
+				slow=true
+				control(false)
+			var pc:int=at[1]
+			var key:String=TRAIL.sites.get(str(pc),"")
+			if not key.is_empty() and not data.views.has(key):
+				if not check(await sample(key,pc),"target-"+key):return false
+			if pc in TRAIL.exits and not data.exits.has(str(pc)):
+				await wait_s(.18)
+				data.exits[str(pc)]={"visible":visible(),"at":line(),"draw":Engine.get_frames_drawn()}
+				if not check(visible().is_empty() and line()==at,"quiet-%d"%pc):return false
+				if pc==TRAIL.exits.back():
+					return data.views.size()==TARGETS.size() and data.exits.size()==TRAIL.exits.size() and data.fade>0 and (not TRAIL.shake or data.quake>0)
+			if pc>TRAIL.exits.back():return false
+			if Time.get_ticks_msec()>busy_until:
+				await click(Vector2(640,422))
+				busy_until=Time.get_ticks_msec()+35
+		elif not held or game._force_skip_keys.is_empty():
+			control(false)
+			control(true)
+	return false
+
+func drive()->void:
+	if not check(await wait_until(func()->bool:return is_instance_valid(game) and game.is_node_ready() and game._title_data_initialized and game._available and not game._progress_modes.busy,45000),"initialized"):
+		finish()
+		return
+	await wait_s(.65)
+	data.profile=game._navigation._history.progress_mode
+	data.all_ages=game.all_ages_enabled()
+	armed=true
+	data.merge({"screens":{},"views":{},"exits":{},"presses":0,"lines":0,"elapsed":0,"spare":0,"fade":0,"quake":0})
+	var ok:=false
+	if check(data.all_ages and data.profile=="cleared" and not game._playing,"profile"):
+		ok=await run()
+	control(false)
+	if not deadline:return
+	check(ok,"complete-scenes")
+	game._show_title()
+	var home:=await wait_until(func()->bool:return not game._playing and game._title.visible,8000)
+	await wait_s(.45)
+	check(home and game.get_node("MotionBridge").snapshot().active.events==0,"title-unbound")
+	finish()

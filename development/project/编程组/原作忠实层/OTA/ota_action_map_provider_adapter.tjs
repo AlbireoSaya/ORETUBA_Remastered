@@ -1,0 +1,403 @@
+// OTA action-map/native-provider adapter.
+//
+// Installs a partial opcode resolver and native callback route while
+// preserving an existing resolver/provider. The 126 captured address slots
+// are not treated as a complete semantic map; unresolved opcodes stay typed.
+var OTAActionMapProviderAdapterVersion = 'ota-action-map-provider-adapter/1';
+var OTAActionMapProviderAdapterReady = 0;
+var OTAActionMapProviderDispatchCount = 0;
+var OTAActionMapProviderBlockedCount = 0;
+var OTAActionMapProviderLast = '';
+var OTAActionMapProviderLastError = '';
+var OTAActionMapProviderPreviousResolver = void;
+var OTAActionMapProviderPreviousInvoke = void;
+var OTAActionMapProviderRegistered18 = 0;
+var OTAActionMapProviderRegistered24 = 0;
+var OTAActionMapProviderRuntimeTableBound = 0;
+
+function OTAAMPIsMissing(value) {
+    var kind = typeof value;
+    return kind == 'void' || kind == 'undefined' || kind == 'Undefined' || value === null;
+}
+
+function OTAAMPIsFunction(value) {
+    if (OTAAMPIsMissing(value)) return 0;
+    try { if (typeof value == 'Function') return 1; } catch (e0) {}
+    try { if (value instanceof 'Function') return 1; } catch (e1) {}
+    return 0;
+}
+
+function OTAAMPIsInteger(value) {
+    return typeof value == 'Integer';
+}
+
+function OTAAMPRequire(name) {
+    var fn = void;
+    try { fn = global[name]; } catch (e) { fn = void; }
+    if (OTAAMPIsFunction(fn) != 1)
+        throw new global.Exception('OTA_PROVIDER_HELPER_MISSING:' + name);
+    return fn;
+}
+
+function OTAAMPError(error) {
+    if (OTAAMPIsMissing(error)) return 'void';
+    try { if (!OTAAMPIsMissing(error.message)) return '' + error.message; } catch (e) {}
+    return '' + error;
+}
+
+function OTAActionMapProviderResolve(opcode) {
+    if (!OTAAMPIsInteger(opcode))
+        throw new global.Exception('OTA_ACTION_OPCODE_INVALID');
+    var code = opcode & 0xffffffff;
+    if (code == 18 || code == 24)
+        return OTAActionMapProviderNativeResolve(code);
+    if (OTAAMPIsFunction(OTAActionMapProviderPreviousResolver) == 1)
+        return OTAActionMapProviderPreviousResolver(code);
+    return void;
+}
+
+function OTAAMPHexNibble(ch) {
+    var index = '0123456789abcdef'.indexOf(ch);
+    if (index < 0) index = '0123456789ABCDEF'.indexOf(ch);
+    if (index < 0) throw new global.Exception('OTA_PARAM_HEX_INVALID');
+    return index;
+}
+
+function OTAAMPWriteHex(world, address, hex) {
+    var value = '' + hex;
+    if ((value.length % 2) != 0)
+        throw new global.Exception('OTA_PARAM_HEX_LENGTH_INVALID');
+    var write8 = OTAAMPRequire('RSceneMemWrite8');
+    var count = value.length / 2;
+    for (var i = 0; i < count; i = i + 1) {
+        var high = OTAAMPHexNibble(value.charAt(i * 2));
+        var low = OTAAMPHexNibble(value.charAt(i * 2 + 1));
+        write8(world.memory, (address + i) & 0xffffffff, high * 16 + low);
+    }
+    return count;
+}
+
+function OTAAMPStringHexLength(item, index) {
+    if (OTAAMPIsMissing(item) || typeof item.data_hex == 'void' || item.data_hex === null)
+        throw new global.Exception('OTA_PARAM_STRING_BYTES_MISSING:' + index);
+    var hex = '' + item.data_hex;
+    if ((hex.length % 2) != 0)
+        throw new global.Exception('OTA_PARAM_HEX_LENGTH_INVALID:' + index);
+    return hex.length / 2;
+}
+
+function OTAAMPAlign4(value) {
+    return (value + 3) & ~3;
+}
+
+// Source-item ABI: tag at slot+0, value/pointer at slot+4, stride 8;
+// strings live in ctx+0xB000 and native parameter slots in ctx+0xA000.
+// Unsupported kinds are typed instead of silently becoming integer zero.
+function OTAActionMapProviderMarshal(world, desc, ctx, traceOpcode) {
+    if (OTAAMPIsMissing(world) || OTAAMPIsMissing(world.memory) || !OTAAMPIsInteger(ctx))
+        throw new global.Exception('OTA_PARAM_WORLD_CTX_MISSING');
+    if (OTAAMPIsMissing(desc) || OTAAMPIsMissing(desc.items))
+        throw new global.Exception('OTA_PARAM_DESC_MISSING');
+    var items = desc.items;
+    var count = items.count;
+    if (!OTAAMPIsInteger(count) || count < 0)
+        throw new global.Exception('OTA_PARAM_ITEMS_INVALID');
+    var slotBytes = count * 8;
+    if (slotBytes > 0x1000)
+        throw new global.Exception('OTA_PARAM_SLOT_RANGE_INVALID');
+    var scratchBytes = 0;
+    for (var p = 0; p < count; p = p + 1) {
+        var item = items[p];
+        if (OTAAMPIsMissing(item) || !OTAAMPIsInteger(item.tag))
+            throw new global.Exception('OTA_PARAM_TAG_INVALID:' + p);
+        var kind = (typeof item.kind == 'void') ? '' : ('' + item.kind);
+        if (kind == 'string') {
+            var bytes = OTAAMPStringHexLength(item, p);
+            scratchBytes = scratchBytes + OTAAMPAlign4(bytes + 1);
+        } else if (kind == 'integer') {
+            if (!OTAAMPIsInteger(item.value))
+                throw new global.Exception('OTA_PARAM_INTEGER_VALUE_INVALID:' + p);
+        } else {
+            throw new global.Exception('OTA_PARAM_KIND_UNMAPPED:' + kind + ':' + p);
+        }
+    }
+    if (scratchBytes > 0x1000)
+        throw new global.Exception('OTA_PARAM_STRING_RANGE_INVALID');
+
+    var write32 = OTAAMPRequire('RSceneMemWrite32');
+    var write8 = OTAAMPRequire('RSceneMemWrite8');
+    var base = (ctx + 0xA000) & 0xffffffff;
+    var scratch = (ctx + 0xB000) & 0xffffffff;
+    for (var i = 0; i < count; i = i + 1) {
+        var item = items[i];
+        var slot = (base + i * 8) & 0xffffffff;
+        write32(world.memory, slot, item.tag & 0xffffffff);
+        var kind = '' + item.kind;
+        var value = 0;
+        if (kind == 'string') {
+            var n = OTAAMPWriteHex(world, scratch, item.data_hex);
+            write8(world.memory, (scratch + n) & 0xffffffff, 0);
+            value = scratch;
+            scratch = (scratch + OTAAMPAlign4(n + 1)) & 0xffffffff;
+        } else {
+            value = item.value & 0xffffffff;
+        }
+        write32(world.memory, (slot + 4) & 0xffffffff, value);
+    }
+    return base;
+}
+
+function OTAAMPTableContainsAddress(address) {
+    var entries = OTAActionMapProviderHandlerEntries;
+    for (var i = 0; i < entries.count; i = i + 1)
+        if ((entries[i] & 0xffffffff) == (address & 0xffffffff)) return 1;
+    return 0;
+}
+
+function OTAAMPNativeInvoke(address, ctx, paramBase, payload) {
+    if (!OTAAMPIsInteger(address) || !OTAAMPIsInteger(ctx) || !OTAAMPIsInteger(paramBase))
+        throw new global.Exception('OTA_PROVIDER_RECEIVER_ABI_INVALID');
+    if (OTAAMPIsMissing(payload) || !OTAAMPIsInteger(payload.opcode))
+        throw new global.Exception('OTA_PROVIDER_OPCODE_MISSING');
+    var opcode = payload.opcode & 0xffffffff;
+    if (opcode >= OTAActionMapProviderCapturedTableCount)
+        throw new global.Exception('OTA_PROVIDER_OPCODE_OUT_OF_RANGE:' + opcode);
+    var expectedAddress = OTAActionMapProviderHandlerEntries[opcode] & 0xffffffff;
+    if ((address & 0xffffffff) != expectedAddress)
+        throw new global.Exception('OTA_PROVIDER_ADDRESS_OPCODE_MISMATCH:' +
+            opcode + ':' + address + ':' + expectedAddress);
+    var world = payload.world;
+    if (OTAAMPIsMissing(world) || OTAAMPIsMissing(world.memory))
+        throw new global.Exception('OTA_PROVIDER_WORLD_INVALID');
+    if (OTAAMPIsInteger(world.ctx) && ((world.ctx & 0xffffffff) != (ctx & 0xffffffff)))
+        throw new global.Exception('OTA_PROVIDER_RECEIVER_CTX_MISMATCH');
+
+    var resolver = OTAAMPRequire('OTAActionForOpcode');
+    var action = resolver(opcode);
+    if (OTAAMPIsFunction(action) != 1) {
+        OTAActionMapProviderBlockedCount = OTAActionMapProviderBlockedCount + 1;
+        OTAActionMapProviderLastError = 'OTA_NATIVE_ACTION_NOT_MAPPED:' + opcode;
+        throw new global.Exception(OTAActionMapProviderLastError);
+    }
+
+    var effectiveBase = paramBase;
+    var desc = void;
+    try { desc = payload.record_desc; } catch (eDesc) { desc = void; }
+    if (!OTAAMPIsMissing(desc))
+        effectiveBase = OTAActionMapProviderMarshal(world, desc, ctx, opcode);
+
+    var frame = %[
+        opcode:opcode,
+        ctx:ctx,
+        param_base:effectiveBase,
+        world:world,
+        address:address,
+        record:payload.record,
+        record_desc:desc
+    ];
+    // Direct receiver contract used by the prior provider: frame first,
+    // followed by the native this/context/parameter values. Host registration
+    // also accepts (backend,payload,world) through RSourceTextRecordCallContext.
+    var result = action(frame, void, ctx, effectiveBase, effectiveBase);
+    if (!OTAAMPIsInteger(result))
+        throw new global.Exception('OTA_NATIVE_ACTION_RETURN_INVALID:' + opcode);
+
+    if (!OTAAMPIsMissing(desc) && !OTAAMPIsMissing(payload.record)) {
+        if (!OTAAMPIsInteger(desc.end) || !OTAAMPIsInteger(desc.param_cursor))
+            throw new global.Exception('OTA_PROVIDER_SOURCE_RECORD_OFFSETS_MISSING');
+        var sourceBase = void;
+        if (OTAAMPIsInteger(world.source_load_base)) sourceBase = world.source_load_base;
+        else if (OTAAMPIsInteger(desc.source_base)) sourceBase = desc.source_base;
+        else if (paramBase >= desc.param_cursor)
+            sourceBase = (paramBase - desc.param_cursor) & 0xffffffff;
+        if (!OTAAMPIsInteger(sourceBase) || sourceBase == 0)
+            throw new global.Exception('OTA_PROVIDER_SOURCE_BASE_MISSING');
+        payload.record.next_cursor = (sourceBase + desc.end) & 0xffffffff;
+    }
+
+    OTAActionMapProviderDispatchCount = OTAActionMapProviderDispatchCount + 1;
+    OTAActionMapProviderLast = 'opcode=' + opcode + ' address=' + address +
+        ' return=' + result + ' param_base=' + effectiveBase;
+    return result;
+}
+
+function OTAActionMapProviderInvoke(address, ctx, paramBase, payload) {
+    var opcode = -1;
+    if (!OTAAMPIsMissing(payload) && OTAAMPIsInteger(payload.opcode))
+        opcode = payload.opcode & 0xffffffff;
+    if (opcode >= 0 && opcode < OTAActionMapProviderCapturedTableCount) {
+        var expected = OTAActionMapProviderHandlerEntries[opcode] & 0xffffffff;
+        if ((address & 0xffffffff) == expected)
+            return OTAAMPNativeInvoke(address, ctx, paramBase, payload);
+        if (OTAAMPTableContainsAddress(address)) {
+            OTAActionMapProviderBlockedCount = OTAActionMapProviderBlockedCount + 1;
+            OTAActionMapProviderLastError = 'OTA_PROVIDER_ADDRESS_OPCODE_MISMATCH:' +
+                opcode + ':' + address + ':' + expected;
+            throw new global.Exception(OTAActionMapProviderLastError);
+        }
+    }
+    if (OTAAMPIsFunction(OTAActionMapProviderPreviousInvoke) == 1)
+        return OTAActionMapProviderPreviousInvoke(address, ctx, paramBase, payload);
+    var code = (opcode < 0) ? 'OTA_PROVIDER_OPCODE_MISSING' : 'OTA_PROVIDER_ADDRESS_UNBOUND:' + address;
+    OTAActionMapProviderBlockedCount = OTAActionMapProviderBlockedCount + 1;
+    OTAActionMapProviderLastError = code;
+    throw new global.Exception(code);
+}
+
+function OTAActionMapProviderCurrentTable(world) {
+    if (OTAAMPIsMissing(world) || OTAAMPIsMissing(world.memory) || !OTAAMPIsInteger(world.ctx))
+        throw new global.Exception('OTA_PROVIDER_WORLD_INVALID');
+    var write32 = OTAAMPRequire('RSceneMemWrite32');
+    var base = (world.ctx + 0x9000) & 0xffffffff;
+    for (var i = 0; i < OTAActionMapProviderHandlerEntries.count; i = i + 1)
+        write32(world.memory, (base + i * 4) & 0xffffffff,
+                OTAActionMapProviderHandlerEntries[i] & 0xffffffff);
+    return base;
+}
+
+function OTAActionMapProviderRegisterActions(register) {
+    var reg = register;
+    if (OTAAMPIsMissing(reg)) {
+        try { reg = global.RSceneEngineHostRegisterAction; } catch (e) { reg = void; }
+    }
+    if (OTAAMPIsFunction(reg) != 1) return 0;
+    var actions = [
+        %[name:'ota18_source_title', opcode:18, callback:OTAAMNAction18],
+        %[name:'ota24_text_buffers', opcode:24, callback:OTAAMNAction24]
+    ];
+    for (var i = 0; i < actions.count; i = i + 1) {
+        var item = actions[i];
+        var already = (item.opcode == 18) ? OTAActionMapProviderRegistered18 : OTAActionMapProviderRegistered24;
+        if (already == 1) continue;
+        var result = reg(item.name, item.callback);
+        if (!OTAAMPIsInteger(result) || result == 0)
+            throw new global.Exception('OTA_ACTION_REGISTER_FAILED:' + item.name);
+        if (item.opcode == 18) OTAActionMapProviderRegistered18 = 1;
+        else OTAActionMapProviderRegistered24 = 1;
+    }
+    return OTAActionMapProviderRegistered18 + OTAActionMapProviderRegistered24;
+}
+
+function OTAActionMapProviderEntries() {
+    return OTAActionMapProviderHandlerEntries;
+}
+
+function OTAActionMapProviderInstall(table, ctxLayout) {
+    if (OTAActionMapProviderAdapterReady == 1) return 1;
+    var currentResolver = void;
+    try { currentResolver = global.OTAActionForOpcode; } catch (eResolver) { currentResolver = void; }
+    if (currentResolver !== OTAActionMapProviderResolve) {
+        if (!OTAAMPIsMissing(currentResolver) && OTAAMPIsFunction(currentResolver) != 1)
+            throw new global.Exception('OTA_ACTION_MAP_PROVIDER_RESOLVER_CONFLICT');
+        if (OTAAMPIsFunction(currentResolver) == 1)
+            OTAActionMapProviderPreviousResolver = currentResolver;
+        global.OTAActionForOpcode = OTAActionMapProviderResolve;
+    }
+
+    if (!OTAAMPIsMissing(table)) {
+        var count = OTAAMPIsMissing(table.count) && !OTAAMPIsMissing(table.entries)
+            ? table.entries.count : table.count;
+        if (!OTAAMPIsInteger(count) || count != OTAActionMapProviderCapturedTableCount)
+            throw new global.Exception('OTA_NATIVE_TABLE_COUNT_MISMATCH');
+        global.OTANativeHandlerTable = table;
+        OTAActionMapProviderRuntimeTableBound = 0;
+    } else {
+        var currentTable = void;
+        try { currentTable = global.OTANativeHandlerTable; } catch (eTable) { currentTable = void; }
+        if (OTAAMPIsMissing(currentTable)) {
+            global.OTANativeHandlerTable = %[
+                count:OTAActionMapProviderCapturedTableCount,
+                entries:OTAActionMapProviderHandlerEntries,
+                source:OTAActionMapProviderCapturedTableSource,
+                table_kind:'captured_handler_addresses',
+                runtime_vector_validated:0
+            ];
+        }
+    }
+    if (typeof ctxLayout != 'void' && ctxLayout !== null)
+        global.OTANativeProviderCtxLayout = ctxLayout;
+
+    var currentInvoke = void;
+    try { currentInvoke = global.OTANativeProviderInvoke; } catch (eInvoke) { currentInvoke = void; }
+    if (currentInvoke !== OTAActionMapProviderInvoke) {
+        if (!OTAAMPIsMissing(currentInvoke) && OTAAMPIsFunction(currentInvoke) != 1)
+            throw new global.Exception('OTA_NATIVE_PROVIDER_CONFLICT');
+        if (OTAAMPIsFunction(currentInvoke) == 1)
+            OTAActionMapProviderPreviousInvoke = currentInvoke;
+        global.OTANativeProviderInvoke = OTAActionMapProviderInvoke;
+    }
+
+    var currentMarshal = void;
+    try { currentMarshal = global.OTAParamMarshal; } catch (eMarshal) { currentMarshal = void; }
+    if (OTAAMPIsMissing(currentMarshal))
+        global.OTAParamMarshal = OTAActionMapProviderMarshal;
+    else if (OTAAMPIsFunction(currentMarshal) != 1)
+        throw new global.Exception('OTA_PARAM_MARSHAL_CONFLICT');
+
+    global.OTANativeProviderEntries = OTAActionMapProviderEntries;
+    global.OTANativeProviderDescribe = OTAActionMapProviderDescribeNative;
+    global.OTANativeProviderInstall = OTAActionMapProviderInstall;
+    global.OTANativeProviderCurrentTable = OTAActionMapProviderCurrentTable;
+    global.OTAActionNativeDescriptors = OTAActionMapProviderNativeDescriptors;
+    global.OTAActionInstall = OTAActionMapProviderRegisterActions;
+    global.OTAActionMapProviderDescribe = OTAActionMapProviderDescribe;
+    try { OTAActionMapProviderRegisterActions(); }
+    catch (eRegister) {
+        OTAActionMapProviderLastError = OTAAMPError(eRegister);
+        throw eRegister;
+    }
+    OTAActionMapProviderAdapterReady = 1;
+    return 1;
+}
+
+function OTAActionMapProviderDescribe() {
+    return %[
+        schema:'ota-action-map-provider/1',
+        adapter_version:OTAActionMapProviderAdapterVersion,
+        native_version:OTAActionMapProviderNativeVersion,
+        ready:OTAActionMapProviderAdapterReady,
+        table_count:OTAActionMapProviderCapturedTableCount,
+        table_source:OTAActionMapProviderCapturedTableSource,
+        table_kind:'captured_handler_addresses',
+        runtime_vector_validated:0,
+        implemented_opcodes:[18,24],
+        consumer_owned_opcodes:[34],
+        semantic_coverage:'partial',
+        unknown_action_policy:'typed OTA_NATIVE_ACTION_NOT_MAPPED',
+        marshalling:'source tag/value 8-byte slots; strings at ctx+0xB000',
+        dispatch_count:OTAActionMapProviderDispatchCount,
+        blocked_count:OTAActionMapProviderBlockedCount,
+        last:OTAActionMapProviderLast,
+        last_error:OTAActionMapProviderLastError,
+        receiver_contract:'(address,ctx,paramBase,payload{opcode,world,record,record_desc}) -> integer; action(frame,void,ctx,paramBase,paramBase)',
+        action_map_resolver_installed:!OTAAMPIsMissing(global.OTAActionForOpcode),
+        invoke_provider_installed:!OTAAMPIsMissing(global.OTANativeProviderInvoke)
+    ];
+}
+
+function OTAActionMapProviderDescribeNative() {
+    return %[
+        schema:'ota-native-provider/1',
+        version:OTAActionMapProviderNativeVersion,
+        status:'captured_table_partial_actions',
+        provider_ready:OTAActionMapProviderAdapterReady,
+        semantics_ready:0,
+        action_partial_ready:OTAActionMapProviderAdapterReady,
+        actions_implemented:2,
+        blocked_opcodes:[48,95,91,115,12,16,102],
+        handler_table_entries:OTAActionMapProviderCapturedTableCount,
+        handler_table_source:OTAActionMapProviderCapturedTableSource,
+        table_kind:'captured_handler_addresses',
+        runtime_vector_validated:0,
+        ctx_layout:'runtime vector; no fixed native ctx offset inferred',
+        gap:'OTA_INITIAL_CTX_MEMORY_UNKNOWN',
+        note:'captured 126-slot addresses do not establish full opcode semantics or a live native vector'
+    ];
+}
+
+function OTAActionMapProviderBoot() {
+    var result = OTAActionMapProviderInstall();
+    return result;
+}
+
+OTAActionMapProviderBoot();

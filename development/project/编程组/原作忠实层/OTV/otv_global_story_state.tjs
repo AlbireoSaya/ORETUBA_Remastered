@@ -1,0 +1,492 @@
+// ============================================================
+// otv_global_story_state.tjs - OTV source story-state family
+//
+// Source family (all 463 real source files):
+//   GlobalFlagOperation : 19 calls, Action = "=" ,1 only
+//   GlobalFlagSwitch_Tag: 21 calls, Operator = "==" only, Param 0/1
+//   Achievement         : 11 calls, numeric local IDs
+//
+// This module is a state contract, not a trophy/menu/PSN layer and not a
+// second save framework. Flags and achievements are process/session state
+// and survive scene switches. Persistence is only through the explicit
+// OtvStoryStateSave/Load contract; no auto-save or original save is touched.
+// Source persistence across process restart is not proven: a fresh process
+// starts with unset flags and no achievements unless a caller loads a snapshot.
+//
+// Flag names are opaque runtime keys. Logs use a local K-id, never the literal
+// FlagName. Save files contain the names only in the caller's own path.
+//
+// Unknown Action/Operator/initial values are not silently coerced:
+//   - only "=" with an integer is accepted for operations
+//   - only "==" and "!=" are accepted for switches (source uses "==")
+//   - an unset flag reads as 0 for source condition checks, but remains
+//     "unset" (OtvStoryFlagHas false); it is not written as 0.
+//   - malformed or unsupported input returns -1 without mutation.
+//
+// Install:
+//   OtvStoryStateInit(logFn)
+//   r = OtvStoryFlagOperationTask(t); // 1 applied, -1 error
+//   r = OtvStoryFlagSwitchTask(t);    // 1 true, 0 false, -1 error
+//   r = OtvStoryAchievementTask(t);   // 1 new, 0 already, -1 error
+//   OtvStoryFlagGet(name), OtvStoryFlagHas(name)
+//   OtvStoryStateStats()
+//   OtvStoryStateSnapshot() / ValidateSnapshot(snapshot) / RestoreSnapshot(snapshot)
+//   OtvStoryStateSave(path), OtvStoryStateLoad(path)
+//   OtvStoryStateClear()
+// ============================================================
+
+var OTV_SS_FLAGS = %[];
+var OTV_SS_FLAG_SET = %[];
+var OTV_SS_FLAG_ORDER = [];
+var OTV_SS_ACH = %[];
+var OTV_SS_ACH_ORDER = [];
+var OTV_SS_KEY_IDS = %[];
+var OTV_SS_KEY_COUNT = 0;
+var OTV_SS_LOG_FN = null;
+var OTV_SS_LAST_ERROR = "";
+var OTV_SS_SAVE_HEADER = "# otv story state v1";
+var OTV_SS_SNAPSHOT_SCHEMA = "otv-global-story-state/1";
+
+function OtvStoryLog(s)
+{
+	if(OTV_SS_LOG_FN !== null)
+	{
+		try { OTV_SS_LOG_FN("STORY_STATE " + s); return; } catch(e) { }
+	}
+	try { Debug.message("[OTV_STORY_STATE] " + s); } catch(e2) { }
+}
+
+function OtvStoryStateInit(logFn)
+{
+	OTV_SS_LOG_FN = logFn;
+	OtvStoryLog("init flags=0 achievements=0 scope=session save=explicit");
+}
+
+function OtvStoryStateClear()
+{
+	OTV_SS_FLAGS = %[];
+	OTV_SS_FLAG_SET = %[];
+	OTV_SS_FLAG_ORDER = [];
+	OTV_SS_ACH = %[];
+	OTV_SS_ACH_ORDER = [];
+	OTV_SS_KEY_IDS = %[];
+	OTV_SS_KEY_COUNT = 0;
+	OTV_SS_LAST_ERROR = "";
+	OtvStoryLog("clear flags=0 achievements=0");
+}
+
+function OtvStoryKeyId(name)
+{
+	var id = "";
+	try { id = OTV_SS_KEY_IDS[name]; } catch(e) { id = ""; }
+	if(id !== "" && id !== null && id !== void) return id;
+	OTV_SS_KEY_COUNT++;
+	id = "K" + OTV_SS_KEY_COUNT;
+	OTV_SS_KEY_IDS[name] = id;
+	return id;
+}
+
+function OtvStoryError(code, detail)
+{
+	OTV_SS_LAST_ERROR = code + (detail == "" ? "" : ":" + detail);
+	OtvStoryLog("error code=" + OTV_SS_LAST_ERROR);
+	return -1;
+}
+
+function OtvStoryLastError()
+{
+	return OTV_SS_LAST_ERROR;
+}
+
+function OtvStoryToInt(v, d)
+{
+	var n = d;
+	try { n = Math.floor(0 + v); } catch(e) { n = d; }
+	if(n != n) return d;
+	return n;
+}
+
+function OtvStoryField(t, key, d)
+{
+	if(t === null || t === void) return d;
+	try
+	{
+		var a = t.props;
+		if(a !== null && a !== void)
+			for(var i = 0; i < a.count; i++)
+				if(("" + a[i].k) == key) return "" + a[i].v;
+	}
+	catch(e) { }
+	return d;
+}
+
+function OtvStoryValidName(name)
+{
+	if(name === null || name === void || name == "") return false;
+	var s = "" + name;
+	for(var i = 0; i < s.length; i++)
+	{
+		var c = s.charAt(i);
+		if(c == "|" || c == "\r" || c == "\n" || c == "=") return false;
+	}
+	return true;
+}
+
+function OtvStoryTrim(s)
+{
+	var t = "" + s;
+	var a = 0;
+	var b = t.length;
+	while(a < b)
+	{
+		var c = t.charAt(a);
+		if(c != " " && c != "\t" && c != "\r" && c != "\n") break;
+		a++;
+	}
+	while(b > a)
+	{
+		var d = t.charAt(b - 1);
+		if(d != " " && d != "\t" && d != "\r" && d != "\n") break;
+		b--;
+	}
+	return t.substring(a, b - a);
+}
+
+// Source :Action for the GlobalFlagOperation family is a two-part token:
+//   :Action "=" ,1
+// The generic property reader preserves the quoted operator and the comma, so
+// the story-state consumer must split the token here.  Do not normalize the
+// raw value by stripping quotes: that is the real source spelling, and the
+// quoted form is shared by all 19 source calls.
+function OtvStoryActionParts(raw)
+{
+	var s = OtvStoryTrim(raw);
+	if(s == "") return null;
+	var op = "";
+	var rest = "";
+	if(s.charAt(0) == "\"")
+	{
+		var close = -1;
+		for(var i = 1; i < s.length; i++)
+		{
+			if(s.charAt(i) == "\\") { i++; continue; }
+			if(s.charAt(i) == "\"") { close = i; break; }
+		}
+		if(close < 0) return null;
+		// Collect the quoted operator by index.  Do not express this as a
+		// substring(start, end): TJS2's second argument is a length
+		// ("0123456789".substring(3,2) == "34").  The exact 19 source
+		// tokens are "\"=\" ,1"; the loop also keeps multi-character
+		// quoted operators ("==", "!=") unambiguous.
+		op = "";
+		for(var q = 1; q < close; q++) op += s.charAt(q);
+		rest = s.substring(close + 1);
+	}
+	else
+	{
+		var comma = s.indexOf(",");
+		if(comma >= 0)
+		{
+			op = s.substring(0, comma);
+			rest = s.substring(comma + 1);
+		}
+		else
+		{
+			var j = 0;
+			while(j < s.length)
+			{
+				var c = s.charAt(j);
+				if((c >= "0" && c <= "9") || c == "-") break;
+				op += c;
+				j++;
+			}
+			rest = s.substring(j);
+		}
+	}
+	op = OtvStoryTrim(op);
+	rest = OtvStoryTrim(rest);
+	if(rest.charAt(0) == ",") rest = OtvStoryTrim(rest.substring(1));
+	if(op == "" || rest == "") return null;
+	return %[ op: op, rhs: rest ];
+}
+
+function OtvStoryParseIntText(s)
+{
+	if(s == "") return null;
+	var i = 0;
+	if(s.charAt(0) == "-") i = 1;
+	if(i >= s.length) return null;
+	for(var j = i; j < s.length; j++)
+	{
+		var c = s.charAt(j);
+		if(c < "0" || c > "9") return null;
+	}
+	var n = Math.floor(0 + s);
+	if(n != n) return null;
+	// TJS2 Math.floor returns Real.  The flag contract is Integer, so
+	// convert only in-range values; out-of-range values stay Real and
+	// still reach OtvStoryFlagApply's action_range check.
+	if(n >= -2147483648 && n <= 2147483647) n = n | 0;
+	return n;
+}
+
+function OtvStoryFlagGet(name)
+{
+	if(!OtvStoryValidName(name)) return -1;
+	var v = null;
+	try { v = OTV_SS_FLAGS[name]; } catch(e) { v = null; }
+	if(v === null || v === void) return 0;  // source condition default; not written
+	return 0 + v;
+}
+
+function OtvStoryFlagHas(name)
+{
+	if(!OtvStoryValidName(name)) return false;
+	var v = null;
+	try { v = OTV_SS_FLAG_SET[name]; } catch(e) { v = null; }
+	return (v == 1);
+}
+
+function OtvStoryFlagApply(name, rawAction, sourceTask)
+{
+	if(!OtvStoryValidName(name)) return OtvStoryError("flag_name", "" + sourceTask);
+	var raw = OtvStoryTrim(rawAction);
+	var parts = OtvStoryActionParts(rawAction);
+	if(parts === null) return OtvStoryError("action_unsupported", raw);
+	if(parts.op != "=") return OtvStoryError("action_unsupported", parts.op);
+	var n = OtvStoryParseIntText(parts.rhs);
+	if(n === null) return OtvStoryError("action_value", parts.rhs);
+	if(n < -2147483648 || n > 2147483647)
+		return OtvStoryError("action_range", parts.rhs);
+	var first = !OtvStoryFlagHas(name);
+	OTV_SS_FLAGS[name] = n;
+	OTV_SS_FLAG_SET[name] = 1;
+	if(first)
+	{
+		var exists = false;
+		for(var i = 0; i < OTV_SS_FLAG_ORDER.count; i++)
+			if(OTV_SS_FLAG_ORDER[i] == name) { exists = true; break; }
+		if(!exists) OTV_SS_FLAG_ORDER.push(name);
+	}
+	OtvStoryLog("flag_set task=" + sourceTask + " key=" + OtvStoryKeyId(name)
+		+ " value=" + n + " first=" + (first ? 1 : 0) + " flags=" + OTV_SS_FLAG_ORDER.count);
+	return 1;
+}
+
+function OtvStoryFlagOperationTask(t)
+{
+	var name = OtvStoryField(t, "FlagName", "");
+	var raw = OtvStoryField(t, "Action", "");
+	var r = OtvStoryFlagApply(name, raw, t.id);
+	if(r < 0) OtvStoryLog("flag_op_fail task=" + t.id + " action=" + raw);
+	return r;
+}
+
+function OtvStoryFlagCompare(name, operator, param)
+{
+	if(!OtvStoryValidName(name)) return OtvStoryError("flag_name", "switch");
+	var p = OtvStoryParseIntText("" + param);
+	if(p === null) return OtvStoryError("param", "" + param);
+	if(operator != "==" && operator != "!=") return OtvStoryError("operator", "" + operator);
+	var v = OtvStoryFlagGet(name);
+	var eq = (v == p);
+	if(operator == "!=") eq = !eq;
+	return eq ? 1 : 0;
+}
+
+function OtvStoryFlagSwitchTask(t)
+{
+	var name = OtvStoryField(t, "FlagName", "");
+	var op = OtvStoryField(t, "Operator", "");
+	var param = OtvStoryField(t, "Param", "");
+	var r = OtvStoryFlagCompare(name, op, param);
+	if(r == 1)
+	{
+		var nt = "" + t.next_tag;
+		if(nt == "") return OtvStoryError("next_tag", "" + t.id);
+	}
+	OtvStoryLog("flag_switch task=" + t.id + " key=" + OtvStoryKeyId(name)
+		+ " op=" + op + " param=" + param + " result=" + r);
+	return r;
+}
+
+function OtvStoryAchievementHas(id)
+{
+	var v = null;
+	try { v = OTV_SS_ACH[id]; } catch(e) { v = null; }
+	return (v == 1);
+}
+
+function OtvStoryAchievementUnlock(id)
+{
+	var n = OtvStoryToInt(id, -1);
+	if(n < 0) return OtvStoryError("achievement_id", "" + id);
+	if(OtvStoryAchievementHas(n)) return 0;
+	OTV_SS_ACH[n] = 1;
+	OTV_SS_ACH_ORDER.push(n);
+	OtvStoryLog("achievement id=" + n + " new=1 count=" + OTV_SS_ACH_ORDER.count);
+	return 1;
+}
+
+function OtvStoryAchievementTask(t)
+{
+	var id = OtvStoryField(t, "ID", "");
+	if(id == "") return OtvStoryError("achievement_id", "");
+	var r = OtvStoryAchievementUnlock(id);
+	if(r == 0) OtvStoryLog("achievement id=" + OtvStoryToInt(id, -1) + " new=0 count=" + OTV_SS_ACH_ORDER.count);
+	return r;
+}
+
+function OtvStoryStateStats()
+{
+	return %[ flags: OTV_SS_FLAG_ORDER.count,
+		achievements: OTV_SS_ACH_ORDER.count,
+		set: OTV_SS_FLAG_ORDER.count,
+		keys: OTV_SS_KEY_COUNT,
+		last_error: OTV_SS_LAST_ERROR ];
+}
+
+// Return the complete story-wide state without exposing payload text.  Names
+// are retained only as opaque runtime keys so a future route condition reads
+// the same source flag after a checkpoint restore.
+function OtvStoryStateSnapshot()
+{
+	var flags = [];
+	var achievements = [];
+	for(var i = 0; i < OTV_SS_FLAG_ORDER.count; i++)
+	{
+		var name = OTV_SS_FLAG_ORDER[i];
+		flags.push(%[ name: name, value: OtvStoryFlagGet(name) ]);
+	}
+	for(var j = 0; j < OTV_SS_ACH_ORDER.count; j++)
+		achievements.push(0 + OTV_SS_ACH_ORDER[j]);
+	return %[ schema: OTV_SS_SNAPSHOT_SCHEMA, flags: flags, achievements: achievements ];
+}
+
+// Validate into temporary tables before any caller changes entry/save state.
+function OtvStoryStateValidateSnapshot(snapshot)
+{
+	if(snapshot === null || snapshot === void) return OtvStoryError("snapshot_missing", "");
+	var schema = "";
+	var flags = null;
+	var achievements = null;
+	try { schema = "" + snapshot.schema; flags = snapshot.flags; achievements = snapshot.achievements; }
+	catch(e) { return OtvStoryError("snapshot_shape", ""); }
+	if(schema != OTV_SS_SNAPSHOT_SCHEMA) return OtvStoryError("snapshot_schema", "");
+	if(flags === null || flags === void || achievements === null || achievements === void)
+		return OtvStoryError("snapshot_arrays", "");
+	var seenFlags = %[];
+	var seenAchievements = %[];
+	for(var i = 0; i < flags.count; i++)
+	{
+		var row = flags[i];
+		var name = "";
+		var value = null;
+		try { name = "" + row.name; value = row.value; } catch(eF) { return OtvStoryError("snapshot_flag_shape", ""); }
+		if(!OtvStoryValidName(name)) return OtvStoryError("snapshot_flag_name", "");
+		if(seenFlags[name] == 1) return OtvStoryError("snapshot_flag_duplicate", "");
+		var iv = OtvStoryParseIntText("" + value);
+		if(iv === null) return OtvStoryError("snapshot_flag_value", "");
+		seenFlags[name] = 1;
+	}
+	for(var j = 0; j < achievements.count; j++)
+	{
+		var id = OtvStoryParseIntText("" + achievements[j]);
+		if(id === null || id < 0) return OtvStoryError("snapshot_achievement_id", "");
+		if(seenAchievements[id] == 1) return OtvStoryError("snapshot_achievement_duplicate", "");
+		seenAchievements[id] = 1;
+	}
+	return 1;
+}
+
+function OtvStoryStateRestoreSnapshot(snapshot)
+{
+	if(OtvStoryStateValidateSnapshot(snapshot) < 0) return -1;
+	var nf = %[];
+	var fs = %[];
+	var fo = [];
+	var na = %[];
+	var ao = [];
+	for(var i = 0; i < snapshot.flags.count; i++)
+	{
+		var row = snapshot.flags[i];
+		var name = "" + row.name;
+		nf[name] = OtvStoryParseIntText("" + row.value);
+		fs[name] = 1;
+		fo.push(name);
+	}
+	for(var j = 0; j < snapshot.achievements.count; j++)
+	{
+		var id = OtvStoryParseIntText("" + snapshot.achievements[j]);
+		na[id] = 1;
+		ao.push(id);
+	}
+	OTV_SS_FLAGS = nf; OTV_SS_FLAG_SET = fs; OTV_SS_FLAG_ORDER = fo;
+	OTV_SS_ACH = na; OTV_SS_ACH_ORDER = ao;
+	OTV_SS_KEY_IDS = %[]; OTV_SS_KEY_COUNT = 0;
+	OTV_SS_LAST_ERROR = "";
+	OtvStoryLog("restore flags=" + fo.count + " achievements=" + ao.count);
+	return 1;
+}
+
+function OtvStoryStateSave(path)
+{
+	if(path === null || path === void || "" + path == "") return OtvStoryError("save_path", "");
+	var a = [OTV_SS_SAVE_HEADER,
+		"flags=" + OTV_SS_FLAG_ORDER.count,
+		"achievements=" + OTV_SS_ACH_ORDER.count];
+	for(var i = 0; i < OTV_SS_FLAG_ORDER.count; i++)
+	{
+		var n = OTV_SS_FLAG_ORDER[i];
+		a.push("F|" + n + "|" + OTV_SS_FLAGS[n] + "|1");
+	}
+	for(var j = 0; j < OTV_SS_ACH_ORDER.count; j++)
+		a.push("A|" + OTV_SS_ACH_ORDER[j]);
+	try { a.save("" + path, "w"); }
+	catch(e) { return OtvStoryError("save_write", "" + path); }
+	OtvStoryLog("save flags=" + OTV_SS_FLAG_ORDER.count + " achievements=" + OTV_SS_ACH_ORDER.count);
+	return 1;
+}
+
+function OtvStoryStateLoad(path)
+{
+	if(path === null || path === void || "" + path == "") return OtvStoryError("load_path", "");
+	var a = new Array();
+	try { a.load("" + path); }
+	catch(e) { return OtvStoryError("load_read", "" + path); }
+	if(a.count < 1 || "" + a[0] != OTV_SS_SAVE_HEADER) return OtvStoryError("load_header", "");
+	var nf = %[], fs = %[], fo = [], na = %[], ao = [];
+	for(var i = 1; i < a.count; i++)
+	{
+		var line = "" + a[i];
+		if(line == "" || line.substring(0, 1) == "#") continue;
+		if(line.substring(0, 6) == "flags=") continue;
+		if(line.substring(0, 13) == "achievements=") continue;
+		if(line.substring(0, 2) == "F|")
+		{
+			var ps = line.split("|");
+			if(ps.count != 4) return OtvStoryError("load_flag_line", "" + i);
+			if(!OtvStoryValidName(ps[1])) return OtvStoryError("load_flag_name", "" + i);
+			var fv = OtvStoryParseIntText("" + ps[2]);
+			if(fv === null) return OtvStoryError("load_flag_value", "" + i);
+			nf[ps[1]] = fv; fs[ps[1]] = 1; fo.push(ps[1]);
+			continue;
+		}
+		if(line.substring(0, 2) == "A|")
+		{
+			var as = line.split("|");
+			if(as.count != 2) return OtvStoryError("load_ach_line", "" + i);
+			var aid = OtvStoryParseIntText("" + as[1]);
+			if(aid === null || aid < 0) return OtvStoryError("load_ach_id", "" + i);
+			na[aid] = 1; ao.push(aid);
+			continue;
+		}
+		return OtvStoryError("load_unknown_line", "" + i);
+	}
+	OTV_SS_FLAGS = nf; OTV_SS_FLAG_SET = fs; OTV_SS_FLAG_ORDER = fo;
+	OTV_SS_ACH = na; OTV_SS_ACH_ORDER = ao;
+	OTV_SS_KEY_IDS = %[]; OTV_SS_KEY_COUNT = 0;
+	OTV_SS_LAST_ERROR = "";
+	OtvStoryLog("load flags=" + fo.count + " achievements=" + ao.count);
+	return 1;
+}

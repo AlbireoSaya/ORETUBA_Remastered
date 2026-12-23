@@ -1,0 +1,115 @@
+// R session v3 memory-domain identity. Load after the pinned v3 base adapter.
+// Object references live only in the parallel identity array during capture.
+var R3101OriginalRestoreDomains = global.RSSRRestoreMemoryDomains;
+var R3101SingleWorldProof = %[];
+
+// Call only for an input with verified same-world writer provenance. Ordinary
+// v3 slots cannot prove historical identity solely by having equal contents.
+// The private copy carries a process-local marker that cannot occur on disk.
+function R3101RestoreKnownSharedSession(session, snapshot, options) {
+    var view = %[], memory = %[];
+    var copyView = Dictionary.assign incontextof view;
+    var copyMemory = Dictionary.assign incontextof memory;
+    copyView(snapshot); copyMemory(snapshot.memory);
+    memory.single_world_writer_proof = R3101SingleWorldProof;
+    view.memory = memory;
+    return RSceneSaveRestoreRestoreSession(session, view, options);
+}
+
+function R3101DomainRowsEqual(a, b, keys) {
+    if(RSSRMissing(a) || RSSRMissing(b) || a.count != b.count) return 0;
+    for(var i = 0; i < a.count; i++)
+        for(var k = 0; k < keys.count; k++)
+            if(a[i][keys[k]] !== b[i][keys[k]]) return 0;
+    return 1;
+}
+
+// Old unmarked v3 writers serialized a phantom d1 for the first shared world.
+// Narrow legacy support to the single initialized world that still owns state.memory.
+// A distinct fresh owner, conflicting byte, new schema, or ambiguous historical
+// topology stays on the original strict restore path.
+function R3101LegacySharedMemory(state, saved) {
+    if(RSSRMissing(saved) || saved.single_world_writer_proof !== R3101SingleWorldProof
+       || !RSSRMissing(saved.identity_version)
+       || saved.domains.count != 2 || saved.world_domains.count != 1
+       || state.worlds.count != 1 || state.worlds[0].memory !== state.memory) return saved;
+    var d0 = saved.domains[0], d1 = saved.domains[1], row = saved.world_domains[0];
+    if(saved.state_domain != 'd0' || d0.id != 'd0' || d1.id != 'd1'
+       || row.domain != 'd1' || row.world_index != 0 || row.world_id != state.worlds[0].id
+       || row.source_key != RSSRWorldKey(state.worlds[0])
+       || d0.aliases.count != 0 || d1.aliases.count != 1
+       || !R3101DomainRowsEqual(d1.aliases, saved.world_domains,
+            ['source_key','world_id','world_index','domain'])
+       || d0.canonical !== d1.canonical
+       || !R3101DomainRowsEqual(d0.regions, d1.regions,
+            ['guest_base','size','writable','kind','source_sha256'])
+       || !R3101DomainRowsEqual(d0.writes, d1.writes, ['guest_address','byte_value'])
+       || !R3101DomainRowsEqual(d0.read_samples, d1.read_samples, ['guest_address','byte_value']))
+        return saved;
+    var alias = %[world_id:row.world_id, world_index:row.world_index,
+        source_key:row.source_key, domain:d0.id];
+    var domain = %[id:d0.id, canonical:d0.canonical, regions:d0.regions, writes:d0.writes, read_samples:d0.read_samples, read_sample_stats:d0.read_sample_stats, writes_reference_exact:d0.writes_reference_exact];
+    domain.aliases = [alias];
+    return %[ok:1, state_domain:d0.id, domains:[domain], world_domains:[alias],
+        identity_version:1];
+}
+
+function R3101RestoreMemoryDomains(state, snapshot, session) {
+    var memory = R3101LegacySharedMemory(state, snapshot.memory);
+    if(memory === snapshot.memory) return R3101OriginalRestoreDomains(state, snapshot, session);
+    return R3101OriginalRestoreDomains(state, %[memory:memory], session);
+}
+
+function R3101CaptureMemoryDomains(state, referenceMemory, sampleRanges) {
+    if(RSSRMissing(state) || RSSRMissing(state.memory) || RSSRMissing(state.worlds))
+        return RSSRFailure('R_SAVE_STATE_MEMORY_MISSING');
+    var useReference = !RSSRMissing(referenceMemory);
+    if(useReference && (RSSRMissing(referenceMemory.domains)
+       || RSSRMissing(referenceMemory.world_domains) || referenceMemory.domains.count <= 0))
+        return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAINS_MISSING');
+    if(useReference) referenceMemory = R3101LegacySharedMemory(state, referenceMemory);
+    var owners = [], domains = [], worldRows = [];
+    for(var i = -1; i < state.worlds.count; i++) {
+        var w = i < 0 ? void : state.worlds[i];
+        if(i >= 0 && (RSSRMissing(w) || RSSRMissing(w.memory)))
+            return RSSRFailure('R_SAVE_WORLD_MEMORY_MISSING', '' + i);
+        var memory = i < 0 ? state.memory : w.memory;
+        var index = 0;
+        while(index < owners.count && owners[index] !== memory) index++;
+        if(index == owners.count) {
+            if(index >= 8) return RSSRFailure('R_SAVE_MEMORY_DOMAIN_LIMIT');
+            var ref = void;
+            if(useReference) {
+                if(index >= referenceMemory.domains.count)
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAIN_COUNT_MISMATCH');
+                ref = referenceMemory.domains[index];
+                if(RSSRMissing(ref) || RSSRMissing(ref.writes))
+                    return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAIN_WRITES_MISSING', '' + index);
+            }
+            var dom = RSSRMemoryDomainSnapshot(memory, useReference ? ref.writes : void,
+                useReference, useReference ? ref.read_samples : void, sampleRanges);
+            if(RSSRMissing(dom) || (!RSSRMissing(dom.ok) && dom.ok != 1))
+                return RSSRFailure(i < 0 ? 'R_SAVE_STATE_MEMORY_NOT_PORTABLE' : 'R_SAVE_WORLD_MEMORY_NOT_PORTABLE',
+                    RSSRMissing(dom) ? '' + i : '' + dom.code + ':' + dom.detail);
+            dom.id = 'd' + index;
+            owners.push(memory);
+            domains.push(dom);
+        }
+        if(i >= 0) {
+            var row = %[world_id:'' + w.id, world_index:0 + w.index,
+                source_key:RSSRWorldKey(w), domain:domains[index].id];
+            if(useReference && (i >= referenceMemory.world_domains.count
+               || referenceMemory.world_domains[i].domain != row.domain))
+                return RSSRFailure('R_SAVE_MEMORY_REFERENCE_ALIAS_MISMATCH', '' + i);
+            domains[index].aliases.push(row);
+            worldRows.push(row);
+        }
+    }
+    if(useReference && (domains.count != referenceMemory.domains.count
+       || worldRows.count != referenceMemory.world_domains.count))
+        return RSSRFailure('R_SAVE_MEMORY_REFERENCE_DOMAIN_COUNT_MISMATCH');
+    return %[ok:1, identity_version:1, state_domain:'d0', domains:domains, world_domains:worldRows];
+}
+
+global.RSSRMemoryDomainsSnapshot = R3101CaptureMemoryDomains;
+global.RSSRRestoreMemoryDomains = R3101RestoreMemoryDomains;
