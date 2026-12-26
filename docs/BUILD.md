@@ -2,7 +2,7 @@
 
 [首页](../README.md)　/　[下载 beta1](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1)　/　[素材定位](../assets/README.md)
 
-## 1　还原基线
+## 1　用 beta1 运行资源构建当前 main
 
 Git 仓库提供可编辑工程。解压后的 Windows 游戏提供音视频、运行数据库和编译资源。日常开发只需这一份安装目录。可选的美术和剧情包用于检索与编辑，不参与基线构建。
 
@@ -11,18 +11,22 @@ Git 仓库提供可编辑工程。解压后的 Windows 游戏提供音视频、�
 ```powershell
 $env:WINGLESS_DATA = 'D:\Games\我们没有翅膀 重制版'
 python -B tools/runtime_inputs.py "$env:WINGLESS_DATA" --apply
-.\build.cmd --runtime "$env:WINGLESS_DATA"
+.\build.cmd --modified
 ```
 
 导入器依据 [runtime-inputs.json](../assets/runtime-inputs.json) 核对 263 个输入，恢复缺失文件。已有文件和预期内容不一致时会停下，保护你的修改。去掉 `--apply` 可仅检查。引擎启动前要先完成导入，否则会缺少字体、贴图和原生库。
 
-| 核对对象 | 预期 |
+`build.cmd` 默认在内存中生成 PCK 并逐项回检。当前 `main` 的选章立绘修复改动两个脚本、新增两个脚本，首次构建也要带 `--modified`。预期为 `847 members`、摘要开头 `69e05f9b` 和 `edits 4`。
+
+### 复现原始 beta1（可选）
+
+在单独检出的 [beta1 标签](https://github.com/AlbireoSaya/ORETUBA_Remastered/tree/beta1) 中，按上面的步骤设置 `WINGLESS_DATA` 并导入资源。运行 `.\build.cmd`，不带 `--modified`，预期为 `845 members`、摘要开头 `dd4f882e` 和 `edits 0`。若要同时核对完整安装清单，请在该标签下运行 `.\build.cmd --runtime "$env:WINGLESS_DATA"`。这项校验要求生成的 PCK 与原发行包逐字节一致，不能用于修复后的包。说明文件不同也会导致完整校验失败。
+
+| beta1 核对对象 | 预期 |
 | --- | --- |
 | 发行 ZIP，四段依序拼接 | `3afbce971c6e4253aa6b1fb577ee72d00363df64919838da866f0cda16dfc375` |
 | Wingless.pck | `dd4f882e3f1b14f219bc33f5a3f0c0672ca0e0b188c78f85412ab0772c178609` |
 | 完整安装目录 | 7,473 个文件，共 7,296,553,734 字节 |
-
-`build.cmd` 默认在内存中生成 PCK 并逐项回检。`--runtime` 同时核对完整安装清单。若早先保存了相同版本的游戏，说明文件不同也会导致完整校验失败。可先运行不带参数的构建命令核对 PCK。
 
 ## 2　编辑与调试
 
@@ -30,7 +34,7 @@ python -B tools/runtime_inputs.py "$env:WINGLESS_DATA" --apply
 
 ```powershell
 $env:GODOT = 'D:\Tools\Godot_v4.7.2-stable_win64_console.exe'
-.\build.cmd --compile-check --godot "$env:GODOT"
+.\build.cmd --modified --compile-check --godot "$env:GODOT"
 & $env:GODOT --path .\game -- "--formal-data-root=$env:WINGLESS_DATA\formal_data"
 ```
 
@@ -46,6 +50,12 @@ $env:GODOT = 'D:\Tools\Godot_v4.7.2-stable_win64_console.exe'
 
 选择尚不存在的输出路径。未修改的场景和导入数据复用最终版编译结果，保留 UID 与二进制布局。修改过的场景、资源和项目设置由 Godot 重新编译。新增场景时要同时登记 [资源映射](../assets/editable.json) 和加载路径。发布测试需要使用匹配的 `override.cfg`，保留原来的玩家安装目录和存档。
 
+导出后，可在仓库根目录运行选章立绘回归测试。它读取 beta1 书签，在无窗口模式下检查舞台接管、首次换页和换表情。
+
+```powershell
+& $env:GODOT --headless --script .\tools\ot_chapter_portraits_check.gd -- .\Wingless-dev.pck "$env:WINGLESS_DATA\formal_data"
+```
+
 ## 4　原生扩展（可选）
 
 默认使用从游戏恢复的 DLL。若要修改 [raster.c](../native/raster.c)，使用 **Zig 0.14.1** 和仓库中的 [Godot 头文件](../native/include/gdextension_interface.h)。
@@ -59,4 +69,4 @@ python -B tools/native.py --zig "$env:ZIG" --include .\native\include --output .
 
 ## 已验证范围
 
-基线工程通过 37 项可编辑资源检查，重建的 845 个 PCK 成员与最终版一致。Windows 无窗口测试已加载标题菜单和原生扩展，退出时引擎报告 9 个未释放实例。上述检查未覆盖全路线、各段影片和实际音响输出。外部 WDB 复用发行数据，构建过程不会从六套原始归档重新压制这些数据库。
+beta1 基线工程通过 37 项可编辑资源检查，重建的 845 个 PCK 成员与原发行版一致。Windows 无窗口测试已加载标题菜单和原生扩展，退出时引擎报告 9 个未释放实例。上述检查未覆盖全路线、各段影片和实际音响输出。外部 WDB 复用发行数据，构建过程不会从六套原始归档重新压制这些数据库。
