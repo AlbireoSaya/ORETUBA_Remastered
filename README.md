@@ -27,10 +27,10 @@ git clone --depth 1 https://github.com/AlbireoSaya/ORETUBA_Remastered.git
 cd ORETUBA_Remastered
 $env:WINGLESS_DATA = 'D:\Games\我们没有翅膀 重制版'
 python -B tools/runtime_inputs.py "$env:WINGLESS_DATA" --apply
-.\build.cmd
+.\build.cmd --modified
 ```
 
-最后一条命令在内存中重建资源包。看到 `845 members`、摘要开头 `dd4f882e` 和 `edits 0`，就可以开始修改了。[编译场景、生成 PCK 和调试原生扩展 →](docs/BUILD.md)
+当前 `main` 使用 beta1 运行资源，包含选章立绘修复。最后一条命令在内存中重建资源包，预期为 `847 members`、摘要开头 `69e05f9b` 和 `edits 4`。[复现原版 beta1、编译场景和生成 PCK →](docs/BUILD.md)
 
 ## 代码地图
 
