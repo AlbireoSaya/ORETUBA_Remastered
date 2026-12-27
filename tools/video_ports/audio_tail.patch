@@ -1,0 +1,235 @@
+--- a/ffmpeg_video_stream.h
++++ b/ffmpeg_video_stream.h
+@@ -100,0 +101,9 @@
++	double next_audio_pts_ms = -1.0;
++	bool submitted_audio = false;
++	int drain_frames_left = 0;
++	int pending_sample_offset = -1;
++	uint64_t audio_stall_since_ms = 0;
++	PackedFloat32Array drain_silence;
++	void reset_audio_drain();
++	bool audio_write_timed_out();
++	bool drain_audio();
+--- a/video_decoder.h
++++ b/video_decoder.h
+@@ -206 +206 @@
+-	Vector<Ref<DecodedFrame>> get_decoded_frames();
++	void refill_decoded_frames(List<Ref<DecodedFrame>> &r_queue);
+--- a/video_decoder.cpp
++++ b/video_decoder.cpp
+@@ -240,0 +241,3 @@
++		if (audio_stream->duration > 0) {
++			duration = MAX(duration, audio_stream->duration * audio_time_base_in_seconds * 1000.0);
++		}
+@@ -729,2 +732,6 @@
+-Vector<Ref<DecodedFrame>> VideoDecoder::get_decoded_frames() {
+-	Vector<Ref<DecodedFrame>> frames;
++void VideoDecoder::refill_decoded_frames(List<Ref<DecodedFrame>> &r_queue) {
++	// Audio packets share the demux loop with video. Release as many video
++	// slots as can fit now, keeping both queues at their original depth.
++	if (r_queue.size() >= MAX_PENDING_FRAMES) {
++		return;
++	}
+@@ -732,2 +739,4 @@
+-	frames = decoded_frames.duplicate();
+-	decoded_frames.clear();
++	while (r_queue.size() < MAX_PENDING_FRAMES && decoded_frames.size() > 0) {
++		r_queue.push_back(decoded_frames[0]);
++		decoded_frames.remove_at(0);
++	}
+@@ -735 +743,0 @@
+-	return frames;
+--- a/ffmpeg_video_stream.cpp
++++ b/ffmpeg_video_stream.cpp
+@@ -31,0 +32 @@
++#include <chrono>
+@@ -107,0 +109 @@
++	reset_audio_drain();
+@@ -130 +132,6 @@
+-	return p_decoded_frame->get_time() <= playback_position && Math::abs(p_decoded_frame->get_time() - playback_position) < LENIENCE_BEFORE_SEEK;
++	// Only contiguous PCM may run ahead. First, post-seek and discontinuous
++	// packets still wait for their PTS, as Godot starts mixing immediately.
++	const double pts = p_decoded_frame->get_time();
++	const bool contiguous = next_audio_pts_ms >= 0.0 && Math::abs(pts - next_audio_pts_ms) <= 1.0;
++	const double lead_ms = contiguous ? 140.0 : 0.0;
++	return pts <= playback_position + lead_ms && playback_position - pts < LENIENCE_BEFORE_SEEK;
+@@ -144,8 +151,2 @@
+-	if (decoder->get_decoder_state() == VideoDecoder::DecoderState::END_OF_STREAM && available_frames.size() == 0) {
+-		// if at the end of the stream but our playback enters a valid time region again, a seek operation is required to get the decoder back on track.
+-		if (playback_position < decoder->get_last_decoded_frame_time()) {
+-			seek_into_sync();
+-		} else {
+-			playing = false;
+-		}
+-	}
++	// Check EOF before pulling the last batches. Recheck both queues after pulling.
++	const bool at_end = decoder->get_decoder_state() == VideoDecoder::DecoderState::END_OF_STREAM && available_frames.size() == 0;
+@@ -223,28 +224,24 @@
+-	if (available_frames.size() == 0) {
+-		for (Ref<DecodedFrame> frame : decoder->get_decoded_frames()) {
+-			available_frames.push_back(frame);
+-		}
+-	}
+-
+-	Ref<DecodedAudioFrame> peek_audio_frame;
+-	if (available_audio_frames.size() > 0) {
+-		peek_audio_frame = available_audio_frames.front()->get();
+-	}
+-
+-	bool audio_out_of_sync = false;
+-
+-	if (peek_audio_frame.is_valid()) {
+-		audio_out_of_sync = Math::abs(playback_position - peek_audio_frame->get_time()) > LENIENCE_BEFORE_SEEK;
+-
+-		if (looping) {
+-			out_of_sync &= Math::abs(playback_position - decoder->get_duration() - peek_audio_frame->get_time()) > LENIENCE_BEFORE_SEEK &&
+-					Math::abs(playback_position + decoder->get_duration() - peek_audio_frame->get_time()) > LENIENCE_BEFORE_SEEK;
+-		}
+-	}
+-
+-	if (audio_out_of_sync) {
+-		// TODO: seek audio stream individually if it desyncs
+-	}
+-
+-	List<Ref<DecodedAudioFrame>>::Element *next_audio_frame = available_audio_frames.front();
+-	while (next_audio_frame && check_next_audio_frame_valid(next_audio_frame->get())) {
++	decoder->refill_decoded_frames(available_frames);
++
++	// Consume the current batch and pull at most one more per update. A newly
++	// fetched batch is eligible immediately after the first picture.
++	bool fetched_audio = false;
++	bool audio_stale = false;
++	// Godot's first update carries zero delta. Its mixer can run between
++	// updates, so never start audio before presenting the first image.
++	// A seek into the audio-only tail has no image, but can reach EOF.
++	while (!just_seeked || (at_end && available_frames.size() == 0)) {
++		if (available_audio_frames.size() == 0 && !fetched_audio) {
++			fetched_audio = true;
++			for (Ref<DecodedAudioFrame> frame : decoder->get_decoded_audio_frames()) {
++				available_audio_frames.push_back(frame);
++			}
++		}
++		if (available_audio_frames.size() == 0) {
++			break;
++		}
++		Ref<DecodedAudioFrame> audio_frame = available_audio_frames.front()->get();
++		if (pending_sample_offset < 0 && !check_next_audio_frame_valid(audio_frame)) {
++			audio_stale = playback_position - audio_frame->get_time() >= LENIENCE_BEFORE_SEEK;
++			break;
++		}
+@@ -252,8 +249,21 @@
+-		Ref<DecodedAudioFrame> audio_frame = next_audio_frame->get();
+-		int sample_count = audio_frame->get_sample_data().size() / decoder->get_audio_channel_count();
+-#ifdef GDEXTENSION
+-		mix_audio(sample_count, audio_frame->get_sample_data(), 0);
+-#else
+-		mix_callback(mix_udata, audio_frame->get_sample_data().ptr(), sample_count);
+-#endif
+-		next_audio_frame = next_audio_frame->next();
++		const int channels = decoder->get_audio_channel_count();
++		const int offset = MAX(pending_sample_offset, 0);
++		const int frames = (audio_frame->get_sample_data().size() - offset) / channels;
++#ifdef GDEXTENSION
++		const int accepted = mix_audio(frames, audio_frame->get_sample_data(), offset);
++#else
++		const int accepted = mix_callback(mix_udata, audio_frame->get_sample_data().ptr() + offset, frames);
++#endif
++		if (accepted > 0) {
++			submitted_audio = true;
++			audio_stall_since_ms = 0;
++		}
++		// Godot returns accepted frames. Its buffer offset counts interleaved
++		// samples. Retain the head even on zero progress until the device recovers.
++		if (accepted >= 0 && accepted < frames && !audio_write_timed_out()) {
++			pending_sample_offset = offset + accepted * channels;
++			break;
++		}
++		next_audio_pts_ms = accepted == frames ?
++				audio_frame->get_time() + (offset / channels + frames) * 1000.0 / decoder->get_audio_mix_rate() : -1.0;
++		pending_sample_offset = -1;
+@@ -262,3 +272,6 @@
+-	if (available_audio_frames.size() == 0) {
+-		for (Ref<DecodedAudioFrame> frame : decoder->get_decoded_audio_frames()) {
+-			available_audio_frames.push_back(frame);
++
++	if (at_end && available_frames.size() == 0) {
++		if (playback_position < decoder->get_last_decoded_frame_time()) {
++			seek_into_sync();
++		} else if (pending_sample_offset < 0 && (available_audio_frames.size() == 0 || audio_stale) && drain_audio()) {
++			playing = false;
+@@ -272,0 +286,58 @@
++}
++
++void FFmpegVideoStreamPlayback::reset_audio_drain() {
++	next_audio_pts_ms = -1.0;
++	submitted_audio = false;
++	drain_frames_left = 0;
++	pending_sample_offset = -1;
++	audio_stall_since_ms = 0;
++}
++
++bool FFmpegVideoStreamPlayback::audio_write_timed_out() {
++	// Only read the clock on short writes, never on the normal playback path.
++	// A suspended mixer can stop consuming while the video clock keeps running.
++	using namespace std::chrono;
++	const uint64_t now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
++	if (audio_stall_since_ms == 0) {
++		audio_stall_since_ms = now;
++	}
++	return now - audio_stall_since_ms >= 2000;
++}
++
++bool FFmpegVideoStreamPlayback::drain_audio() {
++	if (!submitted_audio) {
++		return true;
++	}
++	// VideoStreamPlayer flushes its resampler as soon as playing turns false.
++	// Fill only free slots with silence. Once a full FIFO capacity of silence
++	// was accepted, every earlier PCM frame must have left the FIFO.
++	// Godot 4.7 AudioRBResampler::setup, default VideoStreamPlayer buffering = 500 ms.
++	constexpr int block_frames = 4096;
++	if (drain_frames_left == 0) {
++		int length = 1;
++		while (length <= decoder->get_audio_mix_rate() / 2) {
++			length <<= 1;
++		}
++		drain_frames_left = length - 1;
++		drain_silence.resize(block_frames * decoder->get_audio_channel_count());
++		drain_silence.fill(0.0f);
++	}
++	while (drain_frames_left > 0) {
++		const int frames = MIN(block_frames, drain_frames_left);
++#ifdef GDEXTENSION
++		const int written = mix_audio(frames, drain_silence, 0);
++#else
++		const int written = mix_callback(mix_udata, drain_silence.ptr(), frames);
++#endif
++		if (written < 0) {
++			return true;
++		}
++		if (written > 0) {
++			audio_stall_since_ms = 0;
++		}
++		drain_frames_left -= written;
++		if (written < frames) {
++			break;
++		}
++	}
++	return drain_frames_left == 0 || audio_write_timed_out();
+@@ -307,0 +379,3 @@
++	if (p_paused) {
++		audio_stall_since_ms = 0;
++	}
+@@ -337 +411,2 @@
+-	decoder->seek(p_time * 1000.0f);
++	// The EOF worker sleeps up to 50 ms. Do not let the old EOF end a new seek.
++	decoder->seek(p_time * 1000.0f, decoder->get_decoder_state() == VideoDecoder::DecoderState::END_OF_STREAM);
+@@ -340,0 +416 @@
++	reset_audio_drain();
+@@ -360 +436,3 @@
+-	return playback_position / 1000.0;
++	// Hold the public timeline at the file end while the audio thread catches up.
++	const double duration = decoder->get_duration();
++	return duration > 0.0 ? MIN(duration, playback_position) / 1000.0 : playback_position / 1000.0;
+@@ -378,0 +457 @@
++	reset_audio_drain();
