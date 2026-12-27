@@ -2,7 +2,7 @@
 
 **当前可用**　[中文桌面演示](../tools/updates/demo.py) 可以选择 ZIP，校验后点击一次「立即更新」，并恢复上一版。[命令行工具](../tools/updates/update.py) 还能制作签名全量包和增量包。两者只在指定的独立版本库中切换数据，不启动游戏，不改写原安装或存档。
 
-**待接入**　正式游戏的标题菜单、系统文件选择器、启动健康检查、版本加载器和桌面程序更新器。玩家目前不能在游戏里使用 ZIP 更新。[Android 直装版](https://github.com/AlbireoSaya/ORETUBA_Remastered/blob/android/docs/ANDROID_SINGLE.md)直接读取 APK 中的数据。iOS 和开发阶段的分卷测试版首次装入数据使用[独立的 WLD 分卷流程](https://github.com/AlbireoSaya/ORETUBA_Remastered/blob/linux/docs/PORTABLE_DATA.md)。
+**待接入**　正式游戏的标题菜单、系统文件选择器、启动健康检查、版本加载器和桌面程序更新器。玩家目前不能在游戏里使用 ZIP 更新。[Android 直装版](ANDROID_SINGLE.md)直接读取 APK 中的数据。iOS 和开发阶段的分卷测试版首次装入数据使用[独立的 WLD 分卷流程](PORTABLE_DATA.md)。
 
 ## 三步试用桌面演示
 
@@ -46,7 +46,7 @@ python -B tools/updates/demo.py --public-key private/update-example/demo-public.
 
 ## Android 单 APK 的更新路径
 
-本次预览提供完整离线包与[首次启动下载数据的轻量包](https://github.com/AlbireoSaya/ORETUBA_Remastered/blob/android/docs/ANDROID_DOWNLOAD.md)。两者共用应用标识与签名。分段下载只负责首次准备数据。后续换版应先核对版本码、签名和存档兼容性。当前轻量包遇到已安装的其他版本内容会保留原目录并停止，不能直接覆盖这些文件。
+本次预览提供完整离线包与[首次启动下载数据的轻量包](ANDROID_DOWNLOAD.md)。两者共用应用标识与签名。分段下载只负责首次准备数据。后续换版应先核对版本码、签名和存档兼容性。当前轻量包遇到已安装的其他版本内容会保留原目录并停止，不能直接覆盖这些文件。
 
 两个版本各自只需安装一个 APK。完整离线版首次启动即可断网，轻量版首次需联网下载约 3.66 GB 数据，完成后可离线运行。完整离线版以系统安装的 APK 作为只读基线，保留应用标识、签名和私有目录即可覆盖升级。跨签名无法覆盖，更新前不要卸载或清空存档。
 
