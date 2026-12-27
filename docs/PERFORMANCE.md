@@ -201,7 +201,7 @@ Linux 与 Windows 在标题首次更新时排入玩家场景，先处理立即�
 - Windows/Wine 同组轮换测试的文本脚本为 6.855 秒，压缩后为 6.454 秒。
 - Linux 编辑器加载同一 Linux PCK 的三种脚本格式，每种 6 轮。文本为 9.965 秒，未压缩令牌为 8.442 秒，压缩令牌为 7.656 秒。本项仅反映编辑器的差异。
 
-本轮 Windows PCK 保留了 188 个源脚本。Windows、Linux 两种架构、macOS、iOS 和 Android 分卷测试端均核对了 1,008 项玩家脚本和映射，复核 410 个脚本能在 Linux 上逐个加载。Android 离线单 APK 对部分脚本和索引另作处理，独立检查 406 个压缩脚本及内置资源，数据见[直装版说明](https://github.com/AlbireoSaya/ORETUBA_Remastered/blob/android/docs/ANDROID_SINGLE.md)。
+本轮 Windows PCK 保留了 188 个源脚本。Windows、Linux 两种架构、macOS、iOS 和 Android 分卷测试端均核对了 1,008 项玩家脚本和映射，复核 410 个脚本能在 Linux 上逐个加载。Android 离线单 APK 对部分脚本和索引另作处理，独立检查 406 个压缩脚本及内置资源，数据见[直装版说明](ANDROID_SINGLE.md)。
 
 ### 复测窗口中的标题和片头
 
