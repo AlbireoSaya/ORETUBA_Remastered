@@ -8,6 +8,12 @@
 
 《我们没有翅膀 重制版》是一款用 **Godot 4.7.2** 重制的中文视觉小说。工程将六个来源的剧情、角色动效和影音资源整合到同一个播放器中，支持章节跳转、剧情流程图、进度管理和鉴赏。
 
+## Android 预览版
+
+优先使用约 3.78 GB 的完整离线 APK，点开即可安装。需要较小的首包时可选[轻量版](docs/ANDROID_DOWNLOAD.md)，首次下载约 3.66 GB 数据。
+
+[本平台构建指南](docs/ANDROID_SINGLE.md) · [安装与校验](docs/DISTRIBUTION.md) · [Windows 主分支](https://github.com/AlbireoSaya/ORETUBA_Remastered/tree/main)
+
 ## 从这里开始
 
 | 你想做什么 | 需要的文件 | 第一步 |
