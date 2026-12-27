@@ -117,7 +117,7 @@ static func _accepted_decoder_status(reply: Variant, request: Dictionary) -> Str
 			or reply.get("input_released") != true or reply.get("did_start") != true or reply.get("did_attempt_open") != true
 			or reply.get("verified_video_sha256") != VIDEO_SHA or reply.get("shared_decoder_inactive") != true
 			or reply.get("cinema_released_by_same_operation") != true
-			or reply.get("asset_key") != VIDEO_KEY or reply.get("decoder") != "FFmpegVideoStream"
+			or reply.get("asset_key") != VIDEO_KEY or not preload("res://ports/movie_stream.gd").accepts(reply.get("decoder"))
 			or reply.get("raster_width") != 1920 or reply.get("raster_height") != 1080
 			or reply.get("old_G0_movie_seen") != (request.owner.old_G0 != 0)
 			or not reply.get("texture_submissions") is int or reply.texture_submissions < 1

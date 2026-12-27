@@ -5,8 +5,7 @@ signal finished(receipt: Dictionary)
 const OtrSr05=preload("res://formal/otr_sr05_credits.gd")
 var _otr_sr05:RefCounted
 
-const FFMPEG_STREAM_CLASS := &"FFmpegVideoStream"
-const FFMPEG_EXTENSION := "res://addons/ffmpeg/ffmpeg.gdextension"
+const MovieStream := preload("res://ports/movie_stream.gd")
 
 var _black: ColorRect
 var _video: VideoStreamPlayer
@@ -113,7 +112,7 @@ func play_file(path: String, args: Dictionary, geometry: Dictionary) -> Dictiona
 	if stream == null:
 		return {"ok": false, "status": "movie_decoder_unavailable", "did_attempt_open": false, "did_start": false, "released": true}
 	_begin(args, false)
-	_decoder = stream.get_class()
+	_decoder = MovieStream.decoder(stream)
 	_attempted = true
 	_video_size = _pair(geometry.get("raster_size"), _pair(geometry.get("native_size"), Vector2(800, 600)))
 	_video.volume_db = float(args.get("volume_db", float(args.get("volume_centibels", 0.0)) / 100.0))
@@ -134,14 +133,7 @@ func play_file(path: String, args: Dictionary, geometry: Dictionary) -> Dictiona
 
 
 func _open_video_stream(path: String) -> VideoStream:
-	if not ClassDB.class_exists(FFMPEG_STREAM_CLASS) and FileAccess.file_exists(FFMPEG_EXTENSION):
-		GDExtensionManager.load_extension(FFMPEG_EXTENSION)
-	if ClassDB.class_exists(FFMPEG_STREAM_CLASS) and ClassDB.can_instantiate(FFMPEG_STREAM_CLASS):
-		var stream := ClassDB.instantiate(FFMPEG_STREAM_CLASS) as VideoStream
-		if stream != null:
-			stream.file = ProjectSettings.globalize_path(path) if path.begins_with("res://") else path
-			return stream
-	return null
+	return MovieStream.open(path)
 
 
 func _watch_video(operation: int) -> void:
@@ -212,6 +204,9 @@ func _frame_submitted() -> void:
 
 func _video_finished() -> void:
 	if active() and not _sequence and not _video_skip_requested:
+		if _video.stream != null and _video.stream.get_meta(&"wingless_decode_failed", false):
+			_finish("native_decode_error")
+			return
 		_finish("ended" if _started else "movie_start_unconfirmed")
 
 

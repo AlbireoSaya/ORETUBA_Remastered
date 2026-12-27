@@ -81,6 +81,7 @@ static func avatar(parent: Control, speaker: String, bounds: Rect2) -> TextureRe
 
 
 static func _skin(b: Button, normal: StyleBox, over: StyleBox, selected: StyleBox, ink: Color, active: Color) -> void:
+	b.begin_bulk_theme_override()
 	b.add_theme_stylebox_override("normal",normal)
 	b.add_theme_stylebox_override("disabled",normal)
 	b.add_theme_stylebox_override("hover",over)
@@ -90,6 +91,7 @@ static func _skin(b: Button, normal: StyleBox, over: StyleBox, selected: StyleBo
 		var c := active if state in ["pressed","hover_pressed"] else H.RED if state == "hover" else Color(ink,0.38) if state == "disabled" else ink
 		b.add_theme_color_override("font%s_color" % ("" if state == "normal" else "_"+state),c)
 		b.add_theme_color_override("icon_"+state+"_color",c)
+	b.end_bulk_theme_override()
 	if b is SystemButton:
 		b.normal_skin = normal
 		b.selected_skin = selected
@@ -152,6 +154,7 @@ static func style_slider(slider: HSlider) -> void:
 		slider.rest_fill = fill
 		slider.hover_fill = hover
 		slider.held_fill = _rail("294d67")
+	slider.begin_bulk_theme_override()
 	slider.add_theme_icon_override("grabber",_thumb("1475a4"))
 	slider.add_theme_icon_override("grabber_highlight",_thumb("1a9adf"))
 	slider.add_theme_icon_override("grabber_disabled",_thumb("a9b6bb"))
@@ -159,6 +162,7 @@ static func style_slider(slider: HSlider) -> void:
 	slider.add_theme_stylebox_override("grabber_area",fill)
 	slider.add_theme_stylebox_override("grabber_area_highlight",hover)
 	slider.add_theme_stylebox_override("focus",focus)
+	slider.end_bulk_theme_override()
 
 
 static func make_slider() -> HSlider:

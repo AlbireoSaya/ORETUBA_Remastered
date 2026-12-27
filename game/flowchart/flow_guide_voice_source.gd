@@ -56,7 +56,7 @@ static func stream(hero_id: String, formal_data_root: String = "") -> AudioStrea
 		return null
 	var root := formal_data_root
 	if root.is_empty():
-		root = OS.get_executable_path().get_base_dir().path_join("formal_data")
+		root = preload("res://formal/data_paths.gd").root()
 	var resource: String = record["resource"]
 	var path:=root.path_join(resource.trim_prefix("res://"))
 	var packet:=FastSound.packet(path)

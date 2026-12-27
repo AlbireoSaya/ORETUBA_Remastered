@@ -38,9 +38,7 @@ func configure(catalog: Object, opening_index: Dictionary = {}) -> void:
 			if requested.is_absolute_path():
 				_extra_root = requested.simplify_path()
 	if _extra_root.is_empty():
-		var resource_base := ProjectSettings.globalize_path("res://").trim_suffix("/").trim_suffix("\\")
-		var host_base := OS.get_executable_path().get_base_dir() if OS.has_feature("template") else resource_base.get_base_dir()
-		_extra_root = host_base.path_join("np-media")
+		_extra_root = preload("res://formal/data_paths.gd").content_dir().path_join("np-media")
 	var index := _extra_root.path_join("index.json")
 	if FileAccess.file_exists(index):
 		var library_sha: String = _catalog.picture_library_sha256()

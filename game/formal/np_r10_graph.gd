@@ -14,7 +14,7 @@ var _scenes: Dictionary = {}
 var _steps: Dictionary = {}
 
 
-func configure(directory: String = DEFAULT_ROOT) -> bool:
+func configure(directory: String = DEFAULT_ROOT, menus_only := false) -> bool:
 	_root = directory
 	_index = {}
 	_delta = {}
@@ -28,6 +28,13 @@ func configure(directory: String = DEFAULT_ROOT) -> bool:
 	if index.get("schema") != "wingless-np-r10-host-graph/1" or index.get("graph_sha256") != SHA256:
 		last_error = "NP 原位图版本无法核对。"
 		return false
+	# Route menus read choice steps and destination entries, never material
+	# records. Authenticate both current packets before omitting their decode.
+	# Overrides and unfamiliar data retain the full parser below.
+	if menus_only and _packed_input("receipt-delta.json", index.receipt_delta_sha256) \
+			and _packed_input("uses.json", index.materials_sha256):
+		_index = index
+		return true
 	var supplement := _read("receipt-delta.json", str(index.get("receipt_delta_sha256", "")))
 	if supplement.is_empty():
 		return false
@@ -42,6 +49,24 @@ func configure(directory: String = DEFAULT_ROOT) -> bool:
 
 func entry() -> Dictionary:
 	return _index.get("entry", {}).duplicate()
+
+
+func _packed_input(file: String, pin: String) -> bool:
+	var path := _root.path_join(file)
+	if _root != DEFAULT_ROOT or FileAccess.file_exists(path) or FastTables.GRAPH.get(path) != pin:
+		return false
+	var row: Array = FastTables.ROWS.get(pin, [])
+	if row.size() != 4 or row[2] <= 0 or row[2] > FastTables.Data.LIMIT:
+		return false
+	return not FastTables.Data._stream_path("res://fast/extra.bin", row[0], row[1], row[3]).is_empty()
+
+
+# Only for the route map. Gameplay must still load and validate the scene.
+func menu_entry(scene: String) -> String:
+	var data: Dictionary = _index.get("scenes", {}).get(scene, {})
+	if not data.is_empty() and _packed_input(data.file, data.sha256):
+		return data.entry
+	return load_scene(scene).get("entry", "")
 
 
 func load_scene(scene: String) -> Dictionary:

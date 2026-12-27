@@ -93,6 +93,8 @@ const STORY_PROGRAMS:=["res://r40/reading/reader.gdshader","res://ot_transition_
 
 
 func _ready()->void:
+	# A one-file reservation belongs to WinglessBoot, which has no Player state.
+	if _at>=ROUTES.size():return
 	_prepare_story.call_deferred()
 
 

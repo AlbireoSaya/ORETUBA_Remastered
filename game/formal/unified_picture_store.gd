@@ -6,6 +6,7 @@ const FastSound := preload("res://fast/sound.gd")
 const FastArchive := preload("res://fast/archive.gd")
 const FastData := preload("res://fast/data.gd")
 const FastArt := preload("res://fast/art.gd")
+const CreditStrip := preload("res://ports/credit_strip.gd")
 const Reuse := preload("res://formal/portrait_reuse.gd")
 ## Picture identity and decoded texture ownership, independent of stage coordinates.
 
@@ -1180,6 +1181,14 @@ func _single(part: Dictionary, decoded: Image = null) -> Texture2D:
 		image = _composition_base if _composition_base_key == key else _decoded_part(part)
 	if image == null or not _right_raster(image.get_size(), part.get("raster_size")):
 		return null
+	# The NP strip exceeds GL_MAX_TEXTURE_SIZE even on some recent devices.
+	if OS.has_feature("mobile") and CreditStrip.matches(image.get_size()):
+		var strip := CreditStrip.new()
+		if not strip.upload(image):
+			return null
+		if key.begins_with("sha256:"):
+			strip.set_meta(VERIFIED_RASTER_ID, key)
+		return _remember(key, strip)
 	var texture := ImageTexture.create_from_image(image)
 	FastArt.published(texture,image,part.get("path",""))
 	if key.begins_with("sha256:"):
@@ -1294,6 +1303,11 @@ func _existing(key: String) -> Texture2D:
 
 
 func _remember(key: String, texture: Texture2D) -> Texture2D:
+	# Share the verified identity between measure and display. The stage
+	# alone owns the roll so reset, skip and driver cleanup release it.
+	if texture is CreditStrip:
+		_textures[key] = weakref(texture)
+		return texture
 	_order.erase(key)
 	_order.append(key)
 	if _recent.get(key) == texture:
@@ -1310,6 +1324,16 @@ func _remember(key: String, texture: Texture2D) -> Texture2D:
 			if _textures[stale_key].get_ref() == null:
 				_textures.erase(stale_key)
 	return texture
+
+
+func trim_cache() -> void:
+	# Discard only the strong cache references. The stage owns its visible
+	# textures and _existing can still find them through the weak index.
+	_recent.clear()
+	_order.clear()
+	_composition_base = null
+	_composition_base_key = ""
+	_composition_base_bytes = 0
 
 
 func _retained_texture_bytes() -> int:

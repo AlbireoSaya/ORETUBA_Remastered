@@ -531,7 +531,7 @@ func _init(host, background_effects = null) -> void:
 	overlay.mouse_filter=Control.MOUSE_FILTER_IGNORE
 	overlay.texture_filter=CanvasItem.TEXTURE_FILTER_NEAREST
 	stage.add_child(overlay)
-	stage.move_child(overlay,stage._eye_top.get_index())
+	stage.move_child(overlay,stage._eye_top.get_index() if stage._steam == null else stage._steam.get_index())
 	overlay.hide()
 	layout()
 

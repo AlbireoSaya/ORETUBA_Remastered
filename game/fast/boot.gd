@@ -30,6 +30,10 @@ func _enter_tree() -> void:
 		push_error("Movie writer requires a dedicated J1 output folder, private profile, 48 kHz and Dummy mixer.")
 		get_tree().quit(4)
 		return
+	if movie.ends_with(".wfr") and (not ClassDB.class_exists(ACTOR) or not ClassDB.class_has_method(ACTOR, &"arm_movie")):
+		push_error("Managed WFR recording requires the Windows movie writer.")
+		get_tree().quit(4)
+		return
 	Engine.set_meta(CAPTURE_MODE, true)
 	var window := get_window()
 	window.mode = Window.MODE_WINDOWED

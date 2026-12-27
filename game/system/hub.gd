@@ -47,6 +47,9 @@ var _voice_check := 0
 var _movie_playing := false
 var _music_last := -1.0
 var _default_aspect: int
+const STATIC_TITLE_DELAY_MS := 750
+var _title_quiet_since := -1
+var _idle_redraw := false
 const Output = preload("res://system/visual_options.gd")
 
 
@@ -71,6 +74,8 @@ func bind_player(interface) -> void:
 		# H12Canvas attaches deferred and initializes the aspect once.
 		_apply_display.call_deferred()
 	get_window().size_changed.connect(_refresh_window_controls,CONNECT_DEFERRED)
+	get_window().window_input.connect(_resume_draws)
+	get_window().size_changed.connect(_resume_draws)
 	_apply_display()
 	_restore_position()
 	_restore_page()
@@ -124,7 +129,7 @@ func _restore_position() -> void:
 		return
 	var window := get_window()
 	var cfg := ConfigFile.new()
-	if window.mode==Window.MODE_WINDOWED and ui.values.get("remember_position",true) and cfg.load(host.settings_path())==OK:
+	if not OS.has_feature("mobile") and window.mode==Window.MODE_WINDOWED and ui.values.get("remember_position",true) and cfg.load(host.settings_path())==OK:
 		var saved: Variant = cfg.get_value("formal_ui","window_position") if cfg.has_section_key("formal_ui","window_position") else null
 		if saved is Vector2i:
 			for i in DisplayServer.get_screen_count():
@@ -152,13 +157,54 @@ func _show_pointer() -> void:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 func _exit_tree() -> void:
+	_resume_draws()
 	_show_pointer()
+
+
+# Clear only a mode we enabled. An existing low-power policy belongs
+# to the caller, including when this scene exits while still idle.
+func _resume_draws(_event: InputEvent = null) -> void:
+	_title_quiet_since = -1
+	if _idle_redraw:
+		_idle_redraw = false
+		OS.low_processor_usage_mode = false
+
+
+# Only the static seven-button title can let Godot skip unchanged frames.
+# Keep ticking at the configured rate. Loading rings use shader TIME, and
+# captures, transitions and title paintings require actual draw callbacks.
+func _title_draws(now: int) -> void:
+	if host._playing or not host._title_data_initialized or not host._available \
+			or host._overlay != null or host._confirm.visible or host._progress_modes.busy \
+			or not ui.artwork.is_visible_in_tree() or not host._motion_bridge._title_id.is_empty() \
+			or host._quick_load_owner != 0 or ui.pending_quick_load != null \
+			or host.has_node("SystemSheet") or get_window().has_meta(&"wingless_maker") \
+			or Engine.has_meta(&"wingless_movie_recording") or not Engine.get_write_movie_path().is_empty() \
+			or Engine.max_fps <= 0 or OS.low_processor_usage_mode_sleep_usec * Engine.max_fps > 1000000 \
+			or RenderingServer.frame_post_draw.has_connections():
+		_resume_draws()
+		return
+	for ring: Control in ui.artwork._rings:
+		if ring.visible:
+			_resume_draws()
+			return
+	if not get_tree().get_processed_tweens().is_empty():
+		_resume_draws()
+		return
+	if _title_quiet_since < 0:
+		_title_quiet_since = now
+	elif now - _title_quiet_since >= STATIC_TITLE_DELAY_MS and not OS.low_processor_usage_mode:
+		_idle_redraw = true
+		OS.low_processor_usage_mode = true
+
 
 func _process(_delta: float) -> void:
 	Store.Domain.finish_autosave(false)
 	if ui == null or ui.values.is_empty() or not is_instance_valid(host) or DisplayServer.get_name()=="headless":
 		return
 	var now := Time.get_ticks_msec()
+	if not host._playing or _title_quiet_since >= 0:
+		_title_draws(now)
 	var gain_clock := now
 	if Engine.has_meta(&"wingless_movie_recording"):
 		gain_clock = floori(float(Engine.get_frames_drawn())*(1000.0/60.0))
@@ -181,7 +227,7 @@ func _process(_delta: float) -> void:
 	elif now-_pointer_time>=2700 and Input.mouse_mode==Input.MOUSE_MODE_VISIBLE:
 		_pointer_hidden = true
 		Input.mouse_mode = Input.MOUSE_MODE_HIDDEN
-	if now>=_position_check and ui.values.get("remember_position",true) and not host._progress_modes.busy:
+	if not OS.has_feature("mobile") and now>=_position_check and ui.values.get("remember_position",true) and not host._progress_modes.busy:
 		_position_check = now+450
 		var window := get_window()
 		if window.mode==Window.MODE_WINDOWED:
@@ -388,6 +434,10 @@ func _apply_display() -> void:
 
 
 func _notification(what: int) -> void:
+	match what:
+		NOTIFICATION_DISABLED, NOTIFICATION_PAUSED, NOTIFICATION_APPLICATION_PAUSED, \
+				NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_WM_WINDOW_FOCUS_IN, NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+			_resume_draws()
 	if what == NOTIFICATION_DISABLED:
 		# A modal can pause input processing until after the physical release.
 		for source in _skip_holds.keys():

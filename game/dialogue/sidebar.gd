@@ -8,11 +8,11 @@ const ACTIONS := ["日志","流程图","设置","截图","存档","读档","快�
 const LABELS := ["历史","流程图","设置","截图","存档","读档","快速存档","快速读档","标题","退出游戏"]
 const ICONS := ["log","map","settings","camera","save","load","save","load","home","exit"]
 var _rows:Array[Button] = []
-var _close_timer := Timer.new()
+@onready var _close_timer := Timer.new()
 var _target_open := false
 var _slide:Tween
-var _sheet := ColorRect.new()
-var _shade := TextureRect.new()
+@onready var _sheet := ColorRect.new()
+@onready var _shade := TextureRect.new()
 var edge_menu := true
 
 func _ready() -> void:

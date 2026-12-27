@@ -384,6 +384,9 @@ func _fullscreen() -> void:
 
 func _sync_screen() -> void:
 	if not is_instance_valid(_screen):return
+	if OS.has_feature("mobile"):
+		_screen.hide()
+		return
 	var mode:=get_window().mode
 	if _screen_mode==mode:return
 	_screen_mode=mode

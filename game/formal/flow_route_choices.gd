@@ -261,7 +261,7 @@ func _read_otr(site: Dictionary) -> Array[Dictionary]:
 func _read_np(site: Dictionary) -> Array[Dictionary]:
 	if _np == null:
 		_np = NPGraph.new()
-		if not _np.configure():
+		if not _np.configure(NPGraph.DEFAULT_ROOT, true):
 			_np = null
 			return []
 	var step := _np.step_record(site.step)
@@ -279,10 +279,10 @@ func _read_np(site: Dictionary) -> Array[Dictionary]:
 			if _choice_row(edge) != rows.size():
 				continue
 			var scene := str(edge["to"]).trim_prefix("NP:")
-			var destination := _np.load_scene(scene)
-			if destination.is_empty():
+			var entry := _np.menu_entry(scene)
+			if entry.is_empty():
 				return []
-			cases.append(_target(edge["to"], destination["entry"], -1, "", edge["condition"]))
+			cases.append(_target(edge["to"], entry, -1, "", edge["condition"]))
 		if cases.size() != 1:
 			return []
 		rows.append(_row(site, id, id, option["text"], option.get("enabled") == true, false, cases))

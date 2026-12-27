@@ -523,6 +523,9 @@ func _progress_control(_parent: Control,_key: String) -> Control:
 
 func _row_control(row: Control,index: int,caption: String,key: String) -> Control:
 	var y := row.size.y/2.0-19
+	if OS.has_feature("mobile") and key in ["window_mode", "size", "remember_position"]:
+		H.label(row,"全屏" if key == "window_mode" else "由系统管理",Rect2(180,0,249,row.size.y),17,NOTE,"sans",HORIZONTAL_ALIGNMENT_RIGHT)
+		return null
 	match key:
 		"motion_quality":
 			y = 7.0
@@ -971,7 +974,7 @@ func _change(key: String,value: Variant) -> void:
 		setting_changed.emit(key,value)
 
 func refresh_window_size() -> void:
-	if hub == null: return
+	if hub == null or not is_instance_valid(_window_size): return
 	var window = hub.host._settings
 	_window_size.text = window._format_size(window._windowed_size)
 	_window_size.disabled = window._is_fullscreen()

@@ -1,7 +1,6 @@
 extends RefCounted
 ## Immutable restore positions. No player archive or read state is imported.
 
-const OtPortraitRestore := preload("res://formal/chapter_entry/ot_portrait_restore.gd")
 const ROOT := "chapter-entry"
 const FILE := "chapter-entry-r01.bin"
 const SHA := "47ab5505141319e90068d30f3a3b466a5c14db399a4731953163e621e33ae367"
@@ -60,7 +59,7 @@ func resolve(id: String, chapter: Dictionary, source_sha: String) -> Dictionary:
 		return {"prelude_checkpoint": bookmark} if _prelude_matches(bookmark, id, row.step, source_sha) else {}
 	if not _runtime_matches(bookmark, id, row.step, chapter):
 		return {}
-	if not OtPortraitRestore.prepare(id, row, bookmark):
+	if not preload("res://formal/chapter_entry/dup26.gd").prepare(id, row, bookmark):
 		return {}
 	return {"bookmark": bookmark, "target": bookmark.runtime.reference.duplicate(false), "product": bookmark.product}
 

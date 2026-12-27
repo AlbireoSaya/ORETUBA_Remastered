@@ -1,6 +1,7 @@
 extends RefCounted
 
 const FlowSource = preload("res://formal/flow_source_entry.gd")
+const Bath = preload("res://formal/ot_bath_rating.gd")
 const SCHEMA := "wingless-age-rating/1"
 const RULES := "age-rating-r01.json"
 const PICTURE := "age-intermission.png"
@@ -18,6 +19,7 @@ var _protected_recalls: Dictionary = {}
 var _prelude_chapter_ids: Dictionary = {}
 var _safe_gallery_entries: Dictionary = {}
 var _safe_recalls: Dictionary = {}
+var _mirror_entry := false
 
 
 static func saved_preference() -> bool:
@@ -49,10 +51,15 @@ func install_rules(data: Variant) -> bool:
 		return false
 	var scenes: Dictionary = {}
 	var destinations: Array[Dictionary] = []
-	for id: String in data.scenes:
+	var definitions: Dictionary = data.scenes
+	var supplement: bool = data.get("version") == "r05" and definitions.has("OT:s04_05e.sob")
+	var mirror_entry: bool = supplement and not definitions.has(Bath.MIRROR)
+	if supplement:
+		definitions = definitions.merged({Bath.BATH: Bath.bath_interval(), Bath.MIRROR: Bath.mirror_interval()})
+	for id: String in definitions:
 		if not _scene_id_valid(id):
 			return false
-		var scene: Variant = data.scenes[id]
+		var scene: Variant = definitions[id]
 		if not scene is Dictionary or not scene.get("ranges",[]) is Array:
 			return false
 		var by_step: Dictionary = {}
@@ -97,6 +104,7 @@ func install_rules(data: Variant) -> bool:
 		if not _protected_interval(scenes,destination).is_empty():
 			return false
 	_scenes = scenes
+	_mirror_entry = mirror_entry
 	_chapter_ids = chapter_ids.items
 	_protected_gallery_entries = entries.items
 	_protected_gallery_assets = assets.items
@@ -104,11 +112,21 @@ func install_rules(data: Variant) -> bool:
 	_prelude_chapter_ids = prelude.items
 	_safe_gallery_entries = safe_gallery.items
 	_safe_recalls = safe_recalls.items
+	# The gallery displays raw pictures. In the story the mirror is
+	# composited with steam. Do not block its stage instructions.
+	for rule: Array in Bath.PICTURES.values():
+		_protected_gallery_entries[rule[1]] = true
+	var rules := Bath.asset_rules()
+	for asset: String in rules:
+		if rules[asset] == Bath.HIDDEN:
+			_protected_gallery_assets[asset] = true
 	ready = true
 	return true
 
 
 func chapter_locked(node_id: String) -> bool:
+	if _mirror_entry and node_id == Bath.MIRROR and not _chapter_ids.has(node_id):
+		return false
 	if _chapter_ids.has(node_id) or _scenes.has(node_id):
 		return true
 	var route := FlowSource.ota_route(node_id)
@@ -121,6 +139,11 @@ func scene_locked(reference: Dictionary) -> bool:
 
 func protected_interval(reference: Dictionary) -> Dictionary:
 	return _protected_interval(_scenes,reference)
+
+
+func mirror_opening(reference: Dictionary) -> bool:
+	return _mirror_entry and _reference_scene(reference) == Bath.MIRROR \
+		and protected_interval(reference).get("start") == Bath.MIRROR_START
 
 
 func gallery_entry_locked(entry_id: String) -> bool:

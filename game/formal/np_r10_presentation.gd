@@ -1070,7 +1070,11 @@ func source_input(event: InputEvent) -> bool:
 		intent = "confirm" if event.button_index == MOUSE_BUTTON_LEFT else "skip"
 	var owned := owns_input()
 	if owned and _waiter.mode == "credits_roll":
-		if event is InputEventKey and event.keycode in [KEY_ENTER, KEY_SPACE] and event.is_pressed() \
+		# Ignore a finger already down when the end roll began.
+		var tap: bool = (event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT
+			and int(event.get_meta(&"wingless_tap_frame", -1)) > int(_waiter.frame))
+		var confirm: bool = event is InputEventKey and event.keycode in [KEY_ENTER, KEY_SPACE]
+		if (tap or confirm) and event.is_pressed() \
 				and not event.is_echo() and not event.is_canceled() and _roll_can_accept_keyboard():
 			_waiter.accepted = {"intent": "motion_confirm", "gesture": gesture, "frame": Engine.get_process_frames(),
 				"motion_row_gate": true, "scope": 0x710, "binding": "scrgrp4:motion_90_29:keyboard_mask_180"}
@@ -1233,6 +1237,8 @@ func _credit_call(ticket: Dictionary, args: Dictionary, rows: Array[Dictionary])
 			var texture := _media.canvas_texture(row, Vector2i(421, 6531))
 			if texture == null:
 				return _reject(ticket, "np_credits_strip_dimensions_unbound")
+			if OS.has_feature("mobile"):
+				_credits["measured_strip"] = texture
 			_credits.measured = true
 			return _pass(ticket, "accepted", {"native_size": [421, 6531]})
 		1128, 476:
@@ -1249,6 +1255,7 @@ func _credit_call(ticket: Dictionary, args: Dictionary, rows: Array[Dictionary])
 			if not _credits.get("measured", false) or texture == null:
 				return _reject(ticket, "np_credits_strip_unbound")
 			_set_picture(_credits_image, row, texture, Vector2(430, 720))
+			_credits.erase("measured_strip")
 			_credits.start_picture = true
 			return _pass(ticket, "accepted")
 		1624:

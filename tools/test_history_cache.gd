@@ -1,0 +1,210 @@
+extends SceneTree
+## Exercise sealed history reads with deterministic synthetic rows, no user files.
+const Parts := preload("res://formal/navigation_parts.gd")
+
+
+func _initialize() -> void:
+	if not _check_hits() or not _check_limits() or not _check_corruption():
+		printerr("History cache invariant failed")
+		quit(1)
+		return
+	print("PASS history cache, live and imported IDs, byte and count limits, corrupt refill")
+	if "--stress-history-cache" in OS.get_cmdline_user_args():
+		if not _check_oversized_block() or not _check_long_archive():
+			printerr("History cache stress test failed")
+			quit(1)
+			return
+		print("PASS history stress, 32 MiB block, 131072 IDs and 12288 repeated lookups per index")
+	quit(0)
+
+
+func _block(rows: Array) -> Dictionary:
+	var raw := var_to_bytes(rows)
+	return {"count":rows.size(), "decoded_bytes":raw.size(), "bytes":raw.compress(FileAccess.COMPRESSION_ZSTD)}
+
+
+func _consistent(reader: Parts.PackedBlockSet) -> bool:
+	var size := 0
+	var retained := reader._last_rows.is_empty()
+	for index: int in reader._cache:
+		size += reader.blocks[index].decoded_bytes
+		if is_same(reader._cache[index], reader._last_rows):
+			retained = true
+	return retained and reader._cache_bytes == size and size <= reader.CACHE_DECODED_BYTES \
+		and reader._cache.size() <= reader.CACHE_BLOCKS and reader._matches.size() <= reader.RECENT_MATCHES
+
+
+func _check_hits() -> bool:
+	var live := Parts.new()
+	# Unequal lengths exercise both sides of each block boundary. Exceed
+	# the threshold for validating a restored prefix with several workers.
+	var keys: Array[int] = []
+	for b in 72:
+		keys.append(live.size())
+		for k in 1 + b % 4:
+			var id := live.size()
+			if live.intern({"id":id}) != id:
+				return false
+		if not live._seal_head():
+			return false
+	var archive: Dictionary = live.export_blocks()
+	var reader := Parts.PackedBlockSet.new()
+	if not reader.open(archive):
+		return false
+	var required := PackedByteArray()
+	required.resize(reader.count)
+	var scan := Parts.validate_history_blocks(reader, required, {}, true)
+	if scan.is_empty():
+		return false
+	var restored := Parts.new()
+	restored.adopt(reader, scan.buckets)
+	for pool: Parts in [live, restored]:
+		var prefix := pool._prefix
+		for pass_index in 2:
+			for i in 12:
+				var id := keys[i]
+				var supplied := {"id":id}
+				if pool.intern(supplied) != id or not _consistent(prefix):
+					return false
+				supplied.id = -1
+			# First pass over 12 blocks, then zero additional refills.
+			if prefix._capacity_misses != 12 or prefix._matches.size() != 12:
+				return false
+		if prefix.matches_record(keys[0], [{"id":1}, []]) or prefix.matches_record(keys[11], [{"id":1}, []]):
+			return false
+		for i in range(12, keys.size()):
+			var id := keys[i]
+			if pool.intern({"id":id}) != id or not _consistent(prefix):
+				return false
+		if prefix._matches.size() != prefix.RECENT_MATCHES or prefix._matches.has(0):
+			return false
+		var new_id := pool.size()
+		if pool.intern({"id":new_id}) != new_id or not pool._seal_head():
+			return false
+		for id in range(new_id, -1, -1):
+			if prefix.record(id) != [{"id":id}, []] or pool.intern({"id":id}) != id or not _consistent(prefix):
+				return false
+		if prefix.record(-1) != null or prefix.record(pool.size()) != null:
+			return false
+		if prefix.matches_record(-1, []) or prefix.matches_record(pool.size(), []):
+			return false
+	return live.export_blocks() == restored.export_blocks()
+
+
+func _check_limits() -> bool:
+	var reader := Parts.PackedBlockSet.new()
+	var big := [{"payload":"a".repeat(reader.MAX_MATCH_BYTES)}, []]
+	var huge := [{"payload":"b".repeat(reader.MAX_PROBE_BLOCK_BYTES)}, []]
+	var small := [{"id":1}, []]
+	reader.append_block(_block([big]))
+	reader.append_block(_block([small, huge]))
+	for i in reader.CACHE_BLOCKS:
+		reader.append_block(_block([[{"tag":i}, []]]))
+	if not reader.matches_record(0, big) or not reader.matches_record(1, small) or not reader._matches.is_empty():
+		return false
+	if not _consistent(reader):
+		return false
+	# Fewer than eight blocks can still force byte-budget eviction.
+	var heavy := Parts.PackedBlockSet.new()
+	var batch := _block([huge, huge, huge])
+	for i in 3:
+		heavy.append_block(batch)
+	for id in [0, 3, 6, 0]:
+		if not heavy.matches_record(id, huge) or not _consistent(heavy) or not heavy._matches.is_empty():
+			return false
+	return heavy._cache.size() == 2 and heavy._capacity_misses == 2
+
+
+func _check_corruption() -> bool:
+	var reader := Parts.PackedBlockSet.new()
+	for i in reader.CACHE_BLOCKS:
+		reader.append_block(_block([[{"id":i}, []]]))
+		if not reader.matches_record(i, [{"id":i}, []]):
+			return false
+	if not reader._matches.is_empty() or reader._capacity_misses != 0:
+		return false
+	# This is a valid compressed stream with an incorrect record count.
+	# Force eviction of the block that the fast path was borrowing.
+	if reader.record(0) != [{"id":0}, []]:
+		return false
+	var wrong := _block([[{"id":123}, []]])
+	wrong.count = 2
+	reader.append_block(wrong)
+	if reader.record(reader.CACHE_BLOCKS) != null or not reader._last_rows.is_empty() or not _consistent(reader):
+		return false
+	if reader._cache.has(0) or reader.record(0) != [{"id":0}, []] or not _consistent(reader):
+		return false
+	var required := PackedByteArray()
+	required.resize(reader.count)
+	return Parts.validate_history_blocks(reader, required, {}, true).is_empty()
+
+
+func _check_oversized_block() -> bool:
+	# A single block may exceed the normal cache budget, up to the wire
+	# format's hard limit. It must displace every other block and leave
+	# no borrowed rows on the next refill.
+	var payload := PackedByteArray()
+	var overhead := var_to_bytes([[[payload]]]).size()
+	if payload.resize(Parts.MAX_DECODED_BLOCK - overhead) != OK:
+		return false
+	payload[0] = 17
+	payload[-1] = 41
+	var large := _block([[[payload]]])
+	if large.decoded_bytes != Parts.MAX_DECODED_BLOCK:
+		return false
+	var reader := Parts.PackedBlockSet.new()
+	var small := [{"id":1}, []]
+	reader.append_block(_block([small]))
+	reader.append_block(large)
+	if reader.record(0) != small or reader.record(1) != [[payload]]:
+		return false
+	if reader._cache.size() != 1 or reader._cache_bytes != Parts.MAX_DECODED_BLOCK:
+		return false
+	if not reader.matches_record(1, [[payload]]) or not reader._matches.is_empty():
+		return false
+	if reader.record(0) != small or reader._cache.has(1) or not _consistent(reader):
+		return false
+	var invalid := large.duplicate(false)
+	invalid.decoded_bytes += 1
+	return not Parts.PackedBlockSet.new().open({"schema":Parts.BLOCK_SCHEMA, "blocks":[invalid], "count":1})
+
+
+func _check_long_archive() -> bool:
+	var live := Parts.new()
+	for block in 128:
+		for offset in Parts.RECORDS_PER_BLOCK:
+			var id := block * Parts.RECORDS_PER_BLOCK + offset
+			if live.intern({"id":id}) != id:
+				return false
+		if not live._seal_head():
+			return false
+	var saved: Dictionary = live.export_blocks()
+	var reader := Parts.PackedBlockSet.new()
+	if not reader.open(saved):
+		return false
+	var required := PackedByteArray()
+	required.resize(reader.count)
+	var validation := Parts.validate_history_blocks(reader, required, {}, true)
+	if validation.is_empty() or reader.intern_index.size() != reader.count:
+		return false
+	var restored := Parts.new()
+	restored.adopt(reader, validation.buckets)
+	for pool: Parts in [live, restored]:
+		# Building the live index can already read a sealed block to
+		# disambiguate a hash collision. Count refills after warmup only.
+		var warmed := 0
+		for cycle in 1024:
+			for i in 12:
+				var id := i * 11 * Parts.RECORDS_PER_BLOCK + i
+				if pool.intern({"id":id}) != id:
+					return false
+			if cycle == 0:
+				warmed = pool._prefix._capacity_misses
+		if warmed == 0 or pool._prefix._capacity_misses != warmed or not _consistent(pool._prefix):
+			return false
+		for id in range(pool.size() - 1, -1, -1):
+			if pool.intern({"id":id}) != id:
+				return false
+		if not _consistent(pool._prefix) or pool.export_blocks() != saved:
+			return false
+	return true

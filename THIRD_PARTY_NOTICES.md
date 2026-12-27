@@ -15,3 +15,7 @@
 Windows 发行包保留完整的解码插件及对应声明。仓库包含 [插件源码摘录](dependencies/EIRTeam.FFmpeg/) 和 [许可原文](licenses/ffmpeg/EIRTeam-Plugin-MIT.txt)。
 
 历史开发工具引用的 [ethornell-rs 固定版本](https://github.com/xmoezzz/ethornell-rs/tree/3ee43dab43854e2f9c614dd1d26213e17911d877) 按该工作区 Cargo.toml 列出的 MPL-2.0 单独提供。涉及上游的文件保留原作者声明及对应许可。
+
+## 预览版开发与打包工具
+
+便携包另含 [Zig 0.14.1 运行库许可](licenses/Zig-MIT.txt)。离线更新开发工具通过 Python 的 cryptography 库进行签名和验证，按所装版本的 Apache-2.0 或 BSD-3-Clause 许可使用。

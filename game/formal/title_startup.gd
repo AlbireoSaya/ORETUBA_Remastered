@@ -69,16 +69,24 @@ func _ready() -> void:
 	$Title.set_status(status.text)
 	_hold_player_for_probe = "--formal-opening-probe=hold-until-handoff" in OS.get_cmdline_user_args()
 	_hold_player_for_bg01 = "--formal-opening-probe=hold-until-bg01" in OS.get_cmdline_user_args()
+	# Don't queue Continue on a new profile while the Player scripts load.
+	# Keep populated save directories off the first-frame scan.
+	var saves := Domain.save_root()
+	if not DirAccess.dir_exists_absolute(saves) or OpeningPlayer.blank_save_directory(saves):
+		_check_empty_slots()
 
 
 func _check_empty_slots() -> void:
 	# This is a negative proof only. Even damaged records need the full reader.
-	if TitleProgress.may_have_slots():
-		return
 	var button: Button = _artwork.get_node("Menu/Button2")
-	button.disabled = true
-	button.tooltip_text = "暂无可继续的进度"
-	_artwork.set_loading(1,false)
+	var empty := not TitleProgress.may_have_slots()
+	# Recheck when full preparation starts. A late file must return to
+	# pending admission, never enable a restore without the full reader.
+	if _load_failed or button.disabled == empty:
+		return
+	button.disabled = empty
+	button.tooltip_text = "暂无可继续的进度" if empty else ""
+	_artwork.set_loading(1, not empty)
 	_artwork._refresh()
 
 
@@ -198,6 +206,10 @@ func _process(_delta: float) -> void:
 	# presentation and UI resources can finish loading independently.
 	if _title_work == null and not _opening_requested and not _opening.active() \
 			and not _hold_player_for_probe and not _hold_player_for_bg01:
+		# Queue after the first chance for input, before the title data can
+		# overlap the peak memory of loading the player scene on desktop.
+		if not _player_requested and OS.get_name() in ["Linux", "Windows"]:
+			_request_player()
 		_title_work = _opening.prepare_full_title(get_tree(), DataPaths.root().simplify_path())
 		if _title_work != null:
 			_check_empty_slots()

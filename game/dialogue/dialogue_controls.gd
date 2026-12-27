@@ -28,7 +28,7 @@ var _hint := ""
 var _caption:Button
 var _marker:Label
 var _replay_active := false
-var _chapter:=Control.new()
+@onready var _chapter:=Control.new()
 var _ordinal:Label
 var _title_key:=""
 var _timer:=0.

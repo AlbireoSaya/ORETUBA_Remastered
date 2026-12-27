@@ -1,7 +1,9 @@
 extends Control
 
 const MotionBridgeScript := preload("res://motion/bridge.gd")
-var _motion_bridge := MotionBridgeScript.new()
+# A detached title candidate can be freed before _ready. Create the Node
+# helpers here and below only when their owner is about to attach them.
+@onready var _motion_bridge := MotionBridgeScript.new()
 
 const FX := preload("res://formal/ui/interface_audio.gd")
 const PreludeMoviePlay := preload("res://formal/prelude_main_movieplay.gd")
@@ -107,11 +109,11 @@ const PROFILE_WRITE_INTERVAL := 90
 var _slot_note: Label
 @onready var _confirm: H12Confirm = $Confirm
 
-var _ui := preload("res://formal/ui/player_ui.gd").new()
+@onready var _ui := preload("res://formal/ui/player_ui.gd").new()
 var _session: Session
 var _toolbar_input := PlayerToolbar.new()
 var _story_hud_primed := false
-var _completion := StoryCompletion.new()
+@onready var _completion := StoryCompletion.new()
 var _chapter_av_restore := ChapterAVRestore.new()
 var _presentation: Presentation
 var _stage_canvas: CanvasLayer
@@ -188,7 +190,7 @@ func _toggle_reference_audio(enabled:bool)->void:
 	_ui.system_hub.write_settings({RefAudioContext.SECTION:{"mode":_reference_audio_settings.mode}})
 
 
-var _navigation := Navigation.new()
+@onready var _navigation := Navigation.new()
 var _pending_prelude_choice_cursor := {}
 var _gallery_recall := GalleryRecall.new()
 var _flow_route_page := ""
@@ -275,7 +277,7 @@ var _raw_speaker := ""
 var _page_restore_offset := 0
 var _restore_choice_page := false
 var _restore_prompt_wait := false
-var _h12_chapter := preload("res://formal/ui/h12_chapter.gd").new()
+@onready var _h12_chapter := preload("res://formal/ui/h12_chapter.gd").new()
 var _prelude_confirm_inflight := false
 var _choice_clear_style := StyleBoxEmpty.new()
 var _chapter_modifier_keys: Dictionary = {}
@@ -436,6 +438,7 @@ func _load_all_ages_policy() -> void:
 	_all_ages = AgeRating.saved_preference()
 	_age_rating.configure(DataPaths.root())
 	_session.set_age_rating(_age_rating,_all_ages)
+	_presentation._stage.set_all_ages(_all_ages)
 	_age_screen = AgeIntermission.new()
 	add_child(_age_screen)
 	_age_screen.confirmed.connect(_confirm_age_intermission)
@@ -450,6 +453,7 @@ func request_age_mode(enabled: bool) -> bool:
 		return false
 	_all_ages = enabled
 	_session.set_age_rating(_age_rating,enabled)
+	_presentation._stage.set_all_ages(enabled)
 	if not enabled and _age_screen.visible:
 		_cancel_age_advance()
 	_navigation.age_mode_changed()
@@ -492,12 +496,34 @@ func _safe_age_stage(snapshot: Dictionary) -> Dictionary:
 	var stage: Dictionary = snapshot.get("stage",{})
 	if stage.is_empty() or _age_rating.stage_has_protected_asset(stage):
 		return {}
+	return _age_music(snapshot, stage.duplicate(true))
+
+
+func _age_music(snapshot: Dictionary, stage := {}) -> Dictionary:
 	var sounds: Dictionary = {}
 	var bgm: Dictionary = snapshot.get("sounds",{}).get("bgm",{})
 	if not bgm.is_empty():
 		sounds["bgm"] = bgm.duplicate(true)
-	return {"stage":stage.duplicate(true),"sounds":sounds,"voice":"",
+	return {"stage":stage,"sounds":sounds,"voice":"",
 		"bgm_successor":snapshot.get("bgm_successor","")}
+
+
+func _enter_mirror(state: Dictionary) -> void:
+	# Fresh entry just started 71. A chapter card, old save or live mode
+	# switch must discard the old pages, SE and voice but keep that music.
+	var carry := _age_carry
+	_age_carry = {}
+	if carry.is_empty() and state.get("step") != AgeRating.Bath.MIRROR_START:
+		carry = _age_music(_presentation.snapshot())
+	_action_token = null
+	_cinema_token = null
+	if not carry.is_empty() and not _presentation.restore(carry, false, {}, _reference(state)):
+		_presentation.clear_presentation()
+	var next: Dictionary = _session.confirm_age_intermission(state.token)
+	if next.get("token") == state.token:
+		_present({"kind":"blocked", "reason":AgeRating.NOTE})
+		return
+	_present(next)
 
 
 func _show_age_intermission() -> void:
@@ -601,7 +627,8 @@ func age_slot_metadata(record: Dictionary) -> Dictionary:
 	if not _all_ages or record.is_empty():
 		return record
 	var reference: Variant = record.get("source_reference")
-	if reference is Dictionary and not age_reference_locked(reference) and record.get("age_preview_safe") == true:
+	if reference is Dictionary and not age_reference_locked(reference) and record.get("age_preview_safe") == true \
+			and not AgeRating.Bath.preview_restricted(reference):
 		return record
 	var safe := record.duplicate()
 	safe.erase("texture")
@@ -1472,6 +1499,9 @@ func _present(state: Dictionary, restored := false) -> void:
 		_age_screen.retire()
 		_age_carry = {}
 	if _all_ages and state.get("kind") == "age_intermission":
+		if state.get("can_continue") == true and _age_rating.mirror_opening(_reference(state)):
+			_enter_mirror(state)
+			return
 		if _age_screen.visible and state.get("token") == _state.get("token"):
 			return
 		if not _age_screen.visible:
@@ -2508,10 +2538,14 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 		var interval: Dictionary = _age_rating.protected_interval(saved_ref)
 		var native: Dictionary = bookmark.runtime.get("native_cursor",{})
 		var native_without_return: bool = not native.is_empty() and saved_ref.get("source") not in ["NP","OTA"] 			and interval.get("native_resume",{}).is_empty()
-		if not from_slot or interval.get("resume",{}).is_empty() or native_without_return:
+		var mirror := _age_rating.mirror_opening(saved_ref)
+		if (not from_slot and not (mirror and chapter_bank)) or interval.get("resume",{}).is_empty() or native_without_return:
 			_age_resume_blocked = true
 			return false
-		if interval.get("carry_safe_stage",false):
+		if mirror:
+			var music := _age_music(bookmark.presentation)
+			age_restore_stage = _age_music(_chapter_av_restore.repair(music, saved_ref, bookmark.runtime.state.ot.flags))
+		elif interval.get("carry_safe_stage",false):
 			age_restore_stage = _safe_age_stage(bookmark.presentation)
 		bookmark = bookmark.merged({"presentation":{"stage":{},"sounds":{},"voice":""}},true)
 		prepared_line = {}
@@ -3281,7 +3315,8 @@ func _write_slot(key:String,checkpoint:Dictionary,expected:Dictionary={},complet
 	var summary := {"time": Time.get_datetime_string_from_system(false, true), "product": _current_product,
 		"line": _ui.reader.pages.full().left(180) if _state.get("kind") == "line" else str(_state.get("prompt", "请选择")).left(180)}
 	summary["source_reference"] = runtime.reference
-	summary["age_preview_safe"] = not _age_rating.stage_has_protected_asset(checkpoint.presentation.get("stage",{}))
+	summary["age_preview_safe"] = not AgeRating.Bath.preview_restricted(runtime.reference) \
+		and not _age_rating.stage_has_protected_asset(checkpoint.presentation.get("stage",{}))
 	_ui.system_hub.enrich(key,summary)
 	if completion.is_valid() and expected.is_empty() and _can_post_checkpoint():
 		var done:=_checkpoint_receipt.bind(_profile_revision,completion)

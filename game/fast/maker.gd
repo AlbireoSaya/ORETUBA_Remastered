@@ -4,8 +4,7 @@ extends CanvasLayer
 const NAME := &"wingless_maker"
 const CLIP := "Navel.mp4"
 const EXPECTED := "07dcd548dbe0931ae06e3a028ebbf6901b7ea2f913f7b3a2e0be9ddd4353aa89"
-const NATIVE := &"FFmpegVideoStream"
-const EXT := "res://addons/ffmpeg/ffmpeg.gdextension"
+const MovieStream := preload("res://ports/movie_stream.gd")
 var _plate: ColorRect
 var _movie: VideoStreamPlayer
 var _se: AudioStreamPlayer
@@ -19,23 +18,21 @@ var _mute_background := true
 var _end_at := -1
 var _fade := .82
 var _raw_gain := 1.
-var _path := ""
+var _stream: VideoStream
 var _bars:Array[ColorRect]=[]
 
 static func mount(root:Node,settings:ConfigFile)->void:
 	if DisplayServer.get_name()=="headless" or Engine.has_meta(&"wingless_movie_recording") or not Engine.get_write_movie_path().is_empty():return
 	var boot:=root.get_node_or_null("/root/WinglessBoot")
 	if boot==null or boot.has_meta(NAME):return
-	var file:=OS.get_executable_path().get_base_dir().path_join(CLIP)
+	var file:=preload("res://formal/data_paths.gd").content_dir().path_join(CLIP)
 	if not FileAccess.file_exists(file) or FileAccess.get_sha256(file)!=EXPECTED:return
-	if not ClassDB.class_exists(NATIVE):
-		if not FileAccess.file_exists(EXT):return
-		GDExtensionManager.load_extension(EXT)
-	if not ClassDB.can_instantiate(NATIVE):return
+	var stream:=MovieStream.open(file)
+	if stream==null:return
 	boot.set_meta(NAME,true)
 	var screen:=new()
 	screen.name="Maker"
-	screen._path=file
+	screen._stream=stream
 	screen._gain=clampf(float(settings.get_value("formal_ui","movie_volume",.70)),0.,1.)
 	screen._mute_background=settings.get_value("formal_ui","mute_unfocused",true)==true
 	boot.add_child(screen)
@@ -107,18 +104,17 @@ func _start()->void:
 		else:ready_frames=0
 		before=now
 	if _leaving or _done:return
-	var stream:=ClassDB.instantiate(NATIVE) as VideoStream
-	if stream==null:
-		_leave(.3)
-		return
-	stream.file=_path
-	_movie.stream=stream
+	_movie.stream=_stream
+	_stream=null
 	_opened=Time.get_ticks_msec()
 	_movie.play()
 	if not _movie.is_playing():_leave(.3)
 
 func _natural()->void:
 	if _done:return
+	if _movie.stream!=null and _movie.stream.get_meta(&"wingless_decode_failed",false):
+		_leave(.3)
+		return
 	# The stock movie ends on paper white. Hold the same backing while
 	# Godot retires the last decoder texture.
 	if _entered>=0:

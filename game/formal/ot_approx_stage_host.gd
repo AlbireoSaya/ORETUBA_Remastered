@@ -1,7 +1,7 @@
 extends RefCounted
 const FastArt := preload("res://fast/art.gd")
 const Pictures := preload("res://formal/ot_picture_calls.gd")
-const OtPortraitRestore := preload("res://formal/chapter_entry/ot_portrait_restore.gd")
+const ChapterPortraits := preload("res://formal/chapter_entry/dup26.gd")
 ## Approved approximate visual runtime. Original source state and media
 ## authorization live in Session and OtApproxProgram, not this renderer.
 const Groups=preload("res://ot_portrait_groups.gd")
@@ -77,20 +77,12 @@ func _adopt(location:Dictionary)->bool:
  # unowned stage may only seed its approximate visible page.
  var owned:bool=not stage._ot_visual_scope.is_empty() and not _chapter()._pending.is_empty()
  var typed_opening:bool=location.get("chapter01_visible_only_admission")==true
- # Align before cloning so a float32 round trip cannot strand a portrait
- # on the first page swap. An independent source spare stays untouched.
- OtPortraitRestore.align_capture(location,frame)
- var spare:Dictionary
- if typed_opening:
-  spare={"background":{},"layers":{},"layouts":{}}
- elif owned:
-  spare=_chapter()._pending.duplicate(true)
- else:
-  spare=frame.duplicate(true)
+ var ranks:=ChapterPortraits.align_capture(location,frame,stage._sprite_data)
+ var spare:Dictionary={"background":{},"layers":{},"layouts":{}} if typed_opening else (_chapter()._pending.duplicate(true) if owned else frame.duplicate(true))
  _seed_page(0,frame)
  _seed_page(1,spare)
  if not owned and not typed_opening:
-  OtPortraitRestore.restore_depth(location,frame,model)
+  ChapterPortraits.restore_depth(ranks,model)
  _chapter()._pending=spare
  stage._pending_background={}
  scope=wanted;stage._ot_visual_scope=wanted

@@ -125,6 +125,18 @@ static func prepare_private(path: String) -> RefCounted:
 	return catalog
 
 
+static func trim_active_cache() -> void:
+	# Private admission workers never publish here. Only trim the catalog
+	# already claimed by the presentation thread.
+	if _active_catalog == null or not Thread.is_main_thread():
+		return
+	var current: RefCounted = _active_catalog.get_ref()
+	if current != null:
+		current._textures.clear()
+		current._texture_order.clear()
+		current._pictures.trim_cache()
+
+
 func publish_prepared() -> RefCounted:
 	_active_root = root
 	_active_catalog = weakref(self)
