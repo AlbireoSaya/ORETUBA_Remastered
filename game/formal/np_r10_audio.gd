@@ -281,8 +281,13 @@ func _install(key: String, slot: Dictionary, position: float, start := true) -> 
 	var player := AudioStreamPlayer.new()
 	if key == str(VOICE_LANE):
 		player.bus = "FormalVoice"
-	elif Engine.has_meta(&"wingless_movie_recording") and key in ["0", "1"] and slot["stage"] in PAIR_STAGES:
-		player.set_meta("j1_story_music", "np:bgm:" + key)
+	elif key in ["0", "1"] and slot["stage"] in PAIR_STAGES:
+		if Engine.has_meta(&"wingless_movie_recording"):
+			player.set_meta("j1_story_music", "np:bgm:" + key)
+		else:
+			player.bus = "FormalMusic"
+	elif not Engine.has_meta(&"wingless_movie_recording"):
+		player.bus = "FormalEffect"
 	player.name = "NPR10Audio_%s_%d" % [key, _serial]
 	host.add_child(player)
 	player.stream = instance

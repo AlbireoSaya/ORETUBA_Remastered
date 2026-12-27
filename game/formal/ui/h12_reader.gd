@@ -200,6 +200,12 @@ func wait_for_voice() -> bool:
 	if host._prelude_active():
 		var channel:=_prelude_voice()
 		return channel!=null and channel.playing
+	if host._state.has("np_r10_sha256"):
+		# NP plays on its own lane. An already-read page can retire instantly,
+		# but Auto still waits for this page's matching voice request.
+		var body: Dictionary = host._state.get("line", host._state)
+		return not host._presentation.np_r10_can_retire_page(
+			host._reference(host._state), body.get("np_line", {}), {"pref_wait": true})
 	return host._chapter_voice_busy()
 
 func pending_choice() -> bool:

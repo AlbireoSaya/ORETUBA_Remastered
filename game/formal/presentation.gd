@@ -1,6 +1,8 @@
 extends Control
 const FastArchive := preload("res://fast/archive.gd")
 const FastArt := preload("res://fast/art.gd")
+const Rating := preload("res://formal/age_rating.gd")
+var _mirror_card: TextureRect
 
 const SavedAyaCG := preload("res://formal/ot_saved_aya_cg.gd")
 const PreludeMoviePlay := preload("res://formal/prelude_main_movieplay.gd")
@@ -1331,6 +1333,29 @@ func _await_batch(jobs: Array[Dictionary]) -> Dictionary:
 	return {"ok": true, "status": "complete", "members": receipts}
 
 
+func mirror_card(reference: Dictionary) -> void:
+	# A dialogue backdrop only. Leave the normal reader, pause, replay,
+	# auto and skip controls in charge of the real line and its voice.
+	if not Rating.Bath.mirror_dialogue(reference):
+		if _mirror_card != null:
+			_mirror_card.hide()
+		return
+	if _stage.get("all_ages") != true:
+		return
+	if _mirror_card == null:
+		_mirror_card = TextureRect.new()
+		_mirror_card.mouse_filter = MOUSE_FILTER_IGNORE
+		_mirror_card.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_mirror_card.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		_mirror_card.texture = Rating.card_texture()
+		add_child(_mirror_card)
+		_mirror_card.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+		_mirror_card.hide()
+	if not _mirror_card.visible:
+		_stage.clear()
+		_mirror_card.show()
+
+
 func show_line(location: Dictionary, line: Dictionary, continue_voice := true) -> void:
 	if not NpLegacyA06.in_scene(location) or line.has("np_line"):
 		_stage.retire_np_legacy_wave()
@@ -1553,8 +1578,13 @@ func _start_sound(channel: String, path: String, loop: bool, offset: float, volu
 		player.bus = "FormalMusic"
 		if Engine.has_meta(&"wingless_movie_recording"):
 			player.set_meta("j1_story_music", channel)
-	elif channel in ["otr:bgm", "otr:bgm:out"] and Engine.has_meta(&"wingless_movie_recording"):
-		player.set_meta("j1_story_music", channel)
+	elif channel in ["otr:bgm", "otr:bgm:out"]:
+		if Engine.has_meta(&"wingless_movie_recording"):
+			player.set_meta("j1_story_music", channel)
+		else:
+			player.bus = "FormalMusic"
+	elif channel.begins_with("otr:se:") and not Engine.has_meta(&"wingless_movie_recording"):
+		player.bus = "FormalEffect"
 	elif channel.begins_with("se:"):
 		player.bus = "FormalEffect"
 	player.stream = stream
@@ -2623,6 +2653,8 @@ func restore_otr_06c_bg20c(runtime: Dictionary,value: Dictionary,visit: Dictiona
 
 func capture_otr_20a_bookmark(runtime: Dictionary, value: Dictionary) -> void:
 	if not runtime.has("otr_20a_checkpoint_v1"):
+		if runtime.get("otr_visual_visit_v1",{}).get("scene")=="s03c_20a.tob":
+			_otr_live_visual.capture_20a_clock(runtime,value)
 		return
 	var pin:Dictionary = _otr_live_visual.capture_20a(self, runtime.otr_20a_checkpoint_v1, value)
 	if pin.is_empty():
@@ -2699,6 +2731,13 @@ func restore(value: Dictionary, replay_current_voice := false, legacy_context:Di
 		before_np_audio := Callable(), slot_stage := {}, resume_slot := Callable(), portrait_check := Callable()) -> bool:
 	if _catalog == null:
 		return false
+	# Muted navigation previews can originate from an unrestricted visit.
+	# Never send its old native pages to the texture resolver.
+	var mirror: bool = Rating.Bath.mirror_dialogue(source_reference) and _stage.get("all_ages") == true
+	if mirror:
+		value = {"stage":{}, "sounds":value.get("sounds",{}), "voice":value.get("voice",""),
+			"bgm_successor":value.get("bgm_successor","")}
+		slot_stage = {}
 	var prepared := _prepare_restore_value(value, source_reference)
 	if prepared.is_empty():
 		return false
@@ -2732,6 +2771,8 @@ func restore(value: Dictionary, replay_current_voice := false, legacy_context:Di
 		return false
 	if value.has("otr_20a_live_v1") and not _otr_live_visual.resume_20a(self, value, source_reference.get("otr_20a_resume",{})):
 		return false
+	if not source_reference.get("otr_20a_body",{}).is_empty():
+		_otr_live_visual.resume_20a_body(self, value, source_reference.otr_20a_body)
 	if value.get("np_r10_visual") is Dictionary and not _np_r10.restore(value.np_r10_visual, before_np_audio):
 		push_warning("NP 原位呈现书签资源或活动状态无法恢复")
 		return false
@@ -2745,6 +2786,8 @@ func restore(value: Dictionary, replay_current_voice := false, legacy_context:Di
 	OTAFullAudio.restore(self, value.get("ota_full_audio", {}))
 	var chapter_voice: Variant = value.get("ot_chapter_voice", {})
 	AudioOT.restore_chapter_voice(self, chapter_voice)
+	if mirror:
+		mirror_card(source_reference)
 	if _reference_audio_mode:
 		var se_state:Variant=value.get("ot_se_state",{})
 		if se_state is Dictionary:AudioSE.restore_state(self,se_state)
@@ -2832,6 +2875,8 @@ func restore(value: Dictionary, replay_current_voice := false, legacy_context:Di
 
 
 func clear_presentation(preserve_generation:=false,keep_song:=false) -> void:
+	if _mirror_card != null:
+		_mirror_card.hide()
 	_upcoming.close()
 	if not keep_song:_next_song.discard()
 	if not preserve_generation:

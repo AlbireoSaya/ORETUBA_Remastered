@@ -27,6 +27,11 @@ static func saved_preference() -> bool:
 	return config.load(SETTINGS) == OK and config.get_value("content","all_ages",false) == true
 
 
+static func card_texture() -> Texture2D:
+	var image := Image.load_from_file(preload("res://formal/data_paths.gd").root().path_join(PICTURE))
+	return ImageTexture.create_from_image(image) if image != null and image.get_size() == Vector2i(1600,1200) else null
+
+
 static func store_preference(enabled: bool) -> bool:
 	var config := ConfigFile.new()
 	config.set_value("content","all_ages",enabled)
@@ -175,6 +180,71 @@ func is_adult_gallery_entry(entry_id: String) -> bool:
 
 func stage_has_protected_asset(stage: Dictionary) -> bool:
 	return _has_protected_asset(stage)
+
+
+func presentation_locked(snapshot: Dictionary) -> bool:
+	# Native pages are siblings of the common stage, including pending layers.
+	if not ready:
+		return true
+	for field in ["stage", "ota_visual", "np_r10_visual"]:
+		var layer: Variant = snapshot.get(field, {})
+		if not layer is Dictionary or _has_protected_asset(layer):
+			return true
+	return false
+
+
+# The last published original action before each montage cut. An internal
+# TOB branch follows that action and has no presentation of its own.
+const OTA_MONTAGE_PRIOR := {
+	"ota:50_1:19425": "ota:50_1:19355",
+	"ota:50_1:20523": "ota:50_1:20439",
+}
+
+
+func live_ota_pages(snapshot: Dictionary, previous: Dictionary, gate: Dictionary) -> Dictionary:
+	# Only an uninterrupted, safe page advancing into a rated cut can supply
+	# native pixels. A saved position inside the cut cannot prove that origin.
+	if not ready or previous.get("kind") != "action" or gate.get("kind") != "age_intermission" \
+			or gate.get("source") != "OTA" or gate.get("scene") != "50_1" \
+			or gate.get("can_continue") != true or gate.get("carry_safe_stage") != true \
+			or not OTA_MONTAGE_PRIOR.has(gate.get("step")) or OTA_MONTAGE_PRIOR[gate.step] != previous.get("step") \
+			or not protected_interval(previous).is_empty():
+		return {}
+	for key in ["source", "scene", "epoch", "visit_id"]:
+		if not gate.get(key) is String or gate[key].is_empty() or previous.get(key) != gate[key]:
+			return {}
+	var interval := protected_interval(gate)
+	if interval.get("carry_safe_stage") != true or interval.start != gate.get("step") \
+			or _reference_scene(interval.resume) != _reference_scene(gate):
+		return {}
+	var native: Variant = snapshot.get("ota_visual")
+	if not native is Dictionary or native.get("schema") != 2 or native.get("front") not in [0, 1] \
+			or not native.get("pages") is Array or native.pages.size() != 2 \
+			or native.get("display") != {} or _has_protected_asset(native):
+		return {}
+	for page: Variant in native.pages:
+		if not page is Dictionary or not page.get("rows") is Dictionary \
+				or not _known_ota_picture(page.get("background"), gate.scene):
+			return {}
+		for row: Variant in page.rows.values():
+			if not row is Dictionary or not _known_ota_picture(row.get("asset", {}), gate.scene, row):
+				return {}
+	return native.duplicate(true)
+
+
+static func _known_ota_picture(asset: Variant, scene: String, row := {}) -> bool:
+	if not asset is Dictionary:
+		return false
+	if asset.is_empty():
+		return true
+	# OTA foregrounds keep the source key on the row, backgrounds on the asset.
+	var key: Variant = row.get("asset_key", asset.get("asset_key"))
+	var request: Variant = asset.get("image_selection_request")
+	return request is Dictionary and request.get("source") == "OTA" and request.get("scene") == scene \
+		and (request.get("role") == "background_image" if row.is_empty() else request.get("role") in ["foreground_image", "portrait_image"]) \
+		and key is String and not key.is_empty() and request.get("asset_key") == key and asset.get("asset_key", key) == key \
+		and asset.get("operation") == "file" and asset.get("files") is Dictionary \
+		and asset.files.get("main") is String and not asset.files.main.is_empty()
 
 
 func _has_protected_asset(value: Variant) -> bool:

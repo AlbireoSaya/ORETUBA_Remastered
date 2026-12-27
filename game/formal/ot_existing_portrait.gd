@@ -3,6 +3,7 @@ extends RefCounted
 ## A current native layer or registered incoming page must retain its exact producer.
 const Pictures := preload("res://formal/ot_picture_calls.gd")
 const NativeTransition := preload("res://formal/ot_approx_transition_adapter.gd")
+const LegacyPins := preload("res://formal/ot_legacy_portrait_pins.gd")
 const ROWS := {
 	"g08:ot_s01_06d:stage[21]": {
 		"geometry": {
@@ -450,6 +451,8 @@ const ROWS := {
 
 static func retained(location: Dictionary, action: Dictionary, stage, catalog) -> Dictionary:
 	var candidate: Dictionary = ROWS.get(location.get("step"),{})
+	if candidate.is_empty() and location.get("step") is String and not action.has("ot_recall_visit"):
+		candidate = LegacyPins.lookup(location.step)
 	if candidate.is_empty() or location.get("source") != "OT" or not location.get("epoch") is String \
 			or location.epoch.is_empty() or not location.get("visit_id") is String or location.visit_id.is_empty() \
 			or action.get("epoch") != location.epoch or action.get("visit_id") != location.visit_id \
@@ -490,6 +493,15 @@ static func retained(location: Dictionary, action: Dictionary, stage, catalog) -
 			or opacity <= 0.0:
 		return {}
 	var rect := Rect2(float(layer.rect[0]),float(layer.rect[1]),float(layer.rect[2]),float(layer.rect[3]))
+	if candidate.has("rects"):
+		# Projection to the viewport and back can round an edge by a
+		# fraction of a pixel. A moved, zoomed or mirrored pose is distinct.
+		if not candidate.rects.any(func(expected: Array) -> bool:
+			for i: int in 4:
+				if not is_finite(float(layer.rect[i])) or absf(float(layer.rect[i]) - expected[i]) > 0.001:
+					return false
+			return true):
+			return {}
 	if not rect.has_area() or not rect.intersects(Rect2(0,0,800,600)) or catalog.texture(asset) == null:
 		return {}
 	return {"ok":true,"status":"ot_retained_original_portrait","source_site":request.site,

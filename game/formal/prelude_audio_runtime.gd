@@ -9,6 +9,7 @@ const FormalBindings=preload("res://formal/prelude_formal_audio_bindings.gd")
 const StaticCatalog=preload("res://formal/prelude_audio_catalog.gd")
 const AdmittedCatalog=preload("res://formal/prelude_audio_admitted_catalog.gd")
 const SOURCE_RECORDS := 6024
+const INTRO_CALLBACK := &"prelude_intro_callback"
 var formal_bindings=FormalBindings.new()
 const ROLES_SHA="137b7bdec87bcc707236b8187f78ec650f126f3412015cd89f08c610e35c11af"
 const DIRECT=["bgm_request","bgm_wait","se_one_shot","se_one_shot_stop","se_loop_start","se_loop_stop","se_loop_fade_in","se_loop_fade_out","se_play_wait","se_fade_wait","se_body_request"]
@@ -199,12 +200,18 @@ func _player(ch:String)->AudioStreamPlayer:
  if is_instance_valid(p):return p
  p=AudioStreamPlayer.new()
  if ch=="5":p.bus="FormalVoice"
+ elif not Engine.has_meta(&"wingless_movie_recording"):
+  p.bus="FormalMusic" if ch in ["bgm","bgm_out"] else "FormalEffect"
  add_child(p);players[ch]=p;return p
 func player(ch:String)->AudioStreamPlayer:return players.get(ch)
 func _stop(ch:String,release:bool=false)->void:
  fades.erase(ch)
  var p:AudioStreamPlayer=players.get(ch)
  if is_instance_valid(p):
+  if p.has_meta(INTRO_CALLBACK):
+   var callback:Callable=p.get_meta(INTRO_CALLBACK)
+   if p.finished.is_connected(callback):p.finished.disconnect(callback)
+   p.remove_meta(INTRO_CALLBACK)
   p.stop()
   if release:p.stream=null
  if release:buffers.erase(ch);current_paths.erase(ch)
@@ -212,6 +219,8 @@ func _play(ch:String,pin:Dictionary,loop:bool,gain:float)->AudioStreamPlayer:
  var stream=decode(pin)
  if stream==null:return null
  _stop(ch,true)
+ return _install(ch,pin,stream,loop,gain)
+func _install(ch:String,pin:Dictionary,stream:AudioStreamOggVorbis,loop:bool,gain:float)->AudioStreamPlayer:
  var p=_player(ch);stream.loop=loop;p.stream=stream;p.volume_db=gain
  p.set_meta("prelude_audio_resolution",_resolution(pin))
  buffers[ch]=stream;current_paths[ch]=pin.sha256
@@ -241,7 +250,9 @@ func _fade_owner(ch:String,p:AudioStreamPlayer,stamp:int,ms:int,target:float,sto
    await get_tree().process_frame
   await get_tree().process_frame
   if not is_instance_valid(p):return
- while fades.get(ch,{}).get("serial")==stamp and p.playing and elapsed<float(ms):
+ # A paused player reports playing=false. A split track also owns the lane
+ # between the last intro sample and delivery of its finished signal.
+ while fades.get(ch,{}).get("serial")==stamp and elapsed<float(ms) and (p.playing or (paused and p.has_stream_playback()) or p.has_meta(INTRO_CALLBACK)):
   await get_tree().process_frame
   if not is_instance_valid(p):return
   if not paused:
@@ -253,10 +264,21 @@ func _fade_owner(ch:String,p:AudioStreamPlayer,stamp:int,ms:int,target:float,sto
  fades.erase(ch)
  if stop_at_end:p.stop();p.volume_db=restore
  else:p.volume_db=target
-func _finish_intro(stamp:int,p:AudioStreamPlayer,loop:Dictionary,gain:float)->void:
- if stamp!=bgm_serial or player("bgm")!=p or bgm_loop!=loop or loop.is_empty():return
- var q=_play("bgm",loop,true,gain)
- if q==null:push_warning("prelude_bgm_loop_decode_failed")
+func _arm_intro(ch:String,p:AudioStreamPlayer,loop:Dictionary,gain:float)->void:
+ var callback:=_finish_intro.bind(bgm_serial,p,loop,gain,ch)
+ p.set_meta(INTRO_CALLBACK,callback)
+ p.finished.connect(callback,CONNECT_ONE_SHOT)
+func _finish_intro(stamp:int,p:AudioStreamPlayer,loop:Dictionary,gain:float,ch:="bgm")->void:
+ if stamp!=bgm_serial or player(ch)!=p or loop.is_empty():return
+ if p.has_meta(INTRO_CALLBACK):p.remove_meta(INTRO_CALLBACK)
+ if (ch=="bgm" and bgm_loop!=loop) or (ch=="bgm_out" and not fades.has(ch)):return
+ var stream:=decode(loop)
+ if stream==null:
+  push_warning("prelude_bgm_loop_decode_failed")
+  return
+ # Reuse the player and its existing fade clock. A new request would
+ # cancel it, e.g. the 10s fade with a 9.33s intro in 03_03f.
+ _install(ch,loop,stream,true,p.volume_db if fades.has(ch) else gain)
 func _bgm(row:Dictionary,ctx:Dictionary)->Dictionary:
  var v:Array=row.raw_stack;var track:int=int(v[0]);var ms:int=int(v[1]);var repeat:bool=int(v[2])!=0
  if int(ctx.G177)!=0:return _receipt("source_restore_guard_skipped",row,ctx)
@@ -271,11 +293,13 @@ func _bgm(row:Dictionary,ctx:Dictionary)->Dictionary:
   for pin:Dictionary in row.media:
    if not _formal_ready(pin):return _bad("prelude_formal_BGM_asset_id_held")
    if decode(pin)==null:return _bad("prelude_bgm_exact_media_unavailable")
- bgm_track=track;bgm_serial+=1;var stamp=bgm_serial;bgm_loop={}
+ var prior_loop:=bgm_loop
+ bgm_track=track;bgm_serial+=1;bgm_loop={}
  _stop("bgm_out",true)
  var prior=player("bgm")
- if is_instance_valid(prior) and prior.playing and ms>0:
+ if is_instance_valid(prior) and (prior.playing or (paused and prior.has_stream_playback())) and ms>0:
   var old=_player("bgm_out");old.stream=prior.stream;old.volume_db=prior.volume_db
+  if not prior_loop.is_empty() and not old.stream.loop:_arm_intro("bgm_out",old,prior_loop,old.volume_db)
   old.play(prior.get_playback_position());old.stream_paused=paused
   buffers["bgm_out"]=old.stream;current_paths["bgm_out"]=current_paths.get("bgm","")
   _fade("bgm_out",ms,-100.0,true,old.volume_db)
@@ -285,9 +309,9 @@ func _bgm(row:Dictionary,ctx:Dictionary)->Dictionary:
  var pin:Dictionary=row.media[0];var split:bool=row.media.size()==2
  var p=_play("bgm",pin,repeat and not split,float(ctx.bgm_gain_db) if ms==0 else -100.0)
  if p==null:return _bad("prelude_bgm_decode_failed")
- if split:
+ if split and repeat:
   bgm_loop=row.media[1]
-  if repeat:p.finished.connect(func():_finish_intro(stamp,p,bgm_loop,float(ctx.bgm_gain_db)),CONNECT_ONE_SHOT)
+  _arm_intro("bgm",p,bgm_loop,float(ctx.bgm_gain_db))
  if ms>0:_fade("bgm",ms,float(ctx.bgm_gain_db),false,float(ctx.bgm_gain_db))
  return _receipt("source_bgm_playing",row,ctx,{"track":track,"fade_ms":ms,"loop_flag":repeat,"intro_loop_pair":split,"media_resolution":row.media.map(func(m):return _resolution(m))})
 func _same_visit(c:Dictionary,b:Dictionary)->bool:return c.get("epoch")==b.get("epoch") and c.get("visit_id")==b.get("visit_id") and c.get("scene")==b.get("scene")

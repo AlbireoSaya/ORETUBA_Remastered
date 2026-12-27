@@ -30,6 +30,8 @@ const BACKGROUNDS := {
 # The menu gives original entries precedence over three valid bank rows.
 const ORIGINAL := {"OTA:50_1": "flow_entry", "Prelude:p01_01a.sob": "prelude", "Prelude:p04_01a.sob": "prelude"}
 
+const INHERITED := ["OT:s01_14j1.sob", "OT:s03_21b.sob"]
+
 var menu := Menu.new()
 var program := Program.new()
 var pictures := Pictures.new()
@@ -37,6 +39,7 @@ var removed := [0, 0]
 var actors := [0, 0]
 var changed := 0
 var backgrounds := 0
+var inherited := 0
 var unchanged := 0
 
 
@@ -56,13 +59,14 @@ func _initialize() -> void:
 		if not _check_entry(id, menu._bookmarks._entries[id]):
 			printerr("Chapter bookmark failed ", id)
 			failed += 1
-	print("Chapter bookmark portraits=", changed, " backgrounds=", backgrounds, " unchanged=", unchanged,
+	print("Chapter bookmark portraits=", changed, " backgrounds=", backgrounds, " inherited=", inherited, " unchanged=", unchanged,
 			" removed(front,pending)=", removed, " actors(front,pending)=", actors, " failed=", failed)
-	if failed or changed != 36 or backgrounds != 11 or unchanged != 633 or removed != [49, 6] or actors != [51, 44]:
+	if failed or changed != 36 or backgrounds != 11 or inherited != 2 or unchanged != 631 or removed != [49, 6] or actors != [51, 44]:
 		return
-	if not _reject_changed_row() or bank_bytes != var_to_bytes(menu._bookmarks._entries):
-		printerr("Changed row accepted or cached bank modified")
-		return
+	for id: String in ["OT:s01_09c2.sob"] + INHERITED:
+		if not _reject_changed_row(id) or bank_bytes != var_to_bytes(menu._bookmarks._entries):
+			printerr("Changed row accepted or cached bank modified ", id)
+			return
 	quit(0)
 
 
@@ -81,6 +85,11 @@ func _check_entry(id: String, row: Dictionary) -> bool:
 	if row.kind == "bookmark" and (ticket.target != raw.runtime.reference or ticket.product != raw.product):
 		return false
 	var same := var_to_bytes(raw) == var_to_bytes(ticket[row.kind])
+	if id in INHERITED:
+		if same or not _expect_inherited(id, raw, ticket.bookmark):
+			return false
+		inherited += 1
+		return true
 	if BACKGROUNDS.has(id):
 		if same or not _expect_background(id, raw, ticket.bookmark):
 			return false
@@ -116,6 +125,51 @@ func _check_entry(id: String, row: Dictionary) -> bool:
 				page.layers[slot].asset.geometry.clear()
 				page.layers[slot].rect.clear()
 	return menu.selection(id, null, {}).get("bookmark") == raw
+
+
+# Derive the two poses from the last enabled page swaps, independently of
+# the migration's slot plan, and compare every byte outside the four layers.
+func _expect_inherited(id: String, raw: Dictionary, actual: Dictionary) -> bool:
+	var previous: String = raw.runtime.stage_entry_context.previous.scene
+	var swaps := []
+	for action: Dictionary in program._scene(previous).values():
+		if not program.enabled(action.args, raw.runtime.state.ot.flags):
+			continue
+		var ops: Array = action.operations
+		if ops.size() == 3 and ops[0].method == "copy_front_to_back" and ops[1].method == "actor" \
+				and ops[1].args.slot == 0 and ops[1].args.group == 1 and ops[2].method == "transition":
+			swaps.append(action)
+	if swaps.size() < 2:
+		return false
+	var stage: Dictionary = raw.presentation.stage
+	var live: Dictionary = actual.presentation.stage
+	for side: int in 2:
+		var swap: Dictionary = swaps[-1 - side]
+		var actor: Dictionary = swap.operations[1]
+		var key: String = actor.args.key
+		var source: Dictionary = actor.bindings[key]
+		var request := _request(previous, "0", source)
+		if request.get("site") != swap.origin_site.offset or request.asset_key != "OT:CHR.LPK/" + key.to_lower() + ".elg":
+			return false
+		var layers: Dictionary = stage.layers if side == 0 else stage.chapter01.pending.layers
+		var restored: Dictionary = live.layers if side == 0 else live.chapter01.pending.layers
+		if restored.keys() != ["0"] or layers.erase("0.0") != (side == 0 or id == "OT:s03_21b.sob"):
+			return false
+		var expected: Dictionary = layers.get("0", {})
+		if id == "OT:s03_21b.sob" and side == 0:
+			if not expected.is_empty() or _opening(raw.runtime.reference.scene)["0"].key != key:
+				return false
+			var g: Dictionary = source.geometry
+			expected = {"asset": source.duplicate(true), "canvas": [800, 600], "rect": g.native_origin + g.native_size,
+					"clip_to_canvas": true, "opacity": 1.0, "z": 20}
+		if expected.is_empty() or not Compare._same(expected.asset.files, source.files) \
+				or not Compare._same(expected.asset.geometry, source.geometry) or expected.asset.operation != source.operation:
+			return false
+		expected.asset.merge({"asset_key": request.asset_key, "image_selection_request": request, "ot_unified_picture": true})
+		if not Compare._same(expected, restored["0"]):
+			return false
+		layers["0"] = restored["0"]
+	return var_to_bytes(raw) == var_to_bytes(actual)
 
 
 func _background_page(id: String, stage: Dictionary) -> Dictionary:
@@ -235,22 +289,21 @@ func _request(previous: String, slot: String, asset: Dictionary) -> Dictionary:
 	return requests[0]
 
 
-func _reject_changed_row() -> bool:
-	const ID := "OT:s01_09c2.sob"
+func _reject_changed_row(id: String) -> bool:
 	var entries := menu._bookmarks._entries
-	var original: Dictionary = entries[ID]
+	var original: Dictionary = entries[id]
 	var raw: Dictionary = bytes_to_var(original.data.decompress(original.size, FileAccess.COMPRESSION_ZSTD))
 	# Still a valid Zstd stream and runtime. Only the compressed row pin
 	# should prevent this entry from being offered as a restored bookmark.
 	raw.presentation.test_field = true
-	if not Menu.BookmarkBank._runtime_matches(raw, ID, original.step, menu._directory.chapters[ID]):
+	if not Menu.BookmarkBank._runtime_matches(raw, id, original.step, menu._directory.chapters[id]):
 		return false
 	var encoded := var_to_bytes(raw)
 	var changed_row := original.duplicate()
 	changed_row.data = encoded.compress(FileAccess.COMPRESSION_ZSTD)
 	changed_row.size = encoded.size()
-	entries[ID] = changed_row
-	var rejected := menu.selection(ID, null, {})
-	entries[ID] = original
+	entries[id] = changed_row
+	var rejected := menu.selection(id, null, {})
+	entries[id] = original
 	return rejected.get("available") == false and not rejected.has("bookmark") \
-			and menu.selection(ID, null, {}).has("bookmark")
+			and menu.selection(id, null, {}).has("bookmark")

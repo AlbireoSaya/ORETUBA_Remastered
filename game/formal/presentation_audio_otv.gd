@@ -80,6 +80,7 @@ static func _fading(host,lane:String)->bool:
 static func _start(host,lane:String,descriptor:Dictionary,wave:AudioStreamWAV,offset:float,db:float)->AudioStreamPlayer:
  if host._muted or wave==null:return null
  var p:=AudioStreamPlayer.new()
+ if not Engine.has_meta(&"wingless_movie_recording"):p.bus="FormalMusic"
  p.stream=wave;p.volume_db=db
  p.set_meta(OWNER_META,descriptor.duplicate(true));p.set_meta("loop",descriptor.loop_enabled)
  p.set_meta("start_frame",Engine.get_process_frames());p.set_meta("start_offset",offset)

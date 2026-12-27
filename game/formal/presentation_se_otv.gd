@@ -83,6 +83,7 @@ static func _active(host,lane:String)->bool:
 static func _start(host,lane:String,t:Dictionary,w:AudioStreamWAV,offset:float,db:float)->AudioStreamPlayer:
  if host._muted or w==null:return null
  var p:=AudioStreamPlayer.new();p.stream=w;p.volume_db=db
+ if not Engine.has_meta(&"wingless_movie_recording"):p.bus="FormalEffect"
  p.set_meta(OWNER,t.duplicate(true));p.set_meta("loop",t.loop_enabled);p.set_meta("start_frame",Engine.get_process_frames());p.set_meta("start_offset",offset)
  host.add_child(p);host._audio[lane]=p;host._audio_paths[lane]=t.path
  if host._audio_suspended:

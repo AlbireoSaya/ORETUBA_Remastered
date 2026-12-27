@@ -103,6 +103,7 @@ void fragment(){
 }
 """
 var stage:Control
+const VisualOptions := preload("res://system/visual_options.gd")
 var camera:Dictionary={}
 var _pause_task:Dictionary={}
 var _snapshot_cache:Dictionary={}
@@ -517,7 +518,7 @@ func _sample_cameras(ms:float)->void:
   var v:=Vector2(lerpf(_noise_sample(k,0,int(c.seed)),_noise_sample(k+1,0,int(c.seed)),a)*2-1,lerpf(_noise_sample(k,1,int(c.seed)),_noise_sample(k+1,1,int(c.seed)),a)*2-1)*Vector2(c.x,c.y)*decay
   bg+=v
   if not c.background_only:layers+=v
- _camera_offset(bg,layers)
+ _camera_offset(VisualOptions.offset(bg),VisualOptions.offset(layers))
 func tick(delta:float)->void:
  if stage._paused:return
  var ms:=maxf(delta,0)*1000

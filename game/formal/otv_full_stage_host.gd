@@ -883,7 +883,7 @@ func _process(delta:float):
   var f:Dictionary=_quake.raw;var p:Array=f.Param
   var time:float=_quake.elapsed*60.0
   var dx:=sin(time*2.2)*float(p[0])/960.0;var dy:=cos(time*2.7)*float(p[1])/544.0
-  _mat.set_shader_parameter("quake_offset",Vector2(dx,dy))
+  _mat.set_shader_parameter("quake_offset",preload("res://system/visual_options.gd").offset(Vector2(dx,dy)))
   if _quake.elapsed>=_quake.duration:_quake={};_mat.set_shader_parameter("quake_offset",Vector2.ZERO)
  var blur:=0.0;var noise:=0.0;var wave:=0.0;var phase:=0.0;var zoom:=1.0;var zy:=0.5;var za:=0.0
  for key:String in _effects:

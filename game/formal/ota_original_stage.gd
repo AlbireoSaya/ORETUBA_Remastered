@@ -4,6 +4,7 @@ const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const Compiled := preload("res://formal/ota_compiled_program.gd")
 const BackgroundRestore := preload("res://formal/ota_background_restore.gd")
+const InheritedForeground := preload("res://formal/ota_inherited_foreground.gd")
 const StageOps := preload("res://formal/ota_stage_ops.gd")
 const StageDisplay := preload("res://formal/ota_stage_display_more.gd")
 const ExtraDisplay := preload("res://formal/ota_stage_extra_display.gd")
@@ -1237,6 +1238,7 @@ func restore(value: Dictionary, catalog, source_reference: Dictionary = {}) -> v
 			var peer: Dictionary = value.pages[1-index].get("rows",{}).get(key,{})
 			if row.get("asset") is Dictionary:
 				row["asset"] = _catalog.restore_ota_foreground(row["asset"], row, source_reference, peer, int(key) if key.is_valid_int() else -1)
+				row["asset"] = InheritedForeground.restore(_catalog, row, source_reference)
 	if value.get("foreground_order_revision", 0) == 0:
 		for page: Dictionary in _pages:
 			Foreground.restore_legacy_order(page.rows)

@@ -78,11 +78,15 @@ func bookmark_visit(bookmark: Dictionary, next_epoch: String, saved_visit: Dicti
 			return {}
 		if not marker.is_empty() and (marker.get("schema")!="otr-live-visual-bookmark/1" \
 				or marker.get("scene")!=ref.scene or marker.get("epoch")!=bookmark.epoch \
-				or marker.get("visit_id")!=bookmark.visit_id or marker.get("source_owner")!=owner):
+				or marker.get("visit_id")!=bookmark.visit_id or marker.get("source_owner")!=owner \
+				or (marker.get("aya_20a")=="legacy_line71" and ref.step!="line-71")):
 			return {}
-		# An external marker supplies no authority. All five source facts
-		# above must come from the actually admitted historical checkpoint.
-		var provenance := "legacy_line71" if ref.get("step")=="line-71" else "legacy_line2"
+		# The same linear route from the first wait owns the ordinary
+		# dialogue up to the white-page barrier. A bare historical line 71
+		# remains distinct from an actual visit saved at that boundary.
+		var provenance := "legacy_line2"
+		if ref.get("step")=="line-71" and marker.get("aya_20a") not in ["legacy_line2","fresh_named_19a"]:
+			provenance = "legacy_line71"
 		return _20a_visit(next_epoch,bookmark.visit_id,owner,provenance)
 	if bookmark.has(Late06C.RUNTIME_KEY):
 		return _read_06c_bg20c_visit(bookmark, r, accepted, marker, next_epoch)
@@ -193,7 +197,12 @@ static func _legacy_06c_visit(bookmark: Dictionary, r: Dictionary, accepted: Dic
 static func _legacy_20a_visit(bookmark: Dictionary, r: Dictionary, accepted: Dictionary) -> bool:
 	var ref: Dictionary = bookmark["reference"]
 	var step: String = ref.get("step","")
-	return (ref.get("scene")=="s03c_20a.tob" and step in ["line-2","line-71"]
+	# The old writer omitted the visual visit on lines 3..70, so its
+	# successor ran the generic sprite commands over the native actor bank.
+	# Session validates the real line and continuation. Never infer a
+	# post-G196 visit here; those require the separate art/audio checkpoint.
+	var number := step.trim_prefix("line-").to_int()
+	return (ref.get("scene")=="s03c_20a.tob" and number >= 2 and number <= 71 and step == "line-"+str(number)
 		and _20a_cursor(bookmark["native_cursor"])
 		and bookmark["state"].get("ot",{}).get("replay_context",{}).is_empty()
 		and _older_aya_opening_visit(bookmark,r,accepted,step)
@@ -471,6 +480,39 @@ func _same_20a_visit(a: Dictionary, b: Dictionary) -> bool:
 	return (a.get("scene")=="s03c_20a.tob" and a.get("scene")==b.get("scene")
 		and a.get("epoch")==b.get("epoch") and a.get("visit_id")==b.get("visit_id")
 		and a.get("source_owner")==b.get("source_owner"))
+
+
+func body_20a_restore(ref: Dictionary, visit: Dictionary, saved_epoch: String) -> Dictionary:
+	if (ref.get("source")!="OTR" or ref.get("scene")!="s03c_20a.tob" or ref.scene!=visit.get("scene")
+		or ref.get("epoch")!=visit.get("epoch") or ref.get("visit_id")!=visit.get("visit_id")
+		or visit.get("schema")!="otr-live-visual-bookmark/1" or saved_epoch.is_empty()
+		or visit.get("aya_20a") not in ["legacy_line2","legacy_line71","fresh_named_19a"]):
+		return {}
+	var target := int(str(ref.step).trim_prefix("line-"))
+	if (target < 4 or target > 71 or ref.step!="line-"+str(target)
+		or (visit.aya_20a=="legacy_line71" and target!=71)):
+		return {}
+	# r07 is linear before the white-page barrier. Start with the latest
+	# fully known pair of actor/background inputs, then apply only the
+	# visual rows that preceded this dialogue. No opcodes come from a save.
+	var base := {}
+	var rows := []
+	for program: Dictionary in _scene(ref.scene):
+		if not str(program.id).begins_with("otr-visual-20a:s03c_20a.tob:"):
+			continue
+		var line := int(str(program.after_line).trim_prefix("line-"))
+		if line >= target:
+			break
+		var pin: Dictionary = program.get("aya_prior_stage_repair",{})
+		if (pin.has("actors") and pin.has("background") and pin.get("after_line")==program.after_line
+			and pin.get("host_anchor")==program.host_anchor and pin.get("after_pc")==program.after_pc):
+			base = pin
+			rows.clear()
+		rows.append_array(program.source_records)
+	if base.is_empty() or rows.is_empty():
+		return {}
+	return {"context":visit.merged({"source":"OTR","actual_source_owner":true,"actual_source_cursor":true},true),
+		"base":base, "rows":rows, "step":ref.step, "saved_epoch":saved_epoch}
 
 
 func before_20a_G196(ref: Dictionary, live: Dictionary) -> bool:

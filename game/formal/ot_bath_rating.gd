@@ -2,9 +2,11 @@ extends RefCounted
 ## beta1 r05 omitted the OT bath sequence. Keep the mirror playable and
 ## distinguish the gallery's picture IDs from the stage's file digests.
 const BATH := "OT:s04_05d.sob"
+const BATH_START := "line-36"
 const MIRROR := "OT:s04_05h.sob"
 const MIRROR_START := "ot-approx:s04_05h.sob:692"
 const MIRROR_RESUME := "ot-approx:s04_05h.sob:4644"
+const MIRROR_DIALOGUE := ["line-78", "line-80", "line-82", "line-84", "line-86", "line-88", "line-90", "line-92"]
 const HIDDEN := 3
 const REFLECTION := 1
 const LAST_REFLECTION := 2
@@ -55,19 +57,19 @@ const PICTURES := {
 # skipped chapter does not play a single frame between two screens.
 static func bath_interval() -> Dictionary:
 	var steps := []
-	for slot in range(6, 33):
+	for slot in range(2, 33):
 		steps.append("g08:ot_s04_05d:stage[%d]" % slot)
 	var offsets := {
 		"native-bgm-": [3184, 11208, 12820, 18564, 18668],
-		"ot-approx:s04_05d.sob:": [3224, 3264, 3324, 3364, 5392, 5536, 5612, 5652, 5724, 5856, 6472, 6524, 6876,
+		"ot-approx:s04_05d.sob:": [2332, 2476, 3224, 3264, 3324, 3364, 5392, 5536, 5612, 5652, 5724, 5856, 6472, 6524, 6876,
 			7688, 8960, 10824, 11272, 11324, 11396, 11572, 11704, 11776, 11948, 12080,
 			12152, 12284, 12416, 12512, 12732, 12860, 12924, 12976, 13448, 13500, 16024,
 			16076, 16324, 16376, 16624, 17100, 17512, 17644, 18328, 18392, 18432, 18596,
 			18636, 18700],
 		"ot-cg-write:s04_05d.sob:": [3288, 5560, 6496, 6900, 7712, 8984, 10848, 11296, 12948, 13472, 16048, 16348,
 			16648, 17124],
-		"ot.g850:s04_05d.sob:": [3388, 3800, 5416, 6548, 11420, 12536, 13708],
-		"line-": [71, 74, 76, 78, 81, 83, 85, 87, 89, 91, 93, 95, 97, 99, 101, 103, 105, 107, 109,
+		"ot.g850:s04_05d.sob:": [2180, 2356, 2776, 3388, 3800, 5416, 6548, 11420, 12536, 13708],
+		"line-": [38, 41, 46, 49, 51, 53, 56, 58, 62, 71, 74, 76, 78, 81, 83, 85, 87, 89, 91, 93, 95, 97, 99, 101, 103, 105, 107, 109,
 			111, 113, 117, 125, 128, 130, 132, 134, 136, 138, 144, 146, 148, 152, 154, 156,
 			158, 160, 162, 164, 166, 170, 172, 174, 176, 178, 180, 182, 184, 186, 188, 190,
 			192, 194, 198, 200, 202, 204, 206, 208, 212, 214, 216, 218, 220, 222, 224, 226,
@@ -76,12 +78,12 @@ static func bath_interval() -> Dictionary:
 			328, 330, 332, 334, 336, 338, 340, 342, 344, 346, 348, 350, 352, 354, 362, 364,
 			369, 371, 375, 377, 379, 382, 386, 388, 390, 392, 395, 398, 400, 402, 404, 406,
 			408, 410],
-		"ot.se:s04_05d.sob:": [3500, 9564, 11816, 13200, 15928, 15960, 16944, 18480, 18744],
+		"ot.se:s04_05d.sob:": [2996, 3500, 9564, 11816, 13200, 15928, 15960, 16944, 18480, 18744],
 	}
 	for prefix: String in offsets:
 		for offset: int in offsets[prefix]:
 			steps.append(prefix + str(offset))
-	return {"ranges":[{"start":"g08:ot_s04_05d:stage[6]", "steps":steps,
+	return {"ranges":[{"start":BATH_START, "steps":steps,
 		"resume":{"source":"OT", "scene":"s04_05h.sob",
 			"step":"original-g864-clear-568"}}]}
 
@@ -93,10 +95,16 @@ static func mirror_interval() -> Dictionary:
 		"ot-cg-write:s04_05h.sob:780", "ot-cg-write:s04_05h.sob:2644"]
 	for pc in [756,808,2620,2672]:
 		steps.append("ot-approx:s04_05h.sob:%d" % pc)
-	for line in range(11,48,2) + range(52,93,2):
+	# The last exchange has no picture commands. Play the actual lines over
+	# the neutral card so line-92 itself authorizes the next transition.
+	for line in range(11,48,2) + range(52,78,2):
 		steps.append("line-%d" % line)
-	return {"ranges":[{"start":MIRROR_START, "steps":steps, "resume":MIRROR_RESUME,
-		"carry_source_predecessor":"line-92"}]}
+	return {"ranges":[{"start":MIRROR_START, "steps":steps, "resume":MIRROR_DIALOGUE[0]}]}
+
+
+static func mirror_dialogue(reference: Dictionary) -> bool:
+	return reference.get("source") == "OT" and reference.get("scene") == "s04_05h.sob" \
+		and reference.get("step") in MIRROR_DIALOGUE
 
 
 static func asset_rules() -> Dictionary:

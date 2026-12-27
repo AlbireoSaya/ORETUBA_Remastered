@@ -2,7 +2,10 @@ extends RefCounted
 
 # The source speaker tag remains the identity for voice settings, saves, and logs.
 # Project it only where a name is shown to the player.
+# Four anonymous OT lines use a single ideographic space as the entire name.
+const ANONYMOUS_SPACE := "\u3000"
 const LABELS := {
+	ANONYMOUS_SPACE: "",
 	"いづみ": "泉",
 	"いづみ？": "泉？",
 	"アリス": "爱丽丝",

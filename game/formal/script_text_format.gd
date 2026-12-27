@@ -4,6 +4,7 @@ extends RefCounted
 const SIZE_WORDS := ["-6", "-5", "-4", "4", "5", "6", "8", "10", "12", "15", "16", "20"]
 const BARE_SIZE_WORDS := ["-5", "8", "10", "15"]
 const Manuscript := preload("res://formal/manuscript.gd")
+const SpeakerDisplay := preload("res://formal/speaker_display.gd")
 
 static func current_line(ref: Dictionary) -> Dictionary:
 	return Manuscript.lookup(ref).duplicate()
@@ -74,7 +75,8 @@ static func project(source: String, text: String, speaker := "", node_id := "", 
 		projected["font_delta"] = 8
 	var body: String = projected.get("text", text)
 	var anonymous := false
-	if speaker.is_empty() and not step.is_empty() and node_id.begins_with(source + ":"):
+	if (speaker.is_empty() or speaker == SpeakerDisplay.ANONYMOUS_SPACE) \
+			and not step.is_empty() and node_id.begins_with(source + ":"):
 		var row := Manuscript.line(source, node_id.substr(source.length() + 1), step)
 		anonymous = row.get("text") == text and row.get("anonymous", false) == true
 	var formatted := dialogue_quotes(body, speaker, anonymous)

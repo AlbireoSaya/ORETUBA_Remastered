@@ -11,6 +11,9 @@ const STORY := "np-v101-bgi1539:data01100.arc:"
 const BLACK_LITERAL := "7b2817bf9b80e66d07f28095dcd1244590692778dc617a53cbd666ad280872ed"
 const WHITE_LITERAL := "07ee686b3ce29f11070f5edcd6f0da03659e67becfba76650c1c6b5ac079847a"
 const STAGE_TRANSITION_SCALE := 1.5
+const SHAKE_TICK_MS := 4
+const SHAKE_LEG := 7
+const VisualOptions := preload("res://system/visual_options.gd")
 const AUDIO_KINDS := ["audio.prepare_pair", "audio.enable_prepared_pair", "audio.fade_dispatch",
 	"audio.queue_dispatch", "audio.stop_request", "voice.original_1a8"]
 
@@ -90,6 +93,8 @@ func _ready() -> void:
 	# Keep the original face state for existing bookmarks, outside the shared reader's display.
 	_front_face.hide()
 	_credit_player = AudioStreamPlayer.new()
+	if not Engine.has_meta(&"wingless_movie_recording"):
+		_credit_player.bus = "FormalMusic"
 	add_child(_credit_player)
 	resized.connect(_fit)
 	_fit()
@@ -713,6 +718,9 @@ var _scene_changed := false
 
 
 func _capture_world() -> void:
+	if _quake_state.get("sustained", false):
+		_quake_state = {}
+		_set_quake_offset(Vector2.ZERO)
 	_event_background()
 	_clear_captured()
 	var color := _root_layer.duplicate() as ColorRect
@@ -831,6 +839,8 @@ func _install_actor(key: String, spec: Dictionary, staging := false) -> bool:
 	if actor == null:
 		actor = _picture(_layers)
 		_actor_nodes[key] = actor
+	if _sprite_motion.get(key, {}).get("sustained", false):
+		_sprite_motion.erase(key)
 	var previous := PortraitHooks.Pages.previous(actor)
 	if previous.is_empty():
 		previous = _portrait_before.get(key,{})
@@ -874,6 +884,12 @@ func _actor_pose(key: String, point: Vector2, opacity: float) -> void:
 
 
 func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[Dictionary], args: Dictionary) -> Dictionary:
+	# Check the source slot before looking up a live actor. A different empty
+	# slot is not an accepted no-op, and an occupied one owns a separate job.
+	if ticket.node == "a05_b0/CODE/2044" and not _integer_operands(operands, [5, 10, 7, -1, 0]):
+		return _reject(ticket, "np_actor_shake_arguments_unbound")
+	if ticket.node == "a05_b0/CODE/2516" and not _integer_operands(operands, [5, 300, 1]):
+		return _reject(ticket, "np_actor_shake_stop_unbound")
 	if operands.is_empty() or not _number(operands[0]):
 		return _reject(ticket, "np_actor_slot_unbound")
 	var key := str(int(operands[0]))
@@ -932,13 +948,26 @@ func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 				"same_original_producer": keeps_original, "from": _xy(start), "turnaround": _xy(point),
 				"returned_to": _actors[key].point, "one_leg_ms": each})
 		"shake_bustshot":
-			if operands.size() != 5:
+			if operands.size() != 5 or not _number(operands[3]):
 				return _reject(ticket, "np_actor_shake_arguments_unbound")
-			_sprite_motion[key] = {"elapsed_ms": 0.0, "origin": actor.point, "amplitude": [operands[1], operands[2]],
-				"duration_ms": 0x7fffffff if int(operands[3]) < 0 else int(operands[3]) * 100}
+			if int(operands[3]) < 0:
+				# The fourth signed operand holds this slot until the explicit stop.
+				# Shape 7 bounces vertically, it is not a displacement on the y axis.
+				if ticket.node != "a05_b0/CODE/2044":
+					return _reject(ticket, "np_actor_shake_arguments_unbound")
+				_sprite_motion[key] = {"elapsed_ms": 0.0, "origin": actor.point, "sustained": true}
+			else:
+				_sprite_motion[key] = {"elapsed_ms": 0.0, "origin": actor.point, "amplitude": [operands[1], operands[2]],
+					"duration_ms": int(operands[3]) * 100}
 		"stop_bustshot_shake":
 			var motion: Dictionary = _sprite_motion.get(key, {})
 			if not motion.is_empty():
+				if motion.get("sustained", false):
+					if ticket.node != "a05_b0/CODE/2516":
+						return _reject(ticket, "np_actor_shake_stop_unbound")
+					if not await _release_shake(motion, operands[1], args) \
+							or not is_same(_sprite_motion.get(key), motion):
+						return _reject(ticket, "np_actor_shake_stop_cancelled")
 				_sprite_motion.erase(key)
 				_actor_pose(key, _point(motion.origin), alpha)
 		_:
@@ -1013,17 +1042,60 @@ func _eye_out(duration_ms: float) -> void:
 		_eye_state = {}
 
 
+# The two indefinite NP tasks advance at 250 Hz. The first leg starts at
+# rest. Later screen legs cross zero, while the actor returns to its origin.
+static func _shake_sample(motion: Dictionary, peak: int, rebound: bool) -> int:
+	var tick := floori(float(motion.elapsed_ms) / SHAKE_TICK_MS)
+	if tick == 0:
+		return 0
+	var leg := floori(float(tick - 1) / SHAKE_LEG)
+	var phase := (tick - 1) % SHAKE_LEG + 1
+	var opposite := 0 if rebound else -peak
+	var start := 0 if leg == 0 else (peak if leg % 2 else opposite)
+	var target := opposite if leg % 2 else peak
+	var offset := start + int(float((target - start) * phase) / SHAKE_LEG)
+	if motion.has("release_tick"):
+		var progress := clampf(float(tick - motion.release_tick) / motion.release_length, 0.0, 1.0)
+		# Apply the 8-bit gain after interpolation, including the signed shift.
+		offset = (offset * (256 - floori(progress * 256))) >> 8
+	return offset
+
+
+func _release_shake(motion: Dictionary, duration: float, args: Dictionary) -> bool:
+	var timing := _motion_timing(args, int(_effective_time(duration, args)))
+	var steps := floori(float(timing.duration_ms) / SHAKE_TICK_MS)
+	if steps <= 0:
+		return true
+	motion.release_tick = floori(float(motion.elapsed_ms) / SHAKE_TICK_MS)
+	motion.release_length = steps
+	return await _elapsed(steps * SHAKE_TICK_MS)
+
+
+func _set_quake_offset(offset: Vector2) -> void:
+	_layers.position = offset
+	_background_image.position = _point(_background.get("point")) + offset
+
+
 func _quake(ticket: Dictionary, rule: String, operands: Array, args: Dictionary) -> Dictionary:
-	if rule == "stop_quake" and operands.size() == 2:
-		var prior := _layers.position
+	if rule == "stop_quake":
+		if ticket.node != "a02_b0/CODE/23448" or not _integer_operands(operands, [300, 1]):
+			return _reject(ticket, "np_quake_stop_unbound")
+		if _quake_state.get("sustained", false):
+			var motion := _quake_state
+			if not await _release_shake(motion, operands[0], args) or not is_same(motion, _quake_state):
+				return _reject(ticket, "np_quake_stop_cancelled")
 		_quake_state = {}
-		if not await _animate(_effective_time(float(operands[0]), args), func(p: float) -> void: _layers.position = prior * (1.0 - p)):
-			return _reject(ticket, "np_quake_stop_cancelled")
+		_set_quake_offset(Vector2.ZERO)
 		return _pass(ticket, "accepted", {"released": true})
-	if operands.size() not in [3, 6]:
+	if ticket.node == "a02_b0/CODE/22916" or operands.size() == 6:
+		if ticket.node != "a02_b0/CODE/22916" or not _integer_operands(operands, [250, 6, 0, 0, -1, 1]):
+			return _reject(ticket, "np_quake_arguments_unbound")
+		_quake_state = {"elapsed_ms": 0.0, "owner": ticket.node, "sustained": true}
+	elif operands.size() == 3:
+		_quake_state = {"elapsed_ms": 0.0, "amplitude": [operands[0], operands[1]],
+			"duration_ms": float(operands[2]) * 100.0, "owner": ticket.node}
+	else:
 		return _reject(ticket, "np_quake_arguments_unbound")
-	_quake_state = {"elapsed_ms": 0.0, "amplitude": [operands[0], operands[1]],
-		"duration_ms": float(operands[2]) * 100.0, "owner": ticket.node}
 	return _pass(ticket, "accepted", {"active_background": not _background.is_empty(), "active_actor_slots": _actors.keys()})
 
 
@@ -1181,6 +1253,11 @@ func _notification(what: int) -> void:
 
 
 func _ending_motion_timing(args: Dictionary) -> Dictionary:
+	return _motion_timing(args, 293800)
+
+
+# Both stop commands and the ending use the original motion time gate.
+func _motion_timing(args: Dictionary, duration: int) -> Dictionary:
 	var source := _live_state(args)
 	var input_allowed: bool = source.get("ending_skip_input_gate", false) == true
 	# Original IPL sets WORD32 to 1, C+228 and DWORD600 to zero on a normal cold run.
@@ -1189,7 +1266,7 @@ func _ending_motion_timing(args: Dictionary) -> Dictionary:
 	var instant_override: int = int(source.get("endroll_override_600", 0))
 	var fast_held := _roll_has_front_input() and not _ctrl_held.is_empty()
 	var immediate := input_allowed and ((mode_switch == 0 and word32 == 0) or instant_override != 0 or fast_held)
-	return {"duration_ms": 0 if immediate else 293800, "input_allowed": input_allowed,
+	return {"duration_ms": 0 if immediate else duration, "input_allowed": input_allowed,
 		"instant_by_held_ctrl": immediate and fast_held}
 
 
@@ -1387,25 +1464,32 @@ func _process(delta: float) -> void:
 		_background.point = _xy(_background_image.position)
 		if progress == 1.0:
 			_scroll = {}
+	_advance_shakes(step)
+
+
+func _advance_shakes(step: float) -> void:
 	for key: String in _sprite_motion.keys():
 		var motion: Dictionary = _sprite_motion[key]
 		motion.elapsed_ms += step
 		var point := _point(motion.origin)
-		if float(motion.elapsed_ms) >= float(motion.duration_ms):
+		if motion.get("sustained", false):
+			point += VisualOptions.offset(Vector2(0, _shake_sample(motion, 22, true)))
+		elif float(motion.elapsed_ms) >= float(motion.duration_ms):
 			_sprite_motion.erase(key)
 		else:
-			point += _point(motion.amplitude) * sin(float(motion.elapsed_ms) * TAU / 110.0)
+			point += VisualOptions.offset(_point(motion.amplitude) * sin(float(motion.elapsed_ms) * TAU / 110.0))
 		_actor_pose(key, point, float(_actors[key].opacity))
 	if not _quake_state.is_empty():
 		_quake_state.elapsed_ms += step
 		var point := Vector2.ZERO
-		if float(_quake_state.elapsed_ms) >= float(_quake_state.duration_ms):
+		if _quake_state.get("sustained", false):
+			point.x = _shake_sample(_quake_state, -14, false)
+		elif float(_quake_state.elapsed_ms) >= float(_quake_state.duration_ms):
 			_quake_state = {}
 		else:
 			point = _point(_quake_state.amplitude) * sin(float(_quake_state.elapsed_ms) * TAU / 110.0)
-		point = preload("res://system/visual_options.gd").offset(point)
-		_layers.position = point
-		_background_image.position = _point(_background.get("point")) + point
+		point = VisualOptions.offset(point)
+		_set_quake_offset(point)
 
 
 func snapshot() -> Dictionary:
@@ -1522,6 +1606,8 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	_scroll = value.scroll.duplicate(true)
 	_sprite_motion = value.sprite_motion.duplicate(true)
 	_quake_state = value.quake.duplicate(true)
+	# A restored stage can stay paused until the player resumes reading.
+	_advance_shakes(0.0)
 	_face_state = value.face_state.duplicate(true)
 	_source_meta = value.meta.duplicate(true)
 	if _face_state.get("status") in ["displayed_highres", "displayed_original"] and not _restore_displayed_face():
@@ -1640,7 +1726,7 @@ func reset() -> void:
 	_credit_player.stop()
 	_credit_player.stream = null
 	_root_layer.color = Color.BLACK
-	_layers.position = Vector2.ZERO
+	_set_quake_offset(Vector2.ZERO)
 	hide()
 
 
