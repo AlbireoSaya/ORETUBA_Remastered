@@ -38,6 +38,22 @@ python -B tools/test_portable_release.py -v
 & $env:GODOT --headless --audio-driver Dummy --script .\tools\ot_chapter_portraits_check.gd -- "$work\Wingless.pck" "$env:WINGLESS_DATA\formal_data"
 ```
 
+### 背景恢复回归（可选）
+
+完成第 1 节后即可直接测试 `game` 源码。请保留原始 beta1 的完整目录，包括 `formal_data` 及其同级的剧情和音频数据库。
+
+```powershell
+$checks = 'test_chapter_bookmarks', 'test_ot_background', 'test_ota_background_restore',
+          'test_age_background', 'test_legacy_background',
+          'audit_story_background', 'audit_continuous_background'
+foreach ($check in $checks) {
+    & $env:GODOT --headless --single-threaded-scene --audio-driver Dummy --path game --script "../tools/$check.gd" -- "--formal-data-root=$env:WINGLESS_DATA\formal_data"
+    if ($LASTEXITCODE -ne 0) { throw "背景回归失败 $check" }
+}
+```
+
+前三项核对书签改动范围及本篇和后日谈的选章背景。接下来两项检查直接选章和连播时的全年龄跳段接续，以及旧版黑白转场是否误盖背景。最后两项检查六个来源的选章入口、场景连接和图像解码。部分旧图请求可能已由其他演出接管，不能按未绑定请求数推算黑屏次数。请在实机复查章首、举牌后和换景时的画面与声音。
+
 ## 3　打包并试运行
 
 [便携包工具](../tools/portable_release.py)从 `--clients` 目录读取新生成的 `Wingless.pck`，从 `--runtime` 目录读取原始程序、DLL、配置、许可和游戏数据。用 `--only` 逐个生成 Windows 程序包及四份共用数据包。

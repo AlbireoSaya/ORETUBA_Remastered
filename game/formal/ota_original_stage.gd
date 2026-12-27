@@ -3,6 +3,7 @@ const PortraitHooks := preload("res://motion/actors/hooks.gd")
 const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const Compiled := preload("res://formal/ota_compiled_program.gd")
+const BackgroundRestore := preload("res://formal/ota_background_restore.gd")
 const StageOps := preload("res://formal/ota_stage_ops.gd")
 const StageDisplay := preload("res://formal/ota_stage_display_more.gd")
 const ExtraDisplay := preload("res://formal/ota_stage_extra_display.gd")
@@ -1230,6 +1231,7 @@ func restore(value: Dictionary, catalog, source_reference: Dictionary = {}) -> v
 			page["background"] = _catalog.restore_picture_asset(page["background"], "background_image", "OTA")
 			if source_reference.get("source") == "OTA":
 				page["background"] = _catalog.restore_platform_snapshot(page["background"], "OTA", "ota_saved_page_background")
+				page["background"] = BackgroundRestore.restore(_catalog, page["background"], source_reference)
 		for key: String in page.get("rows", {}):
 			var row: Dictionary = page.rows[key]
 			var peer: Dictionary = value.pages[1-index].get("rows",{}).get(key,{})

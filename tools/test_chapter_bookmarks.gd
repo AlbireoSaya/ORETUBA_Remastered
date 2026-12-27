@@ -5,6 +5,7 @@ const Paths := preload("res://formal/data_paths.gd")
 const Menu := preload("res://formal/cleared_chapter_select.gd")
 const Program := preload("res://formal/ot_approx_program.gd")
 const Pictures := preload("res://formal/unified_picture_store.gd")
+const Compare := preload("res://formal/chapter_missing_pictures.gd")
 
 # Keep the reviewed scope independent of the repair table. The visual program
 # and the picture library below supply the expected actors and request IDs.
@@ -16,6 +17,16 @@ const SCENES := [
 	"s02_06d", "s02_07b", "s02_09g1", "s02_09g2", "s02_10d1", "s03_03c1",
 	"s03_03c2", "s03_03j1", "s03_03j2", "s03_03k", "s03_05d1", "s03_05d2",
 ]
+# Independently identify the affected pages and their source picture calls.
+const BACKGROUNDS := {
+	"OT:s01_01a.sob": [628, "ef05a"], "OT:s01_02a.sob": [628, "ef05a"],
+	"OT:s01_08d3.sob": [31048, "miy03"],
+	"OT:s01_14g1.sob": [3900, "bg36a"], "OT:s01_14i.sob": [3900, "bg36a"],
+	"OT:s02_05b.sob": [12520, "hiy05"], "OT:s02_05c.sob": [12520, "hiy05"],
+	"OT:s02_09d1.sob": [13600, "hiy01"],
+	"OT:s04_06j1.sob": [15744, "bg70"], "OT:s04_06j2.sob": [15744, "bg70"],
+	"OT:s02_10a.sob": [748, "ef05b"],
+}
 # The menu gives original entries precedence over three valid bank rows.
 const ORIGINAL := {"OTA:50_1": "flow_entry", "Prelude:p01_01a.sob": "prelude", "Prelude:p04_01a.sob": "prelude"}
 
@@ -25,6 +36,7 @@ var pictures := Pictures.new()
 var removed := [0, 0]
 var actors := [0, 0]
 var changed := 0
+var backgrounds := 0
 var unchanged := 0
 
 
@@ -44,9 +56,9 @@ func _initialize() -> void:
 		if not _check_entry(id, menu._bookmarks._entries[id]):
 			printerr("Chapter bookmark failed ", id)
 			failed += 1
-	print("Chapter bookmarks changed=", changed, " unchanged=", unchanged,
+	print("Chapter bookmark portraits=", changed, " backgrounds=", backgrounds, " unchanged=", unchanged,
 			" removed(front,pending)=", removed, " actors(front,pending)=", actors, " failed=", failed)
-	if failed or changed != 36 or unchanged != 644 or removed != [49, 6] or actors != [51, 44]:
+	if failed or changed != 36 or backgrounds != 11 or unchanged != 633 or removed != [49, 6] or actors != [51, 44]:
 		return
 	if not _reject_changed_row() or bank_bytes != var_to_bytes(menu._bookmarks._entries):
 		printerr("Changed row accepted or cached bank modified")
@@ -69,6 +81,11 @@ func _check_entry(id: String, row: Dictionary) -> bool:
 	if row.kind == "bookmark" and (ticket.target != raw.runtime.reference or ticket.product != raw.product):
 		return false
 	var same := var_to_bytes(raw) == var_to_bytes(ticket[row.kind])
+	if BACKGROUNDS.has(id):
+		if same or not _expect_background(id, raw, ticket.bookmark):
+			return false
+		backgrounds += 1
+		return true
 	if not id.begins_with("OT:") or id.trim_prefix("OT:").trim_suffix(".sob") not in SCENES:
 		if same:
 			unchanged += 1
@@ -99,6 +116,46 @@ func _check_entry(id: String, row: Dictionary) -> bool:
 				page.layers[slot].asset.geometry.clear()
 				page.layers[slot].rect.clear()
 	return menu.selection(id, null, {}).get("bookmark") == raw
+
+
+func _background_page(id: String, stage: Dictionary) -> Dictionary:
+	match id:
+		"OT:s01_02a.sob":
+			return stage.chapter01.pending
+		"OT:s02_10a.sob":
+			return stage.ot_approx_stage.transition.active.new_frame
+	return stage
+
+
+func _expect_background(id: String, raw: Dictionary, actual: Dictionary) -> bool:
+	var site: int = BACKGROUNDS[id][0]
+	var key := "OT:PIC.LPK/%s.elg" % BACKGROUNDS[id][1]
+	var owner: String = raw.runtime.stage_entry_context.previous.scene
+	if id in ["OT:s01_01a.sob", "OT:s02_10a.sob"]:
+		owner = raw.runtime.reference.scene
+	var requests := pictures.exact_requests_at("OT", owner, site, key)
+	if requests.size() != 1 or pictures.selection_record(requests[0]).get("status") != "admitted_rendition":
+		return false
+	var page := _background_page(id, raw.presentation.stage)
+	var expected: Dictionary = page.background.duplicate(true)
+	if requests[0].role != "overlay_effect":
+		var action: Dictionary = program._scene(owner).get("ot-approx:%s:%d" % [owner, site], {})
+		if action.is_empty() or not program.enabled(action.args, raw.runtime.state.ot.flags):
+			return false
+		var args := {"canvas": [800, 600], "rect": [0, 0, 800, 600]}
+		if id == "OT:s02_09d1.sob":
+			args["ot_approx_bg_effects"] = {"processing_word": 1,
+				"transform": {"angle_degrees": 0, "center": [255, 65], "offset": [0, 0], "scale": 1}}
+		expected = {"asset": action.operations[0].bindings[key].duplicate(true), "args": args}
+	expected.asset["image_selection_request"] = requests[0]
+	expected.asset["ot_unified_picture"] = true
+	var observed: Dictionary = _background_page(id, actual.presentation.stage).background
+	# JSON and binary descriptors use different numeric types. Compare every
+	# field there, then require byte equality for everything outside this page.
+	if not Compare._same(observed, expected):
+		return false
+	page.background = observed
+	return var_to_bytes(raw) == var_to_bytes(actual)
 
 
 # Read the conditional redraw as evidence only. Never enable its flags.

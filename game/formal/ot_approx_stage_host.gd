@@ -607,6 +607,24 @@ var _suffix_stage_attested:Dictionary={}
 func _suffix_stage_context(row:Dictionary,location:Dictionary)->Dictionary:
  var m:Dictionary=row.get("source_suffix_scope",{})
  return {"scene":location.scene,"epoch":location.epoch,"visit_id":location.visit_id,"seed_id":m.get("seed_id"),"seed_wait_id":m.get("seed_wait_id"),"instance":stage.get_instance_id()}
+
+# An all-ages handoff has no surviving picture from the protected interval.
+# Require a bound, independent background and verify its actual target on
+# the matching wait. Neither action certifies the original suffix owner.
+func _age_pair_role(row:Dictionary,location:Dictionary,pair:Dictionary)->String:
+ if pair.get("scene")!=location.scene or pair.get("epoch")!=location.epoch or pair.get("visit")!=location.visit_id \
+  or row.id!=location.step or pair.get("prior")!=row.get("approx_source_predecessor") \
+  or pair.get("scope")!=row.get("source_suffix_scope") or row.operations.size()!=1:return ""
+ var op:Dictionary=row.operations[0]
+ var spec:Dictionary=op.args.get("spec",{})
+ if row.id==pair.get("first") and op.method=="transition" and spec.get("helper")==108336 and row.approx_chain==[]:
+  var key:String=spec.get("prepare_asset_key","")
+  if key.begins_with("OT:PIC.LPK/bg") and op.get("bindings",{}).has(key) \
+   and not spec.has("prepared_by_source") and not spec.has("prepare_asset_key_from"):return "age_shot"
+ if row.id==pair.get("wait") and op.method=="transition_wait" and spec.get("helper")==105816 \
+  and row.approx_chain==[pair.get("first")]:return "age_wait"
+ return ""
+
 # Only the source-proved post-menu group0 wait. No adopting/rebinding pages or
 # completing an unrelated transition, and no successful unknown-owner receipt.
 func post_choice_admission(location:Dictionary)->Dictionary:
@@ -641,11 +659,16 @@ func run(row:Dictionary,location:Dictionary,actual_flags:Dictionary,actual_catal
  if not _paired_pending.is_empty() and _paired_pending.context!=_pair_context(location):_paired_pending={}
  var suffix:Dictionary=row.get("source_suffix_scope",{})
  var role:String=suffix.get("role","")
+ if location.has("age_visual_pair"):
+  if role!="member":return _pair_fallback("unexpected_age_visual_pair",row)
+  role=_age_pair_role(row,location,location.age_visual_pair)
+  if role.is_empty():return _pair_fallback("invalid_age_visual_pair",row)
+  suffix={"seed_id":location.age_visual_pair.first,"seed_wait_id":location.age_visual_pair.wait}
  if not role.is_empty():
-  if role in ["seed_prefix","seed"]:
+  if role in ["seed_prefix","seed","age_shot"]:
    if not _paired_pending.is_empty():return _pair_fallback("approx_suffix_previous_owner_unsettled",row)
    _suffix_stage_attested={}
-  if role=="seed_wait" and not _pair_wait_ready({"id":row.id,"paired_shot_id":suffix.seed_id},location):
+  if role in ["seed_wait","age_wait"] and not _pair_wait_ready({"id":row.id,"paired_shot_id":suffix.seed_id},location):
    _paired_pending={};_suffix_stage_attested={}
    return _pair_fallback("approx_suffix_seed_receipt_missing",row)
   if role=="member" and (_suffix_stage_attested!=_suffix_stage_context(row,location) or scope!=_scope(location) or stage._ot_visual_scope!=scope):
@@ -693,17 +716,18 @@ func run(row:Dictionary,location:Dictionary,actual_flags:Dictionary,actual_catal
    task["post_choice_source_registration"]=ticket
    _post_choice_receipt={"ticket":ticket,"source":"OT","scene":"s01_02c.sob","step":"native-choice-15612","source_registration_pc":14476,"epoch":location.get("epoch"),"visit_id":location.get("visit_id")}
  var result:Dictionary={"ok":true,"status":"ot_stage_approx_complete","program_id":row.id,"fidelity":"approximate_preview","receipts":receipts,"approximation_notes":approximation_notes.duplicate()}
- if role=="seed":
+ if role in ["seed","age_shot"]:
   _suffix_stage_attested={}
   _paired_pending={"shot_id":row.id,"wait_id":suffix.seed_wait_id,"context":_pair_context(location),"instance":stage.get_instance_id(),"owner":transition.port.clock.serial,"target":_pending_target()}
   if _paired_pending.target.is_empty():_paired_pending={};return _pair_fallback("approx_suffix_target_unbound",row)
-  result["suffix_seed_started"]=suffix.seed_wait_id
- elif role=="seed_wait":
+  if role=="seed":result["suffix_seed_started"]=suffix.seed_wait_id
+ elif role in ["seed_wait","age_wait"]:
   var matched:bool=not transition.is_active() and _pair_wait_ready({"id":row.id,"paired_shot_id":suffix.seed_id},location)
   _paired_pending={}
   if not matched:_suffix_stage_attested={};return _pair_fallback("approx_suffix_settled_target_unproved",row)
-  _suffix_stage_attested=_suffix_stage_context(row,location)
-  result["suffix_seed_settled"]=suffix.seed_id
+  if role=="seed_wait":
+   _suffix_stage_attested=_suffix_stage_context(row,location)
+   result["suffix_seed_settled"]=suffix.seed_id
  return result
 func tick(delta:float)->void:
  if not active() or catalog==null or stage._paused:return

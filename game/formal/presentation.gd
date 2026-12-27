@@ -6,6 +6,7 @@ const SavedAyaCG := preload("res://formal/ot_saved_aya_cg.gd")
 const PreludeMoviePlay := preload("res://formal/prelude_main_movieplay.gd")
 const NpLegacyA06 := preload("res://formal/np_legacy_a06_visual.gd")
 const OtExistingPortrait := preload("res://formal/ot_existing_portrait.gd")
+const OtLegacyBackground := preload("res://formal/ot_legacy_background.gd")
 const Pictures := preload("res://formal/ot_picture_calls.gd")
 const SavedAsu02h := preload("res://formal/ot_saved_asu02h_restore.gd")
 const Zz04 := preload("res://formal/ot_zz04_picture.gd")
@@ -78,6 +79,7 @@ const OTAChapterAudio = preload("res://formal/side_ota_chapter_audio.gd")
 const OTNativeEye := preload("res://formal/ot_native_eyecatch_scope.gd")
 const ChapterEyeCatch = preload("res://formal/ot_eyecatch_s01_02a.gd")
 const OTA_STAGE_SCRIPT := "res://formal/ota_original_stage.gd"
+const OTABackgroundRestore := preload("res://formal/ota_background_restore.gd")
 const AudioSE = preload("res://formal/presentation_audio_se_ot.gd")
 const ReferenceG850 = preload("res://formal/ot_g850_reference.gd")
 const OtStageCapabilities = preload("res://formal/ot_stage_capabilities.gd")
@@ -1111,6 +1113,7 @@ func _execute_with_standard_owners(location: Dictionary, action: Dictionary, con
 				receipt["status"]="ot_stage_approx_complete"
 				return receipt
 			var loc:Dictionary=_source_effect_location(location,context_provider)
+			if action.has("age_visual_pair"):loc["age_visual_pair"]=action.age_visual_pair
 			if program==_opening_program and not _opening_started:loc["chapter01_visible_only_admission"]=true
 			if program==_inherited_program and not _inherited_started and not _inherited_handoff.get("live_contract",{}).is_empty():
 				loc["source_live_inherited_admission"]={"previous":_inherited_handoff.previous.duplicate(true),"serial":_inherited_handoff.serial,"normal_dialogue_return":_inherited_handoff.get("normal_dialogue_return_seen")==true}
@@ -1270,6 +1273,8 @@ func _execute_with_standard_owners(location: Dictionary, action: Dictionary, con
 			if command == "stage.background" and _ot_stage_carry.can_retain(location, action, _stage):
 				return {"ok":true,"status":"ot_stage_carry_retained"}
 			var row: Dictionary = _catalog.find(location, wanted, "image", native)
+			if command == "stage.background" and not native and OtLegacyBackground.keep_source_page(location, action, row, _stage):
+				return {"ok": true, "status": "ot_stage_carry_retained"}
 			var asset: Dictionary = _catalog.descriptor(row)
 			if action.has("ot_recall_visit"):
 				asset = ReplayPictures.recover_background(location, action, row, _catalog, asset)
@@ -1296,6 +1301,8 @@ func _execute_with_standard_owners(location: Dictionary, action: Dictionary, con
 				_finish_ota_handoff(location)
 			return result
 		"stage.sprite_place", "stage.sprite_move", "stage.sprite_z", "stage.sprite_remove", "stage.layer_remove", "stage.fade", "transition.cross":
+			if command == "stage.fade" and OtLegacyBackground.keep_source_page(location, action, {}, _stage):
+				return {"ok": true, "status": "ot_stage_carry_retained"}
 			var result: Dictionary = await _stage.apply(command, args, {}, _catalog, action.get("wait") == "complete", ("OT" if location.get("source") is String and location.source == "OT" else ""))
 			if command == "transition.cross" and result.ok:
 				_finish_ota_handoff(location)
@@ -2675,6 +2682,8 @@ func _prepare_restore_value(value: Dictionary, source_reference: Dictionary) -> 
 		return {}
 	value = value.merged({"stage": preview.stage}, true)
 	value = _catalog.migrate_saved_media(value)
+	if source_reference.get("source") == "OTA":
+		value = value.merged({"stage": OTABackgroundRestore.common_stage(_catalog, value.stage, source_reference)}, true)
 	var prepared := SavedEf05b.prepare(_catalog,value.get("stage",{}),source_reference)
 	if prepared.has("failure"):
 		return {}
