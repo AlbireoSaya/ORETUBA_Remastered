@@ -8,6 +8,12 @@
 
 《我们没有翅膀 重制版》是一款用 **Godot 4.7.2** 重制的中文视觉小说。工程将六个来源的剧情、角色动效和影音资源整合到同一个播放器中，支持章节跳转、剧情流程图、进度管理和鉴赏。
 
+## macOS 预览版
+
+下载 Universal 程序包和 4 个共用数据 ZIP。保留整个应用包。预览版仅有 ad hoc 签名，未经 Apple 公证。
+
+[本平台构建指南](docs/PORTS.md) · [安装与校验](docs/DISTRIBUTION.md) · [Windows 主分支](https://github.com/AlbireoSaya/ORETUBA_Remastered/tree/main)
+
 ## 从这里开始
 
 | 你想做什么 | 需要的文件 | 第一步 |
@@ -26,7 +32,7 @@
 先按本平台构建指南准备工具。以下为 Windows x64、Python 3.14 上的 PowerShell 示例。把示例中的分支名换成目标平台对应的 `linux`、`macos`、`android` 或 `ios`，数据路径指向原始 beta1 安装目录。
 
 ```powershell
-git clone --depth 1 --branch android https://github.com/AlbireoSaya/ORETUBA_Remastered.git
+git clone --depth 1 --branch macos https://github.com/AlbireoSaya/ORETUBA_Remastered.git
 cd ORETUBA_Remastered
 $env:WINGLESS_DATA = 'D:\Games\我们没有翅膀 重制版'
 python -B tools/runtime_inputs.py "$env:WINGLESS_DATA" --apply
