@@ -1,72 +1,84 @@
-# Windows 开发指南
+# 在 Windows x64 上构建和测试
 
-[首页](../README.md)　/　[下载 beta1](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1)　/　[素材定位](../assets/README.md)
+[返回首页](../README.md)　/　[beta1-preview2 预览页](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1-preview2)　/　[玩家指南](PLAYER.md)
 
-## 1　用 beta1 运行资源构建当前 main
+本页针对 `main` 分支。只想玩游戏时，请按[首页的解压说明](../README.md#在-windows-上开始游戏)操作。以下命令在仓库根目录的同一个 PowerShell 窗口执行。请换成实际路径，每一步成功后再继续。
 
-Git 仓库提供可编辑工程。解压后的 Windows 游戏提供音视频、运行数据库和编译资源。日常开发只需这一份安装目录。可选的美术和剧情包用于检索与编辑，不参与基线构建。
+## 1　导入原始资源
 
-准备 **Python 3.14**，脚本使用标准库的 `compression.zstd`。从仓库根目录运行 PowerShell。
+准备 Python 3.14（标准库含 `compression.zstd`）、官方 Godot 4.7.2 stable Windows x64 控制台程序和完整解压的[原始 Windows beta1](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1)。请将旧版 `Wingless-beta1.zip.001` 至 `.004` 放在同一目录，用 7-Zip 从 `.001` 开始解压。预览版的五个独立 ZIP 不用于这一步。保留这份原始目录，开发和测试输出写到别处。
+
+`WINGLESS_DATA` 指向含 `Wingless.exe`、`Wingless.pck` 和 `formal_data` 的目录。导入工具要求原始 PCK 的 SHA-256 为 `dd4f882e3f1b14f219bc33f5a3f0c0672ca0e0b188c78f85412ab0772c178609`。如果安装目录已替换为预览版 PCK，请改用保留的原始副本。
 
 ```powershell
-$env:WINGLESS_DATA = 'D:\Games\我们没有翅膀 重制版'
+$env:WINGLESS_DATA = 'D:\Games\beta1\Wingless'
+$env:GODOT = 'D:\Tools\Godot_v4.7.2-stable_win64_console.exe'
+& $env:GODOT --version
 python -B tools/runtime_inputs.py "$env:WINGLESS_DATA" --apply
-.\build.cmd --modified
 ```
 
-导入器依据 [runtime-inputs.json](../assets/runtime-inputs.json) 核对 263 个输入，恢复缺失文件。已有文件和预期内容不一致时会停下，保护你的修改。去掉 `--apply` 可仅检查。引擎启动前要先完成导入，否则会缺少字体、贴图和原生库。
+Godot 应显示 `4.7.2.stable.official.ed1daf0bf`。导入工具按[输入清单](../assets/runtime-inputs.json)核对 263 项资源，只补齐缺失文件。已有文件与预期不同会中止，去掉 `--apply` 可只检查。剧情和影音数据库沿用运行目录中的文件，无需另下剧情包或美术包。
 
-`build.cmd` 默认在内存中生成 PCK 并逐项回检。当前 `main` 的选章立绘修复改动两个脚本、新增两个脚本，首次构建也要带 `--modified`。预期为 `847 members`、摘要开头 `69e05f9b` 和 `edits 4`。
+## 2　生成并检查 Wingless.pck
 
-### 复现原始 beta1（可选）
-
-在单独检出的 [beta1 标签](https://github.com/AlbireoSaya/ORETUBA_Remastered/tree/beta1) 中，按上面的步骤设置 `WINGLESS_DATA` 并导入资源。运行 `.\build.cmd`，不带 `--modified`，预期为 `845 members`、摘要开头 `dd4f882e` 和 `edits 0`。若要同时核对完整安装清单，请在该标签下运行 `.\build.cmd --runtime "$env:WINGLESS_DATA"`。这项校验要求生成的 PCK 与原发行包逐字节一致，不能用于修复后的包。说明文件不同也会导致完整校验失败。
-
-| beta1 核对对象 | 预期 |
-| --- | --- |
-| 发行 ZIP，四段依序拼接 | `3afbce971c6e4253aa6b1fb577ee72d00363df64919838da866f0cda16dfc375` |
-| Wingless.pck | `dd4f882e3f1b14f219bc33f5a3f0c0672ca0e0b188c78f85412ab0772c178609` |
-| 完整安装目录 | 7,473 个文件，共 7,296,553,734 字节 |
-
-## 2　编辑与调试
-
-用 **Godot 4.7.2 stable** 的 Windows x64 控制台程序。首次运行时让引擎导入纹理、场景和字体，接着加载标题菜单。编辑器与发行版使用相同的存档标识，需要测试独立进度时请使用单独的测试账户或隔离用户数据目录。
+首次构建和复现当前预览版都要保留 `--modified --optimize-scripts`。下例将输出写入新目录。重复构建时换一个空目录，工具拒绝覆盖已有 PCK。
 
 ```powershell
-$env:GODOT = 'D:\Tools\Godot_v4.7.2-stable_win64_console.exe'
-.\build.cmd --modified --compile-check --godot "$env:GODOT"
+$work = '.\private\preview2'
+New-Item -ItemType Directory -Path $work -ErrorAction Stop
+.\build.cmd --modified --optimize-scripts --godot "$env:GODOT" --output "$work\Wingless.pck"
+```
+
+[构建工具](../tools/build.py)接受相对原始 beta1 的源码改动，调用 Godot 在临时工程中[压缩适用的脚本](../tools/script_tokens.py)，保留需要按源码核验的脚本，然后回读整个 PCK 并打印 SHA-256。省略 `--output` 可只在内存中构建和检查。此处不要加 `--runtime`，它会要求新 PCK 与原始 beta1 完全一致。
+
+以下两项分别用模拟数据测试 ZIP 打包逻辑，以及用刚生成的 PCK 和真实书签检查选章后的立绘、换页与表情切换。
+
+```powershell
+python -B tools/test_portable_release.py -v
+& $env:GODOT --headless --audio-driver Dummy --script .\tools\ot_chapter_portraits_check.gd -- "$work\Wingless.pck" "$env:WINGLESS_DATA\formal_data"
+```
+
+## 3　打包并试运行
+
+[便携包工具](../tools/portable_release.py)从 `--clients` 目录读取新生成的 `Wingless.pck`，从 `--runtime` 目录读取原始程序、DLL、配置、许可和游戏数据。用 `--only` 逐个生成 Windows 程序包及四份共用数据包。
+
+```powershell
+foreach ($part in 'windows', 'data1', 'data2', 'data3', 'data4') {
+    python -B tools/portable_release.py --runtime "$env:WINGLESS_DATA" --clients "$work" --output "$work\zip" --only $part
+    if ($LASTEXITCODE -ne 0) { throw "打包失败 $part" }
+}
+```
+
+每个 ZIP 写完后会回读核对，已有同名文件时会停止。只修改 PCK 且共用数据未变时，可在新的输出目录单独生成 `--only windows`。分发时保留程序包内的许可文件和完整的 `licenses` 目录。
+
+将 `Wingless-Windows-x64.zip` 和 `Wingless-Data-1.zip` 至 `Wingless-Data-4.zip` **逐个解压到同一个新建的空目录**，合并 `Wingless` 文件夹。以 `D:\Games\Preview2` 为例，核对解压后的共用数据和 PCK。
+
+```powershell
+$game = 'D:\Games\Preview2\Wingless'
+python -B tools/portable_data.py --verify --runtime "$game"
+Get-FileHash -Algorithm SHA256 -Path "$work\Wingless.pck", "$game\Wingless.pck"
+```
+
+数据校验应报告 7,436 个文件全部通过，两份 PCK 的摘要应相同。数据校验不检查程序、DLL 或存档。请在 Windows 测试账户中启动解压后的 `Wingless.exe`，检查开场影片、标题菜单、选章、语音、存读档和正常退出。无窗口测试无法确认实际画面、声音或全路线表现。
+
+## 4　编辑与调试（可选）
+
+导入资源后可打开 [game/project.godot](../game/project.godot)。编辑器和游戏共用存档标识，调试前请[备份进度](PLAYER.md#存档与备份)。如需重新检查场景编译并在编辑器中运行，执行以下命令。
+
+```powershell
+.\build.cmd --modified --optimize-scripts --compile-check --godot "$env:GODOT"
 & $env:GODOT --path .\game -- "--formal-data-root=$env:WINGLESS_DATA\formal_data"
 ```
 
-保留 `formal_data` 与同级的 WDB、动效包、`np-media` 和 `prelude-source`。四处旧 JPG 路径由同名的 `.remap` 文件指向无损 PNG，移动相关图片时一起维护映射。
+新增场景要登记[资源映射](../assets/editable.json)和加载路径。发行用 FFmpeg 插件在编辑器退出时可能导致崩溃，工程将[插件声明](../dependencies/EIRTeam.FFmpeg/)单独存放，打包时恢复。请用打包后的 Windows 程序验证影片。
 
-**影片调试**　发行版使用随附的 FFmpeg 插件。编辑器直接加载该发行插件可能在退出时崩溃，默认工程将插件声明放在 [dependencies](../dependencies/EIRTeam.FFmpeg/) 下。请用 Windows 发行运行时验证影片。重新打包时会恢复原始插件配置。
-
-## 3　导出修改
-
-```powershell
-.\build.cmd --modified --godot "$env:GODOT" --output .\Wingless-dev.pck
-```
-
-选择尚不存在的输出路径。未修改的场景和导入数据复用最终版编译结果，保留 UID 与二进制布局。修改过的场景、资源和项目设置由 Godot 重新编译。新增场景时要同时登记 [资源映射](../assets/editable.json) 和加载路径。发布测试需要使用匹配的 `override.cfg`，保留原来的玩家安装目录和存档。
-
-导出后，可在仓库根目录运行选章立绘回归测试。它读取 beta1 书签，在无窗口模式下检查舞台接管、首次换页和换表情。
-
-```powershell
-& $env:GODOT --headless --script .\tools\ot_chapter_portraits_check.gd -- .\Wingless-dev.pck "$env:WINGLESS_DATA\formal_data"
-```
-
-## 4　原生扩展（可选）
-
-默认使用从游戏恢复的 DLL。若要修改 [raster.c](../native/raster.c)，使用 **Zig 0.14.1** 和仓库中的 [Godot 头文件](../native/include/gdextension_interface.h)。
+默认沿用原始 `WinglessRaster.dll`。要复核[原生扩展](../native/raster.c)，请用 Zig 0.14.1 和仓库中的 Godot 头文件。
 
 ```powershell
 $env:ZIG = 'D:\Tools\zig-0.14.1\zig.exe'
-python -B tools/native.py --zig "$env:ZIG" --include .\native\include --output .\WinglessRaster-check.dll --verify
+python -B tools/native.py --zig "$env:ZIG" --include .\native\include --output "$work\WinglessRaster-check.dll" --verify
 ```
 
-`--verify` 会核对编译器、源码和生成物的摘要。修改 C 代码后去掉该参数，并检查 [boot.gd](../game/fast/boot.gd) 绑定的 DLL 摘要。
+`--verify` 会核对编译器、源码和生成物的摘要。修改 C 代码后去掉此参数，并核对 [boot.gd](../game/fast/boot.gd) 中绑定的 DLL 摘要。第 3 节的打包命令仍会读取和校验原始 DLL。
 
-## 已验证范围
-
-beta1 基线工程通过 37 项可编辑资源检查，重建的 845 个 PCK 成员与原发行版一致。Windows 无窗口测试已加载标题菜单和原生扩展，退出时引擎报告 9 个未释放实例。上述检查未覆盖全路线、各段影片和实际音响输出。外部 WDB 复用发行数据，构建过程不会从六套原始归档重新压制这些数据库。
+[本地 ZIP 更新工具](UPDATES.md)提供独立演示，尚未接入游戏菜单。上面的五个便携包用于直接解压运行。
