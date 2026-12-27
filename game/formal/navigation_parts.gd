@@ -24,10 +24,19 @@ static var _verified_blocks_mutex := Mutex.new()
 class PackedBlockSet:
 	const CACHE_BLOCKS := 8
 	const CACHE_DECODED_BYTES := 8 * 1024 * 1024
+	const RECENT_MATCHES := 32
+	const MAX_MATCH_BYTES := 4096
+	const MAX_PROBE_BLOCK_BYTES := 1024 * 1024
 	var blocks: Array = []
 	var _ends: Array[int] = []
 	var _cache: Dictionary = {}
 	var _cache_bytes := 0
+	# Borrow the most recently accessed block from _cache. Consecutive
+	# fields and lookups within that block need no search or dictionary.
+	var _last_base := 0
+	var _last_rows: Array = []
+	var _capacity_misses := 0
+	var _matches: Dictionary = {}
 	var count := 0
 	var verified_structure := false
 	# Each sealed record keeps its 32-bit Variant hash and its original part ID.
@@ -41,9 +50,34 @@ class PackedBlockSet:
 			if (entry & ~0xffffffff) != first:
 				break
 			var id := entry & 0xffffffff
-			if record(id) == value:
+			if matches_record(id, value):
 				return id
 		return -1
+
+	# One new bookmark can reuse fields first seen in more than eight
+	# different chapters. If the prefix cannot fit, keep small matches from
+	# the first pass too, before the ninth block evicts the first one.
+	# IDs in this sealed prefix are permanent. Always compare the complete
+	# value, including on a hash collision, and never store a caller's value.
+	func matches_record(index: int, value: Array) -> bool:
+		if index >= _last_base and index < _last_base + _last_rows.size():
+			return _last_rows[index - _last_base] == value
+		if _matches.has(index):
+			return _matches[index] == value
+		var before := _capacity_misses
+		var stored: Variant = record(index)
+		if stored != value:
+			return false
+		if before == _capacity_misses or blocks[_ends.bsearch(index + 1)].decoded_bytes > MAX_PROBE_BLOCK_BYTES:
+			return true
+		# Bound the temporary allocation too. An individual record can be
+		# almost as large as the archive's entire maximum decoded block.
+		var bytes := var_to_bytes(stored)
+		if not bytes.is_empty() and bytes.size() <= MAX_MATCH_BYTES:
+			if _matches.size() >= RECENT_MATCHES:
+				_matches.erase(_matches.keys()[0])
+			_matches[index] = stored.duplicate(true)
+		return true
 
 	func open(input: Dictionary) -> bool:
 		if input.get("schema") != BLOCK_SCHEMA or not input.get("count") is int \
@@ -91,9 +125,15 @@ class PackedBlockSet:
 	func record(index: int) -> Variant:
 		if index < 0 or index >= count:
 			return null
+		if index >= _last_base and index < _last_base + _last_rows.size():
+			return _last_rows[index - _last_base]
 		var block_index := _ends.bsearch(index + 1)
 		if not _cache.has(block_index):
+			# Release the borrowed array before eviction, even if decode fails.
+			_last_rows = []
 			var decoded_bytes: int = blocks[block_index].decoded_bytes
+			if blocks.size() > CACHE_BLOCKS or _cache_bytes + decoded_bytes > CACHE_DECODED_BYTES:
+				_capacity_misses += 1
 			while not _cache.is_empty() and (_cache.size() >= CACHE_BLOCKS or _cache_bytes + decoded_bytes > CACHE_DECODED_BYTES):
 				var oldest: int = _cache.keys()[0]
 				_cache_bytes -= blocks[oldest].decoded_bytes
@@ -103,8 +143,9 @@ class PackedBlockSet:
 				return null
 			_cache[block_index] = loaded
 			_cache_bytes += decoded_bytes
-		var rows: Array = _cache[block_index]
-		return rows[index - (_ends[block_index - 1] if block_index > 0 else 0)]
+		_last_rows = _cache[block_index]
+		_last_base = _ends[block_index - 1] if block_index > 0 else 0
+		return _last_rows[index - _last_base]
 
 
 func size() -> int:
@@ -158,6 +199,10 @@ func _record(index: int) -> Array:
 	return _prefix.record(index) if index < _prefix.count else records[index - _prefix.count]
 
 
+func _matches_record(index: int, value: Array) -> bool:
+	return _prefix.matches_record(index, value) if index < _prefix.count else records[index - _prefix.count] == value
+
+
 static func _add_index(buckets: Dictionary, fingerprint: int, index: int) -> void:
 	var prior: Variant = buckets.get(fingerprint)
 	if prior == null:
@@ -176,11 +221,11 @@ func _insert(record: Array) -> int:
 			return sealed_match
 	var matches: Variant = _buckets.get(fingerprint)
 	if matches is int:
-		if _record(matches) == record:
+		if _matches_record(matches, record):
 			return matches
 	elif matches is Array:
 		for index: int in matches:
-			if _record(index) == record:
+			if _matches_record(index, record):
 				return index
 	var index := size()
 	records.append(record.duplicate(true))

@@ -15,7 +15,7 @@ var _paused := false
 static func open():
 	if Engine.has_meta(&"wingless_movie_recording") or OS.has_environment("WINGLESS_CAPTURE_MANAGED") or not Engine.get_write_movie_path().is_empty():return null
 	var port:=new()
-	var folder:=OS.get_executable_path().get_base_dir().path_join("VoicePatch")
+	var folder:=preload("res://formal/data_paths.gd").content_dir().path_join("VoicePatch")
 	if not port._load_index(folder):return null
 	return port
 

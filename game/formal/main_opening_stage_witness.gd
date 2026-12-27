@@ -20,6 +20,7 @@ const DATA_DIRECTORY := "formal_data"
 # Each identity is SHA-256 of newline-joined entries, without a final newline.
 # Data entries use the sha256sum format with a root-relative path.
 const SOURCE_VALIDATORS_SHA256 := "08bc0652b9a7c825241d7d9701088389f941981fd23d60064c2e9e819d8ae9fe"
+const EDITOR_VALIDATORS_SHA256 := "87b3325c4aa5c208f480d79115515a47486b31746dba76b3f91d2d7c92c10588"
 const EXPORTED_VALIDATORS_SHA256 := "0ad7a84d7eeaffc787255462b44ea9056cd905165391cff67138f2c25669739f"
 const TABLES_SHA256 := "373974d6595a4aa78ec78ed07f10c8d264813f2853152bdd47890eb1c01f995d"
 const SCENES_AND_DONORS_SHA256 := "b08f8947c91c44022daefeb6fb1481d56d8f4f4ed6e090f90fc64349cf494895"
@@ -149,7 +150,7 @@ static func matches(root: String) -> bool:
 	return _data_matches(root) and _validators_match(OS.get_name() == "Windows")
 
 
-static func _data_matches(root: String) -> bool:
+static func supports_install(root: String) -> bool:
 	var platform := OS.get_name()
 	var windows := platform == "Windows"
 	if not _is_native_absolute(root, windows) or root != root.simplify_path():
@@ -168,7 +169,11 @@ static func _data_matches(root: String) -> bool:
 		var installed := OS.get_executable_path().get_base_dir().path_join(DATA_DIRECTORY).simplify_path()
 		if installed != root:
 			return false
-	if _input_digest(root, TABLES) != TABLES_SHA256:
+	return true
+
+
+static func _data_matches(root: String) -> bool:
+	if not supports_install(root) or _input_digest(root, TABLES) != TABLES_SHA256:
 		return false
 	var inputs := PackedStringArray()
 	for scene: String in SCENES:
@@ -179,7 +184,11 @@ static func _data_matches(root: String) -> bool:
 
 
 static func _runtime_matches(platform: String, architecture: String, version: Dictionary, release: bool) -> bool:
-	return (platform == "Linux" or (platform == "Windows" and release)) and architecture == "x86_64" \
+	# iOS uses ARM64 on device and x86_64 in the stock 4.7.2 simulator.
+	if platform == "Windows" and architecture != "x86_64":
+		return false
+	var supported := platform == "Linux" or (release and platform in ["Windows", "macOS", "Android", "iOS"])
+	return supported and architecture in ["x86_64", "arm64"] \
 		and version.get("string") == "4.7.2-stable (official)" and version.get("hash") == ENGINE_HASH
 
 
@@ -194,14 +203,22 @@ static func _is_native_absolute(path: String, windows: bool) -> bool:
 
 
 static func _validators_match(windows: bool) -> bool:
+	return scripts_match(windows, VALIDATORS, VALIDATOR_RESOURCES,
+		SOURCE_VALIDATORS_SHA256, EXPORTED_VALIDATORS_SHA256, EDITOR_VALIDATORS_SHA256)
+
+
+# Portable PCKs ship the raw scripts. Detect their representation from the
+# package itself. Do not accept mixed scripts, remaps or partial bytecode.
+static func scripts_match(windows: bool, scripts: Array, resources: Array,
+		source_hash: String, compiled_hash: String, editor_hash: String) -> bool:
 	var exported := FileAccess.file_exists("res://project.binary")
 	if windows and not exported:
 		return false
 	if not exported and (OS.has_feature("template") or not FileAccess.file_exists("res://project.godot")):
 		return false
-	var compiled := exported and not windows
+	var compiled := exported and not windows and not FileAccess.file_exists(scripts[0])
 	var digests := PackedStringArray()
-	for path: String in VALIDATORS:
+	for path: String in scripts:
 		if compiled:
 			# Godot's normal release remap selects the matching compressed GDScript.
 			if FileAccess.file_exists(path):
@@ -213,23 +230,33 @@ static func _validators_match(windows: bool) -> bool:
 			digests.append(remap)
 			digests.append(tokens)
 		else:
-			# The Windows release uses the exact raw validator scripts, with no token redirect.
-			if windows and (FileAccess.file_exists(path + ".remap") or FileAccess.file_exists(path + "c")):
+			if FileAccess.file_exists(path + ".remap") or FileAccess.file_exists(path + "c"):
 				return false
 			var script := ResourceLoader.load(path, "GDScript") as GDScript
 			var digest := FileAccess.get_sha256(path)
 			if script == null or digest.is_empty() or script.source_code.sha256_text() != digest:
 				return false
 			digests.append(digest)
-	for path: String in VALIDATOR_RESOURCES:
-		if windows and FileAccess.file_exists(path + ".remap"):
+	for path: String in resources:
+		if not compiled and FileAccess.file_exists(path + ".remap"):
 			return false
 		var digest := FileAccess.get_sha256(path)
 		if digest.is_empty():
 			return false
 		digests.append(digest)
-	var expected := EXPORTED_VALIDATORS_SHA256 if compiled else SOURCE_VALIDATORS_SHA256
-	return "\n".join(digests).sha256_text() == expected
+	if compiled:
+		return "\n".join(digests).sha256_text() == compiled_hash
+	if "\n".join(digests).sha256_text() == source_hash:
+		return true
+	if exported:
+		return false
+	# tools/pack.py embeds this file into the snow script. In a checkout,
+	# authenticate the exact split source and the separate input together.
+	var snow := "res://private_native/snow.json"
+	if not FileAccess.file_exists(snow) or FileAccess.file_exists(snow + ".remap"):
+		return false
+	digests.append(FileAccess.get_sha256(snow))
+	return "\n".join(digests).sha256_text() == editor_hash
 
 
 static func _input_digest(root: String, inputs: PackedStringArray) -> String:

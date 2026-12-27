@@ -5,6 +5,7 @@ var itinerary := {}
 
 const FILE := "route-atlas-r01.json"
 const SCHEMA := "wingless-flow-route-atlas/1"
+const Ledger := preload("res://fast/ledger.gd")
 const Reachability := preload("res://formal/flow_route_reachability.gd")
 const StickerOwnership := preload("res://formal/flow_sticker_ownership.gd")
 const ScriptTextFormat := preload("res://formal/script_text_format.gd")
@@ -17,10 +18,45 @@ var _located := {}
 var _reachability: Reachability
 var _chapter_stickers := {}
 var _entry_nodes := {}
+var _prepared_path := ""
+var _prepared_digest := ""
+var _prepared_history := 0
+
+
+# The title history worker owns both objects until it is joined. Only the
+# installed, pinned atlas is eligible. A changed file, other data root, or
+# second use must take the ordinary load_file path, including its fallback.
+func prepare_title(path: String, history: RefCounted) -> bool:
+	_prepared_history = 0
+	if not history.has_chapter_directory() or not FileAccess.file_exists(path):
+		return false
+	var key := path.substr(Ledger.Data._location(path) + 1)
+	var row: Array = Ledger.ROWS.get(key, [])
+	if row.is_empty() or Ledger.Data._documents.has(key):
+		return false
+	var bytes := Ledger.Data.bounded(path, FileAccess.get_size(path), row[0])
+	if bytes.is_empty() or not _read_atlas(Ledger.from_bytes(path, bytes),
+			history._chapter_directory.chapters, history.pages):
+		return false
+	_prepared_path = path
+	_prepared_digest = row[0]
+	_prepared_history = history.get_instance_id()
+	return true
+
+
+func claim_title(path: String, history: RefCounted) -> bool:
+	var matches := _prepared_history == history.get_instance_id() and path == _prepared_path \
+			and FileAccess.get_sha256(path) == _prepared_digest
+	_prepared_history = 0
+	return matches
 
 
 func load_file(path: String, chapters: Dictionary, previous_pages: Array) -> bool:
-	var data: Variant = preload("res://fast/ledger.gd").document(path)
+	_prepared_history = 0
+	return _read_atlas(Ledger.document(path), chapters, previous_pages)
+
+
+func _read_atlas(data: Variant, chapters: Dictionary, previous_pages: Array) -> bool:
 	if not data is Dictionary or data.get("schema") != SCHEMA or not data.get("views") is Array \
 			or data.views.size() != previous_pages.size():
 		return false
@@ -32,7 +68,8 @@ func load_file(path: String, chapters: Dictionary, previous_pages: Array) -> boo
 				or not page.get("sections") is Array or page.sections.is_empty() or views.has(page.id) \
 				or not previous_pages.any(func(existing: Dictionary) -> bool: return existing.id == page.id):
 			return false
-		var view := {"sections": [], "placements": [], "edges": [], "allowed": {}, "conditions": {}, "main": {}}
+		var view := {"sections": [], "placements": [], "edges": [], "allowed": {}, "conditions": {},
+			"main": {}, "first_slot": {}}
 		var section_ids := {}
 		for section: Variant in page.sections:
 			if not _read_section(section, chapters, view, slot_ids, section_ids):
@@ -43,6 +80,7 @@ func load_file(path: String, chapters: Dictionary, previous_pages: Array) -> boo
 		if not _grid_index(primary):
 			return false
 		view["primary_column"] = int(primary)
+		view.first_slot.make_read_only()
 		views[page.id] = view
 		catalog.append({"id": page.id, "label": page.label})
 	if not _valid_route_targets(views):
@@ -109,6 +147,9 @@ func _read_section(section: Variant, chapters: Dictionary, view: Dictionary, slo
 		slot_ids[row.slot_id] = true
 		nodes[row.node_id] = row
 		view.placements.append(row)
+		# A node may appear in more than one section. The expanded view
+		# always locates the first occurrence in the original display order.
+		view.first_slot.get_or_add(row.node_id, row.slot_id)
 		_collect_conditions(view.conditions, conditions)
 	for edge: Variant in section.edges:
 		if not edge is Dictionary or not nodes.has(edge.get("from")) or not nodes.has(edge.get("to")) \
@@ -138,8 +179,7 @@ static func _valid_route_targets(views: Dictionary) -> bool:
 				return false
 			for target: Variant in targets:
 				if not target is Dictionary or not views.has(target.get("view")) \
-						or not views[target.view].placements.any(
-							func(row: Dictionary) -> bool: return row.node_id == target.get("node_id")):
+						or not views[target.view].first_slot.has(target.get("node_id")):
 					return false
 	return true
 
@@ -344,10 +384,7 @@ func current_slot(page: String, node: String, proof: RefCounted, show_all := fal
 
 
 func contains_chapter(page: String, node: String) -> bool:
-	for placement: Dictionary in _views.get(page, {}).get("placements", []):
-		if placement.node_id == node:
-			return true
-	return false
+	return _views.has(page) and _views[page].first_slot.has(node)
 
 
 func locate_chapter(page: String, node: String, proof: RefCounted) -> String:
@@ -444,13 +481,15 @@ static func _replace_decision(decisions: Dictionary, menu: String, row: String) 
 
 func _visible_nodes(page: String, proof: RefCounted, show_all: bool) -> Dictionary:
 	var view: Dictionary = _views[page]
-	var decisions := {} if show_all else _decisions(page, view, proof)
-	var main := {} if show_all else _main_route(page, view, decisions)
-	var unresolved := {} if show_all else _unresolved_menus(page, view, decisions, proof)
+	if show_all:
+		return view.first_slot
+	var decisions := _decisions(page, view, proof)
+	var main := _main_route(page, view, decisions)
+	var unresolved := _unresolved_menus(page, view, decisions, proof)
 	var visible := {}
 	for placement: Dictionary in view.placements:
-		if show_all or (_shows_placement(page, placement, decisions, main)
-				and (placement.slot_id == _located.get(page, "") or not _requires_unresolved_row(placement, unresolved))):
+		if _shows_placement(page, placement, decisions, main) \
+				and (placement.slot_id == _located.get(page, "") or not _requires_unresolved_row(placement, unresolved)):
 			if not visible.has(placement.node_id):
 				visible[placement.node_id] = placement.slot_id
 	return visible

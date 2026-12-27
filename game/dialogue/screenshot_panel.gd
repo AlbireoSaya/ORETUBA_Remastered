@@ -23,7 +23,10 @@ var _last_button:Button
 var _showing_last:=false
 var _toggle:Button
 var _frames: Array[Image] = []
-var _pictures_directory: Callable = func() -> String: return OS.get_system_dir(OS.SYSTEM_DIR_PICTURES)
+var _pictures_directory: Callable = func() -> String:
+	if OS.has_feature("ios"):
+		return OS.get_user_data_dir().path_join("Screenshots")
+	return OS.get_system_dir(OS.SYSTEM_DIR_PICTURES)
 var _frame: Image
 var _sheet: Control
 var _enlarged: ColorRect
@@ -59,14 +62,18 @@ func _restore() -> void:
 	_original.clear()
 
 
+func _story_has_margins() -> bool:
+	var canvas := get_window().get_node_or_null("H12Canvas") as CanvasLayer
+	return canvas != null and canvas.visible and get_window().content_scale_aspect != Window.CONTENT_SCALE_ASPECT_IGNORE
+
+
 func present_story(frame: Image, host: Control) -> void:
 	# Capture the paused live stage in three real renders. Modulation avoids
 	# changing the visibility signals used by the original presentation.
 	_attempt += 1
 	var ticket := _attempt
 	_frames = [frame]
-	var canvas:=get_window().get_node_or_null("H12Canvas") as CanvasLayer
-	_story_canvas=canvas!=null and canvas.visible
+	_story_canvas = _story_has_margins()
 	for child in host._story.get_children():
 		if child is Control and child != host._dialogue:
 			_mask(child)
@@ -113,6 +120,7 @@ func close() -> void:
 	_restore()
 	_frames.clear()
 	if _sheet != null:
+		_export_button.disabled = false
 		_enlarged.hide()
 		_sample.texture = null
 		_large_sample.texture = null
@@ -229,10 +237,28 @@ func _close_enlarged() -> void:
 
 
 func _pictures_folder_label() -> String:
+	if OS.has_feature("android"):
+		return "所选位置"
+	if OS.has_feature("ios"):
+		return "「文件」中的 Screenshots 文件夹"
 	return "Windows 默认图片文件夹" if OS.get_name() == "Windows" else "系统默认图片文件夹"
 
 
 func _export() -> void:
+	if _frame == null or _export_button.disabled:
+		return
+	var date := Time.get_datetime_string_from_system().replace(":", "")
+	if OS.has_feature("android"):
+		# ACTION_CREATE_DOCUMENT grants a URI for a single image without
+		# blanket access to the player's pictures or external storage.
+		_export_button.disabled = true
+		var callback := _document_chosen.bind(_attempt, _frame, _domain())
+		if not DisplayServer.has_feature(DisplayServer.FEATURE_NATIVE_DIALOG_FILE) or \
+				DisplayServer.file_dialog_show("保存截图", "", "我们没有翅膀-%s.png" % date, false,
+				DisplayServer.FILE_DIALOG_MODE_SAVE_FILE, PackedStringArray(["*.png;PNG;image/png"]), callback) != OK:
+			_export_button.disabled = false
+			_export_failed()
+		return
 	var directory: String = _pictures_directory.call()
 	if directory.is_empty() or not directory.is_absolute_path():
 		_export_failed()
@@ -245,7 +271,6 @@ func _export() -> void:
 		_export_failed()
 		return
 
-	var date := Time.get_datetime_string_from_system().replace(":", "")
 	var crypto := Crypto.new()
 	var path := directory.path_join("我们没有翅膀-%s-%s.png" % [date, crypto.generate_random_bytes(8).hex_encode()])
 	while FileAccess.file_exists(path) or DirAccess.dir_exists_absolute(path):
@@ -253,10 +278,30 @@ func _export() -> void:
 	if not _write_png(path, bytes):
 		_export_failed()
 		return
+	_saved(path)
+
+
+func _document_chosen(ok: bool, paths: PackedStringArray, _filter: int, ticket: int, frame: Image, domain: String) -> void:
+	if ticket != _attempt:
+		return
+	_export_button.disabled = false
+	if not ok or not is_visible_in_tree() or frame != _frame or domain != _domain():
+		return
+	if paths.size() != 1 or not paths[0].begins_with("content://"):
+		_export_failed()
+		return
+	var bytes := frame.save_png_to_buffer()
+	if bytes.is_empty() or not _write_png(paths[0], bytes):
+		_export_failed()
+		return
+	_saved(paths[0])
+
+
+func _saved(path: String) -> void:
 	_previous=_frame
 	if not _showing_last:_previous_canvas=_story_canvas
 	_previous_domain=_domain()
-	_previous_name=path
+	_previous_name="已保存至所选位置" if path.begins_with("content://") else path
 	_last_button.show()
 	_status.text = "已保存至 %s" % _pictures_folder_label()
 	_status.tooltip_text = path
@@ -264,7 +309,7 @@ func _export() -> void:
 	_status.add_theme_color_override("font_color", INK)
 	if hub != null:
 		FX.cue("save")
-		hub.ui._show_feedback("截图完成",false,["截图完成","已保存至图片文件夹","camera"])
+		hub.ui._show_feedback("截图完成",false,["截图完成","已保存至" + _pictures_folder_label(),"camera"])
 	saved.emit(path)
 
 
@@ -274,23 +319,24 @@ func _write_png(path: String, bytes: PackedByteArray) -> bool:
 		return false
 	var written := file.store_buffer(bytes)
 	file.flush()
-	written = written and file.get_error() == OK
+	# A document provider can accept a short write without setting an error.
+	written = written and file.get_error() == OK and file.get_position() == bytes.size()
 	file.close()
-	if not written:
+	if not written and not path.begins_with("content://"):
 		# Remove only the incomplete file opened by this export.
 		DirAccess.remove_absolute(path)
 	return written
 
 
 func _export_failed() -> void:
-	_status.text = "截图保存失败，请检查图片文件夹能否写入"
+	_status.text = "截图保存失败，请检查目标位置能否写入"
 	_export_button.text = "重试"
 	_status.add_theme_color_override("font_color", RED)
 	if hub != null and hub.host._overlay == self:
 		hub.ui.feedback.hide()
 		FX.cue("issue")
 		var ticket := _attempt
-		Sheet.issue(self,"截图未能保存","未能将图片写入系统图片文件夹。","预览已保留。请检查可用空间和文件夹权限。","camera","重试保存",func() -> void:
+		Sheet.issue(self,"截图未能保存","未能将图片写入目标位置。","预览已保留。请检查可用空间和文件夹权限。","camera","重试保存",func() -> void:
 			if ticket == _attempt and hub.host._overlay == self and _frame != null:
 				_export())
 

@@ -12,7 +12,7 @@ static var _table:Dictionary
 static var _offer:WeakRef
 var _jobs:Dictionary={}
 var _queue:Array=[]
-var _drain:Array=[]
+var _drain:Array[Dictionary]=[]
 var _budget:=0
 var _parallel:=0
 var _at:=0
@@ -22,6 +22,34 @@ var _deadline:=0
 var _committed:=false
 var _bytes:=0
 var counts:={"began":0,"started":0,"picked":0,"completed":0,"dropped":0,"peak":0}
+
+
+# WorkerThreadPool retains its bound arguments until the task is joined.
+# The scene tree can be paused then, so bind only a revocable reference.
+# The main thread alone writes task. Never hold the lock during decoding.
+class Request extends RefCounted:
+	var task: Art.DecodeTask
+	var _lock := Mutex.new()
+
+	func _init(value: Art.DecodeTask) -> void:
+		task = value
+
+	func acquire() -> Art.DecodeTask:
+		_lock.lock()
+		var current := task
+		_lock.unlock()
+		return current
+
+	func revoke() -> void:
+		_lock.lock()
+		task = null
+		_lock.unlock()
+
+
+static func _work(request: Request) -> void:
+	var task := request.acquire()
+	if task != null:
+		Art._work(task)
 
 
 func _ready()->void:
@@ -45,7 +73,7 @@ func prepare(chapter:String,root:String)->void:
 	var keys:Variant=_table.get(chapter)
 	if not keys is Array or keys.is_empty() or keys.size()>12:return
 	_root=root.simplify_path()
-	if _root!=OS.get_executable_path().get_base_dir().path_join("formal_data").simplify_path():return
+	if _root!=preload("res://formal/data_paths.gd").root().simplify_path():return
 	_chapter=chapter
 	_parallel=mini(4,maxi(1,cpu/3))
 	_budget=(112 if free>=4096*MIB else (64 if free>=2048*MIB else 32))*MIB
@@ -58,8 +86,8 @@ func prepare(chapter:String,root:String)->void:
 
 func _issue()->void:
 	var live:=_drain.size()+Art._running.size()
-	for item:Variant in _jobs.values():
-		if not WorkerThreadPool.is_task_completed(item.id):live+=1
+	for request:Request in _jobs.values():
+		if not WorkerThreadPool.is_task_completed(request.task.id):live+=1
 	while live<_parallel and _at<_queue.size():
 		var key:Variant=_queue[_at]
 		_at+=1
@@ -79,9 +107,10 @@ func _issue()->void:
 		task.row=row
 		task.cost=cost
 		if row[6]!="":task.prepared=Art.cached_image(Art._parent(path,row[6]))
-		task.id=WorkerThreadPool.add_task(Art._work.bind(task),false,"Prepare chapter picture")
+		var request := Request.new(task)
+		task.id=WorkerThreadPool.add_task(_work.bind(request),false,"Prepare chapter picture")
 		if task.id<0:continue
-		_jobs[path]=task
+		_jobs[path]=request
 		_bytes+=cost
 		counts.peak=maxi(counts.peak,_bytes)
 		counts.started+=1
@@ -120,8 +149,10 @@ static func decode(path:String)->Image:
 
 
 func _transfer(path:String)->void:
-	var item:Art.DecodeTask=_jobs.get(path)
-	if item==null or item.path!=path or not is_same(Art.info(path),item.row):return
+	var request:Request=_jobs.get(path)
+	if request==null:return
+	var item:=request.task
+	if item.path!=path or not is_same(Art.info(path),item.row):return
 	# Hand the exact task to the ordinary demand path. It owns the single
 	# wait, packet promotion, byte accounting, validation and COW copy.
 	_jobs.erase(path)
@@ -139,8 +170,11 @@ func discard()->void:
 	_chapter=""
 	_queue=[]
 	_at=0
-	for task:Art.DecodeTask in _jobs.values():
-		_drain.append(task)
+	for request:Request in _jobs.values():
+		# Keep accounting until completion but drop every image reference.
+		# An in-flight decoder owns a local reference until _work returns.
+		_drain.append({"id":request.task.id,"cost":request.task.cost})
+		request.revoke()
 		counts.dropped+=1
 	_jobs.clear()
 	_reap(false)
@@ -149,7 +183,7 @@ func discard()->void:
 
 func _reap(force:bool)->void:
 	for i in range(_drain.size()-1,-1,-1):
-		var task:Art.DecodeTask=_drain[i]
+		var task:Dictionary=_drain[i]
 		if force or WorkerThreadPool.is_task_completed(task.id):
 			WorkerThreadPool.wait_for_task_completion(task.id)
 			_bytes-=task.cost
@@ -170,3 +204,8 @@ func _process(_delta:float)->void:
 func _exit_tree()->void:
 	discard()
 	_reap(true)
+
+
+func _notification(what:int)->void:
+	if what==NOTIFICATION_OS_MEMORY_WARNING and is_inside_tree():
+		discard()

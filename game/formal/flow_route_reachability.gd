@@ -8,6 +8,8 @@ var _states: Array = []
 var _roots: Array = []
 var _alternate_masks := {}
 var _cache := {}
+var _mask_choices := PackedInt32Array()
+var _masks := PackedInt32Array()
 
 
 func configure(data: Variant, known_chapters: Dictionary, routes: Array) -> bool:
@@ -50,6 +52,8 @@ func configure(data: Variant, known_chapters: Dictionary, routes: Array) -> bool
 	_roots = data.roots
 	_alternate_masks = masks
 	_cache.clear()
+	_mask_choices.clear()
+	_masks.clear()
 	return true
 
 
@@ -70,17 +74,21 @@ func project(page: String, members: Dictionary, decisions: Dictionary) -> Dictio
 		available |= masks[int(state)]
 	var keeps_route := (available & desired) != 0
 	var projection := {"nodes": {}, "pairs": {}, "departures": {}, "has_ending": (available & good) != 0}
-	var arrivals := {}
+	# State IDs are dense reverse-topological indices. Most states have a
+	# single predecessor, so pass its origin set through unchanged. Only a
+	# join needs a new set, since sibling branches can share the old one.
+	var arrivals := []
+	arrivals.resize(_states.size())
 	for state: Variant in _roots:
 		if not keeps_route or (masks[int(state)] & desired) != 0:
 			arrivals[int(state)] = {}
 	for index: int in range(_states.size() - 1, -1, -1):
-		if not arrivals.has(index):
+		if arrivals[index] == null:
 			continue
 		var state: Array = _states[index]
 		var name: String = _chapters[int(state[0])]
 		var origins: Dictionary = arrivals[index]
-		arrivals.erase(index)
+		arrivals[index] = null
 		if members.has(name):
 			projection.nodes[name] = true
 			for previous: String in origins:
@@ -95,7 +103,10 @@ func project(page: String, members: Dictionary, decisions: Dictionary) -> Dictio
 		for edge: Array in state[2]:
 			var destination := int(edge[0])
 			if _permits(edge, selected) and (not keeps_route or (masks[destination] & desired) != 0):
-				arrivals.get_or_add(destination, {}).merge(origins)
+				if arrivals[destination] == null:
+					arrivals[destination] = origins
+				elif not origins.is_empty():
+					arrivals[destination] = arrivals[destination].merged(origins)
 	_cache[page] = {"decisions": decisions.duplicate(), "projection": projection}
 	return projection
 
@@ -109,6 +120,10 @@ func departure_routes(mask: int) -> Array[String]:
 
 
 func _terminal_masks(selected: PackedInt32Array) -> PackedInt32Array:
+	# A choice set determines reachable endings across all pages. Keep
+	# only the last result. Page-local overrides still change the key.
+	if not _masks.is_empty() and selected == _mask_choices:
+		return _masks
 	var masks := PackedInt32Array()
 	masks.resize(_states.size())
 	for index: int in _states.size():
@@ -120,6 +135,8 @@ func _terminal_masks(selected: PackedInt32Array) -> PackedInt32Array:
 			if _permits(edge, selected):
 				mask |= masks[int(edge[0])]
 		masks[index] = mask
+	_mask_choices = selected
+	_masks = masks
 	return masks
 
 

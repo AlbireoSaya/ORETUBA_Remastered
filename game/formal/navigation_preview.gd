@@ -4,6 +4,7 @@ const H := preload("res://formal/ui/h12.gd")
 const PREVIEW_SIZE := Vector2(298., 269.)
 const CHARS_PER_SECOND := 42.0
 const Presentation = preload("res://formal/presentation.gd")
+const AgeRating = preload("res://formal/age_rating.gd")
 const ChapterRestore = preload("res://formal/chapter_av_restore.gd")
 const PreludePicture := preload("res://formal/prelude_flow_picture.gd")
 const SpeakerDisplay := preload("res://formal/speaker_display.gd")
@@ -188,6 +189,8 @@ func _show_frame() -> bool:
 	_held_prelude_picture.texture = PreludePicture.texture(frame["picture"]) if frame.has("picture") else null
 	_held_prelude_picture.visible = _held_prelude_picture.texture != null
 	if is_instance_valid(_stage):
+		var owner_view = _program_owner.get_ref() if _program_owner != null else null
+		_stage._stage.set_all_ages(owner_view._stage.all_ages if owner_view != null else AgeRating.saved_preference())
 		var reference: Dictionary = frame.get("reference", {})
 		var presentation := _chapter_restore.repair(frame.get("presentation", {}), reference)
 		var stage_restored := frame.has("presentation") and _stage.restore(presentation, false, {}, reference)

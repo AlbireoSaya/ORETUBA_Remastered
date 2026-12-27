@@ -14,7 +14,8 @@ var _pending_jump: Dictionary = {}
 var _crypto := Crypto.new()
 
 
-func load_catalog(directory: String, display_views: Array = [], pending_nodes: Dictionary = {}) -> bool:
+func load_catalog(directory: String, display_views: Array = [], pending_nodes: Dictionary = {},
+		source_views: Array = []) -> bool:
 	var view_path := directory.path_join("视图.json")
 	if not FileAccess.file_exists(view_path):
 		return false
@@ -60,6 +61,9 @@ func load_catalog(directory: String, display_views: Array = [], pending_nodes: D
 			view_tokens[node_id] = _token()
 		views[id] = view
 		tokens[id] = view_tokens
+	# History also needs the source memberships with the supplemental
+	# placements, even if a separate chapter directory supplies the UI.
+	source_views.assign(view_data.views)
 	return _install_directory(nodes,edges,views,closure,tokens)
 
 

@@ -36,11 +36,16 @@ static func configure(mode: String) -> void:
 
 
 static func clear() -> void:
-	_lru.clear()
-	_used = 0
+	trim_cache()
 	_table = {}
 	_attempted = false
 	_header_state = 0
+
+
+static func trim_cache() -> void:
+	# Active actors keep their texture references and verified descriptors.
+	_lru.clear()
+	_used = 0
 
 
 static func available() -> bool:
@@ -165,7 +170,7 @@ static func _block(path: String, offset: int, count: int, expected: String) -> P
 
 
 static func _package_path() -> String:
-	return OS.get_executable_path().get_base_dir().path_join(PACKAGE)
+	return Paths.content_dir().path_join(PACKAGE)
 
 
 static func _descriptor(sha: String) -> Dictionary:

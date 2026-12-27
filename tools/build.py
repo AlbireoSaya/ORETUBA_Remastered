@@ -42,6 +42,9 @@ def runtime_check(path, result):
     print('Verified virtual installation',len(rows),'files',sum(row[0] for row in rows.values()),'bytes')
 
 def assemble(cli):
+    optimize = getattr(cli, 'optimize_scripts', False)
+    if optimize and not cli.modified:
+        raise ValueError('--optimize-scripts requires --modified')
     members = {}
     changed = []
     for k,(relative,pin) in manifest('members').items():
@@ -67,6 +70,9 @@ def assemble(cli):
         if not cli.godot:
             raise ValueError('Specify --godot for scene, configuration or import changes')
         compile_edits(cli.godot, edits, members)
+    if optimize:
+        import script_tokens
+        members = script_tokens.optimize(members, cli.godot or 'godot')
     result = encode(members)
     if read(result) != members:
         raise ValueError('PCK round trip failed')
@@ -84,6 +90,8 @@ if __name__ == '__main__':
     arg = argparse.ArgumentParser(description=__doc__)
     arg.add_argument('--runtime',type=Path,help='Hash external inputs against the final release inventory')
     arg.add_argument('--modified',action='store_true')
+    arg.add_argument('--optimize-scripts', action='store_true',
+                     help='Compress eligible scripts with Godot 4.7.2, preserving source validators')
     arg.add_argument('--compile-check',action='store_true')
     arg.add_argument('--godot',type=Path)
     arg.add_argument('--output',type=Path,help='New PCK path. Default verifies in memory.')

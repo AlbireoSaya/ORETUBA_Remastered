@@ -14,6 +14,28 @@ const CATALOG_PATH := "res://formal/presentation_catalog.gd"
 const PREPARE_PATH := "res://formal/main_opening_preparation.gd"
 const PRESENTATION_PATH := "res://formal/presentation.gd"
 
+# Godot 4.7.2 leaks a loader reference when a threaded script is the
+# first to preload a non-script resource. Cache the small shaders here.
+# Load the speech log separately on the worker before requesting Player.
+const SPEECH_LOG_SCENE := "res://formal/ui/speech_log.tscn"
+const STARTUP_SHADERS := [
+	preload("res://ot_transition_basics.gdshader"),
+	preload("res://ot_transition_approx.gdshader"),
+	preload("res://ot_transition_rule.gdshader"),
+	preload("res://ot_transition_rows.gdshader"),
+	preload("res://ot_transition_cross_candidate.gdshader"),
+	preload("res://formal/otr_effect_approx.gdshader"),
+	preload("res://formal/otr_06a_haze_preview.gdshader"),
+	preload("res://formal/ot_mirror_steam.gdshader"),
+	preload("res://fast/clip.gdshader"),
+	preload("res://formal/np_r10_wave.gdshader"),
+	preload("res://fast/chart.gdshader"),
+	preload("res://gallery/album.gdshader"),
+	preload("res://formal/ui/ending/photo.gdshader"),
+	preload("res://r40/reading/reader.gdshader"),
+	preload("res://r40/reading/choice.gdshader"),
+]
+
 const Witness := preload("res://formal/main_opening_stage_witness.gd")
 var _visual_worker: Thread
 var _catalog_worker: Thread
@@ -26,6 +48,7 @@ var _restart := false
 var _session_failed := false
 var _early_session: RefCounted
 var _witness: RefCounted
+var _speech_log_scene: PackedScene
 var _pending: Dictionary
 var _scripts: Dictionary
 var _session: RefCounted
@@ -83,6 +106,16 @@ func request_resources() -> void:
 	for path in [Witness.PROGRAM, SESSION_PATH, PREPARE_PATH, CATALOG_PATH, PRESENTATION_PATH]:
 		if ResourceLoader.load_threaded_request(path, "Script", false) == OK:
 			_pending[path] = true
+	if ResourceLoader.load_threaded_request(SPEECH_LOG_SCENE, "PackedScene", false) == OK:
+		_pending[SPEECH_LOG_SCENE] = true
+
+
+func _take_resource(path: String) -> Resource:
+	var resource := ResourceLoader.load_threaded_get(path)
+	# Player can still be loading while the opening is being cancelled.
+	if path == SPEECH_LOG_SCENE:
+		_speech_log_scene = resource
+	return resource
 
 
 func poll_resources() -> bool:
@@ -90,7 +123,7 @@ func poll_resources() -> bool:
 		if ResourceLoader.load_threaded_get_status(path) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 			continue
 		_pending.erase(path)
-		var script := ResourceLoader.load_threaded_get(path) as Script
+		var script := _take_resource(path) as Script
 		if script != null and script.can_instantiate():
 			_scripts[path] = script
 	_poll_early()
@@ -286,7 +319,7 @@ func take_handoff() -> Dictionary:
 func cancel() -> void:
 	_join_early()
 	for path: String in _pending:
-		ResourceLoader.load_threaded_get(path)
+		_take_resource(path)
 	_pending.clear()
 	if _session == null:
 		return

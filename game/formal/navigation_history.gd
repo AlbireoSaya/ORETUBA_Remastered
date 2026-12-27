@@ -94,35 +94,24 @@ func configure(directory: String, prepare_preview := Callable(), chapter_directo
 			return false
 	var view_override: Array = selected.views if selected != null else []
 	var pending_nodes: Dictionary = selected.pending_nodes if selected != null else {}
-	if not _flow.load_catalog(directory, view_override, pending_nodes):
+	var source_views := []
+	if not _flow.load_catalog(directory, view_override, pending_nodes, source_views):
 		return false
 	_chapter_directory = selected
-	var views: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(directory.path_join("视图.json")))
-	var placements := {}
-	for page: Dictionary in views["views"]:
-		var page_id: String = page["id"]
-		pages.append({"id": page_id, "label": page["label"]})
-		placements[page_id] = page["nodes"]
+	# Use this History's own validated catalog, including supplemental edges.
+	# Reopening the JSON here could also mix two different file generations.
+	for page: Dictionary in source_views:
 		for placement: Dictionary in page["nodes"]:
-			_add_member(placement["node_id"], page_id)
-	for row: Dictionary in _read_jsonl(directory.path_join("节点.jsonl")):
+			_add_member(placement["node_id"], page["id"])
+	for row: Dictionary in _flow._nodes.values():
 		_nodes[row["node_id"]] = row["scope"] == "selected"
-	for row: Dictionary in _read_jsonl(directory.path_join("连接证据.jsonl")):
-		_add_edge(row)
-	for row: Dictionary in _read_jsonl(directory.path_join("亚衣流程补充.jsonl")):
-		_add_edge(row)
-		var placement: Dictionary = row["placement"]
-		var page_id: String = placement["view"]
-		_add_member(row["from"], page_id)
-		placements[page_id].append({"node_id": row["from"], "column": placement["column"], "row": placement["row"]})
+	_edges = _flow._edges
 	var candidates := _edges.values()
+	for row: Dictionary in candidates:
+		_index_edge(row)
 	if _chapter_directory != null:
-		pages.clear()
-		placements.clear()
 		for page: Dictionary in _chapter_directory.views:
 			var page_id: String = page["id"]
-			pages.append({"id": page_id, "label": page["label"]})
-			placements[page_id] = page["nodes"]
 			var ids := {}
 			for placement: Dictionary in page["nodes"]:
 				var id: String = placement["node_id"]
@@ -135,8 +124,15 @@ func configure(directory: String, prepare_preview := Callable(), chapter_directo
 		prelude_traversals_ok = _prelude_traversals.load_saved()
 	else:
 		_display_members = _members
-	for page_id: String in placements:
-		_layouts[page_id] = Layout.arrange(placements[page_id], candidates)
+	# Preserve edge order within each page, including shared diagnostic nodes.
+	var by_page := {}
+	for edge: Dictionary in candidates:
+		for page_id: String in _display_members.get(edge["from"], []):
+			by_page.get_or_add(page_id, []).append(edge)
+	for page: Dictionary in _flow._views.values():
+		var page_id: String = page["id"]
+		pages.append({"id": page_id, "label": page["label"]})
+		_layouts[page_id] = Layout.arrange(page["nodes"], by_page.get(page_id, []))
 	catalog_ready = not pages.is_empty() and not _nodes.is_empty() and not _edges.is_empty()
 	return catalog_ready
 
@@ -1343,8 +1339,7 @@ func _add_member(node_id: String, page_id: String) -> void:
 		_members[node_id].append(page_id)
 
 
-func _add_edge(row: Dictionary) -> void:
-	_edges[row["edge_id"]] = row
+func _index_edge(row: Dictionary) -> void:
 	var from_id: String = row["from"]
 	var to_id: Variant = row.get("to")
 	if not to_id is String:

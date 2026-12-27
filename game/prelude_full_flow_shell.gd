@@ -42,7 +42,12 @@ func hold(reason:String)->Dictionary:
  return {"ok":false,"status":"prelude_candidate_hold","reason":reason,"advances":false,"formal_activation":false}
 func _pin(p:Dictionary)->bool:
  var f:String=p.get("file","")
- return not f.is_empty() and not f.is_absolute_path() and not f.contains("..") and FastData.document_sha(base.path_join(f))==p.get("sha256")
+ if f.is_empty() or f.is_absolute_path() or f.contains(".."):return false
+ var path:=base.path_join(f)
+ if OS.has_feature("wingless_portable") and f.ends_with(".gd") and not FileAccess.file_exists(path):
+  var receipt:="res://ports/receipts/prelude-source/"+f+".bin"
+  return FileAccess.file_exists(receipt) and FileAccess.get_sha256(receipt)==p.get("sha256")
+ return FastData.document_sha(path)==p.get("sha256")
 func configure(prelude_root:String,registry_file:String,live_receipt_verifier:Callable=Callable())->bool:
  discard_checkpoint_read()
  _configured_registry_path = ""

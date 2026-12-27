@@ -5,6 +5,7 @@ const ProgressRequest := preload("res://formal/profile_progress_snapshot.gd")
 const FlowProgress := preload("res://formal/flow_product_progress.gd")
 const ChoiceProof := preload("res://formal/flow_choice_proof.gd")
 const History := preload("res://formal/navigation_history.gd")
+const RouteAtlas := preload("res://formal/flow_route_atlas.gd")
 const Storage := preload("res://formal/player_storage.gd")
 const PreludeFlowStorage := preload("res://formal/prelude_flow_storage.gd")
 
@@ -95,6 +96,11 @@ func prepare_navigation(flow_root: String, flow_path: String, read_profile: bool
 			if context.start(HashingContext.HASH_SHA256) == OK and context.update(var_to_bytes(normalized)) == OK:
 				migration_digest = context.finish().hex_encode()
 		request.finish_validation(view, prepared.get("generation", {}), effective, valid, effective != raw, migration_digest)
+	# Keep early progress proofs and mode switching independent of display data.
+	if request == null and not Thread.is_main_thread() and not _is_cancelled() and prepared.has("history"):
+		var atlas := RouteAtlas.new()
+		if atlas.prepare_title(flow_root.path_join(RouteAtlas.FILE), prepared.history):
+			prepared["route_atlas"] = atlas
 	return prepared
 
 

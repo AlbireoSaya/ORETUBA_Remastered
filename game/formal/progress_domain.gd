@@ -14,6 +14,9 @@ static var _mutex := Mutex.new()
 static var _active := ""
 static var _tickets: Dictionary = {}
 static var _writers := 0
+# The iOS and Android templates run one application process per private
+# container. Only the current process can continue a worker's pending save.
+static var _mobile_session := Crypto.new().generate_random_bytes(16).hex_encode() if OS.has_feature("mobile") else ""
 
 
 # One main-thread submission at a time. A worker is given only a detached
@@ -337,6 +340,12 @@ static func _process_scope() -> Dictionary:
 	var machine := OS.get_unique_id()
 	if machine.is_empty():
 		return {}
+	if OS.has_feature("mobile") and OS.get_name() in ["Android", "iOS"]:
+		if _mobile_session.length() != 32:
+			return {}
+		return {"os": OS.get_name(), "machine": machine, "session": _mobile_session}
+	if OS.has_feature("macos"):
+		return {"os": "macos", "machine": machine}
 	if OS.has_feature("linux"):
 		var proc := DirAccess.open("/proc/self/ns")
 		var pid_namespace := proc.read_link("pid") if proc != null else ""
@@ -354,6 +363,18 @@ static func _confirmed_dead(pid: int, owner: Dictionary) -> bool:
 	var local := _process_scope()
 	if local.is_empty() or owner.get("os") != local.os or owner.get("machine") != local.machine:
 		return false
+	if local.os in ["Android", "iOS"]:
+		return _previous_mobile_session(local, owner)
+	if local.os == "macos":
+		# Query just these two PIDs. waitpid() cannot establish the liveness
+		# of another copy of the game. A denied or ambiguous query keeps the lease.
+		var current := OS.get_process_id()
+		if pid == current or current <= 0 or not FileAccess.file_exists("/bin/ps"):
+			return false
+		var output: Array = []
+		if OS.execute("/bin/ps", ["-p", "%d,%d" % [current, pid], "-o", "pid="], output) != 0:
+			return false
+		return output.size() == 1 and str(output[0]).strip_edges() == str(current)
 	if local.os == "linux":
 		if not owner.get("boot") is String or owner.boot.is_empty():
 			return false
@@ -365,7 +386,13 @@ static func _confirmed_dead(pid: int, owner: Dictionary) -> bool:
 		# establish the liveness of a sibling process.
 		var process := FileAccess.open("/proc/%d/stat" % pid, FileAccess.READ)
 		return process == null and FileAccess.get_open_error() == ERR_FILE_NOT_FOUND
-	return _absent_from_windows_processes(pid)
+	return local.os == "windows" and _absent_from_windows_processes(pid)
+
+
+static func _previous_mobile_session(local: Dictionary, owner: Dictionary) -> bool:
+	var session: Variant = owner.get("session")
+	return session is String and session.length() == 32 and session.is_valid_hex_number() \
+		and session != local.session
 
 
 static func _absent_from_windows_processes(pid: int) -> bool:

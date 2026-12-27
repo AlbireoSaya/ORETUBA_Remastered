@@ -155,6 +155,13 @@ static func tracked(face:Font, amount:int) -> Font:
 	return _faces[key]
 
 static func font(node:Control, px:int = 23, color:Color = INK, family:String = "hui") -> void:
+	node.begin_bulk_theme_override()
+	_apply_font(node,px,color,family)
+	node.end_bulk_theme_override()
+
+# Godot's bulk override flag does not nest. A button applies its font
+# together with all six states before sending one theme notification.
+static func _apply_font(node:Control, px:int, color:Color, family:String) -> void:
 	var rich := node is RichTextLabel
 	node.add_theme_font_override("normal_font" if rich else "font", face_for(family))
 	node.add_theme_font_size_override("normal_font_size" if rich else "font_size", px)
@@ -195,7 +202,8 @@ static func button(b:Button, kind:String = "normal", px:int = 23) -> void:
 		bg = Color("#e4f5ff")
 		fg = RED
 		edge = Color("#82b6cd90")
-	font(b,px,fg,"sans")
+	b.begin_bulk_theme_override()
+	_apply_font(b,px,fg,"sans")
 	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	for state:String in ["normal","hover","pressed","hover_pressed","disabled","focus"]:
 		var surface := bg
@@ -237,6 +245,7 @@ static func button(b:Button, kind:String = "normal", px:int = 23) -> void:
 		b.add_theme_color_override("font"+suffix+"_color",ink)
 		b.add_theme_color_override("icon_"+state+"_color",ink)
 	b.add_theme_constant_override("h_separation",10)
+	b.end_bulk_theme_override()
 	# The standard Button pins even a lone icon to the left. Recheck after
 	# callers have assigned both icon and caption, including on recycled rows.
 	if not b.minimum_size_changed.is_connected(_align_icon.bind(b)):

@@ -8,6 +8,7 @@ const MappedPortrait := preload("res://formal/pc_native_portrait_texture.gd")
 const Chapter01 = preload("res://formal/chapter01_visual.gd")
 const RouteCrossGuard = preload("res://formal/ot_route_cross_guard.gd")
 const ApproxStageHost = preload("res://formal/ot_approx_stage_host.gd")
+const Steam := preload("res://formal/ot_mirror_steam.gd")
 const DESIGN_SIZE := Vector2(1920, 1080)
 const TRANSITION_SLOT := "transition"
 const FADE_SLOT := "fade"
@@ -37,6 +38,24 @@ var _np_legacy_clock := 0.0
 var _chapter01: Chapter01
 var _ot_visual_scope: Dictionary = {}
 var _ot_approx_host
+var all_ages := false
+var _steam: Steam
+
+
+func set_all_ages(enabled: bool) -> void:
+	if all_ages == enabled:
+		return
+	all_ages = enabled
+	if enabled:
+		if _steam == null:
+			_steam = Steam.new()
+			add_child(_steam)
+			move_child(_steam, _eye_top.get_index())
+			_steam.layout()
+		RenderingServer.frame_pre_draw.connect(_steam.refresh)
+	else:
+		RenderingServer.frame_pre_draw.disconnect(_steam.refresh)
+	_steam.refresh()
 
 
 func _ready() -> void:
@@ -611,6 +630,8 @@ func set_paused(paused: bool) -> void:
 
 
 func _layout() -> void:
+	if _steam != null:
+		_steam.layout()
 	_layout_background(_background, _background_data)
 	_layout_background(_previous, _previous_data)
 	_layout_eye(_eye_amount)

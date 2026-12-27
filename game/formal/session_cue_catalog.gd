@@ -12,7 +12,7 @@ const EXPORTED_VALIDATORS_SHA256 := "4bb69fdb1c3240f8889a7e3d4b9ed0fb9fec8763e2f
 const VALIDATORS := ["res://formal/session_cues.gd", "res://formal/session_cue_packs.gd",
 	"res://formal/ot_whole_owner_plan.gd"]
 
-# One raw-script Windows variant of the catalog, revalidated against
+# The raw-script variant of the catalog, revalidated against
 # configure(use_catalog=false) for all 419 scenes and all three plans.
 # The extra script inputs close the current SessionCues preload graph.
 const A1_RAW_SHA256 := "4d9cd4f7f28855ad5f4e044c5915350a1b849ba859129969cbf965e44e336f6b"
@@ -94,8 +94,8 @@ static func _validators_match(expected: Dictionary) -> bool:
 	if not source.is_empty():
 		if source == expected:
 			return true
-		if OS.get_name() != "Windows" or not OS.has_feature("template_release") or not FastArchive.file_exists("res://project.binary"):
-			return false
+		# Source projects and the portable packs ship the same scripts. Verify
+		# the actual loaded source, its dependencies and absence of redirects.
 		# Exact validator set from the pinned R01 input catalog.
 		var original := {"res://formal/session_cues.gd":"e6cc56d713c15a4b3150a0b64993ab0f3d59591c0acf715a4b8ce22c2d4e1be0","res://formal/session_cue_packs.gd":"685e963bfdf8344f48985392cf4ffc2aa1e90a4129a1490cdb74fd26e9ba1a8c","res://formal/ot_whole_owner_plan.gd":"4b011b47a9ecbcb02fc5a362e4672d41ead70da6004dad2573e946cbde84f9a5"}
 		if expected != original:

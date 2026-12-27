@@ -142,8 +142,12 @@ func configure(flow_dir: String, formal_data_root: String, prepare_preview := Ca
 	_guide_data_root = formal_data_root
 	var route_path := flow_dir.path_join(RouteAtlas.FILE)
 	if _history.has_chapter_directory() and FileAccess.file_exists(route_path):
-		var atlas := RouteAtlas.new()
-		if atlas.load_file(route_path, _history._chapter_directory.chapters, _history.pages):
+		var atlas: RouteAtlas = prepared.get("route_atlas")
+		if atlas == null or not atlas.claim_title(route_path, _history):
+			atlas = RouteAtlas.new()
+			if not atlas.load_file(route_path, _history._chapter_directory.chapters, _history.pages):
+				atlas = null
+		if atlas != null:
 			_route_atlas = atlas
 			_choice_proof.accepted.connect(_route_atlas.clear_choice)
 			_guide_route_path = route_path
@@ -1105,7 +1109,16 @@ func _show_preview(slot: Dictionary, anchor: Rect2) -> void:
 		var heading := "" if slot["locked"] else str(slot.get("title", ""))
 		var title_height := _preview_title.set_heading(heading, Preview.PREVIEW_SIZE.x, Graph.TITLE_SIZE)
 		_preview.position = _preview_position(anchor, title_height)
-		_preview.start(locked, frames, waiting, owns_preview, _history.prepare_preview_frame)
+		_preview.start(locked, frames, waiting, owns_preview, _prepare_preview_frame)
+
+
+func _prepare_preview_frame(saved: Dictionary) -> Dictionary:
+	# A playable chapter can still start with a restricted interval.
+	# Check the restored row before publishing either the text or the stage.
+	var frame: Dictionary = _history.prepare_preview_frame(saved)
+	if _age_reference_check.is_valid() and _age_reference_check.call(frame.get("reference", {})):
+		return {}
+	return frame
 
 
 func _preview_can_draw() -> bool:

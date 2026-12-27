@@ -53,7 +53,7 @@ func _ready() -> void:
 
 
 func _is_fullscreen() -> bool:
-	return _window.mode in [Window.MODE_FULLSCREEN, Window.MODE_EXCLUSIVE_FULLSCREEN]
+	return OS.has_feature("mobile") or _window.mode in [Window.MODE_FULLSCREEN, Window.MODE_EXCLUSIVE_FULLSCREEN]
 
 
 static func _fit_window(window: Window, requested: Vector2i, _use_height := false) -> Vector2i:
@@ -72,7 +72,7 @@ func _on_visibility_changed() -> void:
 
 
 func _process(delta: float) -> void:
-	if _applying_mode or _window.mode != Window.MODE_WINDOWED:
+	if OS.has_feature("mobile") or _applying_mode or _window.mode != Window.MODE_WINDOWED:
 		return
 	var actual := _window.size
 	if actual == _windowed_size:
@@ -99,6 +99,8 @@ func mode_name() -> String:
 
 
 func _select_mode(index: int) -> void:
+	if OS.has_feature("mobile"):
+		return
 	_window.borderless = index == BORDERLESS_ITEM
 	_apply_mode(index == FULLSCREEN_ITEM, _windowed_size)
 	_save_settings(true)
@@ -122,6 +124,8 @@ func _apply_mode(fullscreen: bool, windowed_size: Vector2i) -> void:
 static func _apply_window_mode(window: Window, fullscreen: bool, windowed_size: Vector2i) -> Vector2i:
 	if window.content_scale_size != DEFAULT_SIZE:
 		window.content_scale_size = DEFAULT_SIZE
+	if OS.has_feature("mobile"):
+		return DEFAULT_SIZE
 	var mode := Window.MODE_FULLSCREEN if fullscreen else Window.MODE_WINDOWED
 	if window.mode != mode:
 		window.mode = mode
@@ -141,6 +145,9 @@ static func _apply_window_mode(window: Window, fullscreen: bool, windowed_size: 
 
 
 static func apply_startup_window(window: Window, settings: ConfigFile) -> Vector2i:
+	if OS.has_feature("mobile"):
+		window.content_scale_size = DEFAULT_SIZE
+		return DEFAULT_SIZE
 	if Engine.has_meta(&"wingless_movie_recording"):
 		window.mode = Window.MODE_WINDOWED
 		window.borderless = true
@@ -166,6 +173,7 @@ static func apply_startup_window(window: Window, settings: ConfigFile) -> Vector
 
 func _refresh_controls() -> void:
 	var fullscreen := _is_fullscreen()
+	_mode_option.disabled = OS.has_feature("mobile")
 	_mode_option.select(FULLSCREEN_ITEM if fullscreen else BORDERLESS_ITEM if _window.borderless else WINDOWED_ITEM)
 	_size_option.disabled = fullscreen
 	_size_option.focus_mode = Control.FOCUS_NONE if fullscreen else Control.FOCUS_ALL

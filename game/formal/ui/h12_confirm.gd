@@ -6,13 +6,13 @@ signal canceled
 const H := preload("res://formal/ui/h12.gd")
 const FX := preload("res://formal/ui/interface_audio.gd")
 const CARD_SIZE := Vector2(626, 266)
-var _card := ColorRect.new()
-var _ok := Button.new()
-var _cancel := Button.new()
+@onready var _card := ColorRect.new()
+@onready var _ok := Button.new()
+@onready var _cancel := Button.new()
 var _body: Label
 var _caption: Label
 var _english: Label
-var _close := Button.new()
+@onready var _close := Button.new()
 var _prior: Control
 var _hold_on_accept := false
 var dialog_text := ""

@@ -124,4 +124,7 @@ func close()->void:
 
 
 func _notification(what:int)->void:
-	if what==NOTIFICATION_PREDELETE:close()
+	# At zero references we can no longer call close() on self. Join the
+	# worker directly before the engine releases the remaining Song fields.
+	if what==NOTIFICATION_PREDELETE and _job>=0:
+		WorkerThreadPool.wait_for_task_completion(_job)
