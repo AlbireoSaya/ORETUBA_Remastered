@@ -299,6 +299,7 @@ func _update_transition()->void:
 		_layout()
 		var scalar:=minf(size.x/CANVAS.x,size.y/CANVAS.y)
 		var offset:=Vector2(quake.x,quake.y)*sin(p*TAU*7.0)*lerpf(1.0,float(quake.get("remaining_ratio",0.0)),p)*scalar
+		offset = preload("res://system/visual_options.gd").offset(offset)
 		displays[front].position+=offset
 		if p>=1.0:_finish_transition()
 	if transition.is_empty():return

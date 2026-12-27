@@ -111,7 +111,8 @@ static func tick_object_quakes(pages: Array, delta_ms: float) -> Array[int]:
 
 
 static func object_offset(page: Dictionary) -> Vector2:
-	return Vector2(page.get("object_quake", {}).get("offset", Vector2i.ZERO))
+	var offset := Vector2(page.get("object_quake", {}).get("offset", Vector2i.ZERO))
+	return preload("res://system/visual_options.gd").offset(offset)
 
 
 static func _advance_quake(job: Dictionary, delta_ms: float) -> bool:
@@ -137,7 +138,7 @@ static func _advance_quake(job: Dictionary, delta_ms: float) -> bool:
 		y = (y * sign_value if axis.y > axis.x else y - 0.5) * axis.y
 		job.unequal_sign = -sign_value
 	# Both sprite positions are original positions minus the task's native displacement.
-	job.offset = -Vector2i(int(x * gain), int(y * gain))
+	job.offset = -Vector2i(int(x * gain), int(y * gain)) if preload("res://system/visual_options.gd").shake else Vector2i.ZERO
 	return true
 
 

@@ -1,7 +1,11 @@
 extends RefCounted
 
 const DataPaths := preload("res://formal/data_paths.gd")
-const FILM_CONTRACT_SHA := "6c15656815210fe216c10b2002f3eab38c3192b3d21f8d2c939eda1f6f65a63c"
+const Integrity := preload("res://fast/integrity.gd")
+const FILM_CONTRACT_HASHES := [
+	"6c15656815210fe216c10b2002f3eab38c3192b3d21f8d2c939eda1f6f65a63c",
+	"59fed3658ab95adde761e19d091cf2e412b97919430380c14d94af3749c3c857",
+]
 const AfterStory := preload("res://formal/side_ota.gd")
 const NavelPlus := preload("res://formal/side_np.gd")
 const Misaki := preload("res://formal/side_misaki.gd")
@@ -20,15 +24,24 @@ func configure(execution_store: Object, _flow: Object, flow_root: String) -> boo
 	if not catalog is Dictionary or catalog.get("schema") != "g01-product-entries/1":
 		return false
 	product = catalog
-	var film_path: String = DataPaths.root().path_join("影片合同-r01.json")
-	if FileAccess.file_exists(film_path) and FileAccess.get_sha256(film_path) == FILM_CONTRACT_SHA:
-		var film_catalog: Variant = JSON.parse_string(FileAccess.get_file_as_string(film_path))
-		if film_catalog is Dictionary and film_catalog.get("schema") == "vn-film-contract/1":
-			films = film_catalog.get("entries", {})
+	films = _film_entries(DataPaths.root().path_join("影片合同-r01.json"))
 	ota = AfterStory.new(self, flow_root)
 	np = NavelPlus.new(self)
 	misaki = Misaki.new(self)
 	return ota.ready()
+
+
+func _film_entries(path: String) -> Dictionary:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null or file.get_length() > Integrity.LIMIT:
+		return {}
+	var bytes := file.get_buffer(file.get_length())
+	if Integrity.digest(bytes) not in FILM_CONTRACT_HASHES:
+		return {}
+	var catalog: Variant = JSON.parse_string(bytes.get_string_from_utf8().trim_prefix("\ufeff"))
+	if catalog is Dictionary and catalog.get("schema") == "vn-film-contract/1" and catalog.get("entries") is Dictionary:
+		return catalog.entries
+	return {}
 
 
 func work_entries() -> Array[Dictionary]:

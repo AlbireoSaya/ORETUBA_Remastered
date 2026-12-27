@@ -510,7 +510,8 @@ func tick(delta: float, host) -> void:
 		var index := floori(t * float(_active.ms) / 16.67)
 		var x: float = FRAMES[index % FRAMES.size()] / 20.0
 		var y: float = FRAMES[(index+2) % FRAMES.size()] / 20.0
-		m.set_shader_parameter("displacement",Vector2(x*float(spec.a),y*float(spec.b))*(1.0-t))
+		var offset := Vector2(x * float(spec.a), y * float(spec.b)) * (1.0 - t)
+		m.set_shader_parameter("displacement", preload("res://system/visual_options.gd").offset(offset))
 	else:
 		m.set_shader_parameter("phase",t)
 	_layout(host)

@@ -105,6 +105,96 @@ const ART_20A := {"source":"OTR","scene":"s03c_20a.tob","site":"s03c_20a.tob@121
 const CANVAS_20A := {"canvas":[800,600],"rect":[0,0,800,600]}
 const MIDPOINT_20A := "otr-20a-presented-line/1"
 
+# The ordinary page snapshot contains the visible frame but not its pending
+# cross or actor clock. Save timing only. All pictures, commands and geometry
+# are obtained again from the admitted source program on restore.
+func capture_20a_clock(runtime: Dictionary, value: Dictionary) -> void:
+	if dispatcher==null or running or owner.get("scene")!="s03c_20a.tob":
+		return
+	var visit: Dictionary = runtime.otr_visual_visit_v1
+	for key: String in ["scene","epoch","visit_id","source_owner"]:
+		if visit.get(key)!=owner.get(key):
+			return
+	var n := int(str(runtime.reference.step).trim_prefix("line-"))
+	if n < 4 or n > 71:
+		return
+	var timing := {"step":runtime.reference.step,"epoch":runtime.epoch,"visit_id":runtime.visit_id,
+		"source_owner":visit.source_owner,"elapsed":0,"kind":"settled"}
+	var active: Dictionary = dispatcher.render.active
+	if not active.is_empty():
+		timing.kind = "cross"
+		timing.elapsed = int(active.last_ms)-int(active.start_ms)
+		timing["pc"] = active.scope.source_pc
+	else:
+		var bank: Dictionary = dispatcher.portrait.pages[dispatcher.model.visible_front]
+		for key: String in bank:
+			var task: Dictionary = bank[key].task
+			if not task.is_empty():
+				timing.kind = "actor"
+				timing.elapsed = int(task.elapsed)
+				timing["slot"] = key
+	value["otr_20a_clock_v1"] = timing
+
+
+func resume_20a_body(host, value: Dictionary, plan: Dictionary) -> void:
+	var ctx: Dictionary = plan.context
+	# Older saves have no clock. Rebuild the completed source pages only.
+	var timing: Variant = value.get("otr_20a_clock_v1",{})
+	if not timing is Dictionary:
+		return
+	if not timing.is_empty() and (timing.get("epoch")!=plan.saved_epoch or timing.get("step")!=plan.step
+			or timing.get("visit_id")!=ctx.visit_id or timing.get("source_owner")!=ctx.source_owner
+			or timing.get("kind") not in ["settled","actor","cross"]
+			or not timing.get("elapsed") is int or timing.elapsed<0
+			or (timing.kind=="settled" and timing.elapsed!=0)):
+		return
+	var next = Dispatcher.new(host._stage,Actor.new(),host._catalog)
+	if not next.render.preview._stage_ready():
+		return
+	var before: Dictionary = host._stage.snapshot()
+	if not _rebuild_20a_body(next,host,plan,timing):
+		next.retire()
+		host._stage.clear()
+		host._stage.restore(before,host._catalog,ctx)
+		return
+	retire()
+	owner = ctx
+	dispatcher = next
+	live_ms = float(timing.get("elapsed",0))
+
+
+func _rebuild_20a_body(next, host, plan: Dictionary, timing: Dictionary) -> bool:
+	var ctx: Dictionary = plan.context
+	var base: Dictionary = plan.base
+	var rows: Array = plan.rows
+	if (not next.model.bind_completed_front_owner(ctx).get("ok",false)
+		or not _install_checkpoint_page(next,base,int(base.after_pc),ctx,host,0)
+		or not _install_checkpoint_page(next,base.get("spare",{}),int(base.after_pc),ctx,host,1)
+		or not next._commit_visible(ctx).get("ok",false)):
+		return false
+	var mode: String = timing.get("kind","settled")
+	for i in rows.size():
+		var row := _source_row(rows[i],host)
+		if row.is_empty() or row.origin_site.native not in ["op35","op73","op79","op80","op81","op85","op90","op91","op93","op94","op103","op105"]:
+			return false
+		var last := i==rows.size()-1
+		var settings := {"pump_ok":true,"effects_enabled":true,"source_skip_latched":not (last and mode=="cross"),
+			"actor_animation_enabled":last and mode=="actor"}
+		var at := ctx.merged({"source_pc":row.origin_site.start,"record_sha256":row.origin_site.sha256,
+			"source_now_ms":0,"source_settings":settings,"aya_native_page_barrier":true},true)
+		if not next.run(row,at).get("ok",false):
+			return false
+	if mode=="cross":
+		var active: Dictionary = next.render.active
+		return (not active.is_empty() and active.scope.source_pc==timing.get("pc")
+			and timing.elapsed<active.recipe.duration_ms and next.tick(timing.elapsed,ctx).get("ok",false))
+	if mode=="actor":
+		var bank: Dictionary = next.portrait.pages[next.model.visible_front]
+		var task: Dictionary = bank.get(timing.get("slot"),{}).get("task",{})
+		return (not task.is_empty() and timing.elapsed<task.duration and next.tick_actors(timing.elapsed,ctx).get("ok",false))
+	return next.render.active.is_empty() and next.render._visible_matches(next.model.visible_frame())
+
+
 func _20a_art_frame(frame: Dictionary) -> bool:
 	var background: Dictionary = frame.get("background",{})
 	var art: Dictionary = background.get("asset",{})

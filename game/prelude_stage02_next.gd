@@ -322,6 +322,7 @@ func _update_transition()->void:
 		_layout()
 		var scalar:=minf(size.x/CANVAS.x,size.y/CANVAS.y)
 		var offset:=Vector2(quake.x,quake.y)*sin(p*TAU*7.0)*lerpf(1.0,float(quake.get("remaining_ratio",0.0)),p)*scalar
+		offset = preload("res://system/visual_options.gd").offset(offset)
 		if quake.get("background_only",false):
 			var node:Control=page_nodes[int(quake.owner_page)]
 			if node.get_child_count()>0:

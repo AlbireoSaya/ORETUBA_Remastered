@@ -874,6 +874,7 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	if not omitted:
 		_reference_audio_preflight_cache.clear()
 		_approx_completed = {}
+		_age_visual_resume = {}
 	if confirmed_manual and reference_audio_visit_mode():
 		_reference_audio_predecessor={"source":_event.get("source"),"scene":_event.get("scene"),"step":_event.get("step"),"epoch":_epoch,"visit_id":_visit_id}
 	# A restored visit still needs a new page confirmation before each queue.
@@ -2036,9 +2037,11 @@ func _rebase(value: Variant, old_epoch: String) -> Variant:
 var _age_rating: RefCounted
 var _age_enabled := false
 var _age_pending: Dictionary = {}
+var _age_visual_resume: Dictionary = {}
 
 
 func set_age_rating(policy: RefCounted, enabled: bool) -> void:
+	_age_visual_resume = {}
 	_age_rating = policy
 	_age_enabled = enabled
 	_apply_current_age_choices()
@@ -2147,6 +2150,8 @@ func confirm_age_intermission(token: String) -> Dictionary:
 	var target: Dictionary = _age_pending.resume
 	var native: Dictionary = _age_pending.native_resume
 	var predecessor: String = _age_pending.carry_source_predecessor
+	var skipped := protected_age_reference(_reference)
+	_age_visual_resume = {}
 	_age_pending.clear()
 	if target.is_empty() or (not _native_cursor.is_empty() and native.is_empty()):
 		return _block("没有可验证的全年龄续接点。可切回 R18 或选择其他存档。")
@@ -2158,11 +2163,61 @@ func confirm_age_intermission(token: String) -> Dictionary:
 		return current()
 	# Narrow relation certified by the rating data and the actual resumed cue.
 	# It supplies the local cue guard without publishing a protected line.
-	if not moved and not predecessor.is_empty() and target.get("source") == "OT":
+	if not moved and target.get("source") == "OT":
 		var cue := _store.step_at(_scene, target.step)
-		if cue.get("approx_source_predecessor") == predecessor:
+		if not predecessor.is_empty() and cue.get("approx_source_predecessor") == predecessor:
 			_cg_source_predecessor = _reference.merged({"step":predecessor,"epoch":_epoch,"visit_id":_visit_id},true)
+		elif predecessor.is_empty():
+			_age_visual_resume = _age_resume_chain(skipped, cue)
 	return _pump()
+
+
+func _age_resume_chain(skipped: Dictionary, cue: Dictionary) -> Dictionary:
+	# A safe visual chain may depend on the final line of the skipped range.
+	# Do not mark that line read or grant CG, lighting or audio permissions.
+	var prior: String = cue.get("approx_source_predecessor", "")
+	if skipped.get("resume") != _reference or not prior.begins_with("line-") \
+			or cue.get("id") != _reference.get("step") or cue.get("command") != "ot.stage_approx" \
+			or cue.get(SessionCues.VERIFIED_CUE) != true or cue.get("approx_chain") != [] \
+			or protected_age_reference(_reference.merged({"step":prior}, true)) != skipped:
+		return {}
+	var resume := {"first":cue.id, "prior":prior, "epoch":_epoch, "visit":_visit_id, "scene":_reference.scene}
+	if cue.has("source_suffix_scope"):
+		# Continuous play can use a mixed scene where the original replacement
+		# and its wait were both skipped. Only admit a fresh, self-contained
+		# background transition and its own wait. Never attest the skipped pair.
+		var meta: Dictionary = cue.source_suffix_scope
+		if not _valid_suffix_meta(meta, cue) or meta.role != "member" \
+				or cue.origin.site.get("callee") != 108336 or cue.get("wait") != "none" \
+				or protected_age_reference(_reference.merged({"step":meta.seed_id}, true)) != skipped \
+				or protected_age_reference(_reference.merged({"step":meta.seed_wait_id}, true)) != skipped:
+			return {}
+		var following := _store.next_reference(_scene, cue.id)
+		var endpoint := _store.step_at(_scene, following.get("step", ""))
+		if endpoint.get("command") != "ot.stage_approx" or endpoint.get(SessionCues.VERIFIED_CUE) != true \
+				or endpoint.origin.site.get("callee") != 105816 or endpoint.get("wait") != "complete" \
+				or endpoint.get("source_suffix_scope") != meta or endpoint.get("approx_chain") != [cue.id] \
+				or endpoint.get("approx_source_predecessor") != prior or not protected_age_reference(following).is_empty():
+			return {}
+		resume["wait"] = endpoint.id
+		resume["scope"] = meta
+	return resume
+
+
+func _age_visual_continuation(step: Dictionary) -> bool:
+	var resume := _age_visual_resume
+	return _age_enabled and not resume.is_empty() and resume.epoch == _epoch and resume.visit == _visit_id \
+		and resume.scene == _reference.get("scene") and step.get("id") == _reference.get("step") \
+		and step.get("command") == "ot.stage_approx" and step.get(SessionCues.VERIFIED_CUE) == true \
+		and step.get("approx_source_predecessor") == resume.prior \
+		and (step.id == resume.first or resume.first in step.get("approx_chain", []))
+
+
+func _age_visual_pair(step: Dictionary) -> bool:
+	return _age_visual_resume.has("wait") and _age_visual_continuation(step) \
+		and step.id in [_age_visual_resume.first, _age_visual_resume.wait] \
+		and step.get("source_suffix_scope") == _age_visual_resume.scope \
+		and _suffix_pending.is_empty() and _suffix_attested.is_empty()
 
 
 func _pump() -> Dictionary:
@@ -2413,7 +2468,7 @@ func _approx_step_ready(step: Dictionary) -> bool:
 		return false
 	if step.has("source_ui_entry") and not _source_ui_entry_ready(step):
 		return false
-	if step.has("source_suffix_scope") and not _suffix_ready(step):
+	if step.has("source_suffix_scope") and not _suffix_ready(step) and not _age_visual_pair(step):
 		return false
 	if step.has("source_scope_required_flags"):
 		var req:Variant=step.source_scope_required_flags
@@ -2429,7 +2484,8 @@ func _approx_step_ready(step: Dictionary) -> bool:
 		if predecessor.is_empty():
 			if not _cg_source_predecessor.is_empty(): return false
 		elif _cg_source_predecessor.get("step") != predecessor or _cg_source_predecessor.get("scene") != _reference.get("scene") or _cg_source_predecessor.get("source") != "OT" or _cg_source_predecessor.get("epoch") != _epoch or _cg_source_predecessor.get("visit_id") != _visit_id:
-			return false
+			if not _age_visual_continuation(step):
+				return false
 	else:
 		return false
 	var chain: Variant = step.get("approx_chain")
@@ -3792,6 +3848,8 @@ func _offer_action(action: Dictionary, step: Dictionary, origin: String, owner: 
 					if not eye.is_empty():
 						raw["native_eye_return"] = eye
 		raw["source_flags"] = _state.get("ot", {}).get("flags", {}).duplicate(true)
+		if _age_visual_pair(step):
+			raw["age_visual_pair"] = _age_visual_resume.duplicate(true)
 		if raw.get("id")=="ot-approx:s03c_04b.sob:51536" and raw.get("source_suffix_scope",{}).get("role")=="seed" and _suffix_ready(step):
 			raw["source_04b_tail_owner"]=_04b_tail_owner.duplicate(true)
 		if raw.has("source_ui_entry") and _source_ui_entry_ready(step):
@@ -3865,6 +3923,7 @@ func _seek(target: Dictionary, native: Dictionary = {}, edge_id: String = "", en
 			else:proposed_whole={}
 	if enter_cues:
 		_otr_span_visit={}
+		_age_visual_resume = {}
 		_otr_restored_visual_visit = {}
 		_otr_audio_completed={}
 		_clear_source_dialogue()

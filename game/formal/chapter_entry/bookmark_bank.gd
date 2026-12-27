@@ -61,6 +61,7 @@ func resolve(id: String, chapter: Dictionary, source_sha: String) -> Dictionary:
 		return {}
 	if not preload("res://formal/chapter_entry/dup26.gd").prepare(id, row, bookmark):
 		return {}
+	preload("res://formal/chapter_entry/ot_background.gd").prepare(bookmark)
 	return {"bookmark": bookmark, "target": bookmark.runtime.reference.duplicate(false), "product": bookmark.product}
 
 

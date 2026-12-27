@@ -68,7 +68,7 @@ func configure(prelude_root:String,registry_file:String,live_receipt_verifier:Ca
    if adapter == null or not adapter.can_instantiate():return false
   else:
    var digest := FileAccess.get_sha256(resource)
-   if digest != g.sha256 and digest != IMAGE_ADAPTER_SHA.get(file, ""):return false
+   if digest.is_empty() or digest not in [g.sha256, IMAGE_ADAPTER_SHA.get(file), PRODUCT_ADAPTER_SHA.get(file)]:return false
  var ep:Dictionary=d.get("external_owner_override_review",{})
  if ep.get("scene")!="buru01.sob" or ep.get("override_count")!=6 or not _pin(ep.get("review",{})) or not _pin(ep.get("source_program",{})):return false
  var ext:Variant=JSON.parse_string(FileAccess.get_file_as_string(base.path_join(ep.review.file)))
@@ -308,6 +308,21 @@ func _external_completed(step_id:String,ctx:Dictionary,observed:Dictionary)->boo
  # Mandatory independent owner verification. Generic source-completion
  # approval alone does not confer external-owner authority.
  return receipt_verifier.is_valid() and receipt_verifier.call("external_completion",x,steps[step_id])==true
+
+# The external source registry is always verified separately. The product
+# adapters include the high-resolution view and runtime accessibility settings.
+const PRODUCT_ADAPTER_SHA := {
+ "prelude_stage02_next.gd": "8b15fe1abee079e8e8a2119d7d45d32e03418104df10b63d13008b701e429446",
+ "prelude_stage_03.gd": "1246bf694f69c828958c50ac1122d5f137f3aedbbfeaf825b0f50a3e31c0b760",
+ "prelude_stage_03_fill.gd": "a6a818ae892d603e0ad674032143bc90468268f1bbc4be85c43afa0532709737",
+ "prelude_stage_buru234_paper.gd": "4c9e170da15e0dc572d704ef07fcb4d1e186fa30cdfccbfedc3f66bcae92ed6f",
+ "prelude_stage_chapters_wide.gd": "234277d0e608d718db2759d1106ee1a1157c21fed78d5d0c38b16fa389553e03",
+ "prelude_stage_p01.gd": "8aeee59a56e9f62261a8318876d1b5aff8a733da18a13d224d3d3e829d9a6d75",
+ "prelude_stage_r03.gd": "dbe3aa103d130f6091e1f1d7e08d014a4144065058487a26b444cee38ebfcae1",
+ "prelude_stage_staff.gd": "da2d436292429cd3f5e180cc497a4565c46027d11bd7a60f1fc7490bfc751add",
+ "prelude_stage_trans69.gd": "d03466dcebfa554b2b2a87c381ccdfbcac2d307dcf11940b78053991bcfb3440",
+ "prelude_stage_zoom.gd": "2d049cf9a483ae90c943d57713d16f18ced6f6fe8e1d15ffa40744c3b2be5f16"
+}
 
 const IMAGE_ADAPTER_SHA := {"prelude_stage_03.gd": "4aace1341a84aa31585f290e77738ce388ee1d2c4cffea4c790d53870e18590b", "prelude_stage_03_fill.gd": "efe37894a41e5874c95fb69bbc613691e03e5cd4536fcbbee9e6c9dea9a94860"}
 

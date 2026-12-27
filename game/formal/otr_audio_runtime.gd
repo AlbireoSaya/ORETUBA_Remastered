@@ -370,7 +370,17 @@ func can_resume_20a(host, value: Dictionary, checkpoint: Dictionary, remaining: 
  var slot := _se(8)
  var pc: int = 15858 if checkpoint.commits.has("otr-visual-20a-se:15858") else 15158 if checkpoint.commits.has("otr-visual-20a-se:15158") else -1
  if pc<0:
-  return se.is_empty() and not channels.has(slot)
+  # Before the first art-page cue, the earlier one-shot may have finished
+  # while its buffer is still cached. It must never restart on resume.
+  for channel in channels:
+   if str(channel).begins_with("otr:se:"):return false
+  if se.is_empty():return true
+  var prior: Variant = se.get(8)
+  if not prior is Dictionary or prior.get("active",false)!=false or (prior.has("media") and not prior.has("active")):
+   return false
+  if prior.get("script_mode_word")!=null or prior.get("source_mode_word")!=null:
+   return false
+  pc=8197
  var source: Dictionary = program.lookup(MID_20A_SE+str(pc))
  var lane: Variant = se.get(8)
  if source.is_empty() or not lane is Dictionary or lane.get("owner")!=checkpoint.source_owner:

@@ -406,10 +406,45 @@ const ENTRIES := {
 }
 
 
+# The final two portrait swaps in each predecessor leave different
+# expressions on the two physical pages. Both are in the same logical slot.
+# In 21b the old decimal key would otherwise survive the copy at +1384 as
+# an extra sprite behind the new pose and reappear on later transitions.
+const PREDECESSOR_POSES := {
+	"s01_14j1.sob": {"sha": "f10cd0ee4bc4cdd1f6db04520a979504625e8574e8d89fd9f0f5ce5af1d2e87c", "pages": [
+		{"legacy": ["0.0"], "actors": {
+			"0": {"x": 400, "rect": [219, 19, 330, 581],
+				"request": {"asset_key": "OT:CHR.LPK/kur01a.elg", "role": "portrait_pose", "scene": "s01_14i.sob", "site": 17556.0, "source": "OT", "use_id": 16198.0}},
+		}},
+		{"legacy": [], "actors": {
+			"0": {"x": 400, "rect": [171, 19, 459, 581],
+				"request": {"asset_key": "OT:CHR.LPK/kur01h.elg", "role": "portrait_pose", "scene": "s01_14i.sob", "site": 17392.0, "source": "OT", "use_id": 16196.0}},
+		}},
+	]},
+	"s03_21b.sob": {"sha": "7ec324fd150e2ed1ba7a9f7bcc9f0acd467b5705be7516c444fbe6b664f692ad", "pages": [
+		{"legacy": ["0.0"], "actors": {
+			"0": {"x": 400, "rect": [232, 73, 316, 527],
+				"request": {"asset_key": "OT:CHR.LPK/nar04e.elg", "role": "portrait_pose", "scene": "s03_21a.sob", "site": 42236.0, "source": "OT", "use_id": 43738.0},
+				"create": {"operation": "file", "files": {"main": "res://media/8c/8c19fd34a610031012e752024c176db6bb88ca84ac239c7f2cd9fa029de072b0.png"},
+					"geometry": {"native_bindings": {"elg_bpp": 32, "elg_offset_x": 232, "elg_offset_y": 73, "elg_type": 1},
+						"native_origin": [232, 73], "native_size": [316, 527], "raster_size": [316, 527]}}},
+		}},
+		{"legacy": ["0.0"], "actors": {
+			"0": {"x": 400, "rect": [232, 73, 316, 527],
+				"request": {"asset_key": "OT:CHR.LPK/nar04h.elg", "role": "portrait_pose", "scene": "s03_21a.sob", "site": 41980.0, "source": "OT", "use_id": 43736.0}},
+		}},
+	]},
+}
+
+
+static func _plan(scene: Variant) -> Dictionary:
+	return ENTRIES.get(scene, PREDECESSOR_POSES.get(scene, {}))
+
+
 static func prepare(id: String, row: Dictionary, bookmark: Dictionary) -> bool:
 	if not id.begins_with("OT:"):
 		return true
-	var plan: Dictionary = ENTRIES.get(id.trim_prefix("OT:"), {})
+	var plan := _plan(id.trim_prefix("OT:"))
 	if plan.is_empty():
 		return true
 	if preload("res://fast/integrity.gd").digest(row.data) != plan.sha:
@@ -427,8 +462,8 @@ static func _restore_page(layers: Dictionary, layouts: Dictionary, page: Diction
 	for slot: String in page.actors:
 		var actor: Dictionary = page.actors[slot]
 		if actor.has("create"):
-			# s03_03j2 starts with only a stale NAR01G. The predecessor at
-			# +40816 and the chapter's conditional redraw at +736 both use NAR01.
+			# Only an obsolete product sprite had been stored on this page.
+			# The predecessor and the chapter's conditional redraw agree.
 			layers[slot] = {"asset": actor.create.duplicate(true), "canvas": [800, 600],
 				"rect": actor.rect.duplicate(), "clip_to_canvas": true, "opacity": 1.0, "z": 20}
 		var layer: Dictionary = layers[slot]
@@ -469,7 +504,7 @@ static func _matches(layer: Dictionary, layout: Variant, actor: Dictionary) -> b
 static func align_capture(location: Dictionary, frame: Dictionary, live: Dictionary = {}) -> Dictionary:
 	# At 1440x1080, snapshot() can project 381 native pixels back to
 	# 381.0000305. Only snap a matching stationary actor, before page cloning.
-	var plan: Dictionary = ENTRIES.get(location.get("scene"), {})
+	var plan := _plan(location.get("scene", ""))
 	if location.get("source") != "OT" or plan.is_empty():
 		return {}
 	var actors: Dictionary = plan.pages[0].actors

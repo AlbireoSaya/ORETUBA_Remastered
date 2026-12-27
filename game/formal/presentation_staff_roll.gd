@@ -32,6 +32,8 @@ func _ready() -> void:
 	_canvas.clip_contents = true
 	_matte.add_child(_canvas)
 	_bgm = AudioStreamPlayer.new()
+	if not Engine.has_meta(&"wingless_movie_recording"):
+		_bgm.bus = "FormalMusic"
 	add_child(_bgm)
 	resized.connect(_layout)
 	hide()

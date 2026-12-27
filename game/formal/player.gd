@@ -472,7 +472,9 @@ func request_age_mode(enabled: bool) -> bool:
 	if _playing and enabled and not _age_rating.protected_interval(_reference(_state)).is_empty():
 		_close_overlay()
 		_present(_session.protect_restored_age_content(_reference(_state)))
-	elif _playing and enabled and _age_rating.stage_has_protected_asset(_presentation.snapshot().get("stage",{})):
+	elif _playing and enabled and AgeRating.Bath.mirror_dialogue(_reference(_state)):
+		_presentation.mirror_card(_reference(_state))
+	elif _playing and enabled and _age_rating.presentation_locked(_presentation.snapshot()):
 		_close_overlay()
 		_present(_session._offer_age_intermission({"resume":{}}))
 	elif _playing and _state.get("kind") == "choice" and _state.get("source") == "OTA":
@@ -492,11 +494,17 @@ func age_recall_locked(id: String) -> bool:
 	return _all_ages and not _age_rating.allows_gallery_entry(id,"recall")
 
 
-func _safe_age_stage(snapshot: Dictionary) -> Dictionary:
+func _safe_age_stage(snapshot: Dictionary, previous := {}, gate := {}) -> Dictionary:
 	var stage: Dictionary = snapshot.get("stage",{})
-	if stage.is_empty() or _age_rating.stage_has_protected_asset(stage):
+	if _age_rating.presentation_locked(snapshot):
 		return {}
-	return _age_music(snapshot, stage.duplicate(true))
+	var native := _age_rating.live_ota_pages(snapshot, previous, gate)
+	if stage.is_empty() and native.is_empty():
+		return {}
+	var carry := _age_music(snapshot, stage.duplicate(true))
+	if not native.is_empty():
+		carry["ota_visual"] = native
+	return carry
 
 
 func _age_music(snapshot: Dictionary, stage := {}) -> Dictionary:
@@ -526,10 +534,10 @@ func _enter_mirror(state: Dictionary) -> void:
 	_present(next)
 
 
-func _show_age_intermission() -> void:
+func _show_age_intermission(previous: Dictionary) -> void:
 	_motion_bridge.retire("age")
 	if _state.get("carry_safe_stage",false) and _age_carry.is_empty():
-		_age_carry = _safe_age_stage(_presentation.snapshot())
+		_age_carry = _safe_age_stage(_presentation.snapshot(), previous, _state)
 	_action_token = null
 	_cinema_token = null
 	_story_ui_hidden = false
@@ -545,9 +553,7 @@ func _show_age_intermission() -> void:
 	_message.text = ""
 	_set_speaker_text("")
 	if _age_image == null:
-		var image := Image.load_from_file(DataPaths.root().path_join(AgeRating.PICTURE))
-		if image != null and image.get_size() == Vector2i(1600,1200):
-			_age_image = ImageTexture.create_from_image(image)
+		_age_image = AgeRating.card_texture()
 	_age_screen.show_image(_age_image, str(_state.get("token","")))
 	state_changed.emit(current_state())
 
@@ -628,6 +634,7 @@ func age_slot_metadata(record: Dictionary) -> Dictionary:
 		return record
 	var reference: Variant = record.get("source_reference")
 	if reference is Dictionary and not age_reference_locked(reference) and record.get("age_preview_safe") == true \
+			and (reference.get("source") not in ["OTA","NP"] or record.get("age_native_checked") == true) \
 			and not AgeRating.Bath.preview_restricted(reference):
 		return record
 	var safe := record.duplicate()
@@ -1506,8 +1513,9 @@ func _present(state: Dictionary, restored := false) -> void:
 			return
 		if not _age_screen.visible:
 			_capture_age_reading()
+		var previous := _state
 		_state = state
-		_show_age_intermission()
+		_show_age_intermission(previous)
 		return
 	if age_reference_locked(_reference(state)) and state.get("kind") in ["line","action","choice"]:
 		# Dedicated producers cannot paint a protected reference via Player.
@@ -1549,6 +1557,8 @@ func _present(state: Dictionary, restored := false) -> void:
 	_story_ui_hidden = false
 	if _extra_voice!=null:_extra_voice.clear()
 	_state = state
+	if _presentation_is_full:
+		_presentation.mirror_card(state)
 	_completion.stop()
 	_replay.disabled = true
 	if not _gallery_recall.active() and _navigation.uses_chapter_directory() and _private_ota_menu(state):
@@ -2528,12 +2538,40 @@ func _set_otr_audio_bookmark_reference(reference: Dictionary, runtime: Dictionar
 		"step": saved.step, "epoch": runtime.epoch, "source_owner": source_owner}}
 
 
+func _mirror_saved_voice(value: Dictionary, saved: Dictionary, restored: Dictionary) -> void:
+	# Resolve only the verified current line. The two silent pages can
+	# retain the still-playing tail of the preceding approved utterance.
+	var ref := _reference(restored)
+	var silent: bool = ref.step in ["line-86","line-88"]
+	var cue := restored
+	if silent:
+		ref.step = "line-84"
+		cue = _session._store.step_at(_session._scene, ref.step)
+	if not cue.get("voice") is Dictionary or cue.get("voice_allowed",true) == false:
+		return
+	var row: Dictionary = _presentation._catalog.find(ref, cue.voice, "audio")
+	var path: String = row.get("files",{}).get("main","")
+	if path.is_empty():
+		return
+	if not silent:
+		value.voice = path
+	var sound: Dictionary = saved.get("sounds",{}).get("voice",{})
+	if sound.get("path") == path and sound.get("loop") == false:
+		value.sounds.voice = sound.duplicate(true)
+
+
 func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history := Callable(), slot_progress: Dictionary = {},
 		prepared_line: Dictionary = {}, flow_card := false, from_slot := false, chapter_restart := "", chapter_bank := false) -> bool:
 	_age_resume_blocked = false
 	var saved_ref: Dictionary = bookmark.get("runtime",{}).get("reference",{})
 	var protected_save := age_reference_locked(saved_ref)
 	var age_restore_stage: Dictionary = {}
+	var mirror_page := _all_ages and not protected_save and AgeRating.Bath.mirror_dialogue(saved_ref)
+	var mirror_saved: Dictionary = {}
+	if mirror_page:
+		mirror_saved = bookmark.presentation
+		bookmark = bookmark.merged({"presentation":_age_music(mirror_saved)},true)
+		prepared_line = {}
 	if protected_save:
 		var interval: Dictionary = _age_rating.protected_interval(saved_ref)
 		var native: Dictionary = bookmark.runtime.get("native_cursor",{})
@@ -2549,7 +2587,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 			age_restore_stage = _safe_age_stage(bookmark.presentation)
 		bookmark = bookmark.merged({"presentation":{"stage":{},"sounds":{},"voice":""}},true)
 		prepared_line = {}
-	if _all_ages and _age_rating.stage_has_protected_asset(bookmark.get("presentation",{}).get("stage",{})):
+	if _all_ages and _age_rating.presentation_locked(bookmark.get("presentation",{})):
 		_age_resume_blocked = true
 		return false
 	if not _ensure_full_presentation():
@@ -2649,6 +2687,8 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 	var source_chapter: Dictionary = runtime.state.get("ot", {}).get("chapter01", {})
 	if not source_chapter.has("contract") or source_chapter.get("legacy_restore", false):
 		presentation = _chapter_av_restore.repair(presentation, runtime.reference, flags)
+	if mirror_page and restored.get("kind") == "line":
+		_mirror_saved_voice(presentation, mirror_saved, restored)
 	if not _chapter_line_contract(restored).is_empty():
 		presentation = _chapter_bookmark_voice(presentation)
 		if presentation.get("voice", "").is_empty():
@@ -2693,6 +2733,9 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 		restored_reference["otr_r24_restore"] = r24_plan.merged({"epoch":restored.get("epoch")})
 	if runtime.has("otr_20a_checkpoint_v1"):
 		restored_reference["otr_20a_resume"] = _session._otr_visual_visit()
+	elif restored_reference.get("scene")=="s03c_20a.tob" and restored.get("kind")=="line":
+		restored_reference["otr_20a_body"] = _session._otr_visual_live.body_20a_restore(
+			restored_reference, _session._otr_visual_visit(), runtime.epoch)
 	var installed: bool = (protected_save and restored.get("kind")=="age_intermission") or (_presentation.restore(presentation, replay_voice and chapter_restart.is_empty(), legacy_audio,
 			restored_reference, np_before_audio, slot_stage, resume_slot,
 			_motion_bridge.restored_voice_check(restored) if from_slot and not protected_save and not replay_voice else Callable()) \
@@ -2723,6 +2766,9 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 					previous_reference["otr_r24_restore"] = previous_r24.merged({"epoch":prior.get("epoch")})
 				if previous.has("otr_20a_checkpoint_v1"):
 					previous_reference["otr_20a_resume"] = _session._otr_visual_visit()
+				elif previous_reference.get("scene")=="s03c_20a.tob" and prior.get("kind")=="line":
+					previous_reference["otr_20a_body"] = _session._otr_visual_live.body_20a_restore(
+						previous_reference, _session._otr_visual_visit(), previous.epoch)
 				var prior_check := _motion_bridge.rebuilt_voice_check(previous, prior, previous_visual)
 				var motion_stage_ok: bool = _presentation.restore(previous_visual, false, {}, previous_reference, Callable(), {}, Callable(), prior_check)
 				var motion_06c_ok: bool = _presentation.restore_otr_06c_bg20c(previous,previous_visual,_session._otr_visual_visit())
@@ -3316,7 +3362,9 @@ func _write_slot(key:String,checkpoint:Dictionary,expected:Dictionary={},complet
 		"line": _ui.reader.pages.full().left(180) if _state.get("kind") == "line" else str(_state.get("prompt", "请选择")).left(180)}
 	summary["source_reference"] = runtime.reference
 	summary["age_preview_safe"] = not AgeRating.Bath.preview_restricted(runtime.reference) \
-		and not _age_rating.stage_has_protected_asset(checkpoint.presentation.get("stage",{}))
+		and not _age_rating.presentation_locked(checkpoint.presentation)
+	if runtime.reference.get("source") in ["OTA","NP"]:
+		summary["age_native_checked"] = true
 	_ui.system_hub.enrich(key,summary)
 	if completion.is_valid() and expected.is_empty() and _can_post_checkpoint():
 		var done:=_checkpoint_receipt.bind(_profile_revision,completion)

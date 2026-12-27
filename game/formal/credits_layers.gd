@@ -65,6 +65,8 @@ func _ready() -> void:
 	_screen.add_child(_cover)
 	_bgm = AudioStreamPlayer.new()
 	_bgm.name = "BGM94"
+	if not Engine.has_meta(&"wingless_movie_recording"):
+		_bgm.bus = "FormalMusic"
 	add_child(_bgm)
 	_rule_shader.code = RULE_SHADER_CODE
 	resized.connect(_layout)

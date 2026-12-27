@@ -38,6 +38,41 @@ python -B tools/test_portable_release.py -v
 & $env:GODOT --headless --audio-driver Dummy --script .\tools\ot_chapter_portraits_check.gd -- "$work\Wingless.pck" "$env:WINGLESS_DATA\formal_data"
 ```
 
+### 背景恢复回归（可选）
+
+完成第 1 节后即可直接测试 `game` 源码。请保留原始 beta1 的完整目录，包括 `formal_data` 及其同级的剧情和音频数据库。
+
+```powershell
+$checks = 'test_chapter_bookmarks', 'test_ot_background', 'test_ota_background_restore',
+          'test_age_background', 'test_legacy_background',
+          'audit_story_background', 'audit_continuous_background'
+foreach ($check in $checks) {
+    & $env:GODOT --headless --single-threaded-scene --audio-driver Dummy --path game --script "../tools/$check.gd" -- "--formal-data-root=$env:WINGLESS_DATA\formal_data"
+    if ($LASTEXITCODE -ne 0) { throw "背景回归失败 $check" }
+}
+```
+
+前三项核对书签改动范围及本篇和后日谈的选章背景。接下来两项检查直接选章和连播时的全年龄跳段接续，以及旧版黑白转场是否误盖背景。最后两项检查六个来源的选章入口、场景连接和图像解码。部分旧图请求可能已由其他演出接管，不能按未绑定请求数推算黑屏次数。请在实机复查章首、举牌后和换景时的画面与声音。
+
+### 剧情演出回归（可选）
+
+沿用第 1 节导入的工程和完整运行目录。以下检查覆盖选章立绘、读档转场、全年龄跳段、影片触发位置、画面震动、对白和音频。列表中可只保留要运行的脚本。
+
+```powershell
+$checks = 'test_story_layers', 'audit_story_layers', 'audit_story_layers_guards',
+          'test_visual_resume_otr', 'test_age_native', 'test_age_mirror',
+          'test_story_routes_films', 'test_story_motion', 'test_story_motion_options',
+          'test_story_voice_nameplate', 'test_story_voice_np_wait', 'audit_story_voice',
+          'test_story_audio_routes', 'test_story_audio_fade', 'test_story_audio_20a',
+          'test_bath_bgm', 'test_bath_media', 'audit_story_audio'
+foreach ($check in $checks) {
+    & $env:GODOT --headless --single-threaded-scene --audio-driver Dummy --path game --script "../tools/$check.gd" -- "--formal-data-root=$env:WINGLESS_DATA\formal_data" "--np-r10-media-root=$env:WINGLESS_DATA\np-media"
+    if ($LASTEXITCODE -ne 0) { throw "演出回归失败 $check" }
+}
+```
+
+运行 `test_story_layers` 或 `audit_story_layers` 时，可在参数末尾加 `--scope=OT` 限定来源。上节的 `test_chapter_bookmarks` 也检查立绘入口。两个 `test_bath_*` 脚本分别核对配乐恢复和音频解码。实机复查时请留意转场画面、声音大小和播放时机。
+
 ## 3　打包并试运行
 
 [便携包工具](../tools/portable_release.py)从 `--clients` 目录读取新生成的 `Wingless.pck`，从 `--runtime` 目录读取原始程序、DLL、配置、许可和游戏数据。用 `--only` 逐个生成 Windows 程序包及四份共用数据包。
