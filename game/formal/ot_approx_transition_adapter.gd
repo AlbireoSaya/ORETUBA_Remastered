@@ -3,6 +3,8 @@ var _backdrop:=preload("res://fast/backdrop.gd").new()
 const FastMask := preload("res://fast/mask.gd")
 const FastArt := preload("res://fast/art.gd")
 const Pictures := preload("res://formal/ot_picture_calls.gd")
+const ChapterPictures := preload("res://formal/chapter_missing_pictures.gd")
+const LegacyPortrait := preload("res://formal/legacy_ot_portrait.gd")
 const MappedPortrait := preload("res://formal/pc_native_portrait_texture.gd")
 const NamedCamera=preload("res://formal/ot_named_camera_preview.gd")
 ## Explicitly approximate realtime source transition adapter. Source recipe,
@@ -606,9 +608,30 @@ func _verify_geometry(entry:Dictionary)->bool:
 func _verified_file(path:String,catalog)->bool:
 	if not path.begins_with("res://media/"):
 		return false
-	var local:String=catalog.physical_path(path)
+	return _matching_file(path,catalog.physical_path(path))
+
+func _matching_file(path:String,local:String)->bool:
 	var digest:=path.get_file().get_basename()
 	return digest.length()==64 and not local.is_empty() and FastArt.exists(local) and FastArt.source_sha(local)==digest
+
+func _verified_page_files(asset:Dictionary,catalog)->bool:
+	var files:Dictionary=asset.get("files",{})
+	if files.is_empty():return false
+	var missing:=0
+	for path:Variant in files.values():
+		if not path is String or not path.begins_with("res://media/"):return false
+		var local:String=catalog.physical_path(path)
+		if local.is_empty():
+			missing+=1
+		elif not _matching_file(path,local):
+			return false
+	if missing==0:return true
+	# The catalogue only selects a chapter substitute for an absent original.
+	# Never let a valid alternate mask a damaged or partial set of local files.
+	if missing!=files.size():return false
+	if ChapterPictures.texture(catalog,asset)!=null:return true
+	var main:Variant=files.get("main")
+	return main is String and not LegacyPortrait.part(catalog,asset,main.get_file().get_basename()).is_empty()
 
 func _restored_background_texture(asset:Dictionary,catalog)->Texture2D:
 	# A saved OT backdrop may use a different physical file, but only
@@ -635,9 +658,7 @@ func _asset_texture(asset:Dictionary,catalog,canvas_view:=false)->Texture2D:
 			var display:Texture2D=catalog.texture(asset)
 			return t if display==null else display
 	if t==null:
-		if asset.get(Pictures.MARKER)!=true:
-			for path:Variant in files.values():
-				if not path is String or not _verified_file(path,catalog):return null
+		if asset.get(Pictures.MARKER)!=true and not _verified_page_files(asset,catalog):return null
 		if canvas_view and MappedPortrait.view_word(asset)>0:
 			return catalog.texture(asset,{"pc_five_canvas_filter":true})
 		t=catalog.texture(asset, {"pc_original_pixels":true}) if asset.has("ot_portrait_effect_word") else catalog.texture(asset)
@@ -715,8 +736,7 @@ func _compose(frame:Dictionary,catalog,raster:Vector2i=CANVAS)->Image:
 				continue
 			if catalog.pc_five_source_pixels(asset)!=null or catalog.pc_miy_source_pixels(asset)!=null:
 				continue
-			for path:Variant in asset.get("files",{}).values():
-				if not path is String or not _verified_file(path,catalog):return null
+			if not asset.get("files",{}).is_empty() and not _verified_page_files(asset,catalog):return null
 		cache_order.erase(key);cache_order.append(key)
 		return cache[key]
 	var out:Image

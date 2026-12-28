@@ -13,6 +13,9 @@ const WHITE_LITERAL := "07ee686b3ce29f11070f5edcd6f0da03659e67becfba76650c1c6b5a
 const STAGE_TRANSITION_SCALE := 1.5
 const SHAKE_TICK_MS := 4
 const SHAKE_LEG := 7
+# The only two DrawBS queues submitted by another DrawBS in this graph.
+# Other deferred draws belong to the following scene capture.
+const DRAW_BY_ACTOR := {717272:717273, 717321:717322}
 const VisualOptions := preload("res://system/visual_options.gd")
 const AUDIO_KINDS := ["audio.prepare_pair", "audio.enable_prepared_pair", "audio.fade_dispatch",
 	"audio.queue_dispatch", "audio.stop_request", "voice.original_1a8"]
@@ -38,6 +41,7 @@ var _actor_nodes: Dictionary = {}
 var _background: Dictionary = {}
 var _actors: Dictionary = {}
 var _pending: Dictionary = {}
+var _queued_actor: Dictionary = {}
 var _film_state: Dictionary = {}
 var _eye_state: Dictionary = {}
 var _face_state: Dictionary = {}
@@ -206,6 +210,17 @@ func run(_host: Node, location: Dictionary, action: Dictionary, context_provider
 		"wave", "scroll", "wait_for_scroll":
 			return await _background_motion(ticket, rule, operands, rows)
 		"draw_bustshot", "move_bustshot", "fade_bustshot", "recip_bustshot", "shake_bustshot", "stop_bustshot_shake":
+			# The framework inverts the final argument before 2C3 / 2C8.
+			# Defer the first slot until its partner submits the batch.
+			if rule in ["move_bustshot", "fade_bustshot"] and operands.size() == (10 if rule == "move_bustshot" else 9) \
+					and _number(operands[0]) and operands[-1] == 1:
+				var key := str(int(operands[0]))
+				if not _actors.has(key):
+					return _pass(ticket, "accepted", {"active_slot":false, "new_file_loads":0})
+				if not _queued_actor.is_empty():
+					return _reject(ticket, "np_actor_batch_occupied")
+				_queued_actor = {"rule":rule, "values":operands.duplicate(), "use_id":_actors[key].row.use_id}
+				return _pass(ticket, "accepted", {"slot":int(key), "deferred_until_actor_submit":true})
 			return await _actor_call(ticket, rule, operands, rows, args)
 		"eyecatch":
 			return await _draw_eye(ticket, operands, rows, args)
@@ -684,6 +699,10 @@ func _draw_scene(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 	if rule != "draw_bg":
 		_clear_actors()
 		for key: String in _pending:
+			# An older save just before 7040 can be visually identical to
+			# one after 9416. DrawScene resolves the latter, never the former.
+			if DRAW_BY_ACTOR.has(int(_pending[key].row.use_id)):
+				continue
 			if not _install_actor(key, _pending[key],paired_scene):
 				return _reject(ticket, "np_pending_actor_texture_unreadable", key)
 		_pending.clear()
@@ -839,8 +858,9 @@ func _install_actor(key: String, spec: Dictionary, staging := false) -> bool:
 	if actor == null:
 		actor = _picture(_layers)
 		_actor_nodes[key] = actor
-	if _sprite_motion.get(key, {}).get("sustained", false):
-		_sprite_motion.erase(key)
+	# A shake owns the replaced pose. A timer left here would restore
+	# its old origin after the new pose has already finished moving.
+	_sprite_motion.erase(key)
 	var previous := PortraitHooks.Pages.previous(actor)
 	if previous.is_empty():
 		previous = _portrait_before.get(key,{})
@@ -868,6 +888,7 @@ func _clear_actor(key: String) -> void:
 
 
 func _clear_actors() -> void:
+	_queued_actor = {}
 	for key: String in _actor_nodes.keys():
 		_clear_actor(key)
 
@@ -881,6 +902,30 @@ func _actor_pose(key: String, point: Vector2, opacity: float) -> void:
 	spec.opacity = opacity
 	actor.position = point + _point(spec.row.get("geometry", {}).get("native_origin"))
 	actor.modulate.a = opacity
+
+
+func _valid_actor_batch(job: Variant, actors: Dictionary) -> bool:
+	if not job is Dictionary or job.get("rule") not in ["move_bustshot", "fade_bustshot"]:
+		return false
+	var values: Variant = job.get("values")
+	if not values is Array or values.size() != (10 if job.rule == "move_bustshot" else 9):
+		return false
+	for v: Variant in values:
+		if not _number(v):
+			return false
+	var slot := str(int(values[0]))
+	var owner: Dictionary = actors.get(slot, {}).get("row", {})
+	return values[-1] == 1 and owner.has("use_id") and job.get("use_id") == owner.use_id
+
+
+func _actor_leg(key: String, values: Array, fade: bool) -> Dictionary:
+	var actor: Dictionary = _actors[key]
+	var start := _point(actor.point)
+	var alpha := float(actor.opacity)
+	var goal := start if fade else Vector2(_motion_coordinate(int(values[2]), start.x), _motion_coordinate(int(values[3]), start.y))
+	var bend := 0 if fade else ((int(values[5]) + 0x8000) & 0xffff) - 0x8000
+	var end_alpha := 0.0 if fade else (alpha if int(values[7]) < 0 else clampf(float(values[7]) / 256.0, 0.0, 1.0))
+	return {"key":key, "start":start, "goal":goal, "bend":bend, "alpha":alpha, "end_alpha":end_alpha}
 
 
 func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[Dictionary], args: Dictionary) -> Dictionary:
@@ -908,9 +953,31 @@ func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 			return _pass(ticket, "accepted", {"deferred_until_scene_capture": true})
 		if not _install_actor(key, spec):
 			return _reject(ticket, "np_bustshot_texture_unreadable", str(row.asset_key))
+		# 2C1 also submits preceding draws. These paired draws enter from
+		# rest, with the same duration as the submitting slot. DrawScene
+		# has a separate path for the batches that end in a scene change.
+		var entering := {}
+		for other: String in _pending:
+			if other == key:
+				continue
+			var fresh := not _actors.has(other)
+			# Older saves can retain a first draw after a subsequent expression
+			# has already replaced it on the same slot. Never replay it over that pose.
+			var queued: Dictionary = _pending[other].row
+			var displayed: Dictionary = _actors.get(other, {}).get("row", {})
+			if displayed.get("scene") == queued.get("scene") \
+					and displayed.get("site", {}).get("CODE", -1) > queued.get("site", {}).get("CODE", -1):
+				continue
+			if not _install_actor(other, _pending[other]):
+				return _reject(ticket, "np_pending_actor_texture_unreadable", other)
+			if fresh:
+				entering[other] = _point(_pending[other].point)
+		_pending.clear()
 		var duration := _effective_time(float(operands[17]), args)
 		var offset := Vector2(float(operands[8]), float(operands[9])) if int(operands[7]) != 0 else Vector2.ZERO
 		if duration > 0.0 and not await _animate(duration, func(p: float) -> void:
+				for other: String in entering:
+					_actor_pose(other, entering[other], p)
 				_actor_pose(key, point + offset * (1.0 - p), p if actor.is_empty() or offset != Vector2.ZERO else 1.0)):
 			return _reject(ticket, "np_actor_entrance_cancelled")
 		return _pass(ticket, "accepted", {"slot": int(key), "use_id": row.use_id})
@@ -921,21 +988,26 @@ func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 	var backing := _role(rows, "reused_bustshot_motion_source")
 	var keeps_original: bool = _inheritance_matches(actor.row, backing)
 	match rule:
-		"move_bustshot":
-			if operands.size() != 10:
-				return _reject(ticket, "np_actor_move_arguments_unbound")
-			var goal := Vector2(_motion_coordinate(int(operands[2]), start.x), _motion_coordinate(int(operands[3]), start.y))
-			var end_alpha := alpha if int(operands[7]) < 0 else clampf(float(operands[7]) / 256.0, 0.0, 1.0)
-			if not await _animate(_effective_time(float(operands[8]), args), func(p: float) -> void:
-					_actor_pose(key, start.lerp(goal, p), lerpf(alpha, end_alpha, p))):
-				return _reject(ticket, "np_actor_motion_cancelled")
-		"fade_bustshot":
-			if operands.size() != 9:
-				return _reject(ticket, "np_actor_fade_arguments_unbound")
-			if not await _animate(_effective_time(float(operands[7]), args), func(p: float) -> void:
-					_actor_pose(key, start, alpha * (1.0 - p))):
-				return _reject(ticket, "np_actor_retirement_cancelled")
-			_clear_actor(key)
+		"move_bustshot", "fade_bustshot":
+			var fade := rule == "fade_bustshot"
+			if operands.size() != (9 if fade else 10):
+				return _reject(ticket, "np_actor_fade_arguments_unbound" if fade else "np_actor_move_arguments_unbound")
+			var legs := [_actor_leg(key, operands, fade)]
+			if not _queued_actor.is_empty():
+				if not _valid_actor_batch(_queued_actor, _actors) or _queued_actor.rule != rule \
+						or _queued_actor.values[-2] != operands[-2] or _queued_actor.values[0] == operands[0]:
+					return _reject(ticket, "np_actor_batch_unbound")
+				legs.append(_actor_leg(str(int(_queued_actor.values[0])), _queued_actor.values, fade))
+				_queued_actor = {}
+			var duration := _effective_time(float(operands[-2]), args)
+			if not await _animate(duration, func(p: float) -> void:
+					for leg: Dictionary in legs:
+						var point := _move_point(leg.start, leg.goal, leg.bend, p, duration)
+						_actor_pose(leg.key, point, lerpf(leg.alpha, leg.end_alpha, p))):
+				return _reject(ticket, "np_actor_retirement_cancelled" if fade else "np_actor_motion_cancelled")
+			if fade:
+				for leg: Dictionary in legs:
+					_clear_actor(leg.key)
 		"recip_bustshot":
 			if operands.size() != 4:
 				return _reject(ticket, "np_actor_recip_arguments_unbound")
@@ -982,6 +1054,20 @@ func _motion_coordinate(raw: int, current: float) -> float:
 		var delta := raw - (0x10000000 if raw < 0x18000000 else 0x20000000)
 		return current + float(delta)
 	return float(raw)
+
+
+func _move_point(start: Vector2, goal: Vector2, bend: int, progress: float, duration_ms: float) -> Vector2:
+	# All curved _MoveBS calls in this program have an even horizontal delta
+	# (including zero). bsctrl 0x1599 places the extra knot at mid-X, Y - bend.
+	if bend == 0 or start.y != goal.y:
+		return start.lerp(goal, progress)
+	# Graph 90:29 uses curve 1 and the natural cubic through three knots.
+	# Its two equal halves have the same displacement from the chord.
+	var t := _recip_curve(progress, duration_ms)
+	var u := 2.0 * minf(t, 1.0 - t)
+	var point := start.lerp(goal, t)
+	point.y -= float(bend) * u * (1.5 - 0.5 * u * u)
+	return point
 
 
 func _recip_curve(progress: float, duration_ms: float) -> float:
@@ -1495,12 +1581,19 @@ func _advance_shakes(step: float) -> void:
 func snapshot() -> Dictionary:
 	if _last_request.is_empty() and not visible:
 		return {}
-	return {"schema": SNAPSHOT_SCHEMA, "graph_sha256": MediaAccess.GRAPH_SHA, "visible": visible,
+	var saved := {"schema": SNAPSHOT_SCHEMA, "graph_sha256": MediaAccess.GRAPH_SHA, "visible": visible,
 		"background": _background.duplicate(true), "actors": _actors.duplicate(true), "pending": _pending.duplicate(true),
 		"film": _film_state.duplicate(true), "wave": _wave.duplicate(), "eye": _eye_state.duplicate(true),
 		"scroll": _scroll.duplicate(true), "sprite_motion": _sprite_motion.duplicate(true), "quake": _quake_state.duplicate(),
 		"face_state": _face_state.duplicate(true), "meta": _source_meta.duplicate(true), "font": _label_style.duplicate(true),
 		"audio": _audio.snapshot() if _audio != null else {}}
+	if not _queued_actor.is_empty():
+		saved["queued_actor"] = _queued_actor.duplicate(true)
+	# A migrated sequential 15316 and a paired 15448 with an expired
+	# pre-fix shake can look identical. Never migrate these points twice.
+	if _actors.get("3", {}).get("row", {}).get("use_id") == 717322:
+		saved["paired_pose_version"] = 1
+	return saved
 
 
 func validate_snapshot(value: Dictionary) -> bool:
@@ -1517,6 +1610,11 @@ func validate_snapshot(value: Dictionary) -> bool:
 			var item: Variant = layer[slot]
 			if not slot.is_valid_int() or not item is Dictionary or not _snapshot_binding_valid(item.get("row", {}), true):
 				return false
+	if value.has("queued_actor") and not _valid_actor_batch(value.queued_actor, value.actors):
+		return false
+	if value.has("paired_pose_version") and (value.paired_pose_version != 1 \
+			or value.actors.get("3", {}).get("row", {}).get("use_id") != 717322):
+		return false
 	if not value.wave.is_empty() and (value.wave.get("producer_use_id") != value.background.get("row", {}).get("use_id") \
 			or value.wave.get("speed") != 1 or not value.wave.get("origin", "") in ["a01_a0/CODE/448", "a06_c0/CODE/532"]):
 		return false
@@ -1569,6 +1667,62 @@ func _saved_actor_material(row: Dictionary) -> Dictionary:
 	return expected
 
 
+func _recover_legacy_shake(actors: Dictionary) -> void:
+	# In a03_a0 only, a 14632 shake (amplitude 10) could be baked into
+	# the saved X of HIY_C14S, even after the timer had expired. 15184
+	# draws it at -300 and 15448 moves it by +50. Do not quantize an arc.
+	var pose: Dictionary = actors.get("3", {})
+	var companion: Dictionary = actors.get("5", {})
+	if pose.get("row", {}).get("use_id") != 717322:
+		return
+	var point := _point(pose.point)
+	var other := _point(companion.get("point"))
+	if point.y != 0.0 or other.y != 0.0 or other.x not in [50.0,250.0]:
+		return
+	var near_start := absf(point.x + 300.0) <= 10.0
+	var near_end := absf(point.x + 250.0) <= 10.0
+	if not near_start and not near_end:
+		return
+	match int(companion.get("row", {}).get("use_id", -1)):
+		717314:
+			# Sequential legacy moves: the first slot can have finished alone.
+			if _pending.get("5", {}).get("row", {}).get("use_id") == 717321:
+				pose.point = [-300.0 if near_start else -250.0, 0.0]
+		717321, 717328:
+			# Once paired, slot 5 identifies the endpoint even if the old
+			# timer has already snapped slot 3 all the way back to -300.
+			pose.point = [-250.0 if other.x == 250.0 else -300.0, 0.0]
+
+
+func _recover_legacy_draw(actors: Dictionary) -> void:
+	# Pre-batch saves could carry the first draw long after its submission.
+	# Only reconcile these fixed slot 5 -> slot 3 pairs, and never guess a
+	# submission from an empty stage. Both source sequences are linear.
+	var queued: Dictionary = _pending.get("5", {})
+	var use_id := int(queued.get("row", {}).get("use_id", -1))
+	if not DRAW_BY_ACTOR.has(use_id):
+		return
+	var source := _media.material(use_id)
+	var submit_id: int = DRAW_BY_ACTOR[use_id]
+	var pose: Dictionary = actors.get("5", {})
+	var peer: Dictionary = actors.get("3", {}).get("row", {})
+	for row: Dictionary in [pose.get("row", {}), peer]:
+		var live_id := int(row.get("use_id", -1))
+		if live_id < 0 or live_id == submit_id:
+			continue
+		var live := _media.material(live_id)
+		if live.get("scene") == source.scene and int(live.get("site", {}).get("CODE", -1)) > int(source.site.CODE):
+			_pending.erase("5")
+			return
+	if int(peer.get("use_id", -1)) == submit_id:
+		# A legacy 15448 snapshot can already contain the destination.
+		if not pose.is_empty():
+			queued.point = pose.point
+			queued.opacity = pose.opacity
+		actors["5"] = queued
+		_pending.erase("5")
+
+
 func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	if value.is_empty():
 		return true
@@ -1585,15 +1739,20 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 				reset()
 				return false
 			_set_picture(_background_image, row, texture, _point(_background.get("point")))
-	for slot: String in value.actors:
-		var actor: Dictionary = value.actors[slot].duplicate(true)
+	_pending = value.pending.duplicate(true)
+	_queued_actor = value.get("queued_actor", {}).duplicate(true)
+	for slot: String in _pending:
+		_pending[slot]["row"] = _saved_actor_material(_pending[slot]["row"])
+	var actors: Dictionary = value.actors.duplicate(true)
+	if not value.has("paired_pose_version"):
+		_recover_legacy_shake(actors)
+	_recover_legacy_draw(actors)
+	for slot: String in actors:
+		var actor: Dictionary = actors[slot]
 		actor["row"] = _saved_actor_material(actor["row"])
 		if not _install_actor(slot, actor):
 			reset()
 			return false
-	_pending = value.pending.duplicate(true)
-	for slot: String in _pending:
-		_pending[slot]["row"] = _saved_actor_material(_pending[slot]["row"])
 	_film_state = value.film.duplicate(true)
 	if not _film_state.is_empty():
 		_film.color = _rgb(int(_film_state.get("rgb", 0)), int(_film_state.get("strength", 0)))
@@ -1605,6 +1764,10 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 		_bind_wave()
 	_scroll = value.scroll.duplicate(true)
 	_sprite_motion = value.sprite_motion.duplicate(true)
+	# A pre-fix snapshot of 15184 or 15448 may still contain the 14632
+	# timer from the prior slot-3 expression. The new one has no shake.
+	if _actors.get("3", {}).get("row", {}).get("use_id") == 717322:
+		_sprite_motion.erase("3")
 	_quake_state = value.quake.duplicate(true)
 	# A restored stage can stay paused until the player resumes reading.
 	_advance_shakes(0.0)
@@ -1703,6 +1866,7 @@ func reset() -> void:
 	_retire_date_overlay()
 	_background = {}
 	_pending = {}
+	_queued_actor = {}
 	_film_state = {}
 	_wave = {}
 	_scroll = {}

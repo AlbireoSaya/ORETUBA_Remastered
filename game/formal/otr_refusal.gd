@@ -56,6 +56,30 @@ static func project(scene: Dictionary, root: String) -> Dictionary:
 	view["cue_leading"] = {"native-2077": steps.front().id}
 	return view
 
+# Recover the scene head from the verified plan. The old ticket already
+# holds the refused choice and the predecessor's page, before either cross.
+static func chapter_entry(row: Dictionary, scene: Dictionary) -> Dictionary:
+	var mark: Dictionary = row.bookmark
+	var saved: Dictionary = mark.runtime
+	var ref: Dictionary = saved.reference
+	var head: String = scene.get("cue_leading", {}).get(scene.get("entry", ""), "")
+	if not owns(scene) or scene.get("otr_refusal_revision") != Pin.SHA or head.is_empty() \
+			or not owns(ref) or ref.get("step") != OLD_WAIT or row.get("target") != ref \
+			or saved.event.get("kind") != "line" or saved.resume.get("origin") != "step" \
+			or not saved.native_cursor.is_empty() or not accepted(saved.state, saved.epoch):
+		return {}
+	var entry := mark.duplicate(true)
+	entry.runtime.reference.step = head
+	entry.runtime.entry_pending = true
+	entry.runtime.event = {}
+	entry.runtime.resume = {}
+	# AI_5001 is armed later by native-2077. Keep the inherited BGM and SE.
+	entry.presentation.sounds.erase("voice")
+	entry.presentation.voice = ""
+	entry.presentation.armed_voice = {}
+	return row.merged({"bookmark": entry, "target": entry.runtime.reference.duplicate(),
+			"entry_position": "runtime_head"}, true)
+
 static func read(scene: Dictionary, step: Dictionary, row: Dictionary) -> Dictionary:
 	var pin: Dictionary = step.get("otr_refusal", {})
 	if not owns(scene) or scene.get("otr_refusal_revision") != Pin.SHA or pin.is_empty() \
