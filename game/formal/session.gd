@@ -574,7 +574,18 @@ func cleared_chapter_selection(id: String, profile_domain: String) -> Dictionary
 	if profile_domain != ClearedChapters.DOMAIN or not _prepare_cleared_chapters():
 		return {}
 	_sync_profile()
-	return _cleared_chapters.selection(id, _store, _profile)
+	var row: Dictionary = _cleared_chapters.selection(id, _store, _profile)
+	if id != "OTR:" + Refusal.SCENE or not row.get("available", false):
+		return row
+	# Only the cleared-menu ticket predates the refusal prelude. A save at
+	# the same line must still restore that exact line, voice and page.
+	var mark: Dictionary = row.get("bookmark", {})
+	var saved: Dictionary = mark.get("runtime", {})
+	if row.get("kind") == "bookmark" and validate_snapshot(saved):
+		var entry := Refusal.chapter_entry(row, _load_target_scene(saved.reference))
+		if not entry.is_empty():
+			return entry
+	return {"id": id, "available": false, "reason": "亚衣拒绝支的选章入口无法核对。"}
 
 
 func boot_cleared_chapter(id: String, profile_domain: String) -> Dictionary:

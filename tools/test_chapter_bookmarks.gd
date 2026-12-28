@@ -24,6 +24,7 @@ const BACKGROUNDS := {
 	"OT:s01_14g1.sob": [3900, "bg36a"], "OT:s01_14i.sob": [3900, "bg36a"],
 	"OT:s02_05b.sob": [12520, "hiy05"], "OT:s02_05c.sob": [12520, "hiy05"],
 	"OT:s02_09d1.sob": [13600, "hiy01"],
+	"OT:s03_03j2.sob": [39048, "bg16b"],
 	"OT:s04_06j1.sob": [15744, "bg70"], "OT:s04_06j2.sob": [15744, "bg70"],
 	"OT:s02_10a.sob": [748, "ef05b"],
 }
@@ -61,9 +62,9 @@ func _initialize() -> void:
 			failed += 1
 	print("Chapter bookmark portraits=", changed, " backgrounds=", backgrounds, " inherited=", inherited, " unchanged=", unchanged,
 			" removed(front,pending)=", removed, " actors(front,pending)=", actors, " failed=", failed)
-	if failed or changed != 36 or backgrounds != 11 or inherited != 2 or unchanged != 631 or removed != [49, 6] or actors != [51, 44]:
+	if failed or changed != 36 or backgrounds != 12 or inherited != 2 or unchanged != 631 or removed != [49, 6] or actors != [51, 44]:
 		return
-	for id: String in ["OT:s01_09c2.sob"] + INHERITED:
+	for id: String in ["OT:s01_09c2.sob", "OT:s03_03j2.sob"] + INHERITED:
 		if not _reject_changed_row(id) or bank_bytes != var_to_bytes(menu._bookmarks._entries):
 			printerr("Changed row accepted or cached bank modified ", id)
 			return
@@ -94,7 +95,10 @@ func _check_entry(id: String, row: Dictionary) -> bool:
 		if same or not _expect_background(id, raw, ticket.bookmark):
 			return false
 		backgrounds += 1
-		return true
+		# This branch lost both BG16B and its original portrait slot.
+		# Complete the independent actor projection before the full comparison.
+		if id != "OT:s03_03j2.sob":
+			return var_to_bytes(raw) == var_to_bytes(ticket.bookmark)
 	if not id.begins_with("OT:") or id.trim_prefix("OT:").trim_suffix(".sob") not in SCENES:
 		if same:
 			unchanged += 1
@@ -209,7 +213,7 @@ func _expect_background(id: String, raw: Dictionary, actual: Dictionary) -> bool
 	if not Compare._same(observed, expected):
 		return false
 	page.background = observed
-	return var_to_bytes(raw) == var_to_bytes(actual)
+	return true
 
 
 # Read the conditional redraw as evidence only. Never enable its flags.

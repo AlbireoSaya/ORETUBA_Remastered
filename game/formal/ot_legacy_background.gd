@@ -6,13 +6,25 @@ const Pictures := preload("res://formal/ot_picture_calls.gd")
 const Transition := preload("res://formal/ot_approx_transition_adapter.gd")
 const Gallery := preload("res://formal/gallery_recall.gd")
 const PAGES := {
+	# +5608 clears the actors, leaving the +1012 background through line 122.
+	"s01_04n.sob": {"site":1012, "role":"background", "calls":{7680:"bg73"}, "fills":{14:"white"}},
+	# Both source pose changes at +6540 and +7256 keep BG58B.
+	"s01_08d4.sob": {"site":3628, "role":"background", "calls":{10456:"bg58b"}, "fills":{18:"white"}},
+	# The real white transition (+3796..3916) ends before BG36A and line 84.
+	"s01_13c1.sob": {"site":3964, "role":"background", "calls":{14422:"bg36a"}, "fills":{9:"white"}},
 	"s01_15b.sob": {"site":6064, "calls":{17014:"asu20"}, "fills":{18:"white", 19:"black"}},
 	"s03_12a.sob": {"site":24664, "role":"background", "fills":{98:"pulse", 99:"black"},
 		# +24664 selects one of eight pages. Keep exactly the selected use, never reroll.
 		"calls":{38004:"bg07b_0", 38005:"bg07b_1", 38006:"bg07b_2", 38007:"bg07b_3",
 			38008:"bg07b_4", 38009:"bg07b_5", 38010:"bg07b_6", 38011:"bg07b_7"}},
+	# No drawing between +42404 and +42496. Match each of the four retired
+	# writes separately so the first cannot discard the page used by the rest.
+	"s03_21a.sob": {"site":26520, "role":"background", "calls":{43656:"bg25"},
+		"fills":{101:"pulse2400", 102:"bg24", 103:"nar23a", 104:"white"}},
 	"s03_21c.sob": {"site":9876, "calls":{44024:"nar25a"}, "fills":{5:"white", 6:"black"}},
 	"s04_03d.sob": {"site":30540, "calls":{48159:"bg52"}, "role":"background", "fills":{60:"black"}},
+	# Leave the genuine +5724 white prepare and +5804 swap after line 114.
+	"s04_06l.sob": {"site":4324, "role":"background", "calls":{50883:"bg02"}, "fills":{25:"white"}},
 	"s04_25b.sob": {"site":15604, "calls":{58250:"kob25b"}, "protected":true, "fills":{37:"black"}},
 	"s04_27a.sob": {"site":18716, "calls":{59345:"kob27b"}, "fills":{36:"white", 37:"black"}},
 }
@@ -20,9 +32,14 @@ const BACKGROUND := {"asset_size":[2560,1440], "canvas":[1920,1080], "fit":"cont
 	"if_background_blank":false, "keep_across_scenes":true}
 const PULSE := {"declared_duration_ms":1200, "direction":"out", "duration_ms":1200,
 	"mode":"black_pulse", "phase_ms":[600,600], "suppress_on_skip":true}
+const LONG_PULSE := {"declared_duration_ms":2400, "direction":"out", "duration_ms":2400,
+	"mode":"black_pulse", "phase_ms":[1200,1200], "suppress_on_skip":true}
+const OTHER_IMAGES := {"bg24":[1600,1200], "nar23a":[1920,1080]}
 
 
 static func keep_source_page(location: Dictionary, action: Dictionary, row: Dictionary, stage) -> bool:
+	if preload("res://formal/ot_audit_cg.gd").retain_background(location, action, row, stage):
+		return true
 	var scene: String = location.get("scene", "")
 	if location.get("source") != "OT" or not PAGES.has(scene) \
 			or not location.get("epoch") is String or location.epoch.is_empty() \
@@ -45,15 +62,20 @@ static func keep_source_page(location: Dictionary, action: Dictionary, row: Dict
 				or action.get("origin") != {"locator":"story/scene_ot_%s.tjs" % base, "site":site, "system":"legacy_production"}:
 			return false
 		var fill: String = target.fills[index]
-		if fill == "pulse":
-			# This paired pulse otherwise retires the OT host before the black fill.
+		if fill in ["pulse", "pulse2400"]:
+			# An unmatched pulse would retire the OT host before the next fill.
+			var pulse := LONG_PULSE if fill == "pulse2400" else PULSE
 			if action.get("command") != "stage.fade" or action.get("fallback_domain") != "fade" \
-					or action.has("media") or not Transition._same(action.get("args"), PULSE):
+					or action.has("media") or not Transition._same(action.get("args"), pulse):
 				return false
 		else:
 			var image := "legacy_game:story_assets/bg__bg_%s.jpg" % fill
+			var args := BACKGROUND
+			if OTHER_IMAGES.has(fill):
+				image = "legacy_game:story_assets/bg__%s.jpg" % fill
+				args = BACKGROUND.merged({"asset_size":OTHER_IMAGES[fill]}, true)
 			if action.get("command") != "stage.background" or action.get("fallback_domain") != "background" \
-					or not Transition._same(action.get("args"), BACKGROUND) or action.get("media") != {"product_asset":image} \
+					or not Transition._same(action.get("args"), args) or action.get("media") != {"product_asset":image} \
 					or row.get("status") != "staged" or row.get("reason") != "explicit_product_fallback" \
 					or row.get("reference") != {"source":"OT", "scene":scene, "step_id":step,
 						"priority":"production_fallback", "product_asset":image}:

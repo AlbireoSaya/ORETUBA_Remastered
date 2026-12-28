@@ -1,6 +1,6 @@
 extends RefCounted
 ## Only called on freshly decoded, SHA-pinned chapter-bank entries. Never
-## substitute these old product JPGs in user saves, playback or other sources.
+## substitute a background in user saves, playback or other sources.
 ## G864=0 skips the destination's conditional redraw. Bind the visible image
 ## to its actual producer, not the next image or the saved spare page.
 const SKY := {"source": "OT", "scene": "s01_01a.sob", "site": 628, "use_id": 4966,
@@ -11,6 +11,11 @@ const CROSS_SKY := {"source": "OT", "scene": "s02_10a.sob", "site": 748, "use_id
 const CROSS_FILE := "res://media/5d/5dd36a65c0e5551864f11f1b4736298cb49dd3e0842bb3f9cf992f4e70a17b81.png"
 const HIY01 := {"source": "OT", "scene": "s02_09c.sob", "site": 13600, "use_id": 22902,
 	"asset_key": "OT:PIC.LPK/hiy01.elg", "role": "named_cg_or_overlay"}
+const NARU_STREET := {
+	"request": {"source": "OT", "scene": "s03_03i.sob", "site": 39048, "use_id": 31345,
+		"asset_key": "OT:PIC.LPK/bg16b.elg", "role": "background"},
+	"file": "res://media/3a/3a2dd38a9362a1f670c5e857b91298f35379bf98168bd3411bbc60e19cdae3f5.png",
+}
 const CARRIED := {
 	"res://media/91/918a96333331ae5ad4783b090b49f4bdb449a660d388ac2b991e638854a7fdc5.jpg": {
 		"previous_step": "native-choice-34108",
@@ -65,6 +70,15 @@ static func prepare(bookmark: Dictionary) -> void:
 		return
 	var asset: Dictionary = stage.get("background", {}).get("asset", {})
 	if flags.get("864") != 0 or asset.has("asset_key") or asset.has("image_selection_request"):
+		return
+	# +39128 publishes BG16B and +39168 waits for it. The following pose
+	# copies through +40816 keep it on screen. At choice 1, G864=0 skips
+	# the destination's +688 redraw. Only this bank row lost the front.
+	if runtime.reference == {"source": "OT", "scene": "s03_03j2.sob", "step": "line-13"} \
+			and previous == {"source": "OT", "scene": "s03_03i.sob", "step": "native-choice-40988"} \
+			and runtime.stage_entry_context.get("edge_id") == "OT:s03_03i.sob@SOB_CODE:40988:choice_1:OT:s03_03j2.sob" \
+			and stage.get("background") == {"asset": {"solid_color": 0}, "args": {"canvas": [800, 600], "rect": [0, 0, 800, 600]}}:
+		stage.background = _source_frame(NARU_STREET)
 		return
 	var producer: Dictionary = CARRIED.get(asset.get("files", {}).get("main", ""), {})
 	if producer.is_empty() or previous != {"source": "OT", "scene": producer.request.scene, "step": producer.previous_step}:

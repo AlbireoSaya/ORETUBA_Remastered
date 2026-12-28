@@ -554,6 +554,8 @@ var _canvas_word := 0
 var _gray := 0.0
 var _gamma := Vector3.ONE
 var _hold_id := 0
+var _hold_bounds := Rect2()
+var _hold_transform := Transform2D.IDENTITY
 
 
 func _sync_tone() -> void:
@@ -568,11 +570,19 @@ func place(target: CanvasItem, bounds: Rect2, material_source: ShaderMaterial) -
 	_local_transform = target.get_transform()
 	if _shown and _next == null:
 		_update_layout()
-	elif _shown and _next and _hold_id != _next.get_instance_id() and absf(_local_transform.determinant()) > 0.000001:
-		# Stabilize an immediate authoring-offset change once. Later camera
-		# movement and rotation still belong to the story and continue normally.
-		transform = _local_transform.affine_inverse()*_suspended_frame
-		_hold_id = _next.get_instance_id()
+	elif _shown and _next and bounds.has_area() and absf(_local_transform.determinant()) > 0.000001:
+		# Hold the outgoing pose through a change of artwork origin. A TextureRect
+		# animates its bounds separately from its transform, including OT zooms.
+		# Apply that change relative to the first frame, without accumulating drift.
+		if _hold_id != _next.get_instance_id():
+			_hold_transform = _local_transform.affine_inverse() * _suspended_frame
+			_hold_bounds = bounds
+			_hold_id = _next.get_instance_id()
+		var ratio := bounds.size / _hold_bounds.size
+		var shift := bounds.position - _hold_bounds.position * ratio
+		transform = Transform2D(Vector2(ratio.x, 0), Vector2(0, ratio.y), shift) * _hold_transform
+		_suspended_frame = _local_transform * transform
+		anchor = to_global(_shown.pivot)
 	var edges := Vector4.ZERO
 	var clipped := false
 	var word := 0

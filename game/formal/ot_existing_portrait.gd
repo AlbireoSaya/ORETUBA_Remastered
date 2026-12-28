@@ -450,6 +450,8 @@ const ROWS := {
 
 
 static func retained(location: Dictionary, action: Dictionary, stage, catalog) -> Dictionary:
+	if preload("res://formal/ot_audit_cg.gd").retain(location, action, stage, catalog):
+		return {"ok":true, "status":"ot_retained_original_cg"}
 	var candidate: Dictionary = ROWS.get(location.get("step"),{})
 	if candidate.is_empty() and location.get("step") is String and not action.has("ot_recall_visit"):
 		candidate = LegacyPins.lookup(location.step)
@@ -472,12 +474,14 @@ static func retained(location: Dictionary, action: Dictionary, stage, catalog) -
 	var slot := str(candidate.slot)
 	var side := "visible"
 	var layer: Dictionary = {}
+	var page: Dictionary = stage._sprite_data
 	var opacity := 0.0
 	if original_live and live.transition.is_active():
 		var pending: Dictionary = live.transition.active
 		if pending.get("scope") != scope or pending.get("owner") != live.transition.port.clock.serial:
 			return {}
-		layer = pending.get("new_frame", {}).get("layers", {}).get(slot,{})
+		page = pending.get("new_frame", {}).get("layers", {})
+		layer = page.get(slot,{})
 		opacity = float(layer.get("opacity",0.0))
 		side = "incoming"
 	else:
@@ -486,6 +490,11 @@ static func retained(location: Dictionary, action: Dictionary, stage, catalog) -
 			return {}
 		layer = stage._sprite_data.get(slot, {})
 		opacity = node.modulate.a
+	# During the solo KUR02 shot no SAK layer has entered. Only the exact
+	# original front (or incoming) page can displace the premature extra call.
+	if request.scene == "s03_14d.sob" and request.site in [40288, 41536] \
+			and (page.size() != 1 or not page.has(slot)):
+		return {}
 	var asset: Dictionary = layer.get("asset",{})
 	if asset.get(Pictures.MARKER) != true or not NativeTransition._same(asset.get("image_selection_request"),request) \
 			or asset.get("asset_key") != request.asset_key or not NativeTransition._same(asset.get("geometry"),candidate.geometry) \

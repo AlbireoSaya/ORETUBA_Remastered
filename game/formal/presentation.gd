@@ -114,6 +114,7 @@ const R_OPENING_SITES := {
 var _catalog
 var _voice_payload_owner := {}
 var _ot_stage_capabilities = OtStageCapabilities.new()
+var _ot_branch_gate := preload("res://formal/ot_branch_entry_gate.gd").new()
 var _ot_stage_entry = OtStageEntry.new()
 var _ot_stage_carry = OtStageCarry.new()
 var _ot_stage_span = OtStageSpan.new()
@@ -1067,6 +1068,12 @@ func _execute_with_standard_owners(location: Dictionary, action: Dictionary, con
 	var when: Variant = action.get("when")
 	if when is Dictionary and not when.is_empty() and not native and not args.get("condition_satisfied", false):
 		return {"ok": false, "status": "condition_unverified", "reason": command}
+	if not native and command in ["stage.fade", "audio.se_play"] \
+			and preload("res://formal/ot_legacy_fade_guard.gd").retain(location, action):
+		return {"ok":true, "status":"ot_retained_original_pulse_timing" if command == "stage.fade" else "ot_retained_original_se_timing"}
+	if not native and command in ["stage.sprite_show", "stage.sprite_z", "stage.sprite_remove", "stage.sprite_move"] \
+			and preload("res://formal/ot_legacy_actor_guard.gd").retain(location, action, _stage, _catalog):
+		return {"ok":true, "status":"ot_retained_original_actor_page"}
 	match command:
 		OTASharedVoice.COMMAND:
 			return OTASharedVoice.present(self, location, action)
@@ -1099,7 +1106,7 @@ func _execute_with_standard_owners(location: Dictionary, action: Dictionary, con
 			else:
 				approved = program.resolve(location,action,_catalog)
 			if approved.status != "ot_approx_program_admitted":
-				return approved
+				return _ot_branch_gate.resolve(location,action,approved,_stage,_catalog)
 			if approved.row.id=="ot-approx:s03c_04b.sob:51536" and approved.row.get("source_suffix_scope",{}).get("role")=="seed":
 				if not Source04B.tail_owner_matches(self,action.get("source_04b_tail_owner",{}),location):
 					return {"ok":true,"status":"ot_stage_approx_fallback","program_id":approved.row.id,"reason":"ot_04b_actual_reconciliation_owner_missing"}
