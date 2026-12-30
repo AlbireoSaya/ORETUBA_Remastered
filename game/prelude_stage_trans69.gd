@@ -638,7 +638,7 @@ func execute_pc(pc:int,context:Dictionary)->Dictionary:
 				if bg.get("asset_key")!=a.required_asset_key or bg.get("size")!=_vec(a.required_native_size):return _receipt(row,"prelude_stage_hold","wide source crop asset unbound")
 				bg.pan_origin=_vec(a.crop_origin)
 				detail["source_video_crop"]=a.crop_origin
-			else:pages[idx].background.pan_origin=_default_crop(pages[idx].background)-Vector2(a.x,a.y)
+			else:pages[idx].background.pan_origin=preload("res://formal/prelude_numbered_background.gd").absolute(a)
 			rerender(idx)
 		"background_pan","background_pan_motion":
 			var bg:Dictionary=pages[idx].background

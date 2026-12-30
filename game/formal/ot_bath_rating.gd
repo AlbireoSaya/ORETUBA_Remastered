@@ -1,6 +1,7 @@
 extends RefCounted
 ## beta1 r05 omitted the OT bath sequence. Keep the mirror playable and
 ## distinguish the gallery's picture IDs from the stage's file digests.
+const Kobato = preload("res://formal/ot_kobato_safe_picture.gd")
 const BATH := "OT:s04_05d.sob"
 const BATH_START := "line-36"
 const MIRROR := "OT:s04_05h.sob"
@@ -120,4 +121,4 @@ static func asset_rules() -> Dictionary:
 
 static func preview_restricted(reference: Dictionary) -> bool:
 	# Old JPEGs were certified before these pictures were classified.
-	return "%s:%s" % [reference.get("source",""),reference.get("scene","")] in [BATH,MIRROR]
+	return "%s:%s" % [reference.get("source",""),reference.get("scene","")] in [BATH,MIRROR,Kobato.SCENE]

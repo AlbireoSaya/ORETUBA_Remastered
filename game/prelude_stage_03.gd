@@ -679,7 +679,8 @@ func execute_pc(pc:int,context:Dictionary)->Dictionary:
 			haze_tasks.erase(idx)
 			pages[idx].background=tex.duplicate(true)
 			if tex.has("texture"):
-				pages[idx].background.pan_origin=_default_crop(pages[idx].background)
+				var prepared:Dictionary=pages[idx].background
+				prepared.pan_origin=preload("res://formal/prelude_numbered_background.gd").initial(row,prepared,_default_crop(prepared))
 				pages[idx].background.processing_word=int(a.get("processing_word",0))
 			if a.get("clear_actors",false):_clear_actors(idx)
 			rerender(idx)
@@ -852,7 +853,7 @@ func execute_pc(pc:int,context:Dictionary)->Dictionary:
 			_finish_transition()
 			background_tasks.erase(idx)
 			haze_tasks.erase(idx)
-			pages[idx].background.pan_origin=_default_crop(pages[idx].background)-Vector2(a.x,a.y)
+			pages[idx].background.pan_origin=preload("res://formal/prelude_numbered_background.gd").absolute(a)
 			rerender(idx)
 		"background_pan","background_pan_motion":
 			var bg:Dictionary=pages[idx].background

@@ -80,7 +80,7 @@ static func _private_inputs_current(shell: Shell, target_adapter: String) -> boo
 		var script := ResourceLoader.load(resource, "GDScript") as Script
 		return script != null and script.can_instantiate()
 	var digest := FastIntegrity.file(resource)
-	return digest == adapter.sha256 or digest == Shell.IMAGE_ADAPTER_SHA.get(file, "")
+	return not digest.is_empty() and digest in [adapter.sha256, Shell.IMAGE_ADAPTER_SHA.get(file), Shell.PRODUCT_ADAPTER_SHA.get(file)]
 
 
 static func publish(prepared: Dictionary, old_stage: Control, finish, dialogue: Control,

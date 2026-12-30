@@ -9,6 +9,7 @@ const Ledger := preload("res://fast/ledger.gd")
 const Reachability := preload("res://formal/flow_route_reachability.gd")
 const StickerOwnership := preload("res://formal/flow_sticker_ownership.gd")
 const ScriptTextFormat := preload("res://formal/script_text_format.gd")
+const Takashi := preload("res://formal/takashi_display.gd")
 const LOCATED_SECTION := {"id": "located-bookmark", "kind": "history", "label": "当前章节"}
 
 var pages: Array[Dictionary] = []
@@ -543,7 +544,7 @@ func _options(page: String, view: Dictionary, menus: Dictionary, proof: RefCount
 			var enabled: bool = admitted and row.get("enabled", false) and _allowed(page, view, menu, row.id)
 			if row.get("requires_context", false) and not proof.was_offered(menu, row.id):
 				enabled = false
-			options.append({"menu_id": menu, "id": row.id, "text": row.text, "enabled": enabled,
+			options.append({"menu_id": menu, "id": row.id, "text": Takashi.choice(menu, row), "enabled": enabled,
 				"mapped":planned==row.id, "selected": current == row.id, "visited": proof.was_chosen(menu, row.id),
 				"trial": _overrides.get(page, {}).get(menu) == row.id,
 				"display_target": row.get("display_target", "")})

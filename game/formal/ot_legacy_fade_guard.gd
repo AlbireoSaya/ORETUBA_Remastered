@@ -1,13 +1,14 @@
 extends RefCounted
-## Old black pulses moved into earlier dialogue, and old SE809 triggers
+## Old black pulses moved into earlier dialogue, and old sound effects trigger
 ## before the original chapter-end cue. Only exact production instructions
 ## are retired. OT source pages, SE809 at its real site, and the other
 ## sources use their normal dispatch. The absence of an original pulse is
 ## independent of whether the page contains actors or just a background.
 const Compare := preload("res://formal/ot_approx_transition_adapter.gd")
 
-# Per SOB: {old fade ordinal: duration in ms}, old SE809 ordinal,
-# later verified original SE809 site. -1 means no sound rule.
+# Per SOB: {old fade ordinal: duration in ms}, old SE ordinal,
+# later verified original SE site, optional name (defaults to se809).
+# -1 means no sound rule. The name is matched only at this old site.
 # The two pulses coupled to fallback background replacements in s03_12a
 # and s03_21a remain with the original-page background checks.
 const PINS := {
@@ -35,6 +36,7 @@ const PINS := {
 	"s01_04m2.sob": [{38: 1200}, 37, 11384],
 	"s01_04n.sob": [{25: 1200}, -1, -1],
 	"s01_04o.sob": [{}, 54, 26652],
+	"s01_05.sob": [{}, 3, 5184, "se815"],
 	"s01_05a.sob": [{20: 1200}, 19, 15296],
 	"s01_05b.sob": [{}, 85, 28884],
 	"s01_06a.sob": [{8: 1200}, 7, 4532],
@@ -246,6 +248,7 @@ const PINS := {
 	"s03_21b.sob": [{33: 1200}, 32, 47420],
 	"s03_22a.sob": [{52: 1200}, 51, 20100],
 	"s03_23a.sob": [{1: 1600, 2: 800}, -1, -1],
+	"s03_24.sob": [{}, 5, 5352, "se907"],
 	"s04_01b1.sob": [{32: 1200}, 31, 28052],
 	"s04_01b2.sob": [{14: 1200}, 13, 14428],
 	"s04_01c1.sob": [{47: 1200}, 46, 23368],
@@ -254,6 +257,7 @@ const PINS := {
 	"s04_03a.sob": [{41: 1200}, 39, 22260],
 	"s04_03b.sob": [{26: 1200}, 25, 23324],
 	"s04_03c.sob": [{67: 1200}, 66, 16424],
+	"s04_03d.sob": [{}, 59, 31704, "se023"],
 	"s04_03g.sob": [{123: 1200}, 122, 45324],
 	"s04_03h.sob": [{65: 1200}, 64, 21260],
 	"s04_03i.sob": [{}, 67, 31044],
@@ -345,8 +349,9 @@ static func retain(location: Dictionary, action: Dictionary) -> bool:
 	# stops it at +28400 and plays SE809 at +28448, after the dialogue.
 	if scene == "s03_12a.sob" and _site(base, 96, action):
 		return action.get("media") == {"product_asset":"legacy_game:story_assets/se__ot_se038.ogg"}
+	var effect: String = row[3] if row.size() == 4 else "se809"
 	return row[1] >= 0 and row[2] > 0 and _site(base, row[1], action) \
-			and action.get("media") == {"product_asset":"legacy_game:story_assets/se__ot_se809.ogg"}
+			and action.get("media") == {"product_asset":"legacy_game:story_assets/se__ot_%s.ogg" % effect}
 
 
 static func _site(base: String, ordinal: int, action: Dictionary) -> bool:

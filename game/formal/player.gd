@@ -1907,7 +1907,7 @@ func _show_choices(state:Dictionary) -> void:
 	_clear_rows(_choice_rows)
 	for option:Dictionary in state.get("options",[]):
 		var id := str(option.get("id",""))
-		var button := _make_button(str(option.get("text","")),54)
+		var button := _make_button(ScriptTextFormat.choice_label(_reference(state),option),54)
 		button.name = "Option%d"%(_choice_rows.get_child_count()+1)
 		button.set_meta("option_id",id)
 		button.disabled = id.is_empty() or not bool(option.get("enabled",true))

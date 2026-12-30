@@ -1,6 +1,7 @@
 extends RefCounted
 const EffectReference=preload("res://formal/ot_effect_reference_context.gd")
 const NamedCamera=preload("res://formal/ot_named_camera_preview.gd")
+const EventHooks=preload("res://motion/events/hooks.gd")
 ## APPROXIMATION: source parameters and state ownership retained, visual kernels
 ## not claimed native. Caller MUST check exact source cue/guard and visit.
 const META="ot_approx_bg_effects"
@@ -408,10 +409,24 @@ func _advance(e:Dictionary,ms:float)->void:
    if float(t.release_ms)>=0 and _strength(t)<=0:s.erase("task")
   "noise","particle":
    if int(t.duration_ms)>=0 and float(t.elapsed_ms)>=float(t.duration_ms):s.erase("task")
+## A completed pivot zoom leaves its transform in the page for the next
+## camera and for saves. At unit scale the pivot cancels out in the shader.
+## A focus camera instead translates the picture unless it is centred.
+static func _identity_transform_only(s:Dictionary)->bool:
+ if s.size()!=1 or not s.get("transform") is Dictionary:return false
+ var tr:Dictionary=s.transform
+ if tr.size()!=(5 if tr.has("focus_mode") else 4) or not tr.has_all(["scale","angle_degrees","center","offset"]):return false
+ if tr.scale!=1.0 or tr.angle_degrees!=0.0 or not tr.offset is Array or tr.offset.size()!=2 or tr.offset[0]!=0 or tr.offset[1]!=0:return false
+ if not tr.center is Array or tr.center.size()!=2:return false
+ return not tr.get("focus_mode",false) or (tr.center[0]==400 and tr.center[1]==300)
+
 func paint(node:TextureRect,e:Dictionary,catalog_override=null)->void:
  var catalog=(_catalog if catalog_override==null else catalog_override)
  var s:=_state(e)
- if s.is_empty() or not (s.has("processing_word") or s.has("task") or s.has("transform") or s.has("pan_origin") or s.has("named_camera")):
+ # Event meshes require a bare texture. Retire only our own inert material
+ # on a registered front page. Keep the saved transform and all FX guards.
+ var neutral_event:bool=node==stage._background and node.has_meta(EventHooks.TAG) and _identity_transform_only(s)
+ if neutral_event or s.is_empty() or not (s.has("processing_word") or s.has("task") or s.has("transform") or s.has("pan_origin") or s.has("named_camera")):
   if node.has_meta(META):
    if node.material is ShaderMaterial and node.material.shader==_shader:node.material=null
    node.remove_meta(META)

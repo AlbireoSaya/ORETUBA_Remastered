@@ -548,7 +548,7 @@ func execute_pc(pc:int,context:Dictionary)->Dictionary:
 			if not pages[idx].background.has("texture"):return _receipt(row,"prelude_stage_hold","background pan target absent")
 			_finish_transition()
 			background_tasks.erase(idx)
-			pages[idx].background.pan_origin=_default_crop(pages[idx].background)-Vector2(a.x,a.y)
+			pages[idx].background.pan_origin=preload("res://formal/prelude_numbered_background.gd").absolute(a)
 			rerender(idx)
 		"background_pan","background_pan_motion":
 			var bg:Dictionary=pages[idx].background

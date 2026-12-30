@@ -5,36 +5,58 @@ const SIZE_WORDS := ["-6", "-5", "-4", "4", "5", "6", "8", "10", "12", "15", "16
 const BARE_SIZE_WORDS := ["-5", "8", "10", "15"]
 const Manuscript := preload("res://formal/manuscript.gd")
 const SpeakerDisplay := preload("res://formal/speaker_display.gd")
+const Takashi := preload("res://formal/takashi_display.gd")
 
 static func current_line(ref: Dictionary) -> Dictionary:
-	return Manuscript.lookup(ref).duplicate()
+	var row := Manuscript.lookup(ref).duplicate()
+	if not row.is_empty():
+		row.speaker = Takashi.name_text(row.speaker)
+		row.text = Takashi.body(row.text, ref.source + ":" + ref.scene, ref.step)
+	return row
 
 static func chapter(node_id: String) -> Dictionary:
-	return Manuscript.chapter(node_id)
+	var copy := Manuscript.chapter(node_id)
+	if copy.get("title") is String:
+		copy.title = Takashi.title(copy.title)
+	if copy.get("summary") is String:
+		copy.summary = Takashi.summary(copy.summary)
+	return copy
 
 static func menu(group: String) -> Dictionary:
+	# FlowChoiceProof authenticates the exact localized rows against a save.
+	# Only project the caption on the button and the corresponding map card.
 	return Manuscript.menu(group)
 
-# Compatibility for UI imports from previous builds. No word substitution.
+static func choice_label(ref: Dictionary, option: Dictionary) -> String:
+	return Takashi.choice(Manuscript.group_for(ref), option)
+
+# Compatibility for UI imports from previous builds.
 static func ota_title(text: String) -> String:
-	return text
+	return Takashi.title(text)
 
 static func revised_ot_title(text: String) -> String:
-	return text
+	return Takashi.title(text)
 
 static func slot_metadata(record: Dictionary) -> Dictionary:
 	var updated := record.duplicate(false)
+	for field: String in ["title", "chapter_title"]:
+		if updated.get(field) is String:
+			updated[field] = Takashi.title(updated[field])
+	if updated.get("line") is String:
+		updated.line = Takashi.body(updated.line, "", "")
+	if updated.get("speaker") is String:
+		updated.speaker = Takashi.name_text(updated.speaker)
 	var ref: Variant = record.get("source_reference")
 	if ref is Dictionary and ref.get("step") is String and record.get("line") is String:
 		var row := Manuscript.lookup(ref)
 		if not row.is_empty() and not row.text.is_empty():
 			updated.line = visible_text(ref.source, row.text, row.speaker, ref.source + ":" + ref.scene, ref.step).left(180)
 			if updated.has("speaker"):
-				updated.speaker = row.speaker
+				updated.speaker = Takashi.name_text(row.speaker)
 		else:
 			var group := menu(Manuscript.group_for(ref))
 			if group.get("prompt") is String:
-				updated.line = group.prompt.left(180)
+				updated.line = Takashi.name_text(group.prompt).left(180)
 	return updated
 
 static func history_line(ref: Dictionary, saved: Dictionary) -> Dictionary:
@@ -49,7 +71,7 @@ static func previous_choice_line(ref: Dictionary, preceding: Dictionary) -> Dict
 	# Require an unambiguous line in its own scene, or use the actual prompt.
 	var options := menu(Manuscript.group_for(ref))
 	if options.get("prompt") is String and not options.prompt.is_empty():
-		return {"speaker": "", "text": options.prompt}
+		return {"speaker": "", "text": Takashi.name_text(options.prompt)}
 	if not preceding.get("text") is String or not preceding.get("speaker") is String:
 		return {}
 	var hit := {}
@@ -57,9 +79,11 @@ static func previous_choice_line(ref: Dictionary, preceding: Dictionary) -> Dict
 		var record := Manuscript.line(ref.source, ref.scene, step)
 		if record.is_empty() or record.text.is_empty():
 			continue
-		var shown := visible_text(ref.source, record.text, record.speaker, ref.source + ":" + ref.scene, step)
+		var node_id: String = ref.source + ":" + ref.scene
+		var prior: String = _original_projection(ref.source, record.text, record.speaker, node_id, step).get("text", record.text)
+		var shown := Takashi.body(prior, node_id, step)
 		var previous: String = preceding.text
-		if not (preceding.speaker == record.speaker and previous == shown) and not (
+		if not (preceding.speaker == record.speaker and previous in [shown, prior]) and not (
 			Manuscript.legacy_matches(record, previous, preceding.speaker)
 			or Manuscript.legacy_matches(record, ("“" + previous.substr(1, previous.length() - 2) + "”") if previous.begins_with("「") and previous.ends_with("」") else previous, preceding.speaker)):
 			continue
@@ -70,6 +94,14 @@ static func previous_choice_line(ref: Dictionary, preceding: Dictionary) -> Dict
 	return hit
 
 static func project(source: String, text: String, speaker := "", node_id := "", step := "") -> Dictionary:
+	var projected := _original_projection(source, text, speaker, node_id, step)
+	var body: String = projected.get("text", text)
+	var shown := Takashi.body(body, node_id, step)
+	if shown != body:
+		projected["text"] = shown
+	return projected
+
+static func _original_projection(source: String, text: String, speaker: String, node_id: String, step: String) -> Dictionary:
 	var projected := _font_projection(source, text)
 	if node_id == "OTR:s03c_01d2.tob" and step == "site-line-3753" and source == "OTR":
 		projected["font_delta"] = 8

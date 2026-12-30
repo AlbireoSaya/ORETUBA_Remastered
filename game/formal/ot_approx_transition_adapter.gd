@@ -904,7 +904,10 @@ func _incoming(recipe:Dictionary,spec:Dictionary,bindings:Dictionary,old:Diction
 	var size:Variant=geo.get("native_size")
 	var origin:Variant=geo.get("native_origin")
 	if not size is Array or size.size()!=2 or not origin is Array or origin.size()!=2:return {}
-	return {"background":{"asset":desc.duplicate(true),"args":{"canvas":[800,600],"rect":[origin[0],origin[1],size[0],size[1]]}},"layers":{},"layouts":{}}
+	var background:={"asset":desc.duplicate(true),"args":{"canvas":[800,600],"rect":[origin[0],origin[1],size[0],size[1]]}}
+	if prep.kind=="numbered":
+		preload("res://formal/ot_numbered_background.gd").set_initial_view(background,int(prep.number),int(prep.variant))
+	return {"background":background,"layers":{},"layouts":{}}
 
 func _mask(recipe:Dictionary,spec:Dictionary,bindings:Dictionary,catalog)->Dictionary:
 	if recipe.kind!="rule":

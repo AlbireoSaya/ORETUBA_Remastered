@@ -1337,7 +1337,13 @@ func texture(asset: Dictionary, picture_context: Dictionary = {}) -> Texture2D:
 	return _picture_input(asset,picture_context,"")
 
 
+var age_pictures := preload("res://formal/ot_kobato_safe_picture.gd").new()
+
+
 func _picture_input(asset: Dictionary, picture_context: Dictionary, expected: String) -> Texture2D:
+	var replacement := age_pictures.resolve(asset, _pictures)
+	if replacement != null:
+		return replacement
 	if asset.has(np_original_expression.LEGACY_MARKER):
 		return np_original_expression.legacy_texture(asset)
 	if np_original_expression.owns_old_file(asset):
