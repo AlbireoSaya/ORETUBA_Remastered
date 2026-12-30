@@ -2,12 +2,16 @@ extends ColorRect
 ## Run after the old/new OT pages are composited, below the eyecatch,
 ## screenplay and UI. No source texture or save-state data is rewritten.
 const Bath = preload("res://formal/ot_bath_rating.gd")
+const Safe = Bath.Kobato
 const CANVAS := Vector2(800, 600)
 const FRONT := 1
 const LAST := 2
 const OPAQUE := 4
 var _rules := Bath.asset_rules()
 var _poses := 0
+var _cover := ColorRect.new()
+var _backdrop := TextureRect.new()
+var _page_id := 0
 
 
 func _init() -> void:
@@ -17,6 +21,17 @@ func _init() -> void:
 	fog.shader = preload("res://formal/ot_mirror_steam.gdshader")
 	material = fog
 	self_modulate.a = 0.0
+	# Mode changes can leave an already composed page, an animated child
+	# or a legacy widescreen texture under this surface. Cover the entire
+	# stage, including the sides, until both outgoing and incoming pages clear.
+	_cover.color = Color.BLACK
+	_cover.modulate.a = 0.0
+	_cover.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(_cover)
+	_backdrop.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_backdrop.stretch_mode = TextureRect.STRETCH_SCALE
+	_backdrop.mouse_filter = MOUSE_FILTER_IGNORE
+	_cover.add_child(_backdrop)
 
 
 # ColorRect draw commands are queued. Allocate the full rectangle before
@@ -25,10 +40,17 @@ func layout() -> void:
 	var rect: Rect2 = get_parent()._scaled_rect(Rect2(Vector2.ZERO, CANVAS), CANVAS)
 	position = rect.position
 	size = rect.size
+	_cover.position = -rect.position
+	_cover.size = get_parent().size
+	_backdrop.position = rect.position
+	_backdrop.size = rect.size
 
 
 func _background(entry: Dictionary) -> int:
 	var asset: Dictionary = entry.get("asset", {})
+	var replacement := Safe.replacement(asset)
+	if replacement != 0:
+		return replacement
 	var rule: int = _rules.get(asset.get("asset_key"), 0)
 	if rule == 0:
 		rule = _rules.get(asset.get("files", {}).get("main"), 0)
@@ -42,14 +64,30 @@ func _background(entry: Dictionary) -> int:
 func _page(frame: Dictionary) -> int:
 	var result := _background(frame.get("background", {}))
 	for layer: Dictionary in frame.get("layers", {}).values():
-		if _background(layer) != 0:
-			return OPAQUE
+		var pose := _background(layer)
+		if pose != 0:
+			result |= OPAQUE | pose
 	return result
+
+
+func _cover_page(page: int) -> void:
+	if page == _page_id:
+		return
+	_page_id = page
+	if page == 0:
+		_cover.modulate.a = 0.0
+		_backdrop.texture = null
+		return
+	_cover.modulate.a = 1.0
+	var view := get_parent().get_parent()
+	var catalog: Variant = view.get("_catalog") if view != null else null
+	_backdrop.texture = Safe.backdrop(catalog.get("_pictures") if catalog != null else null, page)
 
 
 func refresh() -> void:
 	var stage = get_parent()
 	if stage == null or not stage.all_ages:
+		_cover_page(0)
 		self_modulate.a = 0.0
 		return
 	var poses := _background(stage._background_data)
@@ -62,9 +100,11 @@ func refresh() -> void:
 		if not transition.is_empty():
 			poses |= _page(transition.old_frame) | _page(transition.new_frame)
 	for layer: Dictionary in stage._sprite_data.values():
-		if _background(layer) != 0:
-			poses |= OPAQUE
-	if poses == 0:
+		var pose := _background(layer)
+		if pose != 0:
+			poses |= OPAQUE | pose
+	_cover_page(poses & (Safe.ROOM | Safe.HALL))
+	if poses == 0 or _page_id != 0:
 		self_modulate.a = 0.0
 		return
 	if poses != _poses:

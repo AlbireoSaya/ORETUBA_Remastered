@@ -312,16 +312,16 @@ func _external_completed(step_id:String,ctx:Dictionary,observed:Dictionary)->boo
 # The external source registry is always verified separately. The product
 # adapters include the high-resolution view and runtime accessibility settings.
 const PRODUCT_ADAPTER_SHA := {
- "prelude_stage02_next.gd": "8b15fe1abee079e8e8a2119d7d45d32e03418104df10b63d13008b701e429446",
- "prelude_stage_03.gd": "1246bf694f69c828958c50ac1122d5f137f3aedbbfeaf825b0f50a3e31c0b760",
- "prelude_stage_03_fill.gd": "a6a818ae892d603e0ad674032143bc90468268f1bbc4be85c43afa0532709737",
+ "prelude_stage02_next.gd": "41bc436a401ab84899d27559eaafcb6981243d9fee5d2d097454227fccc98574",
+ "prelude_stage_03.gd": "834592dec45c3fcaf3afcdc7cf3041c900d5e16d56d88cca0f27da9cc43f76e3",
+ "prelude_stage_03_fill.gd": "09736a2f567e3ddfb92c665b60f462afa43cb575345c05ba5fc9e50c56c9db9a",
  "prelude_stage_buru234_paper.gd": "4c9e170da15e0dc572d704ef07fcb4d1e186fa30cdfccbfedc3f66bcae92ed6f",
  "prelude_stage_chapters_wide.gd": "234277d0e608d718db2759d1106ee1a1157c21fed78d5d0c38b16fa389553e03",
- "prelude_stage_p01.gd": "8aeee59a56e9f62261a8318876d1b5aff8a733da18a13d224d3d3e829d9a6d75",
+ "prelude_stage_p01.gd": "0a6a50665bea1bbf9ace29219c92452b5f069777d03cbbad528c8586efce19a0",
  "prelude_stage_r03.gd": "dbe3aa103d130f6091e1f1d7e08d014a4144065058487a26b444cee38ebfcae1",
- "prelude_stage_staff.gd": "da2d436292429cd3f5e180cc497a4565c46027d11bd7a60f1fc7490bfc751add",
- "prelude_stage_trans69.gd": "d03466dcebfa554b2b2a87c381ccdfbcac2d307dcf11940b78053991bcfb3440",
- "prelude_stage_zoom.gd": "2d049cf9a483ae90c943d57713d16f18ced6f6fe8e1d15ffa40744c3b2be5f16"
+ "prelude_stage_staff.gd": "f7a3662dbb9ec44386daeaa0377ec3dc066dde99b16f7cce426fd9e6f32ae31f",
+ "prelude_stage_trans69.gd": "8b087e9ee7632059a3a2004bd5f0739330fa386e844b9ade0cba53636a586699",
+ "prelude_stage_zoom.gd": "0e53a3e9aba901497b5839ae6ab12e9bbe6452a5f1c8dee4893532c518f94c7a"
 }
 
 const IMAGE_ADAPTER_SHA := {"prelude_stage_03.gd": "4aace1341a84aa31585f290e77738ce388ee1d2c4cffea4c790d53870e18590b", "prelude_stage_03_fill.gd": "efe37894a41e5874c95fb69bbc613691e03e5cd4536fcbbee9e6c9dea9a94860"}

@@ -131,7 +131,7 @@ func configure(directory: String, prepare_preview := Callable(), chapter_directo
 			by_page.get_or_add(page_id, []).append(edge)
 	for page: Dictionary in _flow._views.values():
 		var page_id: String = page["id"]
-		pages.append({"id": page_id, "label": page["label"]})
+		pages.append({"id": page_id, "label": ScriptTextFormat.ota_title(page["label"])})
 		_layouts[page_id] = Layout.arrange(page["nodes"], by_page.get(page_id, []))
 	catalog_ready = not pages.is_empty() and not _nodes.is_empty() and not _edges.is_empty()
 	return catalog_ready
@@ -602,7 +602,7 @@ func log_entry(index: int, with_title := true) -> Dictionary:
 			runtime = _live_bookmark(row["bookmark"]).get("runtime", {})
 		title = _chapter_directory.title(node_id, runtime)
 	display["node_id"] = node_id
-	display["title"] = title
+	display["title"] = ScriptTextFormat.revised_ot_title(title)
 	return display
 
 

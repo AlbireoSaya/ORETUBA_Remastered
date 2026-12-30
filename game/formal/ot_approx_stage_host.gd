@@ -337,6 +337,7 @@ func _prepare(args:Dictionary,bindings:Dictionary)->bool:
  if group not in [0,1] or not _settle_transition():return false
  var bg:Dictionary=_chapter()._background(args,catalog,bindings,true)
  if bg.is_empty():return false
+ if group==1:preload("res://formal/ot_numbered_background.gd").prepare_spare(bg,_current_row,scope.get("scene",""))
  if args.get("clear",false)==true and not _clear_group(group):return false
  if group==0:
   if not stage._set_background(bg.asset,bg.args,catalog):return false

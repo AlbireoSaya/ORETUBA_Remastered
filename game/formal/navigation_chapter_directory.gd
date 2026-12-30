@@ -70,6 +70,8 @@ func load_file(path: String) -> bool:
 			var copy := ScriptTextFormat.chapter(id)
 			if _nonempty_string(copy.get("title")):
 				rows[id]["title"] = copy.title
+			else:
+				rows[id]["title"] = ScriptTextFormat.revised_ot_title(rows[id]["title"])
 	chapters = rows
 	views = pages
 	layout_edges = data["layout_edges"]

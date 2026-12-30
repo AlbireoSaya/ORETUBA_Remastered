@@ -537,7 +537,8 @@ func execute_pc(pc:int,context:Dictionary)->Dictionary:
 			effect_tasks.erase(idx)
 			pages[idx].background=tex.duplicate(true)
 			if tex.has("texture"):
-				pages[idx].background.pan_origin=_default_crop(pages[idx].background)
+				var prepared:Dictionary=pages[idx].background
+				prepared.pan_origin=preload("res://formal/prelude_numbered_background.gd").initial(row,prepared,_default_crop(prepared))
 				pages[idx].background.processing_word=int(a.get("processing_word",0))
 			if a.get("clear_actors",false):_clear_actors(idx)
 			rerender(idx)
@@ -643,7 +644,7 @@ func execute_pc(pc:int,context:Dictionary)->Dictionary:
 				if bg.get("asset_key")!=a.required_asset_key or bg.get("size")!=_vec(a.required_native_size):return _receipt(row,"prelude_stage_hold","exact source crop asset identity or geometry mismatch")
 				bg.pan_origin=_vec(a.crop_origin)
 				detail["source_crop_origin"]=a.crop_origin
-			else:pages[idx].background.pan_origin=_default_crop(pages[idx].background)-Vector2(a.x,a.y)
+			else:pages[idx].background.pan_origin=preload("res://formal/prelude_numbered_background.gd").absolute(a)
 			rerender(idx)
 		"background_pan","background_pan_motion":
 			var bg:Dictionary=pages[idx].background

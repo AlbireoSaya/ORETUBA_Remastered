@@ -4,6 +4,8 @@ signal completed(receipt: Dictionary)
 
 enum Phase { IDLE, OPENING, SCROLLING, RETURNING, CANCELLING }
 
+const Takashi := preload("res://formal/takashi_display.gd")
+
 var _matte: ColorRect
 var _canvas: Control
 var _bgm: AudioStreamPlayer
@@ -127,7 +129,7 @@ func _add_row(row: Dictionary, catalog) -> bool:
 			_fonts[face] = font
 		var typeface: Font = _fonts[face]
 		var fontsize := int(row.get("size", 24))
-		var text: String = row.get("text", "")
+		var text := Takashi.credit_role(row)
 		var label := Label.new()
 		label.add_theme_font_override("font", typeface)
 		label.add_theme_font_size_override("font_size", fontsize)

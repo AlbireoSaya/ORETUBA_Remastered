@@ -1,4 +1,5 @@
 extends RefCounted
+const Takashi := preload("res://formal/takashi_display.gd")
 
 # The source speaker tag remains the identity for voice settings, saves, and logs.
 # Project it only where a name is shown to the player.
@@ -79,4 +80,4 @@ const LABELS := {
 
 
 static func label(speaker: String) -> String:
-	return LABELS.get(speaker, speaker)
+	return Takashi.name_text(LABELS.get(speaker, speaker))

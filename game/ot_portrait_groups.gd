@@ -195,6 +195,10 @@ func start_motion(group:int,slot:int,plan:Dictionary,curve:PackedInt32Array=Pack
 		{"origin":a.native_origin,"size":a.native_size},curve,approximate_preview)
 	if not task.active:
 		var r:=task.update(0)
+		# func_lib +100040 consumes H217's final f/b byte at +101080/+101200.
+		# The synchronous endpoint has no tick to emit that layer change.
+		if r.layer != null:
+			r.layer_events.append(r.layer)
 		_apply_motion_receipt(logical_to_physical[group],slot,r)
 		return {"ok":true,"status":"synchronous_completion","receipt":r}
 	g.tasks[slot]=task

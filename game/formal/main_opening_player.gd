@@ -16,8 +16,10 @@ const PRESENTATION_PATH := "res://formal/presentation.gd"
 
 # Godot 4.7.2 leaks a loader reference when a threaded script is the
 # first to preload a non-script resource. Cache the small shaders here.
-# Load the speech log separately on the worker before requesting Player.
+# Navigation preloads the same scene while Player starts. Hold a main-thread
+# reference first so the two loader requests cannot wait on each other.
 const SPEECH_LOG_SCENE := "res://formal/ui/speech_log.tscn"
+const STARTUP_SPEECH_LOG := preload(SPEECH_LOG_SCENE)
 const STARTUP_SHADERS := [
 	preload("res://ot_transition_basics.gdshader"),
 	preload("res://ot_transition_approx.gdshader"),

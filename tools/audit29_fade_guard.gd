@@ -5,9 +5,18 @@ extends SceneTree
 const Session := preload("res://formal/session.gd")
 const Guard := preload("res://formal/ot_legacy_fade_guard.gd")
 const ORIGINAL_SE809_SHA := "1f8f8330ca2734c13035f7ad0228ec65016514cf9d7f09a11d545d748f3d0918"
+const OTHER_TAILS := {
+	"s01_05.sob": ["g08:ot_s01_05:stage[3]", "line-95", "line-103", 5184, "se815",
+		"722a0fc805889e2ad5ed1a95af20d98434ff11abe8e09f89ffdf77b1adf2f2c9"],
+	"s03_24.sob": ["g08:ot_s03_24:stage[5]", "line-100", "line-108", 5352, "se907",
+		"f6d396466b5eb65c7c983a6e59f6d7ef583ddda28b69d45b2457bc40ba1c8ff7"],
+	"s04_03d.sob": ["g08:ot_s04_03d:stage[59]", "line-719", "line-721", 31704, "se023",
+		"cfd2754aeef21a64656cf04537a5492c66e13c642c535260105e081c2c23a20a"],
+}
 var session := Session.new()
 var pulses := {}
 var sounds := {}
+var other_tails := {}
 var companions := 0
 var pass_through := 0
 var views := 0
@@ -42,13 +51,17 @@ func run() -> bool:
 				return false
 			views += 1
 	print("Checked OT programs ", views, " unique old pulses ", pulses.size(), " early SE809 ", sounds.size(),
-		" early SE038 ", companions, " original cues held at source ", original, " untouched controls ", pass_through)
+		" early SE038 ", companions, " other early effects ", other_tails.size(),
+		" original cues held at source ", original, " untouched controls ", pass_through)
 	return views == 447 and pulses.size() == 237 and sounds.size() == 290 and companions == 1 \
-			and original == 323 and pass_through == 3852
+			and other_tails.size() == 3 and original == 326 and pass_through == 3849
 
 
 func _check(scene: String, steps: Array) -> bool:
 	var row: Array = Guard.PINS.get(scene, [{}, -1, -1])
+	var tail: Array = OTHER_TAILS.get(scene, [])
+	var effect: String = tail[4] if not tail.is_empty() else "se809"
+	var digest: String = tail[5] if not tail.is_empty() else ORIGINAL_SE809_SHA
 	if scene == "s03_12a.sob" and not _companion(steps):
 		return false
 	var due := false
@@ -58,7 +71,7 @@ func _check(scene: String, steps: Array) -> bool:
 	for step: Dictionary in steps:
 		if step.kind == "line":
 			previous = step.id
-		# All original SE809 cues go through. The pinned later one must
+		# All original cues go through. The pinned later one must
 		# be a verified original command, separated by a dialogue line.
 		var command: String = step.get("command", "")
 		if command not in ["audio.se_play", "audio.ot_source_se", "stage.fade"]:
@@ -71,11 +84,16 @@ func _check(scene: String, steps: Array) -> bool:
 				return false
 			if step.id == cue_id and due:
 				if step.get("verified_source_cue") != true or step.get("status") != "selected" \
-						or step.origin.site.get("callee") != 130904 or step.args.get("asset_key") != "OT:SE.LPK/se809.ogg" \
-						or step.args.get("audio_slot") != 8 or step.args.get("reference_media_sha256") != ORIGINAL_SE809_SHA \
+						or step.origin.site.get("callee") != 130904 or step.args.get("asset_key") != "OT:SE.LPK/%s.ogg" % effect \
+						or step.args.get("operation") != "one_shot" or step.args.get("audio_slot") != 8 \
+						or step.args.get("reference_media_sha256") != digest \
 						or previous != step.get("approx_source_predecessor") or last_old == previous:
 					printerr("Wrong original ", step.id)
 					return false
+				if not tail.is_empty():
+					if previous != tail[2] or step.origin.site.get("offset") != tail[3] or other_tails.has(scene):
+						return false
+					other_tails[scene] = true
 				original += 1
 				due = false
 			continue
@@ -94,7 +112,15 @@ func _check(scene: String, steps: Array) -> bool:
 				return false
 			last_old = previous
 			due = true
-			sounds[step.id] = true
+			if tail.is_empty():
+				sounds[step.id] = true
+			elif step.id != tail[0] or last_old != tail[1]:
+				return false
+			else:
+				var swapped := action.duplicate(true)
+				swapped.media.product_asset = "legacy_game:story_assets/se__ot_se809.ogg"
+				if Guard.retain(loc, swapped):
+					return false
 	if due:
 		printerr("Missing original ", cue_id)
 	return not due

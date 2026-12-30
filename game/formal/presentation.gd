@@ -111,7 +111,11 @@ const R_OPENING_SITES := {
 	"otr-04c-open": {"scene": "s03c_04c.tob", "entry": 730, "bgm": 1963, "background": 1988},
 }
 
-var _catalog
+var _catalog:
+	set(value):
+		_catalog = value
+		if value is Catalog:
+			value.age_pictures.bind(_stage)
 var _voice_payload_owner := {}
 var _ot_stage_capabilities = OtStageCapabilities.new()
 var _ot_branch_gate := preload("res://formal/ot_branch_entry_gate.gd").new()

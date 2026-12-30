@@ -155,8 +155,6 @@ func motion(group:int,slot:int,source_text:String,default_ms:int,g905:int=0)->Di
 	if not proof.ok:return proof
 	var r:Dictionary=model.start_motion(group,slot,plan,PackedInt32Array(),g905,approximate_preview)
 	if r.ok:r["motion_fidelity"]=proof
-	if r.ok and plan.synchronous and plan.last_layer!=null:
-		model.set_layer(group,slot,"front" if plan.last_layer=="f" else "back")
 	return _sync(r)
 
 func force_motion_end(group:int,slot:int)->Dictionary:

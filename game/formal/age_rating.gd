@@ -121,6 +121,10 @@ func install_rules(data: Variant) -> bool:
 	# composited with steam. Do not block its stage instructions.
 	for rule: Array in Bath.PICTURES.values():
 		_protected_gallery_entries[rule[1]] = true
+	# The stage renders neutral backdrops. Blocking these stage commands
+	# would stop the script before its safe dialogue could play.
+	for rule: Array in Bath.Kobato.PICTURES.values():
+		_protected_gallery_entries[rule[1]] = true
 	var rules := Bath.asset_rules()
 	for asset: String in rules:
 		if rules[asset] == Bath.HIDDEN:

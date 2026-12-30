@@ -16,6 +16,7 @@ const EXPECTED := {
 	"s01_14g1.sob": 15745, "s01_14i.sob": 15745, "s02_05b.sob": 19970,
 	"s02_05c.sob": 19970, "s02_09d1.sob": 22902, "s04_06j1.sob": 50585,
 	"s04_06j2.sob": 50585, "s02_10a.sob": 23477, "s03_03j2.sob": 31345,
+	"s03_21b.sob": 43656,
 }
 
 var menu := Menu.new()
@@ -24,6 +25,7 @@ var stage := Stage.new()
 var catalog
 var checked := 0
 var changed := 0
+var cropped := 0
 
 
 func _initialize() -> void:
@@ -53,8 +55,8 @@ func _check_bank() -> bool:
 			printerr("OT chapter background failed: ", id)
 			return false
 		checked += 1
-	if checked == 387 and changed == EXPECTED.size():
-		print("PASS ", checked, " OT bookmarks, ", changed, " restored backgrounds, including EF05B cross")
+	if checked == 387 and changed == EXPECTED.size() and cropped == 12:
+		print("PASS ", checked, " OT bookmarks, ", changed, " restored backgrounds, including EF05B cross, ", cropped, " initial crops")
 		return true
 	return false
 
@@ -70,6 +72,12 @@ func _check(id: String) -> bool:
 		return false
 	var mark: Dictionary = ticket.bookmark
 	var ref: Dictionary = mark.runtime.reference
+	if ref.scene in ["s01_05b.sob","s01_07b.sob","s01_07f.sob","s02_03i.sob","s02_05a.sob","s02_12a.sob",
+			"s02_13a.sob","s04_06l.sob","s04_08c.sob","s04_21b.sob","s04_22a.sob","s04_22b.sob"]:
+		if original == mark or not _check_crop(mark):
+			return false
+		cropped += 1
+		return true
 	if not EXPECTED.has(ref.scene):
 		return original == mark
 	var saved: Dictionary = mark.presentation.stage
@@ -89,6 +97,10 @@ func _check(id: String) -> bool:
 	if original != mark:
 		return false
 	changed += 1
+	if ref.scene == "s03_21b.sob":
+		# The all-ages route skips the bookmark's first two dialogue lines.
+		# Check the restored background in isolation and keep that gate intact.
+		return catalog.texture(asset) != null and ref.step == "line-19"
 	stage.clear()
 	stage.restore(saved, catalog, ref.merged({"visit_id": mark.runtime.visit_id}))
 	if ref.scene == "s02_10a.sob":
@@ -102,6 +114,44 @@ func _check(id: String) -> bool:
 			return false
 	return stage._background.texture != null and stage._background_data.asset == asset \
 		and stage._background.texture.get_width() >= 800 and stage._background.texture.get_height() >= 600
+
+
+func _check_crop(mark: Dictionary) -> bool:
+	var ref: Dictionary = mark.runtime.reference
+	var pos := Vector2(0, 600)
+	if ref.scene in ["s04_06l.sob", "s04_22b.sob"]:
+		pos = Vector2(400, 0)
+	elif ref.scene == "s04_08c.sob":
+		pos = Vector2(0, 200)
+	stage.clear()
+	stage.restore(mark.presentation.stage, catalog, ref.merged({"visit_id": mark.runtime.visit_id}))
+	var host = stage._ot_approx_host
+	if host == null or not host.active() or stage._background.texture == null:
+		printerr("Missing live crop owner or background ", ref.scene)
+		return false
+	var material := stage._background.material as ShaderMaterial
+	var native: Array = stage._background_data.asset.geometry.native_size
+	var dimensions := Vector2(native[0], native[1])
+	if material == null or material.get_shader_parameter("pan_origin") != pos / dimensions \
+			or material.get_shader_parameter("pan_scale") != Vector2(800,600) / dimensions:
+		printerr("Crop sampler ", ref.scene, " expected ", pos / dimensions, " observed ",
+			material.get_shader_parameter("pan_origin") if material != null else null, " notes ", host.approximation_notes)
+		return false
+	if ref.scene == "s02_03i.sob":
+		if not host.transition.is_active():
+			printerr("Missing ERI02H cross ", host.approximation_notes)
+			return false
+		# This bookmark predates the first draw that starts the clock.
+		host.tick(0.0)
+		host.tick(0.31)
+		return not host.transition.is_active() and host.error.is_empty() \
+			and Compare._same(stage._background_data.args.ot_approx_bg_effects.pan_origin, [0,600])
+	if ref.scene == "s02_12a.sob":
+		host.tick(1.8)
+		var y: float = stage._background_data.args.ot_approx_bg_effects.pan_origin[1]
+		host.tick(1.81)
+		return y > 0 and y < 600 and Compare._same(stage._background_data.args.ot_approx_bg_effects.pan_origin, [0,0])
+	return true
 
 
 func _page(saved: Dictionary, scene: String) -> Dictionary:

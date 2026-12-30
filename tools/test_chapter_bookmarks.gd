@@ -25,6 +25,7 @@ const BACKGROUNDS := {
 	"OT:s02_05b.sob": [12520, "hiy05"], "OT:s02_05c.sob": [12520, "hiy05"],
 	"OT:s02_09d1.sob": [13600, "hiy01"],
 	"OT:s03_03j2.sob": [39048, "bg16b"],
+	"OT:s03_21b.sob": [26520, "bg25"],
 	"OT:s04_06j1.sob": [15744, "bg70"], "OT:s04_06j2.sob": [15744, "bg70"],
 	"OT:s02_10a.sob": [748, "ef05b"],
 }
@@ -32,6 +33,13 @@ const BACKGROUNDS := {
 const ORIGINAL := {"OTA:50_1": "flow_entry", "Prelude:p01_01a.sob": "prelude", "Prelude:p04_01a.sob": "prelude"}
 
 const INHERITED := ["OT:s01_14j1.sob", "OT:s03_21b.sob"]
+# Independent expected initial sampling offsets, in source pixels.
+const ORIGINS := {
+	"OT:s01_05b.sob":[0,600], "OT:s01_07b.sob":[0,600], "OT:s01_07f.sob":[0,600],
+	"OT:s02_03i.sob":[0,600], "OT:s02_05a.sob":[0,600], "OT:s02_12a.sob":[0,600],
+	"OT:s02_13a.sob":[0,600], "OT:s04_06l.sob":[400,0], "OT:s04_08c.sob":[0,200],
+	"OT:s04_21b.sob":[0,600], "OT:s04_22a.sob":[0,600], "OT:s04_22b.sob":[400,0],
+}
 
 var menu := Menu.new()
 var program := Program.new()
@@ -40,6 +48,7 @@ var removed := [0, 0]
 var actors := [0, 0]
 var changed := 0
 var backgrounds := 0
+var origins := 0
 var inherited := 0
 var unchanged := 0
 
@@ -60,9 +69,9 @@ func _initialize() -> void:
 		if not _check_entry(id, menu._bookmarks._entries[id]):
 			printerr("Chapter bookmark failed ", id)
 			failed += 1
-	print("Chapter bookmark portraits=", changed, " backgrounds=", backgrounds, " inherited=", inherited, " unchanged=", unchanged,
+	print("Chapter bookmark portraits=", changed, " backgrounds=", backgrounds, " origins=", origins, " inherited=", inherited, " unchanged=", unchanged,
 			" removed(front,pending)=", removed, " actors(front,pending)=", actors, " failed=", failed)
-	if failed or changed != 36 or backgrounds != 12 or inherited != 2 or unchanged != 631 or removed != [49, 6] or actors != [51, 44]:
+	if failed or changed != 36 or backgrounds != 13 or origins != 12 or inherited != 2 or unchanged != 619 or removed != [49, 6] or actors != [51, 44]:
 		return
 	for id: String in ["OT:s01_09c2.sob", "OT:s03_03j2.sob"] + INHERITED:
 		if not _reject_changed_row(id) or bank_bytes != var_to_bytes(menu._bookmarks._entries):
@@ -86,7 +95,27 @@ func _check_entry(id: String, row: Dictionary) -> bool:
 	if row.kind == "bookmark" and (ticket.target != raw.runtime.reference or ticket.product != raw.product):
 		return false
 	var same := var_to_bytes(raw) == var_to_bytes(ticket[row.kind])
+	if ORIGINS.has(id):
+		if same:
+			return false
+		var decoded: Dictionary = raw.presentation.stage
+		var pages := [decoded]
+		if id == "OT:s02_03i.sob":
+			var active: Dictionary = decoded.ot_approx_stage.transition.active
+			pages.append_array([decoded.chapter01.pending, active.old_frame, active.new_frame])
+		for page: Dictionary in pages:
+			var effects: Dictionary = page.background.args.get("ot_approx_bg_effects", {})
+			if id == "OT:s02_12a.sob":
+				effects.task["from"] = ORIGINS[id]
+			effects["pan_origin"] = ORIGINS[id]
+			page.background.args["ot_approx_bg_effects"] = effects
+		origins += 1
+		return var_to_bytes(raw) == var_to_bytes(ticket.bookmark)
 	if id in INHERITED:
+		if id == "OT:s03_21b.sob":
+			if not _expect_background(id, raw, ticket.bookmark):
+				return false
+			backgrounds += 1
 		if same or not _expect_inherited(id, raw, ticket.bookmark):
 			return false
 		inherited += 1
