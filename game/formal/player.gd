@@ -2318,7 +2318,16 @@ func _begin_chapter_dialogue_fade(token: Variant, action: Dictionary) -> void:
 	var immediate: bool = args.get("immediate", false) == true
 	_chapter_fade = {"token": token, "action": action, "elapsed": 0.0, "terminal": false}
 	if immediate:
-		_commit_chapter_dialogue_fade.call_deferred()
+		_finish_immediate_dialogue_fade.call_deferred(_chapter_fade)
+
+
+func _finish_immediate_dialogue_fade(request: Dictionary) -> void:
+	# Another visit may already be fading the same window by the time the
+	# deferred callback runs. Only the request that scheduled it can finish.
+	if is_same(request, _chapter_fade):
+		_commit_chapter_dialogue_fade()
+	elif is_same(request, _ota_message_fade):
+		_retire_ota_message_fade("fast_entry", "")
 
 
 func _tick_chapter_dialogue_fade(delta: float) -> void:
@@ -2351,7 +2360,7 @@ func _begin_ota_message_fade(token: Variant, action: Dictionary) -> void:
 		return
 	_ota_message_fade = {"token": token, "action": action, "elapsed": 0.0}
 	if _force_skip_advanced and not _force_skip_keys.is_empty():
-		_retire_ota_message_fade.call_deferred("fast_entry", "")
+		_finish_immediate_dialogue_fade.call_deferred(_ota_message_fade)
 
 
 func _begin_ota_voiced_prompt(token: Variant, action: Dictionary) -> void:
