@@ -249,8 +249,95 @@ func _check_player(player: Node) -> void:
 	_check(not player._np_fast_input.is_empty(), "NP modifier not held")
 	Input.joy_connection_changed.emit(1, false)
 	_check(player._np_fast_input.is_empty(), "stuck NP modifier")
+	_check_prompt(player)
 	player._state = original
 	player._playing = false
+
+
+func _check_prompt(player: Node) -> void:
+	var reader = player._ui.reader
+	var accept: JoyButton = player._ui.values.bindings.gamepad[0]
+	var story_visible: bool = player._story.visible
+	player._story.show()
+	player._state = {"kind": "choice", "prompt": "风从屋檐吹过。".repeat(75),
+			"options": [{"id": "left", "text": "左"}, {"id": "right", "text": "右"}]}
+	for reason: String in ["disconnect", "pause", "focus", "settings", "page", "dialog", "confirm"]:
+		player._show_choices(player._state)
+		_check(reader.pages.page_count() > 3 and root.gui_get_focus_owner() == player._dialogue, "prompt focus")
+		player._input(_pad(1, accept))
+		match reason:
+			"disconnect":
+				Input.joy_connection_changed.emit(1, false)
+			"pause":
+				paused = true
+				paused = false
+			"focus":
+				player.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+				player.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+			"settings":
+				player._open_overlay(player._settings)
+				var panel = player._ui.preferences
+				panel._activate(1)
+				var slider: HSlider = panel._pages[1].find_children("Slider", "HSlider", true, false)[0]
+				slider.grab_focus()
+				panel._apply_range("text_size", 40 if slider.value != 40 else 24)
+				_check(root.gui_get_focus_owner() == slider, "reflow took slider focus")
+				player._close_overlay()
+				_check(root.gui_get_focus_owner() == player._dialogue, "prompt focus on return")
+			"page":
+				reader.advance_page()
+			"dialog":
+				player._confirm.show()
+				player._input(_pad(1, accept, false))
+				player._confirm.hide()
+			"confirm":
+				player._ask("继续？", func(): pass)
+				player._confirm._finish(false)
+		var page: int = reader.pages.page
+		player._input(_pad(1, accept, false))
+		_check(reader.pages.page == page, "late prompt release after " + reason)
+		page = reader.pages.page
+		player._input(_pad(10, accept))
+		Input.joy_connection_changed.emit(1, false)
+		player._input(_pad(1, accept, false))
+		_check(reader.pages.page == page, "other controller released a prompt press")
+		player._input(_pad(10, accept, false))
+		_check(reader.pages.page == page + 1, "fresh prompt press after " + reason)
+	player._show_choices(player._state)
+	var first: int = reader.pages.page
+	var key := _key(KEY_ENTER)
+	root.push_input(key, true)
+	key = _key(KEY_ENTER)
+	key.ctrl_pressed = true
+	key.pressed = false
+	root.push_input(key, true)
+	key = _key(KEY_ENTER)
+	key.pressed = false
+	root.push_input(key, true)
+	_check(reader.pages.page == first, "modified key-up left a prompt press")
+	root.push_input(_key(KEY_ENTER), true)
+	root.push_input(key, true)
+	_check(reader.pages.page == first + 1, "keyboard prompt turn")
+	var touch := InputEventScreenTouch.new()
+	touch.index = 3
+	touch.position = Vector2(300, 300)
+	touch.pressed = true
+	player._input(touch)
+	touch.pressed = false
+	touch.canceled = true
+	player._input(touch)
+	touch.canceled = false
+	player._input(touch)
+	_check(reader.pages.page == first + 1, "canceled touch turned a prompt page")
+	for i in reader.pages.page_count():
+		if not reader.advance_page():
+			break
+	var option: Button = player._choice_rows.get_child(1)
+	option.grab_focus()
+	player._open_overlay(player._settings)
+	player._close_overlay()
+	_check(player._choice.visible and root.gui_get_focus_owner() == option, "restore selected option")
+	player._story.visible = story_visible
 
 
 func _check_pause(player: Node, ctrl: InputEventKey) -> void:

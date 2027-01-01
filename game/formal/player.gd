@@ -357,8 +357,10 @@ func _joy_connection_changed(device: int, connected: bool) -> void:
 	CinemaGesture.clear_joypad(_cinema_gestures, device)
 	CinemaGesture.clear_joypad(_np_device_gestures, device)
 	CinemaGesture.clear_joypad(_age_gestures, device)
-	if is_instance_valid(_ui) and is_instance_valid(_ui.system_hub):
-		_ui.system_hub.release_joypad(device)
+	if is_instance_valid(_ui):
+		_ui.reader.cancel_prompt_press(device)
+		if is_instance_valid(_ui.system_hub):
+			_ui.system_hub.release_joypad(device)
 
 
 func _ready() -> void:
@@ -3119,6 +3121,7 @@ func _open_overlay(overlay: Control) -> void:
 
 
 func _remember_focus() -> void:
+	_ui.reader.cancel_prompt_press()
 	_ui.feedback.hide()
 	_ui.feedback_timer.stop()
 	_reading_click = ""
@@ -3681,6 +3684,7 @@ func _ask(prompt: String, task: Callable) -> void:
 		task.call()
 		return
 	_confirmation_task = task
+	_ui.reader.cancel_prompt_press()
 	_ui.feedback.hide()
 	_confirm.dialog_text = prompt
 	_confirm.popup_centered()
@@ -3872,7 +3876,7 @@ func _focus_base() -> void:
 			_focus_first(_products)
 	elif _choice.visible:
 		_focus_first(_choice_rows)
-	elif _state.get("kind") == "line" and _dialogue.is_visible_in_tree():
+	elif _state.get("kind") in ["line", "choice"] and _dialogue.is_visible_in_tree():
 		_focus_dialogue()
 	elif _return.is_visible_in_tree():
 		_return.grab_focus()
@@ -4228,6 +4232,7 @@ func _physical_gesture(event: InputEvent) -> String:
 
 
 func _input(event: InputEvent) -> void:
+	var released_prompt := _ui.reader.take_prompt_release(event)
 	if get_window().has_meta(&"wingless_maker"):
 		if get_window().get_meta(&"wingless_maker").take(event):return
 	# A new modal can own key-up. Retire only the matching held input.
@@ -4252,7 +4257,7 @@ func _input(event: InputEvent) -> void:
 		# Leave the event for the GUI Button, before any source click or page
 		# handler can accept it as a story advance.
 		return
-	if _ui.system_hub.consume(event) or _ui.reader.toggle_page(event):
+	if _ui.system_hub.consume(event) or _ui.reader.toggle_page(event, released_prompt):
 		get_viewport().set_input_as_handled()
 		return
 	if _consume_age_input(event):
@@ -4757,6 +4762,8 @@ func _notification(what: int) -> void:
 		_reference_effect_context.focus_gained()
 	var pausing := what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused)
 	if pausing or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+		if is_instance_valid(_ui):
+			_ui.reader.cancel_prompt_press()
 		for gesture: String in _age_gestures:
 			# A press after refocus is fresh even if its earlier release was lost.
 			_age_gestures[gesture] = false

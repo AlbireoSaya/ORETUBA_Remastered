@@ -194,9 +194,22 @@ func start_prompt(_saved_pending:bool) -> void:
 	_prompt_press = ""
 	wait_last = pages.more()
 
+func cancel_prompt_press(device := -1) -> void:
+	if device == -1 or _prompt_press.begins_with("joy-%d-" % device):
+		_prompt_press = ""
+
+# Retire a matching press before a dialog or shortcut can consume its
+# release. Only the prompt that still owns the event may turn the page.
+func take_prompt_release(event: InputEvent) -> bool:
+	if _prompt_press.is_empty() or event.is_echo() or host._physical_gesture(event) != _prompt_press:
+		return false
+	_prompt_press = ""
+	return not event.is_pressed() and not event.is_canceled()
+
 func advance_page() -> bool:
 	if not pages.turn_readable():
 		return false
+	_prompt_press = ""
 	wait_last = host._state.get("kind")=="choice" and pages.more()
 	ui.elapsed = 0.
 	host._revealed = 0.
@@ -306,7 +319,7 @@ func _refresh_note(state:Dictionary,ref:Dictionary) -> String:
 	ui.actions.set_note(note)
 	return note
 
-func toggle_page(event:InputEvent) -> bool:
+func toggle_page(event: InputEvent, released_prompt: bool) -> bool:
 	if not host._playing or host._overlay!=null or host._confirm.visible or ui.sidebar._target_open or host._state.get("kind")!="choice" or not pending_choice():
 		return false
 	var key:=event.is_action("ui_accept")
@@ -333,10 +346,8 @@ func toggle_page(event:InputEvent) -> bool:
 	elif event.is_pressed() and not event.is_canceled():
 		if not event.is_echo():_prompt_press=button
 	else:
-		var fresh:bool = not button.is_empty() and _prompt_press==button and not event.is_canceled()
-		_prompt_press=""
 		host._held_gestures.erase(button)
-		if fresh:advance_page()
+		if released_prompt:advance_page()
 	return true
 
 
