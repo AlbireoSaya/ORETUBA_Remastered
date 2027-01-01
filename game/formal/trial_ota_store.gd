@@ -72,6 +72,9 @@ func load_scene(source: String, scene: String, revision := "") -> Dictionary:
 		return doc
 	var base: Dictionary = _legacy_entries[scene]
 	var old := _read_object(_pack_root.path_join(base.file), base.sha256)
-	if old.is_empty():
+	if not old.get("entry") is String or old.entry.is_empty():
 		return _fail_object("OTA 累计场旧入口无法核对：" + scene)
-	return Compiled.attach(doc, String(old.entry))
+	var content := Compiled.attach(doc, old.entry, selected)
+	if content.is_empty():
+		return _fail_object("OTA 累计场索引已失效，请重新加载：" + scene)
+	return content
