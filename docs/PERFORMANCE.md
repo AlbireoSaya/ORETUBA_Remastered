@@ -445,6 +445,7 @@ run_perf test_guide_start.gd --stress-guide-start --thread-guide-check
 run_perf test_guide_confirmation.gd --without-intro --stress-guide-check
 run_perf test_guide_confirmation.gd --without-intro --exit-guide-check
 run_perf bench_flow_progress.gd
+run_perf test_portrait_filters.gd --large-portrait
 run_perf test_flow_choices.gd
 run_perf test_title_layout.gd
 run_perf test_ui_lifetime.gd

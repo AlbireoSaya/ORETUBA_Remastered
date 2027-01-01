@@ -36,6 +36,16 @@ static func raster(source:Image,word:int,native_size:Vector2i)->Image:
  var image:Image=source.duplicate()
  if image.is_compressed() and image.decompress()!=OK:return null
  image.convert(Image.FORMAT_RGBA8)
+ if word==0:return image
+ # Both kernels consume a single RGBA plane. Filtering the packed mip
+ # chain as one canvas makes its length invalid and blurs across levels.
+ var mipmaps:=image.has_mipmaps()
+ if mipmaps:image.clear_mipmaps()
+ var output:=_raster_plane(image,word,native_size)
+ if output==null or output.is_empty():return null
+ if mipmaps and output.generate_mipmaps()!=OK:return null
+ return output
+static func _raster_plane(image:Image,word:int,native_size:Vector2i)->Image:
  var original_raster:=image.get_size()
  var high:=word>>16
  # For blurred native output use the original native-size canvas, then
@@ -43,10 +53,9 @@ static func raster(source:Image,word:int,native_size:Vector2i)->Image:
  if high!=0 and native_size.x>0 and native_size.y>0 and original_raster.x*original_raster.y>native_size.x*native_size.y:
   image.resize(native_size.x,native_size.y,Image.INTERPOLATE_LANCZOS)
  var tone:=word&65535
- if word!=0:
-  var processed:=FastBitmap.portrait(image,tone,high,native_size)
-  if processed!=null:
-   return Fit.resize(processed,original_raster) if processed.get_size()!=original_raster else processed
+ var processed:=FastBitmap.portrait(image,tone,high,native_size)
+ if processed!=null:
+  return Fit.resize(processed,original_raster) if processed.get_size()!=original_raster else processed
  if tone!=0:
   var bytes:=image.get_data()
   if tone in [5,6]:
