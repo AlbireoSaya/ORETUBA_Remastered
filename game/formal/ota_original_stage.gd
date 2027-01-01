@@ -4,6 +4,7 @@ const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const Compiled := preload("res://formal/ota_compiled_program.gd")
 const BackgroundRestore := preload("res://formal/ota_background_restore.gd")
+const SavedStage := preload("res://formal/ota_saved_stage.gd")
 const InheritedForeground := preload("res://formal/ota_inherited_foreground.gd")
 const StageOps := preload("res://formal/ota_stage_ops.gd")
 const StageDisplay := preload("res://formal/ota_stage_display_more.gd")
@@ -1237,9 +1238,10 @@ func snapshot() -> Dictionary:
 
 
 func restore(value: Dictionary, catalog, source_reference: Dictionary = {}) -> void:
+	if not SavedStage.valid(value):
+		return
 	clear()
-	if value.get("schema") not in [1, 2] or not value.get("pages") is Array or value.pages.size() != 2 \
-			or value.get("front") not in [0, 1] or not value.get("display") is Dictionary:
+	if value.is_empty():
 		return
 	_catalog = catalog
 	if _surface == null:

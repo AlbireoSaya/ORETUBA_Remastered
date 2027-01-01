@@ -82,6 +82,7 @@ const OTNativeEye := preload("res://formal/ot_native_eyecatch_scope.gd")
 const ChapterEyeCatch = preload("res://formal/ot_eyecatch_s01_02a.gd")
 const OTA_STAGE_SCRIPT := "res://formal/ota_original_stage.gd"
 const OTABackgroundRestore := preload("res://formal/ota_background_restore.gd")
+const OTASavedStage := preload("res://formal/ota_saved_stage.gd")
 const AudioSE = preload("res://formal/presentation_audio_se_ot.gd")
 const ReferenceG850 = preload("res://formal/ot_g850_reference.gd")
 const OtStageCapabilities = preload("res://formal/ot_stage_capabilities.gd")
@@ -2721,10 +2722,13 @@ func scoped_actor_bookmark_available(value: Dictionary, source_reference: Dictio
 
 func is_valid_snapshot(value: Dictionary) -> bool:
 	return value.get("stage") is Dictionary and value.get("sounds") is Dictionary and value.get("voice") is String \
+		and OTASavedStage.valid(value.get("ota_visual", {})) \
 		and (not value.has("np_r10_visual") or (value.np_r10_visual is Dictionary and _np_r10.validate_snapshot(value.np_r10_visual)))
 
 
 func _prepare_restore_value(value: Dictionary, source_reference: Dictionary) -> Dictionary:
+	if not OTASavedStage.valid(value.get("ota_visual", {})):
+		return {}
 	var preview: Dictionary = _otr_actor_target_preview.prepare_bookmark_stage(_catalog, value.get("stage", {}), source_reference)
 	if not preview.get("ok"):
 		return {}
