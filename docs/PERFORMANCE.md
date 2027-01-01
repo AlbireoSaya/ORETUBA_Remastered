@@ -699,6 +699,8 @@ Linux 字号在 8 组中有 5 组改善，其他各项输入总耗时均有改�
 
 ## 标题加载中退出
 
+[交接测试](../tools/test_title_handoff.gd) 分别模拟正常移交、关闭渲染循环、松开按钮、按住按钮时离开、移除标题、移除后重新加入、排队删除和开场画面后的加载请求。窗口可绘制时也可能关闭了渲染循环，此时标题不等绘制信号。离开场景树后，本次进入标题的等待和延迟调用全部失效，避免重复接收已释放的玩家场景。可用 `--disable-render-loop` 启动窗口版 Godot，再运行 `test_title_exit.gd` 检查实际菜单交接。
+
 标题有时会提前创建玩家场景，等待资料准备完成后再挂入场景树。若在这段时间退出，原实现会留下 25 个无父节点的对象。现在等到场景准备挂接这些控件时再创建它们。[退出回归](../tools/test_title_exit.gd) 的 `--staged-player` 用例固定了这个时序。Linux 编辑器的孤立节点计数在退出前后均为零，未再出现相关渲染资源泄漏警告。
 
 场景加载成功时，部分节点仍可能缺少脚本。用 `--broken-panel` 在本次进程的资源缓存里将存档面板替换为普通控件，旧版每帧调用不存在的 `prepare_layout`，无法进入游戏。`--broken-player` 另测直接交接时缺失播放器脚本。两种情况现在都停止后台准备，显示检查文件的提示，并将焦点移到退出按钮。磁盘上的场景文件不变。
@@ -814,6 +816,7 @@ run_perf bench_slots.gd --rotate-writes
 run_perf bench_slots.gd --page-turns
 run_perf test_arrival.gd
 run_perf test_startup_catalogs.gd
+run_perf test_title_handoff.gd
 run_perf test_title_exit.gd --early
 run_perf test_title_exit.gd --early-player
 run_perf test_title_exit.gd --empty-menu
@@ -857,6 +860,7 @@ run_window() {
     return "$status"
 }
 run_window bench_title_idle.gd 640 480
+run_window test_title_handoff.gd 800 600
 run_window test_joypad_disconnect.gd 800 600
 run_window test_gallery_input.gd 800 600
 run_window test_gallery_listen.gd 800 600

@@ -18,6 +18,7 @@ var _opening := OpeningPlayer.new()
 var _opening_requested := false
 var _player_requested := false
 var _player_consumed := false
+var _visit := 0
 var _staged_player: Node
 var _next_panel := 0
 var _hold_player_for_probe := false
@@ -296,9 +297,11 @@ func _try_opening() -> bool:
 
 func _request_player_after_bg01() -> void:
 	_bg01_draw_pending = true
+	var visit := _visit
 	if RenderingServer.render_loop_enabled and DisplayServer.window_can_draw(get_window().get_window_id()):
 		await RenderingServer.frame_post_draw
-	_request_player()
+	if _can_handoff(visit):
+		_request_player()
 
 
 func _flow_diagnostics() -> bool:
@@ -358,6 +361,7 @@ func _can_install(player: Node) -> bool:
 
 
 func _exit_tree() -> void:
+	_visit += 1
 	Input.joy_connection_changed.disconnect(_opening.joy_connection_changed)
 	_stop_title_sound()
 	_release_preparation()
@@ -376,17 +380,24 @@ func _release_preparation() -> void:
 	_progress.stop()
 
 
+func _can_handoff(visit: int) -> bool:
+	return visit == _visit and not _load_failed and is_inside_tree() and not is_queued_for_deletion()
+
+
 func _install_after_title_frame() -> void:
-	if DisplayServer.window_can_draw(get_window().get_window_id()):
+	var visit := _visit
+	if RenderingServer.render_loop_enabled and DisplayServer.window_can_draw(get_window().get_window_id()):
 		await RenderingServer.frame_post_draw
 	# Keep an in-flight pointer or keyboard click on the same title button.
-	while _has_pressed_button():
+	while _can_handoff(visit) and _has_pressed_button():
 		await get_tree().process_frame
-	_install_player.call_deferred()
+	if _can_handoff(visit):
+		_install_player.call_deferred(visit)
 
 
-func _install_player() -> void:
-	if _load_failed:
+func _install_player(visit: int = _visit) -> void:
+	# Leaving the tree releases the staged player and all pending loads.
+	if not _can_handoff(visit):
 		return
 	# Selection may change while the pointer is held across frame_post_draw.
 	if _opening_requested or not _opening.poll_resources():
