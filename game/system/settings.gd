@@ -117,6 +117,7 @@ var _prior_volumes := {}
 var _search: LineEdit
 var _found: Panel
 var _targets := []
+var _search_terms: Array[String] = []
 var _pages: Array[Control] = []
 var _tabs: Array[Button] = []
 var _sync: Array[Callable] = []
@@ -289,7 +290,9 @@ func _input(event: InputEvent) -> void:
 		_search.select_all()
 	elif _search.has_focus():
 		if event.keycode == KEY_DOWN and _found.visible:
-			_found.get_child(0).grab_focus()
+			var first := _found.get_child(0) as Button
+			if not first.disabled:
+				first.grab_focus()
 		else:
 			return
 	elif event.keycode == KEY_T and _active in [0,1,2]:
@@ -317,7 +320,10 @@ func _build_frame() -> void:
 	H.rect(_search,593,27,328,47)
 	_search.text_changed.connect(_search_for)
 	_search.text_submitted.connect(func(_query: String) -> void:
-		if _found.visible: _found.get_child(0).pressed.emit())
+		if _found.visible:
+			var first := _found.get_child(0) as Button
+			if not first.disabled:
+				first.pressed.emit())
 	_found = Panel.new()
 	add_child(_found)
 	_found.z_index = 15
@@ -388,30 +394,50 @@ const SEARCH_TERMS := {
 	"跳过转场演出":"允许按住修饰键快速交接演出","语音不中断":"继续播放语音",
 	"操作音效":"按钮 点击 确认 返回 界面音效","悬停提示音":"悬停 移入 掠过 音效","背景音乐":"BGM 音量","快进范围":"跳过 未读 skip","章节标题时长":"章名 章节名","窗口尺寸":"分辨率 窗口大小 1440 1080","显示模式":"全屏 窗口化","阅读字体":"字型 黑体 宋体 楷体","对白背景色":"底色 颜色","底部工具栏":"底栏 菜单 按钮","对话注释":"气泡 便签","文字描边":"黑边","单页停留时间":"秒 时长","多页翻页间隔":"翻页 时间","悬停唤回章名":"章节名 章节提示","显示方式":"气泡 便签 图标","气泡不透明度":"透明度 背景","对白背景不透明度":"背景 透明度","右键操作":"菜单","白色描边":"描边 白边","动效与指针":"光标 动画","减少动态效果":"动画","阅读进度":"通关 存档","界面音量":"提示音 试听","语音音量":"配音 试听 音量","内容分级":"全年龄 R18"}
 func _search_for(words: String) -> void:
-	for child in _found.get_children():
-		_found.remove_child(child)
-		child.queue_free()
-	var query := words.strip_edges()
+	var query := words.strip_edges().to_lower()
 	var count := 0
 	if not query.is_empty():
-		for item: Array in _targets:
+		# Pages append their targets in order. Index each label once and
+		# keep a live button only while the same target remains a hit.
+		for id in _targets.size():
+			var item: Array = _targets[id]
 			var i: int = item[0]
-			var corpus := "%s %s %s %s" % [TABS[i],ENGLISH[i],item[1],SEARCH_TERMS.get(item[1],"")]
-			if not query.to_lower() in corpus.to_lower():
+			if id == _search_terms.size():
+				var terms := "%s %s %s %s" % [TABS[i],ENGLISH[i],item[1],SEARCH_TERMS.get(item[1],"")]
+				_search_terms.append(terms.to_lower())
+			if not query in _search_terms[id]:
 				continue
-			var jump := _button(_found,TABS[i]+"　·　"+item[1],Rect2(7,7+44*count,355,41),"back")
-			jump.alignment = HORIZONTAL_ALIGNMENT_LEFT
-			jump.pressed.connect(_found_target.bind(i,item[2]))
+			var key := "Result%d" % id
+			var jump := _found.get_node_or_null(key) as Button
+			if jump == null:
+				jump = _button(_found,TABS[i]+"　·　"+item[1],Rect2(7,7+44*count,355,41),"back")
+				jump.name = key
+				jump.alignment = HORIZONTAL_ALIGNMENT_LEFT
+				jump.pressed.connect(_found_target.bind(jump,i,item[2]))
+			if jump.get_index() != count:
+				_found.move_child(jump, count)
+			jump.position.y = 7 + 44 * count
 			count += 1
 			if count >= 13: break
 	if count == 0 and not query.is_empty():
-		var empty := _button(_found,"未找到相符的设置",Rect2(7,7,355,41),"back")
-		empty.disabled = true
+		var empty := _found.get_node_or_null("Empty") as Button
+		if empty == null:
+			empty = _button(_found,"未找到相符的设置",Rect2(7,7,355,41),"back")
+			empty.name = "Empty"
+			empty.disabled = true
+			empty.focus_mode = FOCUS_NONE
+			_found.move_child(empty, 0)
 		count = 1
+	while _found.get_child_count() > count:
+		var child := _found.get_child(-1)
+		_found.remove_child(child)
+		child.queue_free()
 	H.rect(_found,592,78,369,14+44*count)
 	_found.visible = count>0
 
-func _found_target(index: int, target: Control) -> void:
+func _found_target(button: Button, index: int, target: Control) -> void:
+	if not button.is_visible_in_tree() or button.get_parent() != _found or not can_process():
+		return
 	_end_search()
 	_activate(index)
 	if target != null and target.is_visible_in_tree():
