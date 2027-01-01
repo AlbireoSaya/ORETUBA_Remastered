@@ -14,6 +14,8 @@ const Film=preload("res://formal/ui/ending/film.gd")
 const Viewer=preload("res://gallery/viewer.gd")
 const Voice=preload("res://formal/ui/log_voice.gd")
 const Audio=preload("res://gallery/listen.gd")
+const FavoriteCandidates := preload("res://formal/favorite_candidates.gd")
+const VOICE_SCAN_USEC := 7500
 const TABS={"cg":"CG 鉴赏","recall":"场景回想","music":"音乐","movies":"影片","voice":"语音收藏","shelf":"结局鉴赏"}
 const FILTERS={"all":"全部","dynamic":"动态","background":"背景","cutin":"切入图","other":"共通与其他"}
 const PAGE_SIZE=9
@@ -1002,17 +1004,27 @@ func _build_voice_list() -> bool:
 	var keys:={}
 	if is_instance_valid(_host) and not _host._ui.favorites.is_empty():
 		var nav=_host._navigation
-		var budget:=Time.get_ticks_msec()
+		var deadline := Time.get_ticks_usec() + VOICE_SCAN_USEC
 		for prelude:bool in [false,true]:
-			var positions:Variant=nav._history.favorite_positions(_host._ui.favorites,prelude)
+			var marks: Dictionary = _host._ui.favorites
+			var positions: Variant
+			if FavoriteCandidates.needs_batches(marks):
+				var query := FavoriteCandidates.new(marks, nav._history.favorite_positions.bind(prelude))
+				while not query.advance(deadline):
+					await get_tree().process_frame
+					if _scan!=epoch or _tab!="voice" or not visible:return false
+					deadline = Time.get_ticks_usec() + VOICE_SCAN_USEC
+				positions = query.rows
+			else:
+				positions = nav._history.favorite_positions(marks, prelude)
 			var length:int=nav._history.prelude_log_size() if prelude else nav.history_size()
 			if positions!=null:length=positions.size()
 			for cursor in range(length-1,-1,-1):
 				var i:int=positions[cursor] if positions!=null else cursor
-				if Time.get_ticks_msec()-budget>7:
+				if Time.get_ticks_usec() >= deadline:
 					await get_tree().process_frame
 					if _scan!=epoch or _tab!="voice" or not visible:return false
-					budget=Time.get_ticks_msec()
+					deadline = Time.get_ticks_usec() + VOICE_SCAN_USEC
 				var row:Dictionary=nav._age_log_row(i,prelude)
 				var key:=str(row.get("favorite_key",""))
 				if key.is_empty() or not _favorite(key) or keys.has(key) or not row.has("id"):continue

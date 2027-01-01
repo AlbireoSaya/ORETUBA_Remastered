@@ -4,6 +4,7 @@ extends "res://dialogue/speech_log.gd"
 signal jump_requested(id: String)
 signal voice_requested(id: String, speaker: String)
 const SpeakerDisplay := preload("res://formal/speaker_display.gd")
+const FavoriteCandidates := preload("res://formal/favorite_candidates.gd")
 const WINDOW := 32
 const STEP := 16
 const BACKGROUND_ROWS_PER_FRAME := 4
@@ -26,6 +27,7 @@ var _favorites_only := false
 var _find_favorites: Callable
 var _prelude_prefix := 0
 var _candidates: Variant
+var _pending_favorites: FavoriteCandidates
 var _person := ""
 var _query := ""
 var _full_count := 0
@@ -106,6 +108,7 @@ func _ready() -> void:
 		if not is_visible_in_tree():
 			stop_voice()
 			_filter_timer.stop()
+			_pending_favorites = null
 			set_process(false))
 	set_process(false)
 
@@ -186,8 +189,13 @@ func _start_filter() -> void:
 	_query = search.text.strip_edges()
 	_scanning = _favorites_only or not _person.is_empty() or not _query.is_empty()
 	_candidates = null
+	_pending_favorites = null
 	if _favorites_only and hub != null and _find_favorites.is_valid():
-		_candidates = _find_favorites.call(hub.ui.favorites, _prelude_prefix)
+		var marks: Dictionary = hub.ui.favorites
+		if FavoriteCandidates.needs_batches(marks):
+			_pending_favorites = FavoriteCandidates.new(marks, _find_favorites.bind(_prelude_prefix))
+		else:
+			_candidates = _find_favorites.call(marks, _prelude_prefix)
 	_scan_index = (_full_count if _candidates == null else _candidates.size()) - 1
 	total = 0 if _scanning else _full_count
 	notice.text = "正在查找…" if _scanning else "%d 句" % total
@@ -215,6 +223,13 @@ func _scan_rows() -> void:
 	# chapter titles. Both providers verify the current age mode and script.
 	var provider := _brief_row if _brief_row.is_valid() and (not _scanning or _query.is_empty()) else read_row
 	var deadline := Time.get_ticks_usec()+3500
+	if _pending_favorites != null:
+		if not _pending_favorites.advance(deadline):
+			return
+		_candidates = _pending_favorites.rows
+		_pending_favorites = null
+		if _candidates != null:
+			_scan_index = _candidates.size() - 1
 	while Time.get_ticks_usec() < deadline and (_scanning or _name_scan >= 0):
 		var index := _scan_index if _scanning else _name_scan
 		if index < 0:

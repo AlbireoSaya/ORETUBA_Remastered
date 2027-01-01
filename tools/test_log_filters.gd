@@ -1,6 +1,7 @@
 extends SceneTree
 ## Exercise both log consumers with synthetic lines and a silent voice resolver.
 const History := preload("res://formal/navigation_history.gd")
+const FavoriteCandidates := preload("res://formal/favorite_candidates.gd")
 const COUNT := 4096
 const NODE := "OT:unit"
 
@@ -84,7 +85,7 @@ func _run() -> void:
 	var ok := _check_visits() and _seed() and _check_filters() and await _check_gallery()
 	_nav.free()
 	if ok:
-		print("PASS favorite visits, merged archives, sparse and full scans, debounce, narrator and older voice")
+		print("PASS batched favorites, merged archives, full scan, debounce, narrator, older voice and tab cancellation")
 	else:
 		printerr("FAIL history filter or gallery result")
 	quit(0 if ok else 1)
@@ -102,9 +103,24 @@ func _check_visits() -> bool:
 	visits.clear()
 	if lines.favorite_positions({mark: true}) != PackedInt32Array([0, 1, 2, 3]):
 		return false
+	# Different products can nominate the same visit from separate batches.
+	# Keep the result unique, sorted and inaccessible until all keys are read.
+	lines.add({"node_id": NODE, "step": "2"}, 600)
+	var marks := {JSON.stringify(["main", "OT", "unit", "2"]): true}
+	for i in History.LineIndex.FAVORITE_LOOKUP_LIMIT:
+		marks["art-" + str(i)] = true
+	marks[mark] = true
+	marks[JSON.stringify(["legacy", "OT", "unit", "2"])] = true
+	var batch := FavoriteCandidates.new(marks, lines.favorite_positions)
+	if batch.advance(0) or not batch.advance(Time.get_ticks_usec() + 1000000) \
+			or batch.rows != PackedInt32Array([0, 1, 2, 3, 600]):
+		return false
 	for i in range(4, History.LineIndex.FAVORITE_LOOKUP_LIMIT + 1):
 		lines.add(row, i)
-	return lines.favorite_positions({mark: true}) == null
+	# Too many visits in the final batch must discard the first one too.
+	batch = FavoriteCandidates.new(marks, lines.favorite_positions)
+	return lines.favorite_positions({mark: true}) == null and batch.advance(Time.get_ticks_usec() + 1000000) \
+		and batch.rows == null
 
 
 func _seed() -> bool:
@@ -151,11 +167,16 @@ func _check_filters() -> bool:
 	var marks: Dictionary = _host._ui.favorites
 	for i in History.LineIndex.FAVORITE_LOOKUP_LIMIT:
 		marks["art-" + str(i)] = true
+	_nav.reads = 0
 	log._filter_favorites(true)
-	if log._candidates != null or not _finish_scan(log) or log._matched != expected:
+	if not _finish_scan(log) or log._matched != expected or log._candidates == null or _nav.reads > 8:
 		return false
-	for i in History.LineIndex.FAVORITE_LOOKUP_LIMIT:
-		marks.erase("art-" + str(i))
+	var lookup: Callable = log._find_favorites
+	log._find_favorites = Callable()
+	log._filter_favorites(true)
+	if not _finish_scan(log) or log._matched != expected or _nav.reads < COUNT:
+		return false
+	log._find_favorites = lookup
 	log.search.text = "other"
 	log._filter_favorites(false)
 	var before: int = log._scan_index
