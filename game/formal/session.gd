@@ -133,28 +133,64 @@ const OTV_SOURCE_SAVE := "wingless-otv-source-prefix/1"
 
 func _otv_saved_prefix_valid(bookmark: Dictionary) -> bool:
 	var prefix: Variant = bookmark.get("otv_source_prefix")
-	var ref: Dictionary = bookmark.get("reference", {})
-	var ack: Dictionary = bookmark.get("state", {}).get("side", {}).get("OTV", {}).get("ack", {})
-	return prefix is Dictionary and prefix.get("schema") == OTV_SOURCE_SAVE 		and bookmark.get("product_id") == "main" and ref.get("source") == "OTV" 		and prefix.get("scene") == ref.get("scene") and prefix.get("line") == ref.get("step") 		and prefix.get("epoch") == bookmark.get("epoch") and prefix.get("visit_id") == bookmark.get("visit_id") 		and prefix.get("completed") is Array and prefix.completed.size() <= 768 		and ((not bookmark.get("entry_pending", true) and bookmark.get("event", {}).get("kind") == "line") 			or (bookmark.get("entry_pending", false) and prefix.get("entry") == true 				and bookmark.get("event", {}).is_empty() and prefix.completed.is_empty())) 		and ack.get("epoch") == bookmark.get("epoch") and ack.get("target") == "S01_14J2" and ack.get("consumed") == true
-
-func _resume_otv_source_prefix(saved: Dictionary) -> bool:
-	_open_otv_source_route()
-	if not _otv_source_route:
+	var ref: Dictionary = bookmark.reference
+	var side: Variant = bookmark.state.get("side")
+	if not side is Dictionary or not side.get("OTV") is Dictionary:
 		return false
-	var admit := {"source": "OTV", "scene": _reference.scene, "entry": _scene.entry,
+	var ack: Variant = side.OTV.get("ack")
+	if not ack is Dictionary or not is_same(ack.get("epoch"), bookmark.epoch) \
+			or not is_same(ack.get("target"), "S01_14J2") or not is_same(ack.get("consumed"), true):
+		return false
+	if not prefix is Dictionary or not is_same(prefix.get("schema"), OTV_SOURCE_SAVE) \
+			or bookmark.product_id != "main" or not is_same(ref.get("source"), "OTV") \
+			or not is_same(prefix.get("scene"), ref.get("scene")) or not is_same(prefix.get("line"), ref.get("step")) \
+			or not is_same(prefix.get("epoch"), bookmark.epoch) or not is_same(prefix.get("visit_id"), bookmark.visit_id) \
+			or not is_same(prefix.get("entry", false), bookmark.entry_pending) \
+			or not prefix.get("completed") is Array or prefix.completed.size() > 768:
+		return false
+	for id: Variant in prefix.completed:
+		if not id is String or id.is_empty():
+			return false
+	if bookmark.entry_pending:
+		return bookmark.event.is_empty() and bookmark.resume.is_empty() and prefix.completed.is_empty()
+	return bookmark.event.get("kind") == "line" and bookmark.resume.get("origin") == "step"
+
+
+# Keep the current Session, stage and actor visit together until the target
+# has supplied every cue leading to its saved line and all required media.
+func _prepare_otv_restore(bookmark: Dictionary) -> Dictionary:
+	if not _otv_source_loader.is_valid():
+		return {}
+	var binding: Dictionary = _otv_source_loader.call()
+	if binding.is_empty():
+		return {}
+	var doc := _load_target_scene(bookmark.reference, false, false, null, false, true)
+	if doc.is_empty():
+		return {}
+	var admit := {"source": "OTV", "scene": bookmark.reference.scene, "entry": doc.entry,
 		"normal_source_entry": true, "visual_preview_only": true, "allow_actor_count_projection": true,
 		"movie_boundary_preview": true, "fresh_normal_no_jump": true, "chapter_prompt_absent": true,
-		"exact_donor_ack": false, "epoch": _epoch, "visit_id": _visit_id}
-	var doc: Dictionary = _otv_candidate_view.apply(_scene, admit, saved)
-	if doc.is_empty():
-		_otv_source_route = false
-		return false
-	_scene = doc
+		"exact_donor_ack": false, "epoch": bookmark.epoch, "visit_id": bookmark.visit_id}
+	var plan: Dictionary = binding.view.prepare_scene(doc, admit, bookmark.otv_source_prefix)
+	if plan.is_empty():
+		var error: Dictionary = binding.view.last_error
+		if error.get("missing_audio", false):
+			return {"reason": "美咲篇的背景音乐或音效无法读取，请检查游戏资源。"}
+		if not error.get("missing", []).is_empty():
+			return {"reason": "美咲篇的画面素材无法读取，请检查游戏资源。"}
+		return {}
+	return {"binding": binding, "admit": admit, "plan": plan}
+
+
+func _resume_otv_source_prefix(staged: Dictionary, saved: Dictionary) -> void:
+	_bind_otv_source_route(staged.binding)
+	staged.admit.epoch = _epoch
+	_otv_candidate_view.activate(staged.plan, staged.admit, true)
 	if saved.get("entry") == true:
 		_reference["step"] = _scene.get("cue_leading", {}).get(_reference.step, _reference.step)
-	_otv_candidate_visit = admit
+	_otv_candidate_visit = staged.admit
 	_otv_candidate_first_read = false
-	return true
+
 
 func set_otv_source_loader(loader: Callable) -> void:
 	_otv_source_loader = loader
@@ -165,6 +201,9 @@ func _open_otv_source_route() -> void:
 	var binding: Dictionary = _otv_source_loader.call()
 	if binding.is_empty():
 		return
+	_bind_otv_source_route(binding)
+
+func _bind_otv_source_route(binding: Dictionary) -> void:
 	_otv_candidate_view = binding.view
 	_otv_cg_caps = binding.cg_caps
 	_otv_candidate_media_check = binding.bgm_preflight
@@ -1720,7 +1759,13 @@ func resume_flow_entry(pin: Dictionary, saved_epoch: String) -> Dictionary:
 
 func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false, chapter_restart := "") -> Dictionary:
 	if not validate_snapshot(bookmark):
-		return _event_for("blocked", {"reason": "书签版本或正式位置无法核对。"})
+		return _event_for("blocked", {"reason": "书签版本或正式位置无法核对。", "restore_unchanged": true})
+	var staged_otv := {}
+	if bookmark.has("otv_source_prefix"):
+		staged_otv = _prepare_otv_restore(bookmark)
+		if not staged_otv.has("plan"):
+			return _event_for("blocked", {"restore_unchanged": true,
+				"reason": staged_otv.get("reason", "美咲篇存档的演出顺序与当前剧本不匹配。")})
 	_eye14a_entry = {}
 	if _otr_chapter_donor != null:
 		_otr_chapter_donor.clear()
@@ -1768,7 +1813,8 @@ func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false
 	if inherited_history:_whole_upgrade_live=false
 	var restore_cursor: Dictionary = bookmark["resume"].get("anchor", _reference)
 	_legacy_ot_view = _whole_upgrade_visit.is_empty() and _snapshot_uses_pre_r17(bookmark, restore_cursor)
-	_scene = _load_target_scene(_reference, _whole_view(_whole_upgrade_visit), _legacy_ot_view,null,false,true)
+	_scene = staged_otv.plan.document if not staged_otv.is_empty() else \
+		_load_target_scene(_reference, _whole_view(_whole_upgrade_visit), _legacy_ot_view,null,false,true)
 	_reviewed={}
 	_entry_pending = bookmark["entry_pending"]
 	_state = _rebase(bookmark["state"], old_epoch)
@@ -1807,8 +1853,8 @@ func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false
 	if bookmark.has("otr_20a_checkpoint_v1"):
 		_otr_visual_live.resume_20a_checkpoint(_rebase(bookmark.otr_20a_checkpoint_v1, old_epoch), _otr_restored_visual_visit)
 	_otr_visual_live.note_06c_bg20c_restore(bookmark,_otr_restored_visual_visit)
-	if bookmark.has("otv_source_prefix") and not _resume_otv_source_prefix(bookmark.otv_source_prefix):
-		return _block("美咲篇书签的原任务前缀无法核对。")
+	if not staged_otv.is_empty():
+		_resume_otv_source_prefix(staged_otv, bookmark.otv_source_prefix)
 	if not chapter_restart.is_empty():
 		if _otr_aya06 == null or not _otr_aya06.note_chapter_restart(chapter_restart, bookmark, _state, _epoch, _visit_id):
 			return _block("亚衣第 160 章的章首入口无法核对。")

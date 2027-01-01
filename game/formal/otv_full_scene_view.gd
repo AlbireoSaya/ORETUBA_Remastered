@@ -11,7 +11,10 @@ var actual:Dictionary={}
 var carry:Dictionary={}
 var last_error:Dictionary={}
 var qa_allow_stage_only_missing_bgm:=false
-func apply(doc:Dictionary,admit:Dictionary,saved:Dictionary={})->Dictionary:
+
+# Saved routes must pass media checks and the exact ordered cue prefix
+# before the player retires its current scene, including its visit IDs.
+func prepare_scene(doc:Dictionary,admit:Dictionary,saved:Dictionary={})->Dictionary:
  last_error={}
  var sn:String=doc.get("scene","")
  if doc.get("source")!="OTV" or not stage_pilot._scenes.has(sn) or admit.get("source")!="OTV" or admit.get("scene")!=sn or doc.entry!=admit.get("entry") or admit.get("normal_source_entry")!=true or admit.get("visual_preview_only")!=true:return {}
@@ -27,7 +30,7 @@ func apply(doc:Dictionary,admit:Dictionary,saved:Dictionary={})->Dictionary:
  var bgm_ready:bool=bgm_plan.scene_preflight(sn,func(t):return checks.available(host._catalog,t,true) or BgmRuntime.media_check(host,t))
  var se_ready:bool=se_plan.scene_preflight(sn,func(t):return checks.available(host._catalog,t,false) or SeRuntime.media_check(host,t))
  if not se_ready or (not bgm_ready and not qa_allow_stage_only_missing_bgm):
-  last_error={"reason":"exact scene BGM/SE preflight incomplete"};return {}
+  last_error={"reason":"exact scene BGM/SE preflight incomplete","missing_audio":true};return {}
  var av:=AudioView.new();av.bgm=bgm_plan;av.se=se_plan
  var adoc:=av.apply(doc,admit,bgm_ready,se_ready)
  if adoc.is_empty():last_error={"reason":"audio scene plan invalid"};return {}
@@ -62,35 +65,45 @@ func apply(doc:Dictionary,admit:Dictionary,saved:Dictionary={})->Dictionary:
     if int(cue.origin.site.offset)<=last:return {}
     last=int(cue.origin.site.offset);steps.append(cue)
   steps.append(marks[old.id])
+ var completed:Array=[]
  if not saved.is_empty():
-  var prior:Array=[]
   var reached:=false
   for step:Dictionary in steps:
    if step.id==saved.get("line"):
     reached=step.kind=="line"
     break
-   if expected.has(step.id):prior.append(step.id)
+   if expected.has(step.id):completed.append(step.id)
   if saved.get("entry")==true:
    if saved.get("line")!=doc.entry or not saved.get("completed",[]).is_empty():return {}
-   prior=[]
-  elif not reached or prior!=saved.get("completed"):return {}
-  var restored:=doc.duplicate(false);restored["steps"]=steps;restored["cue_leading"]=leading
-  active={"scene":sn,"epoch":admit.epoch,"visit_id":admit.visit_id,
-   "expected":expected,"bgm_source_admitted":bgm_ready,"se_source_admitted":se_ready,
-   "admit":admit.duplicate(true)}
-  actual={}
-  for id:String in prior:actual[id]=true
-  if host.has_method("_schedule_otv_song"):host._schedule_otv_song(bgm_plan,sn,actual)
-  carry={}
-  return restored
+   completed=[]
+  elif not reached or completed!=saved.get("completed"):return {}
+ var view:=doc.duplicate(false);view["steps"]=steps;view["cue_leading"]=leading
+ return {"document":view,"expected":expected,"completed":completed,
+  "bgm_source_admitted":bgm_ready,"se_source_admitted":se_ready}
+
+func activate(plan:Dictionary,admit:Dictionary,restored:bool)->void:
+ active={"scene":admit.scene,"epoch":admit.epoch,"visit_id":admit.visit_id,"expected":plan.expected,
+  "bgm_source_admitted":plan.bgm_source_admitted,"se_source_admitted":plan.se_source_admitted,
+  "admit":admit.duplicate(true)}
+ actual={}
+ for id:String in plan.completed:actual[id]=true
+ if restored and host.has_method("_schedule_otv_song"):host._schedule_otv_song(bgm_plan,admit.scene,actual)
+ carry={}
+
+func apply(doc:Dictionary,admit:Dictionary,saved:Dictionary={})->Dictionary:
+ var plan:=prepare_scene(doc,admit,saved)
+ if plan.is_empty():return {}
+ if not saved.is_empty():
+  activate(plan,admit,true)
+  return plan.document
  if not stage_pilot.begin_scene(admit,carry):last_error={"reason":"actual scene Stage admission failed"};return {}
- if sn=="M01_01":
+ if admit.scene=="M01_01":
   if not SeRuntime.adopt_reference_donor(host,se_plan,admit):
    stage_pilot.clear();last_error={"reason":"actual donor SE600 owner carry absent"};return {}
  stage_pilot.show()
- active={"scene":sn,"epoch":admit.epoch,"visit_id":admit.visit_id,"expected":expected,"bgm_source_admitted":bgm_ready,"se_source_admitted":se_ready,"admit":admit.duplicate(true)};actual={};carry={}
- var view:=doc.duplicate(false);view["steps"]=steps;view["cue_leading"]=leading
- return view
+ activate(plan,admit,false)
+ return plan.document
+
 func note(location:Dictionary,action:Dictionary,receipt:Dictionary)->bool:
  if active.get("scene")!=location.get("scene") or active.get("epoch")!=location.get("epoch") or active.get("visit_id")!=location.get("visit_id") or not active.get("expected",{}).has(action.get("id")) or active.expected[action.id]!=action.command or actual.has(action.id) or receipt.get("ok")!=true:return false
  var s:String=str(receipt.get("status"))

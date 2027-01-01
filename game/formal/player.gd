@@ -443,7 +443,7 @@ var _all_ages := false
 var _age_screen: AgeIntermission
 var _age_image: Texture2D
 var _age_carry: Dictionary = {}
-var _age_resume_blocked := false
+var _restore_note := ""
 var _age_chapter_input := false
 var _age_skip_allowed := true
 var _age_auto_delay := -1.0
@@ -1048,10 +1048,11 @@ func _restore_cleared_chapter(row: Dictionary, from_flow: bool) -> Dictionary:
 		var origin:Variant=bookmark.runtime.get("reference")
 		if origin is Dictionary and origin.get("source") in ["OTV","OTR","NP"]:
 			planned=pictures.start_scene_index(origin)
+	_restore_note = ""
 	var accepted:=_valid_bookmark(bookmark) and _restore_bookmark(bookmark, true, Callable(), {}, {}, true, false, chapter_restart, true)
 	if planned!=null:pictures.finish_scene_index(planned)
 	if not accepted:
-		return {"ok":false, "message":"章节入口载入失败。"}
+		return {"ok":false, "message":_restore_note if not _restore_note.is_empty() else "章节入口载入失败。"}
 	_flow_route_page = row.page
 	if _overlay != null and not from_flow:
 		_close_overlay()
@@ -2602,7 +2603,7 @@ func _mirror_saved_voice(value: Dictionary, saved: Dictionary, restored: Diction
 
 func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history := Callable(), slot_progress: Dictionary = {},
 		prepared_line: Dictionary = {}, flow_card := false, from_slot := false, chapter_restart := "", chapter_bank := false) -> bool:
-	_age_resume_blocked = false
+	_restore_note = ""
 	var saved_ref: Dictionary = bookmark.get("runtime",{}).get("reference",{})
 	var protected_save := age_reference_locked(saved_ref)
 	var age_restore_stage: Dictionary = {}
@@ -2618,7 +2619,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 		var native_without_return: bool = not native.is_empty() and saved_ref.get("source") not in ["NP","OTA"] 			and interval.get("native_resume",{}).is_empty()
 		var mirror := _age_rating.mirror_opening(saved_ref)
 		if (not from_slot and not (mirror and chapter_bank)) or interval.get("resume",{}).is_empty() or native_without_return:
-			_age_resume_blocked = true
+			_restore_note = AgeRating.SAVE_NOTE
 			return false
 		if mirror:
 			var music := _age_music(bookmark.presentation)
@@ -2628,7 +2629,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 		bookmark = bookmark.merged({"presentation":{"stage":{},"sounds":{},"voice":""}},true)
 		prepared_line = {}
 	if _all_ages and _age_rating.presentation_locked(bookmark.get("presentation",{})):
-		_age_resume_blocked = true
+		_restore_note = AgeRating.SAVE_NOTE
 		return false
 	if not _ensure_full_presentation():
 		return false
@@ -2699,7 +2700,11 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 	if restored.is_empty() or restored.get("kind") == "blocked":
 		if not slot_progress.is_empty():
 			_session.load_profile(prior_progress)
-		if not previous.is_empty():
+		if restored.get("restore_unchanged", false):
+			# The displayed stage and its actors still hold the original
+			# visit. Reopening the old line would invalidate their next cue.
+			_restore_note = restored.reason
+		elif not previous.is_empty():
 			_state = _session.restore(previous)
 			_navigation.resume_guide_prefix(guide_prefix, previous, _state)
 			_navigation.reached_choices.resume(prior_choice_cursor, str(_state.get("epoch", "")), _state)
@@ -3505,7 +3510,7 @@ func _restore_slot(key: String, read: Dictionary) -> bool:
 		var row_id: String = _slot_line_id(payload.bookmark)
 		var row := _navigation._history.read_confirmed_line_bookmark(row_id) if not row_id.is_empty() else {}
 		if not _restore_bookmark(payload.bookmark, false, Callable(), {}, row, false, true):
-			_slot_note.text = AgeRating.SAVE_NOTE if _age_resume_blocked else "无法恢复这个存档的剧情位置。"
+			_slot_note.text = _restore_note if not _restore_note.is_empty() else "无法恢复这个存档的剧情位置。"
 			return false
 		_close_overlay()
 		_flush_profile()
@@ -3545,9 +3550,10 @@ func _apply_loaded_slot(payload: Dictionary) -> bool:
 		history = carry.history
 	var runtime: Dictionary = bookmark.runtime
 	var np_slot: bool = runtime.has("np_r10_sha256") and runtime.reference.get("source") == "NP"
+	_restore_note = ""
 	if history.is_empty() or not _restore_bookmark(bookmark, false,
 			_commit_loaded_history.bind(history, np_slot), payload.progress, history.get("prepared_line_bookmark", {}), false, true):
-		_slot_note.text = AgeRating.SAVE_NOTE if _age_resume_blocked else "无法恢复这个存档的剧情位置。"
+		_slot_note.text = _restore_note if not _restore_note.is_empty() else "无法恢复这个存档的剧情位置。"
 		return false
 	_close_overlay()
 	if not np_slot:
