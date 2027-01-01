@@ -15,6 +15,10 @@
 
 另用 Linux Xvfb、单线程 Mesa llvmpipe、800×600 和 60 FPS 上限，测对照版与 `cdda730a` 的真实绘制回调。6 组中，标题就绪后首次绘制从 13.211 秒降至 10.138 秒，最大绘制间隔从 763 ms 降至 519 ms，均为 6/6 组更短。菜单首绘 1,561 → 1,577 ms，最长逻辑帧间隔 796 → 799 ms，这两项没有稳定改善。两版在静止后的两段 180 帧中均为零次重绘。未测原生 Windows、移动设备、独立显卡或实际游玩帧率。
 
+修改立绘滤镜后，视觉场景目录和可选演出快照的脚本校验都曾失效。用完整解析复核 383 个视觉场景、419 个提示场景、3 套计划、舞台与可选演出、32 个 NP 菜单入口，确认内容一致后才更新脚本校验值。保留了对原始资料、逐场景载荷和实际加载脚本的检查。[源码测试](../tools/test_startup_sources.py) 检查两份目录的依赖及编辑器、打包版输入，[启动测试](../tools/test_startup_catalogs.gd) 会在退回完整解析时报告具体目录。
+
+另用 Linux 编辑器交替复测主线与 `d1d61306` 10 组。标题就绪中位数从 12.181 秒降至 10.252 秒，9 组更快。峰值 RSS 从 769.4 MiB 降至 625.7 MiB，10 组均降低。首个菜单从 864 ms 到 820 ms，6 组更快。最长逻辑帧间隔从 442 ms 到 330 ms，7 组缩短。两次实验的绝对用时有波动，请比较同一批次内的两版。
+
 ### 自动存档与快速存档
 
 [存档基准](../tools/bench_slots.gd) 比较对照版与 `bc9ca1ea`，每项 10 组。每进程以 768 KiB 随机数据填充 6 个自动和 12 个快速存档位，先写一代再写第二代。每代连续选位 5 次，首轮指刚写完该代后的第一次选位，重复选位先取余下 4 次的中位数。单位为毫秒，选位计时不含写入。
@@ -454,13 +458,20 @@ cp -a game "$work/game"
 mkdir -p "$work/game/.godot"
 : > "$work/game/.godot/extension_list.cfg"
 run_perf() {
-    local profile script=$1
+    local profile status script=$1
     shift
     profile=$(mktemp -d "$work/WinglessBench-XXXXXXXX") || return 1
+    status=0
     HOME="$profile" XDG_DATA_HOME="$profile" XDG_CONFIG_HOME="$profile/config" \
     XDG_CACHE_HOME="$profile/cache" godot --headless --single-threaded-scene --audio-driver Dummy \
         --path "$work/game" --script "$repo/tools/$script" -- \
-        "--formal-data-root=$WINGLESS_DATA/formal_data" "--np-r10-media-root=$WINGLESS_DATA/np-media" "$@"
+        "--formal-data-root=$WINGLESS_DATA/formal_data" "--np-r10-media-root=$WINGLESS_DATA/np-media" "$@" \
+        >"$profile/engine.log" 2>&1 || status=$?
+    cat "$profile/engine.log" || return 1
+    if grep -Eq 'ERROR:|WARNING:|leaked|invalid UID|FAIL' "$profile/engine.log"; then
+        return 1
+    fi
+    return "$status"
 }
 run_perf bench_startup.gd
 run_perf bench_startup.gd --bench-flow
@@ -495,6 +506,7 @@ run_perf bench_session.gd
 run_perf bench_session.gd --with-history
 run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
+run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
 run_perf bench_slots.gd
 run_perf bench_slots.gd --rotate-writes
@@ -510,6 +522,7 @@ run_perf test_title_exit.gd --test-title-queue --formal-opening-probe=hold-until
 run_perf test_title_exit.gd --test-title-queue --formal-opening-probe=hold-until-bg01
 run_perf test_title_exit.gd --staged-player
 run_perf test_title_exit.gd --staged-panels
+run_perf test_title_exit.gd --without-intro --exit-continue-scan
 run_perf test_title_exit.gd
 ```
 

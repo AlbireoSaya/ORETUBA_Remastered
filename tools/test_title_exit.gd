@@ -39,6 +39,9 @@ func _run() -> void:
 		while Time.get_ticks_msec() < deadline:
 			await process_frame
 			if current_scene != null and current_scene.name == "FormalPlayer" and current_scene.get("_title_data_initialized"):
+				if "--exit-continue-scan" in args:
+					ok = _close_scanning(current_scene)
+					break
 				ok = await _menu(current_scene)
 				current_scene.notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
 				current_scene.queue_free()
@@ -47,6 +50,18 @@ func _run() -> void:
 		await process_frame
 	print("Title exit ", "PASS" if ok else "FAIL")
 	quit(0 if ok else 1)
+
+
+# Leave before the next process frame. Queuing deletion here would let
+# the old, suspended Continue callback finish and hide a teardown error.
+func _close_scanning(player: Node) -> bool:
+	var ui = player.get("_ui")
+	ui.sync_continue()
+	var scan: Thread = ui._slot_scan
+	ui.sync_continue()
+	var shared: bool = scan != null and scan == ui._slot_scan and scan.is_started()
+	player.free()
+	return shared and not scan.is_started()
 
 
 class SlowTitle:

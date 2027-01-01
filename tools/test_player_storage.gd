@@ -21,6 +21,9 @@ func _initialize() -> void:
 		quit(2)
 		return
 	_hub.ui = {"values": {"quick_count": 3}}
+	if "--continue-refresh" in OS.get_cmdline_user_args():
+		_title.call_deferred()
+		return
 	var ok := true
 	for check: Callable in [_stamps, _ties, _recovery, _rotation, _domains, _staged, _pending, _previews]:
 		if not check.call():
@@ -40,6 +43,62 @@ func _initialize() -> void:
 
 func _put(key: String, stamp: int) -> bool:
 	return Store.write(key, {"key": key, "stamp": stamp}, {"saved_msec": stamp}, MODE)
+
+
+func _title() -> void:
+	_hub.free()
+	if change_scene_to_file("res://formal/title_startup.tscn") != OK:
+		quit(2)
+		return
+	var deadline := Time.get_ticks_msec() + 90000
+	var ok := false
+	while Time.get_ticks_msec() < deadline:
+		await process_frame
+		if current_scene != null and current_scene.name == "FormalPlayer" and current_scene._title_data_initialized:
+			ok = await _continue_refresh(current_scene._ui)
+			current_scene.notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+			current_scene.queue_free()
+			break
+	for i in 12:
+		await process_frame
+	print("Continue refresh ", "PASS" if ok else "FAIL")
+	quit(0 if ok else 1)
+
+
+func _button_ready(ui: PlayerUI, enabled: bool) -> bool:
+	var deadline := Time.get_ticks_msec() + 10000
+	while ui._slot_scan != null and Time.get_ticks_msec() < deadline:
+		await process_frame
+	var button: Button = ui.artwork.get_node("Menu/Button2")
+	return ui._slot_scan == null and not ui._slot_poll.is_valid() and not ui.artwork._busy[1] \
+		and button.disabled != enabled and button.tooltip_text.is_empty() == enabled
+
+
+func _continue_refresh(ui: PlayerUI) -> bool:
+	if not await _button_ready(ui, false):
+		return false
+	ui.sync_continue()
+	var scan := ui._slot_scan
+	if scan == null or not _put("slot-01", 1):
+		return false
+	for i in 8:
+		ui.sync_continue()
+	if scan != ui._slot_scan or not await _button_ready(ui, true):
+		return false
+	# Switch before the pending result can be observed. The button should
+	# disable immediately, then reflect only the new domain's files.
+	for mode: String in [Domain.CLEARED, MODE]:
+		ui.sync_continue()
+		var switch := Store.prepare_mode_switch(mode)
+		if switch.is_empty() or not Store.commit_mode_switch(switch):
+			return false
+		ui.sync_continue()
+		if not ui.artwork.get_node("Menu/Button2").disabled or not await _button_ready(ui, mode == MODE):
+			return false
+	if not _damage(Store._path("slot-01", "a"), false):
+		return false
+	ui.sync_continue()
+	return await _button_ready(ui, false)
 
 
 func _damage(path: String, truncate: bool) -> bool:

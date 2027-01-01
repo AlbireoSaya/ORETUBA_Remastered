@@ -198,14 +198,14 @@ var _history_from_gallery:=false
 var _gallery_focus:Control
 
 var _slot_scan: Thread
+var _slot_poll: Callable
 var _slot_epoch := 0
 var _slot_domain := ""
 
 func _exit_tree() -> void:
 	_slot_epoch += 1
 	if _slot_scan != null:
-		_slot_scan.wait_to_finish()
-		_slot_scan = null
+		_finish_slot_scan()
 
 func sync_continue() -> void:
 	if not is_instance_valid(artwork) or not host._title.is_visible_in_tree() or system_hub.host==null:
@@ -222,26 +222,37 @@ func sync_continue() -> void:
 		_slot_domain = current_mode
 		artwork._refresh()
 	if _slot_scan != null: return
+	if not host._available:
+		_set_continue(false)
+		return
 	# Check payloads on a private reader. A new mode/refresh invalidates the
 	# result in flight. Actual Continue still re-ranks current saves on demand.
-	while host._available and host._title.is_visible_in_tree():
-		var epoch := _slot_epoch
-		var mode := Storage.active_mode()
-		var task: Callable = preload("res://system/hub.gd").has_continue.bind(mode)
-		_slot_scan = Thread.new()
-		var enabled: bool
-		if _slot_scan.start(task) == OK:
-			while _slot_scan != null and _slot_scan.is_alive():
-				await get_tree().process_frame
-			if _slot_scan == null: return
-			enabled = _slot_scan.wait_to_finish()
-		else:
-			enabled = task.call()
+	var task: Callable = preload("res://system/hub.gd").has_continue.bind(current_mode)
+	_slot_scan = Thread.new()
+	if _slot_scan.start(task) != OK:
 		_slot_scan = null
-		if epoch != _slot_epoch or mode != Storage.active_mode(): continue
-		_set_continue(enabled and host._available)
+		_set_continue(task.call() and host._available)
 		return
-	_set_continue(false)
+	_slot_poll = _poll_continue.bind(_slot_epoch, current_mode)
+	get_tree().process_frame.connect(_slot_poll)
+
+func _poll_continue(epoch: int, mode: String) -> void:
+	if _slot_scan == null or _slot_scan.is_alive():
+		return
+	var enabled := _finish_slot_scan()
+	if epoch != _slot_epoch or mode != Storage.active_mode():
+		sync_continue()
+		return
+	_set_continue(enabled and host._available)
+
+func _finish_slot_scan() -> bool:
+	# An earlier frame listener can destroy the title during this same
+	# signal. Disconnect the owner before joining the reader on exit.
+	get_tree().process_frame.disconnect(_slot_poll)
+	_slot_poll = Callable()
+	var enabled: bool = _slot_scan.wait_to_finish()
+	_slot_scan = null
+	return enabled
 
 func _set_continue(enabled:bool) -> void:
 	artwork.set_loading(1,false)
