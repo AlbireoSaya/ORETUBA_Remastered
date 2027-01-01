@@ -3,6 +3,7 @@ const PortraitHooks := preload("res://motion/actors/hooks.gd")
 const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const MediaAccess := preload("res://formal/np_r10_media_access.gd")
+const Graph := preload("res://formal/np_r10_graph.gd")
 const FaceRegistry := preload("res://formal/np_r10_face_registry.gd")
 const NpWave := preload("res://formal/np_wave_background.gd")
 const CANVAS := Vector2(1280, 720)
@@ -1867,12 +1868,68 @@ func _restore_displayed_face() -> bool:
 		if not current_owner.is_empty() and current_owner.alias == alias and current_owner.branch == owner.branch \
 				and saved_identity == expected_identity and _approved_face_hd(material, request, current_owner, asset[1], selection):
 			restored = _show_face(request, material, current_owner, true, selection)
+		elif saved.highres and saved_identity == expected_identity and saved.status == "displayed_highres":
+			var previous := _retained_face_owner(request, owner, selection.gate_policy)
+			if not previous.is_empty() and _approved_face_hd(material, request, previous, asset[1], selection):
+				restored = _show_face(request, material, previous, true, selection)
 	if not restored and not ((highres and _show_face(request, material, owner, true)) \
 			or _show_face(request, material, owner, false, {}, saved)):
 		return false
 	if saved.has("last_lookup"):
 		_face_state["last_lookup"] = saved.last_lookup
 	return true
+
+
+func _retained_face_owner(request: Dictionary, owner: Dictionary, policy: Dictionary) -> Dictionary:
+	# Print keeps its crop until the next page. Some scripts release its
+	# binding or replace the actor first. Prove both operations from the
+	# original scene without putting the old owner back into the live stage.
+	var recipe: Dictionary = policy.get("original_gate_conditions", {}).get("original_recipe", {})
+	var explicit: bool = owner.branch == "explicit_binding"
+	var code: Variant = recipe.get("binding_CODE" if explicit else "draw_CODE")
+	if not _number(code) or owner.branch not in ["explicit_binding", "ordinary_slot_fallback"]:
+		return {}
+	var graph := Graph.new()
+	if not graph.configure():
+		return {}
+	var page := graph.step_record(request.node)
+	var line: Dictionary = page.get("np_line", {})
+	if line.get("face_policy") != "query_original_name_and_active_binding_or_slot" \
+			or FaceRegistry.SPEAKER_SHA.get(line.get("original_speaker")) != owner.speaker_sha \
+			or not _media.face_rows(request.node, line).has(request):
+		return {}
+	var source := graph.node("%s/CODE/%d" % [String(request.node).get_slice("/", 0), int(code)])
+	var args: Array = source.get("semantics", {}).get("source_push_order", [])
+	if args.size() < 2 or _face_alias(args[1]) != owner.alias:
+		return {}
+	var link: String = source.next
+	while link != request.node:
+		var step := graph.node(link)
+		if step.get("operation") not in ["np.call._PlayVoice", "np.call._ShakeBS", "np.call._PlaySE", "np.call._Font"] \
+				or int(String(step.next).get_slice("/", 2)) <= int(link.get_slice("/", 2)):
+			return {}
+		link = step.next
+	var change := graph.node(page.np_node.next)
+	if change.get("semantics", {}).get("rule") in ["font", "stop_bustshot_shake"]:
+		change = graph.node(change.next)
+	var operation: Dictionary = change.get("semantics", {})
+	var values: Array = operation.get("source_push_order", [])
+	if explicit:
+		if source.semantics.rule != "face_bind" or args[0].sha256 != owner.speaker_sha \
+				or operation.get("rule") != "face_bind" or values[0].sha256 != owner.speaker_sha \
+				or not _face_alias(values[1]).is_empty() or _source_meta.get("face_bindings", {}).has(owner.speaker_sha):
+			return {}
+		return owner.merged({"node": source.node})
+	if source.semantics.rule != "draw_bustshot" or args.size() != 19 or args[-1] != 0 \
+			or operation.get("rule") not in ["draw_bustshot", "fade_bustshot"] or values[0] != args[0] or values[-1] != 0:
+		return {}
+	var slot := str(int(args[0]))
+	if operation.rule == "fade_bustshot":
+		if _actors.has(slot):
+			return {}
+	elif _actors.get(slot, {}).get("row", {}).get("use_id") not in operation.asset_uses:
+		return {}
+	return owner.merged({"node": source.node, "slot": int(args[0]), "deferred": false})
 
 
 func reset() -> void:
