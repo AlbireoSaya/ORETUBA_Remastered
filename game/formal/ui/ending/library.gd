@@ -164,15 +164,21 @@ static func unlocked(profile: Dictionary, mode: String) -> Array[String]:
 static func feature_allowed(key: String, profile: Dictionary, mode: String) -> bool:
 	if key in PEOPLE:
 		return cleared(key,profile,mode)
+	if key not in FEATURES:
+		return false
 	if mode == "cleared" or marked(profile,SEEN,key):
 		return true
-	var bank: Variant = profile.get("ot_flags",{})
 	match key:
-		"op1": return bank is Dictionary and bank.get("0")==1
-		"op2": return bank is Dictionary and bank.get("0:1")==1
-		"ota": return profile.get("side_ota",{}) is Dictionary and profile.get("side_ota",{}).get("movie_v25")==1
-		"np": return profile.get("np_asuka_clear")==true
+		"op1": return _word_set(profile.get("ot_flags"), "0")
+		"op2": return _word_set(profile.get("ot_flags"), "0:1")
+		"ota": return _word_set(profile.get("side_ota"), "movie_v25")
+		"np": return is_same(profile.get("np_asuka_clear"), true)
 	return false
+
+static func _word_set(bank: Variant, key: String) -> bool:
+	var value: Variant = bank.get(key) if bank is Dictionary else null
+	# Slot progress accepts both integer words and their JSON equivalents.
+	return (value is int or value is float) and value == 1
 
 static func mark_once(profile: Dictionary, mode: String, key: String, verified_ai: bool) -> bool:
 	if mode!="personal" or key not in PEOPLE:

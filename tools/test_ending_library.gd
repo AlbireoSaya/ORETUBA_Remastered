@@ -18,6 +18,7 @@ func _check(ok: bool, label: String) -> void:
 
 
 func _run() -> void:
+	_check_permissions()
 	var real := Paths.root()
 	var saved := Paths._selected
 	var temp := DirAccess.create_temp("ending-test")
@@ -42,6 +43,24 @@ func _run() -> void:
 	_check(retained <= 2, "released page still retained")
 	print("Ending covers ", ids.size(), " retained ", retained, " pixel checks ", _pixels, " errors ", _errors)
 	quit(0 if _errors == 0 else 1)
+
+
+func _check_permissions() -> void:
+	for value in [null, 0, 1, 1.0, 0.5, -1, INF, NAN, false, true, "1", "true", {}, []]:
+		var profile := {"ot_flags": {"0": value, "0:1": value}, "side_ota": {"movie_v25": value},
+				"np_asuka_clear": value}
+		var expected := is_same(value, 1) or is_same(value, 1.0)
+		for key: String in ["op1", "op2", "ota"]:
+			_check(Library.feature_allowed(key, profile, "personal") == expected, "numeric flag " + key)
+		_check(Library.feature_allowed("np", profile, "personal") == is_same(value, true), "boolean flag")
+	var damaged := {"ot_flags": true, "side_ota": [], "np_asuka_clear": 1}
+	for key: String in Library.FEATURES:
+		_check(not Library.feature_allowed(key, damaged, "personal"), "malformed bank " + key)
+		_check(Library.feature_allowed(key, {}, "cleared"), "cleared " + key)
+		var profile := damaged.duplicate(true)
+		Library.mark(profile, Library.SEEN, key)
+		_check(Library.feature_allowed(key, profile, "personal"), "seen " + key)
+	_check(not Library.feature_allowed("unknown", {}, "cleared"), "unknown feature")
 
 
 func _index() -> bool:
