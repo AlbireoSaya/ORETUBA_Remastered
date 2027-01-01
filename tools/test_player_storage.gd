@@ -34,6 +34,10 @@ func _initialize() -> void:
 			printerr("FAIL storage ", check.get_method())
 			ok = false
 			break
+	if ok and "--stress-player-storage" in OS.get_cmdline_user_args():
+		ok = _check_cache()
+		if not ok:
+			printerr("FAIL revision cache")
 	Domain.finish_autosave()
 	_hub.free()
 	if ok:
@@ -139,3 +143,51 @@ func _domains() -> bool:
 	switch = Store.prepare_mode_switch(MODE)
 	return not switch.is_empty() and Store.commit_mode_switch(switch) and Store.active_mode() == MODE \
 		and Store.read("slot-01").get("stamp") == 400 and Store.read("slot-01", Domain.CLEARED) == {"new": true}
+
+
+func _bounded() -> bool:
+	var used := 0
+	for buffer: PackedByteArray in Store._verified_revisions.values():
+		if buffer.size() > Store.VERIFIED_WIRE_LIMIT:
+			return false
+		used += buffer.size()
+	return used == Store._verified_wire_bytes and used <= Store.VERIFIED_WIRE_BUDGET \
+		and Store._verified_revisions.size() <= Store.VERIFIED_REVISION_LIMIT
+
+
+func _check_cache() -> bool:
+	# More than one full cache of poorly compressible slots. Exercise
+	# retained bytes, parser-only entries, FIFO eviction and rejection.
+	var noise := Crypto.new().generate_random_bytes(Store.VERIFIED_WIRE_LIMIT + 4096)
+	if noise.size() <= Store.VERIFIED_WIRE_LIMIT:
+		return false
+	var chunk := noise.slice(0, 768 * 1024)
+	var first := {}
+	var last := {}
+	for i in range(70, 110):
+		var key := Store.slot_key(i)
+		if not Store.write(key, {"i": i, "data": chunk}):
+			return false
+		last = Store.metadata(key, MODE, false)
+		if last.is_empty() or not _bounded():
+			return false
+		if i == 70:
+			first = last
+	var entries := Store._verified_revisions
+	if entries.has(Store._readability_key(first)) or entries[Store._readability_key(last)].is_empty():
+		return false
+	if not entries[Store._readability_key(Store._read_metadata(Store._path("slot-80", "a")))].is_empty():
+		return false
+	for key in ["slot-80", "slot-109"]:
+		if not _damage(Store._path(key, "a"), false) or not Store.metadata(key, MODE, false).is_empty():
+			return false
+	Store._remember_rejected(last)
+	if not _bounded() or entries.has(Store._readability_key(last)):
+		return false
+	if not Store.write("slot-110", {"data": noise}):
+		return false
+	var large := Store.metadata("slot-110", MODE, false)
+	if large.is_empty() or not entries[Store._readability_key(large)].is_empty() or not _bounded():
+		return false
+	print("Verified revision cache ", entries.size(), " entries, ", Store._verified_wire_bytes, " bytes")
+	return _damage(large.path, false) and Store.metadata("slot-110", MODE, false).is_empty()

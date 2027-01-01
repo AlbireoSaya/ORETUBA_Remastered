@@ -30,8 +30,13 @@ const SLOT_CACHE_MAX_SOURCE := 192 * 1024 * 1024
 static var _legacy_slot_cache: Dictionary = {}
 static var _legacy_profile_cache: Dictionary = {}
 
-const VERIFIED_REVISION_LIMIT := 16
+# A scan can visit all 12 quick slots, 6 auto slots and a page of
+# manual slots in succession. Keep their validation results together.
+const VERIFIED_REVISION_LIMIT := 32
+const VERIFIED_WIRE_LIMIT := 2 * 1024 * 1024
+const VERIFIED_WIRE_BUDGET := 16 * 1024 * 1024
 static var _verified_revisions: Dictionary = {}
+static var _verified_wire_bytes := 0
 # Keep the last rejected payload per path until the path has a different
 # rejection. Unrelated readable slots cannot evict this write protection.
 static var _rejected_revisions: Dictionary = {}
@@ -512,7 +517,7 @@ static func _read_candidate(candidate: Dictionary, root: String, custody: Dictio
 	if plan.get(CORRUPT_HISTORY) == true or not _valid_history_container(payload, true, plan):
 		_remember_rejected(candidate)
 		return {}
-	_remember_readable(candidate)
+	_remember_readable(candidate, compressed)
 	if prepare:
 		if plan.has("admitted_prefix") and plan.get("rows") is Rows:
 			var blocks: Array = plan.rows.legacy_block_hints()
@@ -564,13 +569,33 @@ static func _readability_key(candidate: Dictionary) -> String:
 	return "%s:%d:%d:%s" % [candidate.path, candidate.format, candidate.decoded_bytes, candidate.hash.hex_encode()]
 
 
-static func _remember_readable(candidate: Dictionary) -> void:
+# Call under _verified_revisions_mutex.
+static func _forget_readable(key: String) -> void:
+	if _verified_revisions.has(key):
+		_verified_wire_bytes -= _verified_revisions[key].size()
+		_verified_revisions.erase(key)
+
+
+# Only retain small, private buffers already read and authenticated in
+# full. An empty buffer keeps the parser result but requires a fresh hash.
+static func _remember_readable(candidate: Dictionary, wire: PackedByteArray) -> void:
 	var key := _readability_key(candidate)
+	if wire.size() > VERIFIED_WIRE_LIMIT:
+		wire = PackedByteArray()
 	_verified_revisions_mutex.lock()
 	if not _verified_revisions.has(key):
 		if _verified_revisions.size() == VERIFIED_REVISION_LIMIT:
-			_verified_revisions.erase(_verified_revisions.keys()[0])
-		_verified_revisions[key] = true
+			_forget_readable(_verified_revisions.keys()[0])
+		# Drop the oldest buffers first. A bank larger than the byte
+		# budget must not force every subsequent scan to parse it again.
+		if wire.size() > VERIFIED_WIRE_BUDGET - _verified_wire_bytes:
+			for old: String in _verified_revisions:
+				_verified_wire_bytes -= _verified_revisions[old].size()
+				_verified_revisions[old] = PackedByteArray()
+				if wire.size() <= VERIFIED_WIRE_BUDGET - _verified_wire_bytes:
+					break
+		_verified_revisions[key] = wire
+		_verified_wire_bytes += wire.size()
 	_verified_revisions_mutex.unlock()
 
 
@@ -578,7 +603,7 @@ static func _remember_rejected(candidate: Dictionary) -> void:
 	var key := _readability_key(candidate)
 	_verified_revisions_mutex.lock()
 	_rejected_revisions[candidate.path] = key
-	_verified_revisions.erase(key)
+	_forget_readable(key)
 	_verified_revisions_mutex.unlock()
 
 
@@ -590,29 +615,35 @@ static func _is_rejected_revision(candidate: Dictionary) -> bool:
 	return rejected
 
 
-static func _is_verified_revision(candidate: Dictionary) -> bool:
+static func _can_read_revision(candidate: Dictionary) -> bool:
+	# Reopen and compare the current header, length and every byte even
+	# for hot rotation targets. Timestamps never prove readability.
+	var compressed := _read_payload_bytes(candidate, {})
+	if compressed.is_empty():
+		return false
 	var key := _readability_key(candidate)
 	_verified_revisions_mutex.lock()
-	var verified := _verified_revisions.has(key)
+	var rejected: bool = _rejected_revisions.get(candidate.path) == key
+	var verified: Variant = _verified_revisions.get(key)
 	_verified_revisions_mutex.unlock()
-	return verified
-
-
-static func _can_read_revision(candidate: Dictionary) -> bool:
-	var compressed := _verified_payload(candidate)
-	if compressed.is_empty() or _is_rejected_revision(candidate):
+	if rejected:
 		return false
-	if _is_verified_revision(candidate):
+	if verified != null and not verified.is_empty():
+		return compressed == verified
+	if _digest(compressed) != candidate.hash:
+		return false
+	if verified != null:
 		return true
 	var binary := _decoded_payload(candidate, compressed)
-	compressed = PackedByteArray()
+	if compressed.size() > VERIFIED_WIRE_LIMIT:
+		compressed = PackedByteArray()
 	if binary.is_empty():
 		return false
 	var payload := _parse_payload(binary)
 	if payload.is_empty() or not _valid_history_container(payload, true):
 		_remember_rejected(candidate)
 		return false
-	_remember_readable(candidate)
+	_remember_readable(candidate, compressed)
 	return true
 
 
