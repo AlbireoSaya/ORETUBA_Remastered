@@ -84,6 +84,15 @@
 
 用 [界面边界测试](../tools/test_ui_bounds.gd) 的翻页路径另做 6 组窗口对照，比较 `d88d1d58` 与 `9efb77e0`。Linux Xvfb、llvmpipe、640×480。每格单独解码同一张 480×360 的 77,939 字节合成 JPEG，连续向下翻 19 页，每页间隔两帧，末页再等六帧。第 20 页仍存活的缩略图从 120 张降至 6 张，Godot 报告的纹理内存从 99.79 降至 24.66 MiB，进程 RSS 从 441.87 降至 363.82 MiB，均为 6/6 组更低。关闭后两版纹理内存均回到 20.70 MiB。每次翻页的同步调用中位数均约 20.8 ms。此处由内存提供缩略图，未计入存档目录扫描和文件校验。
 
+另用 [存档基准](../tools/bench_slots.gd) 的 `--page-turns` 在 Linux 无头环境中测正式存档界面。写满 120 个手动槽位的 A/B 两代，每份含 24 KiB 随机正文和上文的 JPEG。计时包含读盘、校验、预览、纹理创建调用和界面更新，不含写入、帧间等待和实际绘制。每页核对选中位置、最新档位和可见六格的序号、时间戳与纹理宽度。每进程先取 19 次翻页的中位数，再取 8 个进程的中位数。
+
+| 对照改动 | 首次打开，ms | 翻页，ms | 翻页更快 |
+| --- | ---: | ---: | ---: |
+| `9efb77e0` → `b2aafa98`，复用最新标记并并行解码 | 71.79 → 64.52 | 61.04 → 16.05 | 8/8 |
+| `cf029c52` → `b2aafa98`，只比较并行解码 | 70.79 → 65.46 | 28.24 → 15.65 | 8/8 |
+
+首次打开仍扫描整个存档组，用时波动较大。纯翻页只更新可见记录，最新标记保留上次扫描结果。重新打开、切换分组、编辑和刷新会重查，点击「最新」也会在移动前重查。每页最多使用四个工作线程，纹理仍在主线程创建。这里没有测量图形硬件上的上传时间。
+
 ## 完整 beta1 数据的交付版对照
 
 对照使用前一版选章与分级修复包，箭头右侧为本次交付版。两组使用同一份包含 7,436 个文件的 beta1 运行目录。注入测试入口前，已核对两版 PCK 的摘要、Windows 原程序、DLL 和原始配置，并将 Linux 可执行文件、原生库和 PCK 与交付 ZIP 逐项比对。两端均使用带测试入口的临时 PCK，Windows 还会临时指定启动场景和用户目录。Linux 的计时跳过首次选目录和创建数据入口的过程。Linux 在同一套播放器上分别加载新旧脚本。对照版有一部分索引仅在 Windows 上启用，Linux 的差距也包括启用这些索引带来的收益。Windows 两版都使用这些索引，均运行原始 beta1 程序及其 DLL。Windows 环境为 Wine 10，未测原生 Windows。
@@ -435,6 +444,7 @@ run_perf bench_session.gd
 run_perf bench_session.gd --with-history
 run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
+run_perf test_preferences.gd
 run_perf bench_slots.gd
 run_perf bench_slots.gd --rotate-writes
 run_perf bench_slots.gd --page-turns

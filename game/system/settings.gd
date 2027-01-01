@@ -195,14 +195,16 @@ func apply_settings(values: Dictionary) -> void:
 			_values[key] = incoming if incoming is String and incoming in TitleEndings.IDS else "auto"
 		elif key == "motion_quality":
 			_values[key] = incoming if incoming is String and incoming in OPTIONS.motion_quality else "auto"
-		elif existing is bool and incoming is bool:
-			_values[key] = incoming
-		elif key == "bindings" and Bindings.valid(incoming):
-			_values[key] = incoming.duplicate(true)
+		elif existing is bool:
+			if incoming is bool:
+				_values[key] = incoming
+		elif key == "bindings":
+			if Bindings.valid(incoming):
+				_values[key] = incoming.duplicate(true)
 		elif OPTIONS.has(key):
 			if incoming in OPTIONS[key]:
 				_values[key] = incoming
-		elif (incoming is float or incoming is int) and is_finite(float(incoming)):
+		elif (existing is float or existing is int) and (incoming is float or incoming is int) and is_finite(float(incoming)):
 			var range_spec: Array = LIMITS.get(key,[0,100,1,"%"])
 			var multiplier := 100.0 if range_spec[3] == "%" else 1.0
 			var n := clampf(_shown(key,float(incoming)),range_spec[0],range_spec[1])/multiplier
@@ -211,7 +213,7 @@ func apply_settings(values: Dictionary) -> void:
 			else:
 				_values[key] = 1.0-n if key=="dialogue_transparency" else n
 	# Upgrading a legacy domain must preserve a deliberately disabled reading aid.
-	if values.has("note_mode"):
+	if values.get("note_mode") in OPTIONS.note_mode:
 		_values.dialogue_notes = _values.note_mode != "关闭"
 	elif values.has("dialogue_notes") and not _values.dialogue_notes:
 		_values.note_mode = "关闭"
