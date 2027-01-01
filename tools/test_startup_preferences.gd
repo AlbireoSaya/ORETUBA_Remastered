@@ -44,6 +44,7 @@ func _write_damaged_settings() -> bool:
 	cfg.set_value("formal_ui", "brightness", NAN)
 	cfg.set_value("formal_ui", "motion_art", [])
 	cfg.set_value("formal_ui", "motion_quality", 3)
+	cfg.set_value("formal_ui", "mute_unfocused", {})
 	cfg.set_value("formal_ui", "reduce_motion", "false")
 	cfg.set_value("formal_ui", "quick_count", 12)
 	cfg.set_value("ota_playback", "stop_voice_on_choice", 37)
@@ -58,8 +59,13 @@ func _start(fresh: bool) -> void:
 	_check(title.get_node("Title/Artwork").is_connected("selected", Callable(title, "_select")),
 			"title setup interrupted")
 	var bus := AudioServer.get_bus_index("Master")
-	_check(title.modulate == Color.WHITE and not AudioServer.is_bus_mute(bus)
+	var focused := DisplayServer.get_name() == "headless" or root.has_focus()
+	_check(title.modulate == Color.WHITE and AudioServer.is_bus_mute(bus) != focused
 			and is_equal_approx(db_to_linear(AudioServer.get_bus_volume_db(bus)), .8), "title tint or volume")
+	title.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+	_check(AudioServer.is_bus_mute(bus), "title focus mute")
+	title.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+	_check(not AudioServer.is_bus_mute(bus), "title focus restore")
 	var deadline := Time.get_ticks_msec() + 90000
 	while Time.get_ticks_msec() < deadline:
 		await process_frame
@@ -146,7 +152,8 @@ func _check_player(player: Node, bus: int) -> void:
 			and player._credits_mode == "subtitled_mp4", "Player defaults")
 	_check(player._ota_stop_voice_on_choice == 37 and player._ui.values.quick_count == 12,
 			"valid neighboring preferences lost")
-	_check(panel._volume.value == 80.0 and not AudioServer.is_bus_mute(bus), "Player volume")
+	var focused := DisplayServer.get_name() == "headless" or root.has_focus()
+	_check(panel._volume.value == 80.0 and AudioServer.is_bus_mute(bus) != focused, "Player volume")
 	panel._save_settings()
 	var cfg := ConfigFile.new()
 	_check(cfg.load(PATH) == OK and is_same(cfg.get_value("audio", "master_volume"), 80)
@@ -158,8 +165,44 @@ func _check_player(player: Node, bus: int) -> void:
 	panel._save_settings()
 	player._load_settings()
 	_check(not player._continue_voice and player._credits_mode == "original", "valid reading choices")
+	_check_background_audio(player, bus)
 	panel._volume.value = 0
 	panel._load_settings()
 	_check(panel._volume.value == 0 and AudioServer.is_bus_mute(bus), "explicit mute lost")
 	_check(cfg.load(PATH) == OK and cfg.get_value("display", "borderless") is bool
 			and is_same(cfg.get_value("formal_ui", "quick_count"), 12), "display repair or sibling persistence")
+
+
+func _check_background_audio(player: Node, bus: int) -> void:
+	var hub = player._ui.system_hub
+	var slider = player._settings._volume
+	hub.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+	slider.value = 53
+	_check(AudioServer.is_bus_mute(bus), "background slider unmuted the game")
+	slider.value = 0
+	hub.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+	_check(AudioServer.is_bus_mute(bus), "return to foreground lost zero volume")
+	hub.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+	slider.value = 64
+	_check(AudioServer.is_bus_mute(bus), "raising a zero volume in the background")
+	player._ui.values.mute_unfocused = false
+	hub._update_mute()
+	_check(not AudioServer.is_bus_mute(bus), "disabled background mute")
+	player._ui.values.mute_unfocused = true
+	hub._update_mute()
+	_check(AudioServer.is_bus_mute(bus), "enable mute without changing focus")
+	if not Engine.has_meta(&"wingless_movie_recording"):
+		Engine.set_meta(&"wingless_movie_recording", true)
+		hub._update_mute()
+		_check(not AudioServer.is_bus_mute(bus), "recording unexpectedly silenced")
+		Engine.remove_meta(&"wingless_movie_recording")
+		hub._update_mute()
+		_check(AudioServer.is_bus_mute(bus), "background mute after recording")
+	hub.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+	_check(not AudioServer.is_bus_mute(bus) and is_equal_approx(db_to_linear(AudioServer.get_bus_volume_db(bus)), .64),
+			"return to foreground lost the adjusted volume")
+	AudioServer.set_bus_mute(bus, true)
+	hub.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+	hub.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+	_check(AudioServer.is_bus_mute(bus), "focus stole an existing bus mute")
+	AudioServer.set_bus_mute(bus, false)

@@ -28,6 +28,7 @@ var _opening_mode: String
 var _opening_intent := 0
 var _opening_proof: Dictionary
 var _title_work: RefCounted
+var _master_audio := WindowSettings.MasterVolume.new()
 
 
 func _enter_tree() -> void:
@@ -55,7 +56,8 @@ func _ready() -> void:
 		warm.chart_idle=_chart_idle
 		warm.finish_input=_finish_title_input
 		boot.add_child(warm)
-	WindowSettings.apply_master_volume(WindowSettings.read_master_volume(settings, WindowSettings.FORMAL_MASTER_VOLUME))
+	_master_audio.configure(settings, get_window(), true)
+	_master_audio.set_level(WindowSettings.read_master_volume(settings, WindowSettings.FORMAL_MASTER_VOLUME))
 	var brightness: Variant = settings.get_value("formal_ui", "brightness", 1.0)
 	if (brightness is float or brightness is int) and is_finite(float(brightness)):
 		var tint := clampf(brightness, 0.70, 1.20)
@@ -317,10 +319,11 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_stop_title_sound()
 	if _opening != null:
-		if what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
-			_opening.focus_changed(true)
-		elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
-			_opening.focus_changed(false)
+		if what == NOTIFICATION_WM_WINDOW_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+			var focused := what == NOTIFICATION_WM_WINDOW_FOCUS_IN
+			if is_node_ready() and is_instance_valid(_title) and _title.get_parent() == self:
+				_master_audio.focus_changed(focused)
+			_opening.focus_changed(focused)
 		elif what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused):
 			_opening.clear_input()
 

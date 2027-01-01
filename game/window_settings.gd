@@ -22,6 +22,43 @@ const PRESET_SIZES: Array[Vector2i] = [
 
 @export var use_progress_domain := false
 
+# The title can lose focus long before the player and its sliders exist.
+# Apply the same mute policy when either scene initializes, when focus
+# changes, and when the volume is edited or reloaded in the background.
+class MasterVolume:
+	var focused := true
+	var mute_unfocused := false
+	var _owns_mute := false
+
+	func configure(settings: ConfigFile, window: Window, formal: bool) -> void:
+		focused = DisplayServer.get_name() == "headless" or window.has_focus()
+		mute_unfocused = formal and not is_same(settings.get_value("formal_ui", "mute_unfocused", true), false)
+
+	func _quiet() -> bool:
+		return mute_unfocused and not focused and not Engine.has_meta(&"wingless_movie_recording")
+
+	func set_level(percent: float) -> void:
+		var quiet := _quiet()
+		_owns_mute = quiet and percent > 0
+		var bus := AudioServer.get_bus_index("Master")
+		AudioServer.set_bus_volume_db(bus, linear_to_db(maxf(percent / 100.0, 0.0001)))
+		AudioServer.set_bus_mute(bus, quiet or percent <= 0)
+
+	func focus_changed(active: bool) -> bool:
+		focused = active
+		var quiet := _quiet()
+		var bus := AudioServer.get_bus_index("Master")
+		if quiet and not AudioServer.is_bus_mute(bus):
+			_owns_mute = true
+			AudioServer.set_bus_mute(bus, true)
+		elif not quiet and _owns_mute:
+			_owns_mute = false
+			AudioServer.set_bus_mute(bus, false)
+		return quiet
+
+
+var master_audio := MasterVolume.new()
+
 @onready var _window: Window = get_window()
 @onready var _mode_option: OptionButton = $Card/WindowMode
 @onready var _size_option: OptionButton = $Card/WindowSize
@@ -244,6 +281,7 @@ func _default_volume() -> float:
 func _load_settings() -> void:
 	var settings := ConfigFile.new()
 	settings.load(_settings_file())
+	master_audio.configure(settings, _window, use_progress_domain)
 	_volume.set_value_no_signal(read_master_volume(settings, _default_volume()))
 	_apply_volume(_volume.value)
 	if _startup_windowed_size == Vector2i.ZERO:
@@ -263,13 +301,11 @@ static func read_master_volume(settings: ConfigFile, fallback := 100.0) -> float
 
 
 static func apply_master_volume(value: float) -> void:
-	var bus := AudioServer.get_bus_index("Master")
-	AudioServer.set_bus_volume_db(bus, linear_to_db(maxf(value / 100.0, 0.0001)))
-	AudioServer.set_bus_mute(bus, value <= 0)
+	MasterVolume.new().set_level(value)
 
 
 func _apply_volume(value: float) -> void:
-	apply_master_volume(value)
+	master_audio.set_level(value)
 	$Card/VolumePercent.text = "%d%%" % roundi(value)
 
 

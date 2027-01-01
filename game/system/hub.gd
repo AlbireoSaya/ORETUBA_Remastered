@@ -23,7 +23,6 @@ var _auto_choice := ""
 var _failed_auto := ""
 var _auto_retry_ms := 0
 var _pending := {}
-var _mute_owner := false
 var _suppressed := {}
 var _was_focused := true
 var _saved_counter := 0
@@ -56,6 +55,7 @@ const Output = preload("res://system/visual_options.gd")
 func bind_player(interface) -> void:
 	ui = interface
 	host = ui.host
+	_was_focused = host._settings.master_audio.focused
 	motion = Motion.new()
 	add_child(motion)
 	motion.host = host
@@ -456,14 +456,9 @@ func _notification(what: int) -> void:
 func _update_mute() -> void:
 	if ui == null or ui.values.is_empty():
 		return
-	var mute: bool = ui.values.mute_unfocused and not _was_focused and not Engine.has_meta(&"wingless_movie_recording")
-	var bus := AudioServer.get_bus_index("Master")
-	if mute and not AudioServer.is_bus_mute(bus):
-		_mute_owner = true
-		AudioServer.set_bus_mute(bus,true)
-	elif not mute and _mute_owner:
-		AudioServer.set_bus_mute(bus,float(ui.values.master_volume)<=0)
-		_mute_owner = false
+	var master = host._settings.master_audio
+	master.mute_unfocused = ui.values.mute_unfocused
+	var mute: bool = master.focus_changed(_was_focused)
 	if mute and is_instance_valid(ui.preferences):
 		ui.preferences._audition.stop()
 	FX.sync_mix()
