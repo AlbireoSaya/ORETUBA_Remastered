@@ -3162,16 +3162,33 @@ func _complete_14a_scskip(action: Dictionary, receipt: Dictionary) -> Dictionary
 
 var _native_eye_ready: Dictionary = {}
 var _native_eye_g864_first: Dictionary = {}
+var _native_eye_sites: Dictionary[String, PackedFloat64Array] = {}
 
 
 func _note_native_ot_eyecatch_predecessor(action: Dictionary, receipt: Dictionary) -> void:
-	if not _ready or _reference.get("source") != "OT":
+	if not _ready or _reference.get("source") != "OT" or receipt.get("program_id") != action.get("id"):
 		return
-	var recipe: Dictionary = _native_eye_script.recipe_for(DataPaths.root(), _reference.scene)
-	if recipe.is_empty() or receipt.get("program_id") != action.get("id"):
+	var skipped: bool = receipt.get("status") == "ot_stage_approx_guard_skipped"
+	var site: Dictionary = action.get("origin", {}).get("site", {})
+	var pc: Variant = site.get("offset")
+	if site.get("coordinate") != "SOB_CODE" or not (pc is float or pc is int):
 		return
+	if not skipped and (receipt.get("status") != "ot_stage_approx_complete" or site.get("callee") != 105816):
+		return
+	# Only rule out unrelated offsets. Even after a hit, read and
+	# authenticate the current recipe before accepting a predecessor.
+	var scene: String = _reference.scene
+	if _native_eye_sites.has(scene) and float(pc) not in _native_eye_sites[scene]:
+		return
+	var recipe: Dictionary = _native_eye_script.recipe_for(DataPaths.root(), scene)
+	if recipe.is_empty():
+		return
+	if not _native_eye_sites.has(scene):
+		var sites := PackedFloat64Array(_native_eye_script.retained_pair(recipe))
+		sites.append(recipe.before_pc)
+		_native_eye_sites[scene] = sites
 	var current := {"epoch":_epoch,"visit_id":_visit_id,"scene":_reference.scene,"before":recipe.before}
-	if receipt.get("status") == "ot_stage_approx_guard_skipped":
+	if skipped:
 		var offset: int = _native_eye_script.retained_site(recipe, action)
 		if offset < 0 or _state.ot.get("flags", {}).get("864") != 0:
 			return
@@ -3182,10 +3199,7 @@ func _note_native_ot_eyecatch_predecessor(action: Dictionary, receipt: Dictionar
 			_native_eye_g864_first = {}
 			_native_eye_ready = current.merged({"retained_G864_zero":true})
 		return
-	if receipt.get("status") != "ot_stage_approx_complete" or action.get("id") != recipe.before:
-		return
-	var site: Dictionary = action.get("origin", {}).get("site", {})
-	if site.get("coordinate") != "SOB_CODE" or site.get("offset") != recipe.before_pc or site.get("callee") != 105816:
+	if action.get("id") != recipe.before or pc != recipe.before_pc:
 		return
 	if not _native_eye_script.retained_pair(recipe).is_empty():
 		_state.ot["flags"]["864"] = 0
@@ -3194,6 +3208,16 @@ func _note_native_ot_eyecatch_predecessor(action: Dictionary, receipt: Dictionar
 
 func _offer_native_ot_eyecatch(next: Dictionary, inline := false) -> bool:
 	if not _ready or _product != "main" or _legacy_ot_view or not _normal_source_origin_known or _replay_active():
+		return false
+	# A current predecessor is necessary for both dispatch paths. Reject
+	# unrelated cues before opening the file, then verify the recipe as usual.
+	if (_native_eye_ready.get("epoch") != _epoch or _native_eye_ready.get("visit_id") != _visit_id
+			or _native_eye_ready.get("scene") != _reference.get("scene") or not _native_eye_ready.has("before")
+			or (inline and _native_eye_ready.before != next.get("id"))
+			or (not inline and not next.has("approx_chain"))):
+		return false
+	var old: Dictionary = _state.get("ot", {}).get("native_eyecatch_return", {})
+	if old.get("epoch") == _epoch and old.get("visit_id") == _visit_id and old.get("scene") == _reference.scene:
 		return false
 	var recipe: Dictionary = (_native_eye_script.inline_parent_at(DataPaths.root(), _reference.get("scene"), next) if inline
 		else _native_eye_script.parent_at(DataPaths.root(), _reference.get("scene"), next))
@@ -3205,9 +3229,6 @@ func _offer_native_ot_eyecatch(next: Dictionary, inline := false) -> bool:
 		return false
 	var flags: Dictionary = _state.get("ot", {}).get("flags", {})
 	if flags.get("892") != 0 or not flags.get("905") is int or not flags.get("914") is int or not flags.get("915") is int:
-		return false
-	var old: Dictionary = _state.ot.get("native_eyecatch_return", {})
-	if old.get("epoch") == _epoch and old.get("visit_id") == _visit_id and old.get("scene") == recipe.scene:
 		return false
 	if retained and (not flags.get("864") is int or flags["864"] != 0):
 		return false

@@ -62,6 +62,19 @@
 
 每组结束后回读四个历史书签，核对各自的已读数量和其他篇章的记录，另校验后续事件和进度的合并摘要。附加标记为合成数据，最大一档用于压力测试。恢复起点、回读校验、磁盘存档、画面呈现和播放都不计时。
 
+### 本篇长段推进和转场
+
+[转场测试](../tools/test_ot_eyecatch.gd) 通过舞台回执检查 87 个本篇转场和 79 组条件跳过。每个会话仅记录已核对场景中可能触发转场的原指令位置。未命中时可以直接排除，命中时仍要读取当前文件，校验摘要并核对来源、访问编号、标志和动作顺序。测试还会把临时副本中的字段换成等长字符串，检查首次判定和后续派发都拒绝改动，恢复原文件后重新通过。
+
+[本篇推进基准](../tools/bench_ot_session.gd) 从 6 个全年龄入口出发，每处至多推进 1,400 次，遇到选项或分级提示即停。使用脚本合成舞台回执和子场景返回，不播放音视频。完整回执组推进 6,145 次，触发 8 次转场。加 `--minimal-receipt` 时只回传成功状态，推进 6,055 次，不触发转场。两组分别逐步编码事件、会话状态和进度，校验包含末状态的合并摘要。仅在计算摘要时把每次恢复的随机会话编号和令牌中的同一编号替换为相应序号。只计 `advance` 和 `complete`，排除启动、读档、构造回执和结果校验。
+
+以 `00bd7148` 为基线，使用 Godot 4.7.2 无头模式和完整回执，在每个平台交替交换先后顺序，运行 5 对独立进程。两边每次均推进 6,145 步并触发 8 次转场，逐步摘要一致。下表取 5 次测量的中位数，各平台 5 对的累计耗时均下降。这组数据反映脚本处理开销，不计渲染或媒体播放。
+
+| 平台 | 累计耗时（秒） | 单步中位数（毫秒） | 单步 P95（毫秒） |
+|---|---:|---:|---:|
+| Linux x86-64 | 99.37 → 6.27 | 1.371 → 0.744 | 59.940 → 1.850 |
+| Windows x64 / Wine 10 | 98.90 → 7.41 | 1.112 → 0.827 | 61.418 → 2.384 |
+
 ### 长历史首次导出
 
 [历史基准](../tools/bench_history.gd) 用 `--export-blocks` 比较主线与 `aa4052ca`。每个片段含一个编号和一个布尔值，计时只覆盖首次封装。随后再次导出，检查结果相同，并按编号读回每个片段。每档运行 10 组。
@@ -636,6 +649,9 @@ run_perf bench_history.gd --export-blocks
 run_perf test_session_hooks.gd --stress-session-hooks
 run_perf bench_session.gd
 run_perf bench_session.gd --with-history
+run_perf test_ot_eyecatch.gd
+run_perf bench_ot_session.gd
+run_perf bench_ot_session.gd --minimal-receipt
 run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
 run_perf test_player_storage.gd --without-intro --continue-refresh
