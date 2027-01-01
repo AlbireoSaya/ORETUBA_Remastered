@@ -85,6 +85,11 @@ func _process(_dt: float) -> void:
 		queue_redraw()
 	set_process(_paint._job != null or not _paint._queue.is_empty())
 
+func can_idle() -> bool:
+	# _align_lights packs visible beacons at the start of the pool. They
+	# animate via shader TIME even when the camera and cards are unchanged.
+	return not is_processing() and (_steady or _lights.is_empty() or not _lights[0].visible)
+
 func ratio() -> float:
 	return _zoom / DEFAULT_ZOOM
 

@@ -168,12 +168,13 @@ func _resume_draws(_event: InputEvent = null) -> void:
 		OS.low_processor_usage_mode = false
 
 
-# Only the static seven-button title can let Godot skip unchanged frames.
+# The static title and its settled flow chart can skip unchanged frames.
 # Keep ticking at the configured rate. Loading rings use shader TIME, and
 # captures, transitions and title paintings require actual draw callbacks.
 func _title_draws(now: int) -> void:
 	if host._playing or not host._title_data_initialized or not host._available \
-			or host._overlay != null or host._confirm.visible or host._progress_modes.busy \
+			or (host._overlay != null and (host._overlay != host._navigation or not host._navigation.can_idle_flow())) \
+			or host._confirm.visible or host._progress_modes.busy \
 			or not ui.artwork.is_visible_in_tree() or not host._motion_bridge._title_id.is_empty() \
 			or host._quick_load_owner != 0 or ui.pending_quick_load != null \
 			or host.has_node("SystemSheet") or get_window().has_meta(&"wingless_maker") \

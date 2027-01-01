@@ -155,6 +155,10 @@ func set_flow_data(provider: Object) -> void:
 func is_open() -> bool:
 	return is_visible_in_tree()
 
+func can_idle() -> bool:
+	# Leave choice highlights and directory text input on the full draw loop.
+	return is_open() and _canvas.can_idle() and (not _sheets.visible or _sheets.mode == "Guide")
+
 func active_page_id() -> String:
 	return _active_page
 

@@ -265,6 +265,12 @@ func _flow_can_locate() -> bool:
 	return _mode == "flow" and not _restoring and not has_confirmation()
 
 
+func can_idle_flow() -> bool:
+	# The guide sheet retains a finished read until selection or dismissal.
+	return _flow_can_locate() and not _preview.visible and _map_worker == null \
+		and (_guide_worker == null or not _guide_worker.is_alive()) and _flow_screen.can_idle()
+
+
 func _flow_location(page_id: String, slot_id: String) -> Dictionary:
 	if slot_id.is_empty():
 		return {}

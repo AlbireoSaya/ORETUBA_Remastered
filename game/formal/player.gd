@@ -207,6 +207,7 @@ var _action_token: Variant = null
 var _confirmation_task: Callable
 var _overlay: Control
 var _prior_focus: Control
+var _covered_title_layer := 0
 var _slot_mode := ""
 var _storage_busy := false
 var _restored_slot_row := {}
@@ -1309,6 +1310,10 @@ func _open_title_flow(page := "") -> void:
 	_overlay = _navigation
 	FX.cue("paper")
 	_ui.feedback.hide()
+	# FlowBackground covers the viewport. Keep title visibility, focus and
+	# brightness state intact while omitting its artwork from the draw list.
+	_covered_title_layer = _title.visibility_layer
+	_title.visibility_layer = 0
 	_navigation.open_flow(page)
 
 
@@ -3069,6 +3074,9 @@ func _open_navigation(flow: bool) -> void:
 
 
 func _navigation_closed() -> void:
+	if _covered_title_layer != 0:
+		_title.visibility_layer = _covered_title_layer
+		_covered_title_layer = 0
 	if _overlay == _navigation:
 		_finish_overlay()
 
