@@ -2,6 +2,7 @@ extends SceneTree
 ## Use a generated texture and observe playback commands without a decoder.
 const Viewer := preload("res://gallery/viewer.gd")
 const Photo := preload("res://formal/ui/ending/photo.gd")
+const Paper := preload("res://formal/ui/ending/paper.gd")
 const MODIFIERS := ["ctrl_pressed", "alt_pressed", "meta_pressed"]
 var _errors := 0
 
@@ -75,10 +76,54 @@ func _run() -> void:
 	photo.free()
 	_check_viewer(gallery)
 	gallery.free()
+	await _check_focus()
 	for i in 5:
 		await process_frame
 	print("Gallery input ", "PASS" if not _errors else "FAIL")
 	quit(0 if not _errors else 1)
+
+
+func _check_focus() -> void:
+	var page := Control.new()
+	root.add_child(page)
+	page.modulate.a = 0
+	var first := Button.new()
+	var last := Button.new()
+	var sheet := Button.new()
+	page.add_child(first)
+	page.add_child(last)
+	page.add_child(sheet)
+	Paper.start_focus(first)
+	last.grab_focus()
+	await process_frame
+	_check(last.has_focus(), "deferred request stole manual focus")
+	sheet.grab_focus()
+	Paper.start_focus(last)
+	Paper.start_focus(first)
+	await process_frame
+	_check(first.has_focus(), "newest request")
+	Paper.start_focus(last)
+	sheet.grab_focus()
+	await process_frame
+	_check(sheet.has_focus(), "sheet lost focus")
+	sheet.grab_focus()
+	Paper.start_focus(first)
+	first.hide()
+	await process_frame
+	_check(sheet.has_focus(), "hidden target")
+	sheet.grab_focus()
+	Paper.start_focus(last)
+	last.free()
+	await process_frame
+	_check(sheet.has_focus(), "retired target")
+	page.free()
+	var transient := SubViewport.new()
+	root.add_child(transient)
+	var button := Button.new()
+	transient.add_child(button)
+	Paper.start_focus(button)
+	transient.free()
+	await process_frame
 
 
 func _check_viewer(gallery: Listing) -> void:

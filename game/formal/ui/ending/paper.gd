@@ -59,15 +59,28 @@ static func art(parent: Control, texture: Texture2D, bounds:Rect2, covered:=true
 static func seal(parent:Control,key:String,bounds:Rect2) -> void:
 	art(parent,H.sticker(key if key in SHORT else "bird"),bounds,false)
 
+const PENDING_FOCUS := &"_wingless_pending_focus"
+
 static func start_focus(node:Control) -> void:
 	if is_instance_valid(node) and node.is_visible_in_tree():
-		_focus_when_ready.call_deferred(weakref(node))
+		var viewport := node.get_viewport()
+		var current := viewport.gui_get_focus_owner()
+		var request: WeakRef = weakref(node)
+		viewport.set_meta(PENDING_FOCUS, request)
+		_focus_when_ready.call_deferred(weakref(viewport), request, current.get_instance_id() if current else 0)
 
-static func _focus_when_ready(ref:WeakRef) -> void:
-	# A sheet can disable the page between scheduling and drawing the focus.
+static func _focus_when_ready(owner:WeakRef,ref:WeakRef,previous:int) -> void:
+	# The newest request wins, unless the player has already moved focus.
+	var viewport := owner.get_ref() as Viewport
+	if viewport == null or not viewport.has_meta(PENDING_FOCUS) or viewport.get_meta(PENDING_FOCUS) != ref:
+		return
+	viewport.remove_meta(PENDING_FOCUS)
+	var current := viewport.gui_get_focus_owner()
+	if current != null and current.get_instance_id() != previous:
+		return
 	var node:=ref.get_ref() as Control
 	if is_instance_valid(node) and node.is_visible_in_tree() and not node.is_queued_for_deletion() \
-			and node.get_focus_mode_with_override()!=Control.FOCUS_NONE:
+			and node.get_viewport()==viewport and node.get_focus_mode_with_override()!=Control.FOCUS_NONE:
 		node.grab_focus()
 
 const Album=preload("res://gallery/album.gdshader")
