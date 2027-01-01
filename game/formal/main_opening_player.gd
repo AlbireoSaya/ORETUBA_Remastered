@@ -341,6 +341,12 @@ func focus_changed(focused: bool) -> void:
 			_cinema_gestures[gesture] = {}
 
 
+func joy_connection_changed(device: int, connected: bool) -> void:
+	if not connected:
+		Gesture.clear_joypad(_held, device)
+		Gesture.clear_joypad(_cinema_gestures, device)
+
+
 func consume_input(event: InputEvent) -> bool:
 	_audio.observe(event)
 	_effects.observe(event)

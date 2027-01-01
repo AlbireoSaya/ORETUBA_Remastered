@@ -24,3 +24,11 @@ static func physical_key(event: InputEvent) -> String:
 	if event is InputEventScreenTouch:
 		return "touch-%s-%s" % [event.device, event.index]
 	return ""
+
+
+static func clear_joypad(gestures: Dictionary, device: int) -> void:
+	# Match the complete device part, so dropping pad 1 leaves pad 10 alone.
+	var prefix := "joy-%d-" % device
+	for key: String in gestures.keys():
+		if key.begins_with(prefix):
+			gestures.erase(key)

@@ -345,6 +345,21 @@ func accept_title_data(work: RefCounted) -> void:
 		_stage_title_history()
 
 
+func _enter_tree() -> void:
+	Input.joy_connection_changed.connect(_joy_connection_changed)
+
+
+func _joy_connection_changed(device: int, connected: bool) -> void:
+	if connected:
+		return
+	CinemaGesture.clear_joypad(_held_gestures, device)
+	CinemaGesture.clear_joypad(_cinema_gestures, device)
+	CinemaGesture.clear_joypad(_np_device_gestures, device)
+	CinemaGesture.clear_joypad(_age_gestures, device)
+	if is_instance_valid(_ui) and is_instance_valid(_ui.system_hub):
+		_ui.system_hub.release_joypad(device)
+
+
 func _ready() -> void:
 	H12Canvas.install(self)
 	if _session == null:
@@ -671,6 +686,7 @@ func _configure_session(data_root: String) -> void:
 
 
 func _exit_tree() -> void:
+	Input.joy_connection_changed.disconnect(_joy_connection_changed)
 	Storage.Domain.finish_autosave(true,false)
 	_progress_modes.shutdown()
 	if _title_preparation != null:

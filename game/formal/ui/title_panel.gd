@@ -8,8 +8,54 @@ const PRELUDE := "prelude-intake"
 
 const H := preload("res://formal/ui/h12.gd")
 const Canvas := preload("res://formal/ui/h12_canvas.gd")
+var _pad_button: Button
+var _pad_device := -1
 @onready var _sheet := Panel.new()
+
+
+func _enter_tree() -> void:
+	Input.joy_connection_changed.connect(_joy_connection_changed)
+
+
+func _exit_tree() -> void:
+	Input.joy_connection_changed.disconnect(_joy_connection_changed)
+
+
+func _watch_accept(button: Button) -> void:
+	button.gui_input.connect(_remember_accept.bind(button))
+	button.button_up.connect(_forget_accept.bind(button))
+
+
+func _remember_accept(event: InputEvent, button: Button) -> void:
+	if event is InputEventJoypadButton and event.is_action_pressed("ui_accept") and not button.button_pressed:
+		_pad_button = button
+		_pad_device = event.device
+
+
+func _forget_accept(button: Button) -> void:
+	if _pad_button == button:
+		_pad_button = null
+		_pad_device = -1
+
+
+func _joy_connection_changed(device: int, connected: bool) -> void:
+	if connected or device != _pad_device:
+		return
+	_pad_device = -1
+	if not is_instance_valid(_pad_button):
+		return
+	var button := _pad_button
+	_pad_button = null
+	if button.button_pressed and button.has_focus():
+		# Cancel the press without activating the item. Startup waits for
+		# all buttons to be up before reparenting the title into Player.
+		button.release_focus()
+		button.grab_focus()
+
+
 func _ready() -> void:
+	for button: Button in find_children("*", "Button", true, false):
+		_watch_accept(button)
 	if get_parent() is Control:
 		Canvas.install(get_parent())
 	$Card/Name.text="选择篇目"
@@ -144,6 +190,7 @@ func set_products(entries: Array[Dictionary], disabled: bool) -> void:
 		var button: Button = _buttons.get(id)
 		if button == null:
 			button = Button.new()
+			_watch_accept(button)
 			H.button(button,"normal",28)
 			button.custom_minimum_size.y = 76
 			button.add_theme_font_override("font",H.tracked(H.face_for("hui"),2))

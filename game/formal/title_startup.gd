@@ -31,6 +31,7 @@ var _title_work: RefCounted
 
 
 func _enter_tree() -> void:
+	Input.joy_connection_changed.connect(_opening.joy_connection_changed)
 	_opening.request_resources()
 
 
@@ -326,6 +327,7 @@ func _take_player() -> Node:
 
 
 func _exit_tree() -> void:
+	Input.joy_connection_changed.disconnect(_opening.joy_connection_changed)
 	if _staged_player != null:
 		_staged_player.free()
 		_staged_player = null

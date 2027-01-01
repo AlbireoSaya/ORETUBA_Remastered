@@ -563,6 +563,7 @@ run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
 run_perf test_startup_preferences.gd --without-intro
 run_perf test_startup_preferences.gd --without-intro --fresh-exit
+run_perf test_joypad_disconnect.gd --without-intro
 run_perf test_port_screenshot.gd
 run_perf bench_slots.gd
 run_perf bench_slots.gd --rotate-writes

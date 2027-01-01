@@ -968,6 +968,14 @@ func _forward_skip(source: InputEvent) -> void:
 	host._input(key)
 	_redirect = false
 
+func release_joypad(device: int) -> void:
+	# Disconnects may arrive without a matching button-up. Negative button
+	# IDs distinguish controllers from remapped keys on the same device.
+	for id: Vector3i in _skip_holds.keys():
+		if id.x == device and id.y < 0:
+			_retire_skip(id, false)
+
+
 func _release_skip(event: InputEvent) -> bool:
 	if _redirect or _skip_holds.is_empty() or (event.is_pressed() and not event.is_canceled()):
 		return false
