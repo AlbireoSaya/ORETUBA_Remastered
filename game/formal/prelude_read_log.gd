@@ -13,7 +13,7 @@ var _rows := Rows.new()
 var _ids: Dictionary = {}
 var _first_by_node: Dictionary = {}
 var _internal_lines: Dictionary = {}
-var _nodes: Dictionary = {}
+var _last_by_node: Dictionary = {}
 var _dirty := false
 
 
@@ -26,7 +26,11 @@ func size() -> int:
 
 
 func has_node(id: String) -> bool:
-	return _nodes.has(id)
+	return _last_by_node.has(id) and InternalRead.label(id).is_empty()
+
+
+func last_index(node: String) -> int:
+	return _last_by_node.get(node, -1)
 
 
 func has_node_checkpoint(id: String) -> bool:
@@ -57,10 +61,9 @@ func note(reference: Dictionary, view: Dictionary, expected_source_sha: String) 
 	if not _rows.append(row):
 		return false
 	_ids[id] = index
+	_last_by_node[node] = index
 	if internal:
 		_internal_lines[identity] = true
-	else:
-		_nodes[node] = true
 	if not checkpoint.is_empty() and not _first_by_node.has(node):
 		_first_by_node[node] = index
 	_dirty = true
@@ -120,13 +123,17 @@ func load_records(picture_sources: Dictionary) -> bool:
 	var saved := Storage.read(KEY, _mode)
 	if saved.is_empty():
 		return not Storage.has_revision(KEY, _mode)
+	return _restore_records(saved, picture_sources)
+
+
+func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 	if saved.get("schema") != SCHEMA:
 		return false
 	var archive: RefCounted = Rows.open(saved.get("rows"))
 	if archive == null:
 		return false
 	var ids := {}
-	var nodes := {}
+	var last := {}
 	var first := {}
 	var internal_lines := {}
 	var rejected := []
@@ -152,13 +159,13 @@ func load_records(picture_sources: Dictionary) -> bool:
 				rejected.append(i)
 				continue
 			internal_lines[identity] = true
-			ids[id] = i
-			continue
-		if not picture_sources.has(node):
+		elif not picture_sources.has(node):
 			return false
+		# Count only admitted rows, including when older internal rows are
+		# dropped and the archive is compacted below.
+		last[node] = ids.size()
 		ids[id] = i
-		nodes[node] = true
-		if not first.has(node) and _matches(row.checkpoint, node, row.step, picture_sources[node]):
+		if not internal and not first.has(node) and _matches(row.checkpoint, node, row.step, picture_sources[node]):
 			first[node] = i
 	if not rejected.is_empty():
 		var usable := Rows.new()
@@ -179,7 +186,7 @@ func load_records(picture_sources: Dictionary) -> bool:
 	_rows = archive
 	_ids = ids
 	_internal_lines = internal_lines
-	_nodes = nodes
+	_last_by_node = last
 	_first_by_node = first
 	_dirty = false
 	return true

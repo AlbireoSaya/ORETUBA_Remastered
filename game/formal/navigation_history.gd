@@ -61,6 +61,7 @@ var _observed_pairs: Dictionary = {}
 var _row_archive := Rows.new()
 var _rows: Dictionary = {}
 var _order: Array[String] = []
+var _last_row_by_node := {}
 var _recent_read_chapters := {}
 var _frames: Dictionary = {}
 var _frame_candidates: Dictionary = {}
@@ -192,15 +193,17 @@ func note_line(event_epoch: String, item: Dictionary, bookmark: Dictionary) -> b
 	if not _matching_bookmark(bookmark, node_id) or not _matching_line(runtime, step, body):
 		return false
 	var chapter: String = _chapter_directory.location(node_id, runtime).get("node_id", node_id) if _chapter_directory != null else node_id
-	_note_latest_read(chapter)
 	var row_id := JSON.stringify([epoch, visit_id, node_id, step])
 	if _rows.has(row_id):
+		_note_latest_read(chapter)
 		return true
 	var packed := _pack_bookmark(bookmark)
-	_record_line(row_id, {"id": row_id, "node_id": node_id, "step": step,
+	if not _record_line(row_id, {"id": row_id, "node_id": node_id, "step": step,
 		"segment": JSON.stringify([epoch, visit_id]), "speaker": speaker,
-		"text": body, "bookmark": packed})
-	if _chapter_directory != null and _rows.has(row_id) and _members.has(node_id) and not _visits.has(node_id):
+		"text": body, "bookmark": packed}):
+		return false
+	_note_latest_read(chapter)
+	if _chapter_directory != null and _members.has(node_id) and not _visits.has(node_id):
 		# A source engine may publish its first stable checkpoint at the
 		# first fully displayed line. Preserve the actual visit snapshot.
 		_record_visit(node_id, {"title": _chapter_directory.title(node_id, runtime), "bookmark": packed})
@@ -563,22 +566,30 @@ func _note_latest_read(node: String) -> void:
 
 
 func latest_read_chapter(candidates: Dictionary) -> String:
+	if candidates.is_empty():
+		return ""
 	var recent := _recent_read_chapters.keys()
 	recent.reverse()
 	for node: String in recent:
 		if candidates.has(node) and (_frames.has(node) or _prelude_lines.has(node) or _prelude_log.has_node(node)):
 			return node
-	# The original archives each retain their own insertion order. Prelude and
-	# the formal line archive have no common clock in old progress.
-	for index in range(_order.size() - 1, -1, -1):
-		var row: Variant = JSON.parse_string(_order[index])
-		if row is Array and row.size() == 4 and candidates.has(row[2]) and _frames.has(row[2]):
-			return row[2]
-	for index in range(_prelude_log.size() - 1, -1, -1):
-		var node: String = _prelude_log.entry(index).get("node_id", "")
-		if candidates.has(node):
-			return node
-	return ""
+	# Old progress has no common clock. Keep formal rows ahead of Prelude
+	# without parsing every line ID or decompressing the Prelude archive.
+	var latest := -1
+	var chapter := ""
+	for node: String in candidates:
+		var index: int = _last_row_by_node.get(node, -1)
+		if index > latest and _frames.has(node):
+			latest = index
+			chapter = node
+	if latest >= 0:
+		return chapter
+	for node: String in candidates:
+		var index := _prelude_log.last_index(node)
+		if index > latest:
+			latest = index
+			chapter = node
+	return chapter
 
 
 func log_entry(index: int, with_title := true) -> Dictionary:
@@ -909,6 +920,7 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 	var requested_row := {}
 	var stage_row_index := adopt_blocks and _rows.is_empty() and _frames.is_empty() and _frame_candidates.is_empty()
 	var archived_order: Array[String] = []
+	var archived_last := {}
 	var archived_frames := {}
 	var archived_candidates := {}
 	var row_ends: PackedInt32Array = rows.sealed_block_ends() if certify_prefix else PackedInt32Array()
@@ -934,12 +946,14 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 			if stage_row_index:
 				stage_row_index = false
 				archived_order.clear()
+				archived_last.clear()
 				archived_frames.clear()
 				archived_candidates.clear()
 		else:
 			first_row_by_id[id] = index
 			if stage_row_index:
 				archived_order.append(id)
+				archived_last[row.node_id] = index
 				_record_preview(archived_frames, archived_candidates, id, row)
 	rows.finish_verification()
 	if part_reader != null:
@@ -969,7 +983,7 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 		"aya_01e_seen": aya_seen, RECENT_READ_KEY: recent.duplicate()}
 	if stage_row_index:
 		plan.row_index = {"archive": rows, "by_id": first_row_by_id, "order": archived_order,
-			"frames": archived_frames, "candidates": archived_candidates}
+			"last_by_node": archived_last, "frames": archived_frames, "candidates": archived_candidates}
 		if certify_prefix:
 			plan.admitted_prefix = {"rows": rows.sealed_blocks(), "row_part_limits": row_part_limits,
 				"parts": part_reader.blocks.duplicate(true), "visits": visit_proof}
@@ -1053,6 +1067,7 @@ func commit_prepared_history(plan: Dictionary) -> void:
 			and not plan.has("verified_row_repair")):
 		_rows = row_index.by_id
 		_order = row_index.order
+		_last_row_by_node = row_index.last_by_node
 		_frames = row_index.frames
 		_frame_candidates = row_index.candidates
 		if adopt_parts and plan.has("admitted_prefix"):
@@ -1102,15 +1117,17 @@ func _record_visit(node_id: String, visit: Dictionary) -> bool:
 	return true
 
 
-func _record_line(row_id: String, row: Dictionary, index := -1) -> void:
+func _record_line(row_id: String, row: Dictionary, index := -1) -> bool:
 	if index == -1:
 		index = _row_archive.size()
 		if not _row_archive.append(row):
 			push_error("Cannot retain the read line in the navigation archive")
-			return
+			return false
 	_rows[row_id] = index
 	_order.append(row_id)
+	_last_row_by_node[row.node_id] = index
 	_record_preview(_frames, _frame_candidates, row_id, row)
+	return true
 
 
 static func _record_preview(best_frames: Dictionary, candidates: Dictionary, row_id: String, row: Dictionary) -> void:
