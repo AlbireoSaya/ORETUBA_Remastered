@@ -478,6 +478,10 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 
 新建档案的存档目录缺失或完全空白时，首帧就会禁用「继续游戏」，避免按方向键选到稍后会被禁用的按钮。Linux 两个独立样例中，从菜单出现到禁用的等待时间分别由 2.73 秒、2.30 秒缩短到首帧。后台准备开始时再次检查，在此期间写入的存档仍由正式读取器核验。对损坏槽位、旧存档目录或无法确认的路径不提前判空。可在全新用户目录执行 `run_perf test_title_exit.gd --empty-menu` 检查首帧。
 
+## 启动设置与旧档导入
+
+[启动设置测试](../tools/test_startup_preferences.gd) 用独立用户目录检查标题交接前后的音量、亮度、内容分级及阅读偏好。无效字段按项处理，保留同一文件中的有效选择。加上 `--fresh-exit` 时，测试从未修改过的档案发出关窗信号，确认不会提前生成 `settings.cfg` 阻止导入旧设置，然后检查主动调至 100% 和 80% 都能保存。
+
 ## 标题加载中退出
 
 标题有时会提前创建玩家场景，等待资料准备完成后再挂入场景树。若在这段时间退出，原实现会留下 25 个无父节点的对象。现在等到场景准备挂接这些控件时再创建它们。[退出回归](../tools/test_title_exit.gd) 的 `--staged-player` 用例固定了这个时序。Linux 编辑器的孤立节点计数在退出前后均为零，未再出现相关渲染资源泄漏警告。
@@ -511,6 +515,9 @@ run_perf() {
     cat "$profile/engine.log" || return 1
     if grep -Eq 'ERROR:|WARNING:|leaked|invalid UID|FAIL' "$profile/engine.log"; then
         return 1
+    fi
+    if [ "$script" = test_startup_preferences.gd ]; then
+        grep -q '^Startup preferences PASS' "$profile/engine.log" || return 1
     fi
     return "$status"
 }
@@ -554,6 +561,8 @@ run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
 run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
+run_perf test_startup_preferences.gd --without-intro
+run_perf test_startup_preferences.gd --without-intro --fresh-exit
 run_perf test_port_screenshot.gd
 run_perf bench_slots.gd
 run_perf bench_slots.gd --rotate-writes

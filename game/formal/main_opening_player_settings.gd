@@ -11,6 +11,7 @@ const PLAYBACK_DEFAULTS := {
 const REFERENCE_AUDIO_DEFAULTS := {
 	"mode": "reference_approximate", "H9_3_2": 1, "H9_3_6": 256, "H9_0_13": 0, "app_EB8": 1,
 }
+const SOURCE_WORDS := ["H9_3_2", "H9_3_6", "H9_0_13", "app_EB8"]
 
 
 static func load_playback(settings: ConfigFile, playback: Dictionary) -> void:
@@ -36,17 +37,25 @@ static func reference_audio(settings: ConfigFile, loaded: bool) -> Dictionary:
 		for field: String in RefAudioContext.SETTINGS_FIELDS:
 			if settings.has_section_key(RefAudioContext.SECTION, field):
 				result[field] = settings.get_value(RefAudioContext.SECTION, field)
-		for field: String in ["H9_3_2", "H9_3_6", "H9_0_13", "app_EB8"]:
+		for field: String in SOURCE_WORDS:
 			if settings.has_section_key("ot_source_se", field):
 				result[field] = settings.get_value("ot_source_se", field)
+		# Invalid explicit values must still fail validation. Keep their types
+		# safe for downstream comparisons, including the mixed audio path.
+		if not result.mode is String:
+			result.mode = "off"
+		for field: String in SOURCE_WORDS:
+			var value: Variant = result[field]
+			if not (value is int or value is float) or not is_finite(float(value)):
+				result[field] = -1
 	return result
 
 
 static func configure_reference_effects(context: RefEffectContext, settings: ConfigFile, modifier: Variant) -> bool:
 	# Preserve an explicitly supplied native whole-scene skip mode.
-	if (not settings.has_section_key(RefEffectContext.SECTION, "H9_0_13")
-			and settings.has_section_key("ot_source_se", "H9_0_13")
-			and settings.get_value("ot_source_se", "H9_0_13") != 0):
+	var skip: Variant = settings.get_value("ot_source_se", "H9_0_13", 0)
+	if not settings.has_section_key(RefEffectContext.SECTION, "H9_0_13") \
+			and (not (skip is int or skip is float) or skip != 0):
 		context.configure({})
 		return false
 	return context.configure_from_config(settings, modifier)

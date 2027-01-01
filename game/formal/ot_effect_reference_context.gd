@@ -22,7 +22,7 @@ func configure_from_config(config:ConfigFile, explicit_shared_modifier:Variant=n
  return configure(values)
 func configure(values:Dictionary)->bool:
  _settings.clear();_held.clear();_confirm_frame=-1;_mouse_frame=-1
- if values.get("mode")!="reference_normal":return false
+ if not is_same(values.get("mode"),"reference_normal"):return false
  for field:String in ["H9_0_6","H9_0_0","H9_0_13","app_EB8"]:
   if not _word(values,field) or int(values[field]) not in [0,1]:return false
  if int(values.H9_0_13)!=0:return false # native SceneSkip control not implemented here

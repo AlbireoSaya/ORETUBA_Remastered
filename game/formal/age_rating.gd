@@ -23,8 +23,11 @@ var _mirror_entry := false
 
 
 static func saved_preference() -> bool:
+	if not FileAccess.file_exists(SETTINGS):
+		return false
+	# A damaged existing preference must not silently disable a restriction.
 	var config := ConfigFile.new()
-	return config.load(SETTINGS) == OK and config.get_value("content","all_ages",false) == true
+	return config.load(SETTINGS) != OK or not is_same(config.get_value("content", "all_ages", true), false)
 
 
 static func card_texture() -> Texture2D:

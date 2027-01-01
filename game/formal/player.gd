@@ -3587,8 +3587,12 @@ func _load_settings() -> void:
 	_reference_audio_settings = OpeningSettings.reference_audio(settings, loaded)
 	var explicit_modifier:Variant=null
 	if loaded:
-		_continue_voice = bool(settings.get_value("reading", "continue_voice", true))
-		if settings.get_value("reading","credits_presentation",CREDITS_SUBTITLED) == CREDITS_ORIGINAL:
+		var voice: Variant = settings.get_value("reading", "continue_voice", true)
+		if voice is bool:
+			_continue_voice = voice
+		elif voice is int and voice in [0, 1]:
+			_continue_voice = voice == 1
+		if is_same(settings.get_value("reading", "credits_presentation", CREDITS_SUBTITLED), CREDITS_ORIGINAL):
 			_credits_mode = CREDITS_ORIGINAL
 		OpeningSettings.load_playback(settings, _ot_playback)
 		var attached: Variant = settings.get_value("ota_playback", "show_attached_effects", true)

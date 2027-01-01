@@ -329,15 +329,15 @@ func prepare_domain_audio() -> void:
 	write_settings({})
 
 func _ensure_master_key(value: float) -> void:
-	# Both display adapters compare a missing volume to the old 100% default.
-	# Their slider handler runs first. Only fill the missing record, preserving
+	# Older display adapters compare a missing volume to the 100% default.
+	# The slider handler runs first. Only fill the missing record, preserving
 	# live window geometry and any other changes already written by the adapter.
 	_sync_retry_domain()
 	_retry_default_volume = false
 	var percent := roundi(value)
 	if percent!=100 and not _retry_values.has("audio"): return
 	var cfg := ConfigFile.new()
-	if cfg.load(_retry_domain)==OK and cfg.has_section_key("audio","master_volume") and cfg.get_value("audio","master_volume")==percent:
+	if cfg.load(_retry_domain) == OK and is_same(cfg.get_value("audio", "master_volume", -1), percent):
 		if _retry_values.has("audio"):
 			_retry_values.audio.erase("master_volume")
 			if _retry_values.audio.is_empty(): _retry_values.erase("audio")

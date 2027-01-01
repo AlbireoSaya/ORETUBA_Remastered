@@ -33,10 +33,16 @@ static func mount(root:Node,settings:ConfigFile)->void:
 	var screen:=new()
 	screen.name="Maker"
 	screen._stream=stream
-	screen._gain=clampf(float(settings.get_value("formal_ui","movie_volume",.70)),0.,1.)
-	screen._mute_background=settings.get_value("formal_ui","mute_unfocused",true)==true
+	screen._read_settings(settings)
 	boot.add_child(screen)
 	preload("res://fast/title_buffer.gd").try_start(boot)
+
+func _read_settings(settings: ConfigFile) -> void:
+	var gain: Variant = settings.get_value("formal_ui", "movie_volume", .7)
+	if gain is String and gain.is_valid_float():
+		gain = gain.to_float()
+	_gain = clampf(float(gain), 0.0, 1.0) if (gain is int or gain is float) and is_finite(float(gain)) else .7
+	_mute_background = not is_same(settings.get_value("formal_ui", "mute_unfocused", true), false)
 
 func _ready()->void:
 	layer=123

@@ -42,7 +42,9 @@ func _ready() -> void:
 	settings.load(Domain.settings_path())
 	_startup_windowed_size = WindowSettings.apply_startup_window(get_window(), settings)
 	var boot:Node=get_node_or_null("/root/WinglessBoot")
-	var with_actors:bool=settings.get_value("formal_ui","motion_art",true)!=false and settings.get_value("formal_ui","motion_quality","auto")!="off" and settings.get_value("formal_ui","reduce_motion",false)!=true
+	var with_actors := not is_same(settings.get_value("formal_ui", "motion_art", true), false) \
+			and not is_same(settings.get_value("formal_ui", "motion_quality", "auto"), "off") \
+			and not is_same(settings.get_value("formal_ui", "reduce_motion", false), true)
 	var key:="WarmPortrait" if with_actors else "WarmPaper"
 	if boot!=null and not boot.has_node(key) and DisplayServer.get_name()=="Windows" \
 			and (with_actors or (OS.get_processor_count()>=6 and not OS.has_environment("WINGLESS_CAPTURE_MANAGED"))):
@@ -52,9 +54,9 @@ func _ready() -> void:
 		warm.chart_idle=_chart_idle
 		warm.finish_input=_finish_title_input
 		boot.add_child(warm)
-	WindowSettings.apply_master_volume(WindowSettings.read_master_volume(settings) if settings.has_section_key("audio","master_volume") else 80.)
+	WindowSettings.apply_master_volume(WindowSettings.read_master_volume(settings, WindowSettings.FORMAL_MASTER_VOLUME))
 	var brightness: Variant = settings.get_value("formal_ui", "brightness", 1.0)
-	if brightness is float or brightness is int:
+	if (brightness is float or brightness is int) and is_finite(float(brightness)):
 		var tint := clampf(brightness, 0.70, 1.20)
 		modulate = Color(tint, tint, tint)
 	_artwork.selected.connect(_select)

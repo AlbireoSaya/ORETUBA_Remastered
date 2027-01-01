@@ -18,7 +18,7 @@ func configure_from_config(config: ConfigFile) -> bool:
 
 func configure(source: Dictionary) -> bool:
 	_settings.clear()
-	if source.get("mode")!="reference_approximate" or not _word(source,"H9_3_2") or int(source.H9_3_2) not in [0,1] or not _word(source,"H9_3_6") or int(source.H9_3_6)<0 or int(source.H9_3_6)>256 or not _word(source,"H9_0_13") or int(source.H9_0_13)!=0 or not _word(source,"app_EB8") or int(source.app_EB8) not in [0,1]:
+	if not is_same(source.get("mode"),"reference_approximate") or not _word(source,"H9_3_2") or int(source.H9_3_2) not in [0,1] or not _word(source,"H9_3_6") or int(source.H9_3_6)<0 or int(source.H9_3_6)>256 or not _word(source,"H9_0_13") or int(source.H9_0_13)!=0 or not _word(source,"app_EB8") or int(source.app_EB8) not in [0,1]:
 		return false
 	# Engineering amplitude reference only (NOT source H647 law).
 	# Volume word 256 is unity; no amplification; word 0 is explicit mute.
