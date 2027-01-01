@@ -21,9 +21,8 @@ const PORTRAITS := {
 static var _thumbs := {}
 
 
-static func make_button(caption: String, variant: String = "secondary") -> Button:
+static func make_button(caption: String, variant: String = "secondary", parent: Control = null) -> Button:
 	var button := SystemButton.new()
-	button.text = caption
 	button.mouse_force_pass_scroll_events = true
 	button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	button.keep_pressed_outside = false
@@ -43,6 +42,11 @@ static func make_button(caption: String, variant: String = "secondary") -> Butto
 		segment(button)
 	elif variant == "tab":
 		ink_tab(button)
+	# A nonempty caption forces text shaping. Attach the styled button
+	# first so it already inherits its final font when shaping starts.
+	if parent != null:
+		parent.add_child(button)
+	button.text = caption
 	return button
 
 

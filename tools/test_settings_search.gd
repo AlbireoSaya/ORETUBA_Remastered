@@ -24,6 +24,7 @@ func _run() -> void:
 	if "--bench-search" in OS.get_cmdline_user_args():
 		await _bench(setup)
 	else:
+		_check_segments()
 		await _exercise()
 	_panel.close()
 	_panel.free()
@@ -36,6 +37,24 @@ func _check(ok: bool, what: String) -> void:
 	if not ok:
 		printerr("Settings search failed ", what)
 		_errors += 1
+
+
+func _check_segments() -> void:
+	# Shaping a caption with the default font before applying its final
+	# size can expand a hit area into the segment on its right.
+	var groups := 0
+	for first: Button in _panel.find_children("Option0", "Button", true, false):
+		var previous := first
+		var row := first.get_parent()
+		var index := 1
+		while row.has_node("Option%d" % index):
+			var next := row.get_node("Option%d" % index) as Button
+			_check(previous.get_rect().end.x <= next.position.x + 0.01, "overlap " + previous.text)
+			previous = next
+			index += 1
+		if index > 1:
+			groups += 1
+	_check(groups > 0, "no segmented choices")
 
 
 func _type(words: String) -> void:

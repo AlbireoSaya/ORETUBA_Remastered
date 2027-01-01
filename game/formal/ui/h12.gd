@@ -415,10 +415,10 @@ static func heading(parent:Control, cn:String,en:String,on_help:Callable=Callabl
 		var b := Button.new()
 		row.add_child(b)
 		b.name = "Back" if back else "Help"
-		b.text = "返回" if back else ""
 		b.tooltip_text = "返回" if back else "本页帮助"
 		b.accessibility_name = b.tooltip_text
 		button(b,"flat",20)
+		b.text = "返回" if back else ""
 		b.icon = icon("back" if back else "help",26)
 		rect(b,1073 if back else (998 if on_back.is_valid() else 1138),26,109 if back else 44,48)
 		b.pressed.connect(callback)

@@ -622,11 +622,13 @@ func _row_control(row: Control,index: int,caption: String,key: String) -> Contro
 		var x := limit-width
 		var primary: Button
 		for i in options.size():
-			var b := _button(row,str(titles[i]),Rect2(x,y,sizes[i],38),"check")
+			# Size each segment with the same font used for its width above.
+			var b := _button(row,"",Rect2(x,y,sizes[i],38),"check")
 			b.name = "Option%d"%i
 			b.accessibility_name = caption+"　"+str(titles[i])
 			b.toggle_mode = true
 			H.font(b,px,INK,"sans")
+			b.text = str(titles[i])
 			b.pressed.connect(_change.bind(key,options[i]))
 			_sync.append(func() -> void:
 				b.set_pressed_no_signal(_current(key)==options[i])
@@ -1342,10 +1344,9 @@ func _label(parent: Control, caption: String, rect: Rect2, font_size: int, ink: 
 
 
 func _button(parent: Control, caption: String, rect: Rect2, variant: String) -> Button:
-	var item := UI.make_button(caption, variant)
+	var item := UI.make_button(caption, variant, parent)
 	item.position = rect.position
 	item.size = rect.size
-	parent.add_child(item)
 	UI.wire_feedback(item, hover_requested.emit, down_requested.emit)
 	return item
 

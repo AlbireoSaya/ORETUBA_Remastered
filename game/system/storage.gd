@@ -566,7 +566,7 @@ func _submit() -> void:
 
 
 func _button(parent: Control, node_name: String, bounds: Rect2, caption: String, variant: String, action: Callable) -> Button:
-	var button := UI.make_button(caption, variant)
+	var button := UI.make_button(caption, variant, parent)
 	button.name = node_name
 	button.position = bounds.position
 	button.size = bounds.size
@@ -574,7 +574,6 @@ func _button(parent: Control, node_name: String, bounds: Rect2, caption: String,
 	button.add_theme_font_size_override("font_size",19 if variant != "tab" else 24)
 	if variant == "primary":
 		button.add_theme_font_override("font",_bold)
-	parent.add_child(button)
 	UI.wire_feedback(button, hover_requested.emit, down_requested.emit)
 	button.pressed.connect(action)
 	return button

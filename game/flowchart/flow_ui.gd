@@ -16,13 +16,13 @@ static func button(_owner: Control, parent: Control, key: String, caption: Strin
 	elif key in ["Close","Done"]:
 		b.set_meta("ui_tone","close")
 	parent.add_child(b)
-	b.text = caption
 	b.accessibility_name = hint if not hint.is_empty() else caption
 	b.tooltip_text = hint
 	b.clip_text = true
 	b.focus_mode = Control.FOCUS_ALL
 	b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	H.button(b,"cancel" if key=="Cancel" and caption=="取消" else kind,pixels)
+	b.text = caption
 	if not icon.is_empty():
 		b.icon = H.icon(icon,mini(25,pixels))
 		b.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER if caption.is_empty() else HORIZONTAL_ALIGNMENT_LEFT

@@ -116,9 +116,9 @@ func _ready() -> void:
 func _button(id: String,caption: String,bounds: Rect2,action: Callable,kind := "normal") -> Button:
 	var button := Button.new()
 	button.name = id
-	button.text = caption
 	add_child(button)
 	H.button(button,kind,22)
+	button.text = caption
 	H.rect(button,bounds.position.x,bounds.position.y,bounds.size.x,bounds.size.y)
 	button.pressed.connect(action)
 	button.mouse_entered.connect(hover_requested.emit)
