@@ -7,9 +7,12 @@ const NODE := "OT:unit"
 
 class TestNav extends "res://formal/navigation.gd":
 	var reads := 0
+	var brief_reads := 0
 
-	func _age_log_row(index: int, prelude: bool) -> Dictionary:
+	func _age_log_row(index: int, prelude: bool, brief := false) -> Dictionary:
 		reads += 1
+		if brief:
+			brief_reads += 1
 		if prelude:
 			return {"id": "earlier", "text": "before", "speaker": "intro",
 				"favorite_key": JSON.stringify(["prelude-intake", "Prelude", "intro", "1"])}
@@ -127,7 +130,7 @@ func _check_filters() -> bool:
 	var log: Control = _nav._speech_log
 	_nav.open_log()
 	var expected := PackedInt32Array([0, 3, COUNT])
-	if not _finish_scan(log) or log._matched != expected or _nav.reads > 8:
+	if not _finish_scan(log) or log._matched != expected or _nav.reads > 8 or _nav.brief_reads != 5:
 		return false
 	var marks: Dictionary = _host._ui.favorites
 	for i in History.LineIndex.FAVORITE_LOOKUP_LIMIT:
@@ -146,7 +149,8 @@ func _check_filters() -> bool:
 	if before != log._scan_index:
 		return false
 	log.search.text_submitted.emit("needle")
-	if not _finish_scan(log) or log._matched != PackedInt32Array([4]):
+	var brief_before := _nav.brief_reads
+	if not _finish_scan(log) or log._matched != PackedInt32Array([4]) or _nav.brief_reads != brief_before:
 		return false
 	# Hidden and unavailable rows have no speaker. They are not narration.
 	log.search.text = "旁白"

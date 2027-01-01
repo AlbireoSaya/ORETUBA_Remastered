@@ -10,6 +10,7 @@ const BACKGROUND_ROWS_PER_FRAME := 4
 var first := 0
 var total := 0
 var read_row: Callable
+var _brief_row: Callable
 var older: Button
 var newer: Button
 var notice: Label
@@ -126,12 +127,14 @@ func _turn(delta: int) -> void:
 	_fill_window(clampi(first + delta,0,maxi(0,total-WINDOW)),delta<0)
 
 
-func open_history(count: int,provider: Callable,has_voice := Callable(),find_favorites := Callable()) -> void:
+func open_history(count: int, provider: Callable, has_voice := Callable(), find_favorites := Callable(),
+		brief := Callable()) -> void:
 	if hub != null:
 		set_meta("wheel_scale",hub.wheel_scale())
 	var album:bool=hub!=null and hub.ui._history_from_gallery
 	_full_count = count
 	read_row = provider
+	_brief_row = brief
 	_find_favorites = find_favorites
 	_prelude_prefix = 0
 	if album:
@@ -144,6 +147,9 @@ func open_history(count: int,provider: Callable,has_voice := Callable(),find_fav
 			_full_count+=earlier
 			read_row=func(i:int)->Dictionary:
 				return nav._age_log_row(i,true) if i<earlier else provider.call(i-earlier)
+			if brief.is_valid():
+				_brief_row = func(i: int) -> Dictionary:
+					return nav._age_log_row(i, true, true) if i < earlier else brief.call(i - earlier)
 	_has_voice = has_voice
 	_names.clear()
 	_name_scan = _full_count-1
@@ -205,6 +211,9 @@ func _scan_rows() -> void:
 	# or building its UI in one frame, including when searching older saves.
 	if not _filter_timer.is_stopped():
 		return
+	# Only text searches and rendered rows need dialogue formatting and
+	# chapter titles. Both providers verify the current age mode and script.
+	var provider := _brief_row if _brief_row.is_valid() and (not _scanning or _query.is_empty()) else read_row
 	var deadline := Time.get_ticks_usec()+3500
 	while Time.get_ticks_usec() < deadline and (_scanning or _name_scan >= 0):
 		var index := _scan_index if _scanning else _name_scan
@@ -212,7 +221,7 @@ func _scan_rows() -> void:
 			break
 		if _scanning and _candidates != null:
 			index = _candidates[index]
-		var entry: Dictionary = read_row.call(index)
+		var entry: Dictionary = provider.call(index)
 		var who := _speaker(entry)
 		if not _names.has(who) and entry.has("id"):
 			_names[who] = true

@@ -493,9 +493,9 @@ func _age_log_blocked(id: String, prelude: bool) -> bool:
 	return ref.is_empty() or _age_reference_check.call(ref)
 
 
-func _age_log_row(index: int, prelude: bool) -> Dictionary:
-	var row := (_history.prelude_log_entry(index, true, _age_reference_check) if prelude
-		else _history.log_entry(index, true, _age_reference_check))
+func _age_log_row(index: int, prelude: bool, brief := false) -> Dictionary:
+	var row := (_history.prelude_log_entry(index, not brief, _age_reference_check, brief) if prelude
+		else _history.log_entry(index, not brief, _age_reference_check, brief))
 	if row.get("age_locked", false):
 		return {"text":"全年龄模式下隐藏此句。","speaker":"","can_jump":false}
 	return row
@@ -888,7 +888,8 @@ func open_log(prelude := false) -> void:
 func _refresh_log() -> void:
 	var voiced := func(id: String) -> bool: return not _log_voice_descriptor(id).is_empty()
 	var count := _history.prelude_log_size() if _prelude_log_view else history_size()
-	_speech_log.open_history(count, _age_log_row.bind(_prelude_log_view), voiced, _favorite_log_rows)
+	_speech_log.open_history(count, _age_log_row.bind(_prelude_log_view), voiced, _favorite_log_rows,
+		_age_log_row.bind(_prelude_log_view, true))
 
 
 func _favorite_log_rows(marks: Dictionary, prelude_prefix: int) -> Variant:

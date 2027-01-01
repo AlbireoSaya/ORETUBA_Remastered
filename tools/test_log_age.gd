@@ -69,7 +69,8 @@ func _check_formal() -> bool:
 			return false
 		_restricted = true
 		Manuscript.last_error = "not queried"
-		if _nav._age_log_row(0, false) != HIDDEN or Manuscript.last_error != "not queried":
+		if _nav._age_log_row(0, false) != HIDDEN or _nav._age_log_row(0, false, true) != HIDDEN \
+				or Manuscript.last_error != "not queried":
 			return false
 		_checks = 0
 		if not _nav._age_log_blocked(id, false) or not _nav._log_voice_descriptor(id).is_empty() or _checks != 2:
@@ -78,7 +79,9 @@ func _check_formal() -> bool:
 		if _nav.has_confirmation() or not _nav._history._pending.is_empty():
 			return false
 		_restricted = false
-		if _nav._age_log_row(0, false).get("id") != id or _nav._age_log_blocked(id, false):
+		var shown := _nav._age_log_row(0, false)
+		if shown.get("id") != id or _nav._age_log_blocked(id, false) \
+				or _nav._age_log_row(0, false, true) != {"id": id, "favorite_key": shown.favorite_key, "speaker": shown.speaker}:
 			return false
 		_nav.open_log()
 		_nav._choose_line(id)
@@ -103,7 +106,8 @@ func _check_prelude() -> bool:
 			{"epoch": "run", "visit_id": "v", "text": "sample"}, ""):
 		return false
 	var id: String = h._prelude_log.entry(0).id
-	if not h.has_prelude_line(id) or not _nav._age_log_blocked(id, true) or _nav._age_log_row(0, true) != HIDDEN:
+	if not h.has_prelude_line(id) or not _nav._age_log_blocked(id, true) \
+			or _nav._age_log_row(0, true) != HIDDEN or _nav._age_log_row(0, true, true) != HIDDEN:
 		return false
 	# The read-only gallery can ask for Prelude voice while the formal
 	# provider is active. Choose the archive by membership.
@@ -191,9 +195,14 @@ func _check_reader() -> bool:
 			continue
 		var ref := {"source": "Prelude", "scene": scene, "step": step}
 		var view := {"epoch": "run", "visit_id": "v", "text": line.text + "!", "speaker": line.speaker}
-		if not _nav._history._prelude_log.note(ref, view, "") or reader._already_logged(ref):
+		if not _nav._history._prelude_log.note(ref, view, "") or reader._already_logged(ref) \
+				or not _nav._age_log_row(0, true, true).is_empty():
 			return false
 		view.visit_id = "again"
 		view.text = line.text
-		return _nav._history._prelude_log.note(ref, view, "") and reader._already_logged(ref)
+		if not _nav._history._prelude_log.note(ref, view, "") or not reader._already_logged(ref):
+			return false
+		var shown := _nav._age_log_row(1, true)
+		return shown.has("id") and _nav._age_log_row(1, true, true) == \
+			{"id": shown.id, "favorite_key": shown.favorite_key, "speaker": shown.speaker}
 	return false

@@ -500,7 +500,7 @@ func prelude_log_size() -> int:
 	return _prelude_log.size()
 
 
-func prelude_log_entry(index: int, with_title := true, locked := Callable()) -> Dictionary:
+func prelude_log_entry(index: int, with_title := true, locked := Callable(), brief := false) -> Dictionary:
 	var row: Dictionary = _prelude_log.entry(index)
 	if row.is_empty():
 		return row
@@ -508,11 +508,13 @@ func prelude_log_entry(index: int, with_title := true, locked := Callable()) -> 
 	var ref := {"source": "Prelude", "scene": scene, "step": row.step}
 	if locked.is_valid() and locked.call(ref):
 		return {"age_locked": true}
-	var display := ScriptTextFormat.history_line(ref, row)
+	var display := ScriptTextFormat.history_line(ref, row, brief)
 	if display.is_empty():
 		return {}
-	row.merge(display, true)
 	row["favorite_key"] = JSON.stringify(["prelude-intake", "Prelude", scene, row.step])
+	if brief:
+		return {"id": row.id, "speaker": display.speaker, "favorite_key": row.favorite_key}
+	row.merge(display, true)
 	if with_title and _chapter_directory != null:
 		var title := InternalRead.label(row.node_id)
 		row["title"] = _chapter_directory.title(row.node_id) if title.is_empty() else title
@@ -606,7 +608,7 @@ func latest_read_chapter(candidates: Dictionary) -> String:
 	return _prelude_log.latest(candidates) if chapter.is_empty() else chapter
 
 
-func log_entry(index: int, with_title := true, locked := Callable()) -> Dictionary:
+func log_entry(index: int, with_title := true, locked := Callable(), brief := false) -> Dictionary:
 	if index < 0 or index >= _order.size():
 		return {}
 	var row: Dictionary = _row_archive.row(index)
@@ -619,12 +621,12 @@ func log_entry(index: int, with_title := true, locked := Callable()) -> Dictiona
 	# bookmark before asking the manuscript for any text, speaker or title.
 	if locked.is_valid() and locked.call(ref):
 		return {"age_locked": true}
-	var display := ScriptTextFormat.history_line(ref, row)
+	var display := ScriptTextFormat.history_line(ref, row, brief)
 	if display.is_empty():
 		return {}
 	display["id"] = row.id
 	display["favorite_key"] = JSON.stringify([row.bookmark.get("product", saved.get("product_id", "")), ref.source, ref.scene, row.step])
-	if not with_title:
+	if brief or not with_title:
 		return display
 	var title: String = _visits.get(node_id, {}).get("title", node_id)
 	if _chapter_directory != null:

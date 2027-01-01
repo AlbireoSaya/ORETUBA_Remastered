@@ -59,10 +59,12 @@ static func slot_metadata(record: Dictionary) -> Dictionary:
 				updated.line = Takashi.name_text(group.prompt).left(180)
 	return updated
 
-static func history_line(ref: Dictionary, saved: Dictionary) -> Dictionary:
+static func history_line(ref: Dictionary, saved: Dictionary, speaker_only := false) -> Dictionary:
 	var record := Manuscript.lookup(ref)
 	if record.is_empty() or not Manuscript.saved_matches(ref, saved, record):
 		return {}
+	if speaker_only:
+		return {"speaker": record.speaker}
 	return {"speaker": record.speaker,
 		"text": visible_text(ref.source, record.text, record.speaker, ref.source + ":" + ref.scene, ref.step)}
 
