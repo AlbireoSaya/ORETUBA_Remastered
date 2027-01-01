@@ -1,4 +1,4 @@
-extends RefCounted
+extends "res://formal/flow_guide_path.gd"
 ## Evaluate the original main-story choice and guard instructions against a
 ## private state. The chapter bank supplies the first displayed frame only.
 const Paths := preload("res://formal/data_paths.gd")
@@ -6,7 +6,6 @@ const Controls := preload("res://formal/controls.gd")
 const Navigation := preload("res://formal/vendor/flow_navigation.gd")
 const Execution := preload("res://formal/vendor/execution_store.gd")
 const Joint := "OT:s04_05i.sob"
-const R_MENU := "OTR:s03c_01d.tob@host-otr.ai_choice_01d"
 
 # enter, resolve, choose and _jump read the same immutable scene several times.
 # Keep one scene, never the entire execution tree or another player's state.
@@ -44,7 +43,7 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	var initial := _control.initial_state(profile)
 	var root: int = guide._root(initial.ot.flags)
 	var model = atlas._reachability
-	if model == null or root < 0 or model._states != guide._states:
+	if root < 0 or not guide.matches_model(model):
 		return _fail("当前进度与攻略资料不一致。")
 	var path := _solve(model,guide,root,hero,goal,previous)
 	if path.is_empty():
@@ -69,44 +68,6 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	prepared.bookmark.runtime.state = clean
 	return {"ok":true,"hero":hero,"id":goal,"row":prepared,"choices":_choices.duplicate(),
 		"proofs":_accepted.duplicate(true),"steps":path.size()}
-
-# First cover the most compatible menus in a winning prefix. Break ties
-# by keeping existing choices, then by the shortest transition count. The
-# next state index always decreases and the graph has no cycles.
-static func _solve(graph, guide, root: int, hero: String, goal: String, previous: Dictionary) -> Array:
-	var cost := {}
-	var paths := {}
-	var bit: int = 1 << graph._routes.find(hero)
-	for i in range(root+1):
-		if (guide._endings[i] & bit) == 0:
-			continue
-		var record: Array = graph._states[i]
-		var node: String = graph._chapters[int(record[0])]
-		if node == goal:
-			cost[i] = 0
-			continue
-		for arc: Array in record[2]:
-			var j := int(arc[0])
-			if not cost.has(j):
-				continue
-			var menu: String = graph.menus[int(arc[1])] if arc[1] >= 0 else ""
-			if menu == R_MENU and hero != "ai":
-				continue
-			var row := "row-%d" % int(arc[2]) if arc[1] >= 0 else ""
-			var score: int = cost[j]+1
-			if not menu.is_empty():
-				score -= (graph.menus.size()+1)*graph._states.size()
-			if not menu.is_empty() and previous.has(menu) and previous[menu] != row:
-				score += graph._states.size()
-			if cost.has(i) and cost[i] <= score:
-				continue
-			cost[i] = score
-			paths[i] = {"from":node,"to":graph._chapters[int(graph._states[j][0])],"next":j,"menu":menu,"row":row}
-	var path: Array = []
-	while paths.has(root):
-		path.append(paths[root])
-		root = paths[root].next
-	return path
 
 func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:
 	var scene := str(edge.from).trim_prefix("OT:")
@@ -233,24 +194,3 @@ static func _node(ref: Dictionary) -> String:
 
 static func _fail(reason: String, evidence := []) -> Dictionary:
 	return {"ok":false,"message":reason,"evidence":evidence}
-
-
-
-
-# The guide and the atlas are bound to the same source table. A preview
-# cannot enter the story. Run the expensive command interpreter only for
-# a player-confirmed start, then require an exact match with this path.
-static func project_choices(atlas,guide,hero:String,flags:Dictionary,previous:Dictionary)->Dictionary:
-	var failure:={"ok":false,"message":"这条路线在当前进度下不可用。"}
-	var root:int=guide._root(flags)
-	var model=atlas._reachability
-	var goal:String=atlas._entry_nodes.get(hero,"")
-	if root<0 or model==null or goal.is_empty() or model._states!=guide._states:return failure
-	var path:=_solve(model,guide,root,hero,goal,previous)
-	if path.is_empty() or path[-1].to!=goal:return failure
-	var choices:={}
-	for edge:Dictionary in path:
-		if edge.menu=="":continue
-		if choices.has(edge.menu):return failure
-		choices[edge.menu]=edge.row
-	return {"ok":true,"hero":hero,"id":goal,"choices":choices,"steps":path.size()}

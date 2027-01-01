@@ -422,6 +422,7 @@ run_perf() {
 run_perf bench_startup.gd
 run_perf bench_startup.gd --bench-flow
 run_perf bench_routes.gd
+run_perf bench_routes.gd --guide-paths
 run_perf test_flow_choices.gd
 run_perf test_title_layout.gd
 run_perf test_ui_lifetime.gd

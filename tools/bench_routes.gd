@@ -11,6 +11,8 @@ const Fast := preload("res://fast/data.gd")
 const VIEWS := "35e1738a33f1a4696b7f0aa5e365c913c6c26977dbd5e656a757370ba43d4625"
 const SLOTS := "6b053de9c746eebb0b255f3a9204f9184fbc588c774e73e200d74c01485aa7d1"
 const BRANCHES := "a97e4e66bb15b2cdf802d6f0134e6ee8972105a3a791b0df1e8d1932fafc7736"
+# ca6cec6b, including every edge of each selected path.
+const GUIDE := "30790cbf4060b50f156caed57961fef0e931730068368b5b14f1709bb62a67b6"
 
 
 func _initialize() -> void:
@@ -27,6 +29,8 @@ func _routes() -> bool:
 	var atlas := Atlas.new()
 	if not atlas.load_file(folder.path_join(Atlas.FILE), history._chapter_directory.chapters, history.pages):
 		return false
+	if "--guide-paths" in OS.get_cmdline_user_args():
+		return _guide_paths(atlas, folder.path_join(Atlas.FILE))
 	var used := OS.get_static_memory_usage()
 	var start := Time.get_ticks_usec()
 	var views := []
@@ -69,4 +73,45 @@ func _routes() -> bool:
 		return false
 	print("ROUTES ", JSON.stringify({"pages":views.size(), "first_pass_ms":open_ms, "extra_bytes":extra,
 		"slots":ids.size(), "locate_ms":locate_ms, "projections":entries.size(), "branch_ms":branch_ms}))
+	return true
+
+
+func _guide_paths(atlas: Atlas, path: String) -> bool:
+	var guide := preload("res://formal/flow_guide_recommendation.gd").new()
+	if not guide.configure_path(path):
+		return false
+	var model := atlas._reachability
+	var planner := load("res://formal/flow_guide_path.gd" if ResourceLoader.exists("res://formal/flow_guide_path.gd")
+		else "res://formal/flow_guide_run.gd")
+	var results := []
+	for mode in 3:
+		var previous := {}
+		if mode > 0:
+			for i in model.menus.size():
+				if i % 3 != 0 or mode == 2:
+					previous[model.menus[i]] = "row-" + str((i + mode) % 2)
+		var samples: Array[int] = []
+		for key: String in guide._root_by_flags:
+			var flags := {"1": int(key[0]), "2": int(key[1]), "3": int(key[2]), "681": int(key[3])}
+			for hero: String in model._routes:
+				var start := Time.get_ticks_usec()
+				var row: Dictionary = planner.project_choices(atlas, guide, hero, flags, previous)
+				samples.append(Time.get_ticks_usec() - start)
+				var edges: Array = planner._solve(model, guide, guide._root(flags), hero, atlas._entry_nodes[hero], previous)
+				results.append([row, edges])
+		samples.sort()
+		print("GUIDE", mode, " ", JSON.stringify({"count": samples.size(), "median_ms": samples[samples.size()/2] / 1000.0}))
+	if results.size() != 189 or Fast.sha(var_to_bytes(results)) != GUIDE:
+		printerr("Guide decisions, path or ordering changed")
+		return false
+	# Reordering names changes the meaning of the numeric arcs.
+	if guide.has_method("matches_model"):
+		var menus := model.menus
+		model.menus = menus.duplicate()
+		model.menus.reverse()
+		var invalid: Dictionary = planner.project_choices(atlas, guide, "asuka", {"1": 0, "2": 0, "3": 0}, {})
+		model.menus = menus
+		if invalid.get("ok") != false or not guide.matches_model(model):
+			printerr("Guide accepted another menu ordering")
+			return false
 	return true

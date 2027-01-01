@@ -4884,7 +4884,7 @@ func _plan_for_map(hero: String, entering: bool) -> Dictionary:
 	if age_chapter_locked(node):return {"ok":false,"message":AgeRating.NOTE}
 	if not entering:
 		if not _navigation._flow_can_locate():return {"ok":false,"message":"请先关闭当前窗口。"}
-		return preload("res://formal/flow_guide_run.gd").project_choices(_navigation._route_atlas,_navigation._guide,hero,_flow_guide_flags(),_navigation.actual_route_rows())
+		return preload("res://formal/flow_guide_path.gd").project_choices(_navigation._route_atlas,_navigation._guide,hero,_flow_guide_flags(),_navigation.actual_route_rows())
 	if not _navigation._restoring or not _navigation.has_confirmation() or _navigation._pending_map!=node or not _navigation.mapped_entry(node):
 		return {"ok":false,"message":"请从流程图确认个人线起点。"}
 	var previous:Dictionary=_navigation.guide_state.mapped

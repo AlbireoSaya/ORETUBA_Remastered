@@ -7,6 +7,8 @@ const HEX := "0123456789abcdef"
 
 var _menus: Array = []
 var _routes: Array = []
+var _chapters: Array = []
+var _roots: Array = []
 var _states: Array = []
 var _scores: Array = []
 var _root_by_flags := {}
@@ -105,6 +107,8 @@ func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
 			by_state[state] = int(mask)
 		masks[name] = by_state
 	_chapter_states = chapters
+	_chapters = graph.chapters
+	_roots = graph.roots
 	_menus = graph.menus
 	_routes = graph.routes
 	_states = graph.states
@@ -116,6 +120,13 @@ func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
 	_last_key.clear()
 	_last_result.clear()
 	return true
+
+
+# The guide and atlas open separately. Equal numeric arcs are not enough
+# if menu, chapter or route indices refer to different names.
+func matches_model(model) -> bool:
+	return model != null and model._routes == _routes and model.menus == _menus \
+		and model._chapters == _chapters and model._roots == _roots and model._states == _states
 
 
 func recommend(hero: String, decisions: Dictionary, current_node := "", opening_flags: Dictionary = {},
