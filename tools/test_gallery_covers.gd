@@ -24,7 +24,7 @@ func _check(value: bool, message: String) -> void:
 		printerr("FAIL film covers ", message)
 
 
-func _start() -> GalleryProbe:
+func _start(page := 0) -> GalleryProbe:
 	Library._cache.clear()
 	Library._ages.clear()
 	Library._visible.clear()
@@ -33,6 +33,7 @@ func _start() -> GalleryProbe:
 	panel.modulate.a = 0
 	panel._tab = "movies"
 	panel._domain = "cleared"
+	panel._view().page = page
 	panel.show()
 	panel._refresh()
 	return panel
@@ -70,9 +71,10 @@ func _check_scale(panel: Gallery) -> void:
 
 func _idle(panel: Gallery) -> void:
 	var limit := Time.get_ticks_msec() + 10000
-	while panel._cover_job != null and Time.get_ticks_msec() < limit:
+	while not panel._cover_jobs.is_empty() and Time.get_ticks_msec() < limit:
 		await process_frame
-	_check(panel._cover_job == null and not process_frame.is_connected(panel._collect_covers), "job released")
+	_check(panel._cover_job == null and panel._cover_jobs.is_empty() \
+			and not process_frame.is_connected(panel._collect_covers), "job released")
 
 
 func _wheel(panel: Gallery, down: bool) -> bool:
@@ -144,8 +146,68 @@ func _check_pages() -> void:
 	panel.free()
 
 
+func _openers(panel: Gallery) -> Array[int]:
+	var files := {"op00": "bg41", "op03": "bg41", "op2": "bg13b", "np": "bg13b", "ota": "bg47"}
+	var ids: Array[int] = []
+	for key: String in Library.FEATURES:
+		var crop := panel._content.get_node_or_null("Movie_" + key + "/Crop")
+		var image := crop.get_child(0) as TextureRect if crop != null and crop.get_child_count() == 1 else null
+		if image == null or image.texture == null:
+			_check(false, "missing opening art " + key)
+			continue
+		var expected := Gallery.H.twin() if key == "op1" else load("res://gallery/art/" + files[key] + ".jpg") as Texture2D
+		_check(image.texture == expected, "opening art " + key)
+		ids.append(image.texture.get_instance_id())
+	return ids
+
+
+func _check_openings() -> void:
+	# Two owners can share a threaded request. Retiring one must not
+	# consume the other owner's result or leave an unclaimed resource.
+	var first := _start(1)
+	var second := _start(1)
+	first.free()
+	await _idle(second)
+	var ids := _openers(second)
+	_check(ids.size() == Library.FEATURES.size(), "all opening cards")
+	second._refresh()
+	_check(second._cover_job == null and _openers(second) == ids, "warm opening page")
+	_check(_wheel(second, false), "leave openings")
+	await _idle(second)
+	for frame in 3:
+		await process_frame
+	var retained := 0
+	for id in ids:
+		retained += int(is_instance_id_valid(id))
+	_check(retained == 1, "only shared paper background retained")
+	var ending_ids: Array[int] = []
+	for key: String in Gallery.ORDER:
+		var crop := second._content.get_node("Movie_" + key + "/Crop")
+		var card := crop.get_child(0) as TextureRect
+		ending_ids.append(card.texture.get_instance_id())
+	_check(_wheel(second, true), "return to openings")
+	await _idle(second)
+	for frame in 3:
+		await process_frame
+	retained = 0
+	for id in ending_ids:
+		retained += int(is_instance_id_valid(id))
+	_check(retained <= 2, "released ending page")
+	second.close()
+	_check(second._film_art.is_empty(), "no references after closing")
+	second.free()
+	for frame in 2:
+		await process_frame
+	var closing := _start(1)
+	closing.close()
+	await _idle(closing)
+	_check(closing._film_art.is_empty(), "no late upload after closing")
+	closing.free()
+
+
 func _run() -> void:
 	var saved := Paths._selected
+	await _check_openings()
 	await _check_pages()
 	var panel := _start()
 	var background := panel._cover_job != null

@@ -89,14 +89,6 @@ const SHORT={"asuka":"明日香","kyo":"京","hiyoko":"日和子","naru":"鸣","
 static var _decor:Dictionary={}
 
 
-static func cover(key:String) -> Texture2D:
-	if key=="ef10":return H.twin()
-	var file:="res://gallery/art/"+key+".jpg"
-	if ResourceLoader.exists(file):return load(file) as Texture2D
-	if OS.has_feature("editor") and FileAccess.file_exists(file):
-		return ImageTexture.create_from_image(Image.load_from_file(file))
-	return null
-
 static func surface(parent:Control, source:Texture2D, bounds:Rect2, mode:int) -> TextureRect:
 	if mode==1:
 		if not _decor.has("white"):_decor.white=H.svg('<rect width="1" height="1" fill="white"/>',1,1,"0 0 1 1")

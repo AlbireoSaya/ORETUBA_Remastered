@@ -90,6 +90,7 @@ class PhotoFile:
 	var packet := PackedByteArray()
 	var bitmap: Image
 	var ready := Semaphore.new()
+	var retired := Semaphore.new()
 
 	func cache_key() -> String:
 		return key + "/cover" if thumbnail else key
@@ -105,6 +106,13 @@ class PhotoBatch:
 
 	func waiting() -> bool:
 		return group >= 0 and not WorkerThreadPool.is_group_task_completed(group)
+
+	func cancel() -> void:
+		# One nonblocking stop signal per file. Even cancelled tasks publish
+		# completion and the owner still joins their worker group.
+		if group >= 0:
+			for item in files:
+				item.retired.post()
 
 	func join() -> void:
 		if group >= 0:
@@ -132,14 +140,16 @@ static func _decode_photo(index: int, files: Array[PhotoFile]) -> void:
 
 
 static func _load_photo(item: PhotoFile) -> void:
+	if item.retired.try_wait():
+		return
 	var packet := _read(item.path, 1024 * 1024)
-	if packet.is_empty() or Integrity.digest(packet) != item.expected:
+	if packet.is_empty() or item.retired.try_wait() or Integrity.digest(packet) != item.expected:
 		return
 	item.packet = packet
 	if item.reusable:
 		return
 	var bitmap := Image.new()
-	if bitmap.load_jpg_from_buffer(packet) == OK and bitmap.generate_mipmaps() == OK:
+	if bitmap.load_jpg_from_buffer(packet) == OK and not item.retired.try_wait() and bitmap.generate_mipmaps() == OK:
 		# Drop only the top level. Every retained mip is byte-identical to
 		# the original chain sampled by the film cards at this scale.
 		if item.thumbnail:

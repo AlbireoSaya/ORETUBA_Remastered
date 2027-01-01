@@ -8,6 +8,7 @@ const EventMap=preload("res://motion/events.gd")
 const Sheet=preload("res://system/sheet.gd")
 const H=preload("res://formal/ui/h12.gd")
 const D=preload("res://formal/ui/ending/paper.gd")
+const FilmCovers := preload("res://gallery/film_covers.gd")
 const L=preload("res://formal/ui/ending/library.gd")
 const Photo=preload("res://formal/ui/ending/photo.gd")
 const Film=preload("res://formal/ui/ending/film.gd")
@@ -66,9 +67,9 @@ var _resume_history:=false
 var _scan:=0
 const COVER_UPLOAD_USEC := 4000
 var _cover_slots := {}
-var _cover_job: L.PhotoBatch
-var _cover_page := 0
-var _loading_page := -1
+var _cover_job: FilmCovers
+var _cover_jobs: Dictionary[bool, FilmCovers] = {}
+var _film_art := {}
 var _recall_return:=false
 var _settings:Dictionary={}
 
@@ -87,6 +88,7 @@ func bind_player(host) -> void:
 	_host=host
 
 func configure_access(profile:Dictionary,mode:String,seen:Callable) -> void:
+	_film_art.clear()
 	_albums.clear()
 	_saved_list.clear()
 	_progress=profile
@@ -230,7 +232,7 @@ func _help() -> void:
 	else:_notice("方向键选择，回车确认，Esc 返回。")
 
 func _refresh() -> void:
-	_retire_covers()
+	_retire_covers(_tab == "movies")
 	if _tab not in ["cg","recall"]:_cache.clear()
 	D.clear(_content)
 	_content.show()
@@ -916,15 +918,18 @@ func _films() -> void:
 	var view:=_view()
 	_hint("film","选择片尾曲播放。日和子使用 PSV 版片尾。" if view.page==0 else "通关相应剧情后解锁影片。")
 	D.control(_content,"影片音量",Rect2(1095,894,136,44),_volume.bind("movie_volume"),"sound",18)
-	var covers:={"op1":"ef10","op2":"bg13b","op03":"bg41","ota":"bg47","op00":"bg41","np":"bg13b"}
 	var films: Dictionary = L.data().get("films", {})
 	var keys := _items.slice(view.page * 7, (view.page + 1) * 7)
 	var allowed := {}
 	var needed: Array[String] = []
 	for key: String in keys:
 		allowed[key] = films.has(key) and L.feature_allowed(key, _progress, _domain)
-		if allowed[key] and key not in covers:
+		if allowed[key]:
 			needed.append(key)
+		else:
+			_film_art.erase(key)
+	if needed.is_empty():
+		_film_art.clear()
 	_start_covers(needed)
 	var focus_candidates: Array[Button] = []
 	for slot in keys.size():
@@ -939,12 +944,7 @@ func _films() -> void:
 			continue
 		card.set_meta("slot",slot)
 		focus_candidates.append(card)
-		if key in covers:
-			var art := D.cover(covers[key])
-			if art!=null:_crop(card,art,Rect2(1,1,380,207))
-			else:D.title(card,"封面暂不可用",Rect2(10,10,362,159),21,H.MUTED)
-		else:
-			_cover_slots[key] = D.layer(card, "Crop", Rect2(1,1,380,207))
+		_cover_slots[key] = D.layer(card, "Crop", Rect2(1,1,380,207))
 		D.gradient(card,Rect2(1,116,380,92),Color("#091d3800"),Color("#091d38e6"))
 		H.pic(card,H.icon("start",23),Rect2(22,166,23,23))
 		var label:String=L.NAMES[key]+"　ED" if key in L.PEOPLE else str(row.get("title","影片资料暂不可用"))
@@ -956,8 +956,12 @@ func _films() -> void:
 	_watch_covers()
 
 
-func _retire_covers() -> void:
-	_cover_page += 1
+func _retire_covers(keep_art := false) -> void:
+	if not keep_art:
+		_film_art.clear()
+	if _cover_job != null:
+		_cover_job.cancel()
+	_cover_job = null
 	_cover_slots.clear()
 	if is_inside_tree() and get_viewport().size_changed.is_connected(_upgrade_covers):
 		get_viewport().size_changed.disconnect(_upgrade_covers)
@@ -986,52 +990,75 @@ func _upgrade_covers() -> void:
 func _start_covers(keys: Array[String]) -> void:
 	if keys.is_empty() or _cover_job != null:
 		return
-	_loading_page = _cover_page
-	var small := _small_covers()
+	# The packaged opening art and the external ending JPEGs have disjoint
+	# resources. Start either without waiting for the other page to drain.
+	var endings := keys[0] in L.PEOPLE
+	if _cover_jobs.has(endings):
+		return
+	var small := endings and _small_covers()
 	if small:
 		get_viewport().size_changed.connect(_upgrade_covers)
-	_cover_job = L.prepare_photos(keys, small)
+	_cover_job = FilmCovers.new(keys, small)
+	_cover_jobs[endings] = _cover_job
 
 
 func _watch_covers() -> void:
-	if _loading_page != _cover_page or _cover_job == null:
+	if _cover_job == null:
 		return
-	if _cover_job.group >= 0:
-		get_tree().process_frame.connect(_collect_covers)
+	if _cover_job.deferred():
+		if not get_tree().process_frame.is_connected(_collect_covers):
+			get_tree().process_frame.connect(_collect_covers)
 	else:
 		_collect_covers()
 
 
 func _collect_covers() -> void:
-	var deferred := get_tree().process_frame.is_connected(_collect_covers)
-	if _loading_page != _cover_page:
-		if _cover_job.waiting():
-			return
-		_cover_job.join()
-	else:
-		var textures := L.finish_photos(_cover_job, COVER_UPLOAD_USEC if deferred else 0)
-		for key: String in textures:
-			var crop: Control = _cover_slots[key]
-			if is_instance_valid(crop) and L.feature_allowed(key, _progress, _domain):
-				D.clear(crop)
-				_fill_crop(crop, textures[key])
-				_cover_slots.erase(key)
-		if not _cover_job.finished():
-			return
-		for crop: Control in _cover_slots.values():
-			if is_instance_valid(crop):
-				D.clear(crop)
-				D.title(crop, "封面暂不可用", Rect2(9,9,362,159), 21, H.MUTED)
-		_cover_slots.clear()
-	if deferred:
+	for endings: bool in _cover_jobs.keys():
+		var job := _cover_jobs[endings]
+		if job == _cover_job:
+			_publish_covers(job)
+			if not job.finished():
+				continue
+			_cover_job = null
+		else:
+			if job.waiting():
+				continue
+			job.join()
+		_cover_jobs.erase(endings)
+	if _cover_jobs.is_empty() and get_tree().process_frame.is_connected(_collect_covers):
 		get_tree().process_frame.disconnect(_collect_covers)
-	_cover_job = null
-	_resume_covers()
+	if _cover_job == null:
+		_resume_covers()
+
+
+func _publish_covers(job: FilmCovers) -> void:
+	var textures := job.collect(COVER_UPLOAD_USEC if job.deferred() else 0)
+	for key: String in textures:
+		var crop: Control = _cover_slots[key]
+		if textures[key] != null and is_instance_valid(crop) and L.feature_allowed(key, _progress, _domain):
+			# Keep only compact cards or packaged art during a page flip.
+			# Reuse still goes through the loader's content checks.
+			if key in L.FEATURES or job.small:
+				_film_art[key] = textures[key]
+			D.clear(crop)
+			_fill_crop(crop, textures[key])
+			_cover_slots.erase(key)
+	if not job.finished():
+		return
+	var page: Array = ORDER if _view().page == 0 else L.FEATURES
+	for key: String in _film_art.keys():
+		if key not in page or _cover_slots.has(key):
+			_film_art.erase(key)
+	for crop: Control in _cover_slots.values():
+		if is_instance_valid(crop):
+			D.clear(crop)
+			D.title(crop, "封面暂不可用", Rect2(9,9,362,159), 21, H.MUTED)
+	_cover_slots.clear()
 
 
 func _resume_covers() -> void:
 	if not _cover_slots.is_empty():
-		# Keep at most one running batch and only the newest page request.
+		# Keep only the newest page request for each source.
 		var keys: Array[String] = []
 		keys.assign(_cover_slots.keys())
 		_start_covers(keys)
@@ -1042,9 +1069,9 @@ func _exit_tree() -> void:
 	_retire_covers()
 	if get_tree().process_frame.is_connected(_collect_covers):
 		get_tree().process_frame.disconnect(_collect_covers)
-	if _cover_job != null:
-		_cover_job.join()
-		_cover_job = null
+	for job: FilmCovers in _cover_jobs.values():
+		job.join()
+	_cover_jobs.clear()
 
 func _switch_mode() -> void:
 	if not is_instance_valid(_host):return
