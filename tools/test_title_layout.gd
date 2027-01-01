@@ -2,6 +2,13 @@ extends SceneTree
 ## Early layout can change font metrics and icon alignment. Compare to the
 ## normal in-tree build on this platform, including an immediate open.
 
+const H := preload("res://formal/ui/h12.gd")
+const ORIGINAL_FONTS := {
+	"storage": ["Microsoft YaHei", "Noto Sans CJK SC", "SimHei"],
+	"preferences": ["Microsoft YaHei", "Microsoft YaHei UI", "Noto Sans CJK SC", "SimHei"],
+	"sans": ["Microsoft YaHei", "Microsoft YaHei UI", "Noto Sans SC", "Noto Sans CJK SC", "DengXian", "SimHei"]
+}
+
 var _checked := 0
 
 
@@ -33,8 +40,33 @@ func _same(a: Node, b: Node) -> bool:
 	return true
 
 
+func _matches_face(key: String, face: Font) -> bool:
+	var original := SystemFont.new()
+	original.font_names = PackedStringArray(ORIGINAL_FONTS[key])
+	if face == null or original.get_font_name() != face.get_font_name():
+		printerr("Different font family for ", key)
+		return false
+	for size in [18, 20, 22]:
+		var sample := "确定・返回　読み込み 012Abc"
+		if original.get_string_size(sample, HORIZONTAL_ALIGNMENT_LEFT, -1, size) != \
+				face.get_string_size(sample, HORIZONTAL_ALIGNMENT_LEFT, -1, size):
+			printerr("Different font metrics for ", key, " at ", size)
+			return false
+	return true
+
+
 func _run() -> void:
-	var ok := true
+	var ok := _matches_face("sans", H.sans())
+	var body := H.GAME_THEME.default_font as SystemFont
+	# A missing font should keep its own fallback list. If a game font is
+	# installed, a second request for that family should not load it again.
+	var missing := PackedStringArray(["Wingless nonexistent test font"])
+	var fallback := H.system_face(missing) as SystemFont
+	ok = ok and fallback != null and fallback != body and fallback.font_names == missing
+	for family in body.font_names:
+		if not OS.get_system_font_path(family).is_empty():
+			ok = ok and H.system_face(PackedStringArray([family])) == body
+			break
 	for panel in ["storage", "preferences"]:
 		var scene := load("res://formal/ui/%s.tscn" % panel) as PackedScene
 		var direct := scene.instantiate()
@@ -47,6 +79,7 @@ func _run() -> void:
 		right.add_child(staged)
 		staged.prepare_layout()
 		staged.prepare_layout()
+		ok = _matches_face(panel, staged.theme.default_font) and ok
 		root.add_child(left)
 		root.add_child(right)
 		await process_frame

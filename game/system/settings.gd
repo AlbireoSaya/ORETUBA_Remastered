@@ -156,6 +156,8 @@ func _ready() -> void:
 func prepare_layout() -> void:
 	if not _tabs.is_empty():
 		return
+	if theme and not theme.default_font:
+		theme.default_font = H.system_face(PackedStringArray(["Microsoft YaHei", "Microsoft YaHei UI", "Noto Sans CJK SC", "SimHei"]))
 	$Street.hide()
 	H.paper(self)
 	_build_frame()

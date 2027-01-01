@@ -62,6 +62,8 @@ func _ready() -> void:
 func prepare_layout() -> void:
 	if not _rows.is_empty():
 		return
+	if theme and not theme.default_font:
+		theme.default_font = H.system_face(PackedStringArray(["Microsoft YaHei", "Noto Sans CJK SC", "SimHei"]))
 	get_node("Surround").hide()
 	_bold = FontVariation.new()
 	_bold.base_font = H.hui()

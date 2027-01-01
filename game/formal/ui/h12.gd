@@ -9,6 +9,7 @@ const DEEP := Color("#125788")
 const MUTED := Color("#507a9d")
 const RULE := Color("#86abc872")
 static var _faces := {}
+static var _family_available := {}
 static var _icons := {}
 static var reduced := false
 static var contrast := false
@@ -126,12 +127,32 @@ static func roman(italic:bool = true) -> Font:
 		_faces[key] = face
 	return _faces[key]
 
+# The panel themes have slightly different fallback orders. Reuse the
+# theme font only when both lists resolve to the same installed family.
+static func _first_family(names: PackedStringArray) -> String:
+	for family in names:
+		if not _family_available.has(family):
+			_family_available[family] = not OS.get_system_font_path(family).is_empty()
+		if _family_available[family]:
+			return family
+	return ""
+
+
+static func system_face(names: PackedStringArray) -> Font:
+	var body := GAME_THEME.default_font as SystemFont
+	var first := _first_family(names)
+	if body and not first.is_empty() and _first_family(body.font_names) == first:
+		return body
+	var face := SystemFont.new()
+	face.font_names = names
+	return face
+
+
 static func sans() -> Font:
 	if not _faces.has("sans"):
-		var face := SystemFont.new()
-		face.font_names = PackedStringArray(["Microsoft YaHei","Microsoft YaHei UI","Noto Sans SC","Noto Sans CJK SC","DengXian","SimHei"])
-		_faces.sans = face
+		_faces.sans = system_face(PackedStringArray(["Microsoft YaHei","Microsoft YaHei UI","Noto Sans SC","Noto Sans CJK SC","DengXian","SimHei"]))
 	return _faces.sans
+
 
 static func face_for(family: String) -> Font:
 	match family:
