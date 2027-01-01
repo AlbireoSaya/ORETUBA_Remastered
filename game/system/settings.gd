@@ -119,6 +119,7 @@ var _targets := []
 var _pages: Array[Control] = []
 var _tabs: Array[Button] = []
 var _sync: Array[Callable] = []
+var _range_updates: Dictionary[String, Array] = {}
 var _active := -1
 var _values := {}
 var _audition_kind := ""
@@ -188,6 +189,9 @@ func open_settings(initial_tab: String = "画面") -> void:
 func settings_snapshot() -> Dictionary:
 	return _values.duplicate(true)
 
+func is_audio_setting(key: String) -> bool:
+	return _groups[3].has(key) or _groups[4].has(key)
+
 func apply_settings(values: Dictionary) -> void:
 	for key: String in _values.keys():
 		if not values.has(key):
@@ -211,11 +215,18 @@ func apply_settings(values: Dictionary) -> void:
 		elif (existing is float or existing is int) and (incoming is float or incoming is int) and is_finite(float(incoming)):
 			var range_spec: Array = LIMITS.get(key,[0,100,1,"%"])
 			var multiplier := 100.0 if range_spec[3] == "%" else 1.0
-			var n := clampf(_shown(key,float(incoming)),range_spec[0],range_spec[1])/multiplier
+			# Clamp in stored units. A round trip through the opacity slider
+			# made the default 0.41 differ from itself on the next reset.
+			var lower: float = range_spec[0] / multiplier
+			var upper: float = range_spec[1] / multiplier
+			if key == "dialogue_transparency":
+				_values[key] = clampf(float(incoming), 1.0 - upper, 1.0 - lower)
+				continue
+			var n := clampf(float(incoming), lower, upper)
 			if existing is int:
 				_values[key] = roundi(n)
 			else:
-				_values[key] = 1.0-n if key=="dialogue_transparency" else n
+				_values[key] = n
 	# Upgrading a legacy domain must preserve a deliberately disabled reading aid.
 	if values.get("note_mode") in OPTIONS.note_mode:
 		_values.dialogue_notes = _values.note_mode != "关闭"
@@ -802,6 +813,15 @@ func _apply_range(key: String, number: float) -> void:
 	else:
 		_change(key,number)
 
+# Page opens and profile loads still refresh everything. A live slider only
+# needs its numeric display and the sound controls that depend on its value.
+func _watch_range(keys: Array, update: Callable) -> void:
+	_sync.append(update)
+	for key: String in keys:
+		if not _range_updates.has(key):
+			_range_updates[key] = []
+		_range_updates[key].append(update)
+
 func _range_row(parent: Control,key: String,caption: String,left: float,right: float,y: float) -> Control:
 	var spec: Array = LIMITS.get(key,[0,100,1,"%"])
 	var meter := _slider(parent,Rect2(left,y+3,right-left-76,32),Vector3(spec[0],spec[1],spec[2]))
@@ -820,7 +840,7 @@ func _range_row(parent: Control,key: String,caption: String,left: float,right: f
 	H.font(value,15,INK,"sans")
 	value.pressed.connect(_exact.bind(key,caption))
 	meter.value_changed.connect(func(n: float) -> void: _apply_range(key,n))
-	_sync.append(func() -> void:
+	_watch_range([key], func() -> void:
 		var n := snappedf(_shown(key,_values[key]),spec[2])
 		meter.set_value_no_signal(n)
 		value.text = str(n).trim_suffix(".0")+spec[3])
@@ -908,7 +928,10 @@ func _sound_tools(parent: Control,key: String,speaker: String,x: float,y: float)
 	play.icon = H.icon("start",16)
 	play.tooltip_text = "用提示音试听此声道" if speaker=="其他角色" or (speaker.is_empty() and key not in ["voice_volume","ui_volume"]) else "试听"
 	play.pressed.connect(_audition_for.bind(key,speaker))
-	_sync.append(func() -> void:
+	var dependencies := [key]
+	if key != "master_volume": dependencies.append("master_volume")
+	if not speaker.is_empty(): dependencies.append_array(["voice_volume", muted_key])
+	_watch_range(dependencies, func() -> void:
 		var quiet: bool = _values[key] <= 0.0 if speaker.is_empty() else _values[muted_key]
 		mute.tooltip_text = "恢复音量" if quiet else "静音"
 		mute.icon = H.icon("mute" if quiet else "sound",17)
@@ -959,7 +982,7 @@ func _update_audition_gain() -> float:
 	_audition.volume_linear = gain
 	return gain
 
-func _change(key: String,value: Variant) -> void:
+func _change(key: String,value: Variant, refresh := true) -> void:
 	if key == "motion_quality" and (not value is String or value not in OPTIONS.motion_quality):
 		return
 	if key == "motion_title" and (not value is String or not _title_choices().has(value)):
@@ -982,7 +1005,13 @@ func _change(key: String,value: Variant) -> void:
 	if not mirror.is_empty() and _values[mirror]!=alternate:
 		_values[mirror] = alternate
 		setting_changed.emit(mirror,alternate)
-	_refresh()
+	if refresh:
+		if _range_updates.has(key):
+			for update: Callable in _range_updates[key]:
+				update.call()
+			_refresh_preview()
+		else:
+			_refresh()
 	if previous != value:
 		setting_changed.emit(key,value)
 
@@ -1006,6 +1035,9 @@ func _refresh() -> void:
 	_heading_extra.visible = _values.show_tips
 	set_meta("reduce_motion",_values.reduce_motion)
 	if _active==REMAKE_TAB and is_visible_in_tree():_refresh_remake()
+	_refresh_preview()
+
+func _refresh_preview() -> void:
 	if _active==1: _preview.refresh()
 	elif _active==9: _notes.refresh()
 	if _audition.playing and _update_audition_gain()<=0: _audition.stop()
@@ -1026,7 +1058,8 @@ func _reset(all: bool) -> void:
 	for i in _groups.size():
 		if all or _active == i:
 			for k: String in _groups[i]:
-				_change(k,_groups[i][k])
+				if _values[k] != _groups[i][k]:
+					_change(k, _groups[i][k], false)
 	if hub != null:
 		for i in GROUPS.size():
 			if not all and _active != i: continue

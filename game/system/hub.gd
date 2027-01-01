@@ -418,7 +418,9 @@ func _refresh_window_controls() -> void:
 func _on_setting(key: String,_value: Variant) -> void:
 	if key=="window_mode":
 		_refresh_window_controls.call_deferred()
-	if key in ["vsync","frame_cap","mute_unfocused","aspect","movie_fit","screen_shake","master_volume"]:
+	if key in ["mute_unfocused", "master_volume"]:
+		_update_mute()
+	elif key in ["vsync","frame_cap","aspect","movie_fit","screen_shake"]:
 		_apply_display()
 
 

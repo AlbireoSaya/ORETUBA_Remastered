@@ -166,11 +166,47 @@ func _check_player(player: Node, bus: int) -> void:
 	player._load_settings()
 	_check(not player._continue_voice and player._credits_mode == "original", "valid reading choices")
 	_check_background_audio(player, bus)
+	_check_sound_controls(player, bus)
 	panel._volume.value = 0
 	panel._load_settings()
 	_check(panel._volume.value == 0 and AudioServer.is_bus_mute(bus), "explicit mute lost")
 	_check(cfg.load(PATH) == OK and cfg.get_value("display", "borderless") is bool
 			and is_same(cfg.get_value("formal_ui", "quick_count"), 12), "display repair or sibling persistence")
+
+
+func _check_sound_controls(player: Node, bus: int) -> void:
+	var ui = player._ui
+	ui._title_action(5)
+	var panel = ui.preferences
+	panel._activate(4)
+	var card: Control = panel._pages[4].get_node("Role_bird")
+	var play: Button = card.get_node("Audition")
+	var meter: Slider = card.get_node("Slider")
+	var voice := AudioServer.get_bus_index("FormalVoice")
+	var fps := Engine.max_fps
+	var aspect := root.content_scale_aspect
+	Engine.max_fps = 57
+	root.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP_WIDTH
+	panel._apply_range("master_volume", 0)
+	_check(play.disabled and AudioServer.is_bus_mute(bus), "master zero did not block audition")
+	panel._apply_range("master_volume", 72)
+	panel._change("mute_unfocused", false)
+	_check(not play.disabled and not AudioServer.is_bus_mute(bus), "unmuting did not restore audition")
+	_check(Engine.max_fps == 57 and root.content_scale_aspect == Window.CONTENT_SCALE_ASPECT_KEEP_WIDTH,
+			"audio settings overwrote the live display configuration")
+	Engine.max_fps = fps
+	root.content_scale_aspect = aspect
+	panel._apply_range("voice_volume", 0)
+	_check(play.disabled and AudioServer.is_bus_mute(voice), "voice zero did not block role audio")
+	panel._apply_range("voice_volume", 50)
+	meter.value = 34
+	_check(not play.disabled and card.get_node("Value").text == "34%" \
+			and is_equal_approx(AudioServer.get_bus_volume_linear(voice), 0.17), "role slider or gain")
+	card.get_node("Mute").pressed.emit()
+	_check(play.disabled and AudioServer.is_bus_mute(voice), "muted role can still play")
+	card.get_node("Mute").pressed.emit()
+	_check(not play.disabled and not AudioServer.is_bus_mute(voice), "unmuted role blocked")
+	player._close_overlay()
 
 
 func _check_background_audio(player: Node, bus: int) -> void:

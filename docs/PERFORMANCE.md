@@ -505,6 +505,10 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 
 [启动偏好回归](../tools/test_startup_preferences.gd) 使用焦点通知，另测录制模式和原先已静音的主声道。以上检查使用虚拟音频驱动读取 Godot 声道状态。
 
+## 设置页即时更新
+
+[设置基准](../tools/bench_settings.gd) 在独立用户目录打开实际设置页。每项滑块和角色静音用 6 个输入值，检查局部更新与全页刷新后控件是否一致，并核对播放器和配置文件。计时单独运行，含信号处理和同步保存，不含控件对照、下一帧绘制或磁盘回读。每项预热 5 次，再取 31 次操作的中位数和第 95 百分位。重置在文字页、所有偏好已经是默认值时计时。
+
 ## 手柄断开与输入取消
 
 [输入回归](../tools/test_joypad_disconnect.gd) 在独立进程中发送手柄断连信号和按键事件。按住确认键的手柄断开后，标题应保留焦点并继续加载，不触发当前选项。测试还同时按住两只手柄的快进键和键盘 Ctrl，确认只清除断开的设备。在场景暂停期间松开手柄、键盘或鼠标，恢复时不应有残留按压。该用例覆盖标题交接、动态篇目按钮和正文输入，无法验证操作系统或实体手柄驱动。
@@ -597,6 +601,7 @@ run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
 run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
+run_perf bench_settings.gd --without-intro
 run_perf test_startup_preferences.gd --without-intro
 run_perf test_startup_preferences.gd --without-intro --fresh-exit
 run_perf test_joypad_disconnect.gd --without-intro

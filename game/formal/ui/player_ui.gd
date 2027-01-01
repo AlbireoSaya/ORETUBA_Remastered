@@ -491,7 +491,7 @@ func _setting_changed(key: String, value: Variant) -> void:
 	else:
 		_write_setting(key, value)
 	values = preferences.settings_snapshot()
-	_apply_preferences()
+	_apply_preferences(key)
 
 func _write_setting(key:String,value:Variant) -> void:
 	if key in NOTE_TIMERS:
@@ -516,19 +516,22 @@ func _load_preferences(path: String) -> void:
 	_sync_window_settings()
 	_apply_preferences()
 
-func _apply_preferences() -> void:
+func _apply_preferences(changed := "") -> void:
+	if changed.is_empty() or preferences.is_audio_setting(changed):
+		_set_gain(UI_BUS,values.ui_volume)
+		_set_gain("FormalMovie",values.get("movie_volume",1.))
+		_set_gain("FormalMusic",values.get("music_volume",1.))
+		_set_gain("FormalEffect",values.get("se_volume",1.))
+		_voice_gain()
+		FX.sync_mix()
+		if not changed.is_empty():
+			return
 	var brightness: float = values.brightness
 	var tint := Color(brightness, brightness, brightness)
 	host._presentation.modulate = tint
 	host._story.modulate = tint
 	host._title.modulate = tint
-	_set_gain(UI_BUS,values.ui_volume)
-	_set_gain("FormalMovie",values.get("movie_volume",1.))
-	_set_gain("FormalMusic",values.get("music_volume",1.))
-	_set_gain("FormalEffect",values.get("se_volume",1.))
-	_voice_gain()
 	reader.apply()
-	FX.sync_mix()
 
 func _set_gain(bus: String, gain: float) -> void:
 	var index := AudioServer.get_bus_index(bus)

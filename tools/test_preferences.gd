@@ -30,6 +30,12 @@ func _check(ok: bool, note: String) -> void:
 func _settings() -> void:
 	var panel := Preferences.new()
 	var initial := panel.settings_snapshot()
+	panel.apply_settings(initial)
+	_check(panel.settings_snapshot() == initial, "round trip changed a default preference")
+	for input: float in [-0.5, 0.0, 0.41, 0.753, 2.0]:
+		panel.apply_settings({"dialogue_transparency": input})
+		_check(panel.settings_snapshot().dialogue_transparency == clampf(input, 0.0, 0.75), "opacity bounds")
+	panel.apply_settings(initial)
 	panel.apply_settings({"bindings": 1, "ask_overwrite": 0, "show_name": 1,
 		"text_size": NAN, "brightness": INF, "quick_count": 5, "font_family": []})
 	var current := panel.settings_snapshot()
