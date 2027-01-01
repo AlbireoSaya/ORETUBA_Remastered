@@ -499,12 +499,15 @@ func prelude_log_size() -> int:
 	return _prelude_log.size()
 
 
-func prelude_log_entry(index: int, with_title := true) -> Dictionary:
+func prelude_log_entry(index: int, with_title := true, locked := Callable()) -> Dictionary:
 	var row: Dictionary = _prelude_log.entry(index)
 	if row.is_empty():
 		return row
 	var scene: String = row.node_id.trim_prefix("Prelude:")
-	var display := ScriptTextFormat.history_line({"source": "Prelude", "scene": scene, "step": row.step}, row)
+	var ref := {"source": "Prelude", "scene": scene, "step": row.step}
+	if locked.is_valid() and locked.call(ref):
+		return {"age_locked": true}
+	var display := ScriptTextFormat.history_line(ref, row)
 	if display.is_empty():
 		return {}
 	row.merge(display, true)
@@ -522,10 +525,10 @@ func prelude_stored_node(id: String) -> Dictionary:
 
 
 func prelude_stored_line(id: String, for_voice := false) -> Dictionary:
-	var identity: Variant = JSON.parse_string(id)
-	if _chapter_directory == null or not identity is Array or identity.size() != 4:
+	var ref := _prelude_log.line_reference(id)
+	if _chapter_directory == null or ref.is_empty():
 		return {}
-	return _prelude_log.line_checkpoint(id, _chapter_directory.picture_sources.get(identity[2], ""), for_voice)
+	return _prelude_log.line_checkpoint(id, _chapter_directory.picture_sources.get(scene_id(ref), ""), for_voice)
 
 
 func prelude_entry_for_row(row: int) -> Dictionary:
@@ -592,13 +595,19 @@ func latest_read_chapter(candidates: Dictionary) -> String:
 	return chapter
 
 
-func log_entry(index: int, with_title := true) -> Dictionary:
+func log_entry(index: int, with_title := true, locked := Callable()) -> Dictionary:
 	if index < 0 or index >= _order.size():
 		return {}
 	var row: Dictionary = _row_archive.row(index)
+	if row.get("id") != _order[index]:
+		return {}
 	var node_id: String = row["node_id"]
 	var saved: Dictionary = row.bookmark.runtime
 	var ref: Dictionary = saved.reference
+	# Older archives can contain opaque or stale IDs. Check the validated
+	# bookmark before asking the manuscript for any text, speaker or title.
+	if locked.is_valid() and locked.call(ref):
+		return {"age_locked": true}
 	var display := ScriptTextFormat.history_line(ref, row)
 	if display.is_empty():
 		return {}
@@ -619,6 +628,20 @@ func log_entry(index: int, with_title := true) -> Dictionary:
 
 func log_row_id(index: int) -> String:
 	return _order[index] if index >= 0 and index < _order.size() else ""
+
+
+func has_prelude_line(id: String) -> bool:
+	return _prelude_log.contains(id)
+
+
+func log_reference(id: String, prelude: bool) -> Dictionary:
+	if prelude:
+		return _prelude_log.line_reference(id)
+	var row := _row_archive.row(_rows.get(id, -1))
+	if row.get("id") != id:
+		return {}
+	var ref: Dictionary = row.bookmark.runtime.reference
+	return {"source": ref.source, "scene": ref.scene, "step": ref.step}
 
 
 func preview_frames(node_id: String) -> Array:
@@ -689,8 +712,10 @@ func read_confirmed_line_bookmark(row_id: String, for_voice := false) -> Diction
 
 
 func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary, copy := true) -> Dictionary:
-	var identity: Variant = JSON.parse_string(row_id)
-	if not identity is Array or identity.size() != 4 or row.get("id") != row_id \
+	if bookmark.is_empty():
+		return {}
+	var identity := _line_identity(row_id)
+	if identity.is_empty() or row.get("id") != row_id \
 			or row.get("node_id") != identity[2] or row.get("step") != identity[3]:
 		return {}
 	if not _matching_bookmark(bookmark, row["node_id"]):
@@ -705,6 +730,15 @@ func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary
 	bookmark["line"] = {"text": row["text"], "speaker": row["speaker"],
 		"node_id": row["node_id"], "step": row["step"]}
 	return bookmark
+
+
+static func _line_identity(id: String) -> Array:
+	# A legacy identifier can be opaque. An invalid key must not emit a
+	# parser error for every attempt to look up a voice or preview.
+	var parser := JSON.new()
+	if parser.parse(id) != OK or not parser.data is Array or parser.data.size() != 4:
+		return []
+	return parser.data
 
 
 func confirm() -> Dictionary:
@@ -1137,8 +1171,8 @@ static func _record_preview(best_frames: Dictionary, candidates: Dictionary, row
 		return
 	var segment: String = row.get("segment", "")
 	if segment.is_empty():
-		var legacy_key: Variant = JSON.parse_string(row_id)
-		if legacy_key is Array and legacy_key.size() == 4:
+		var legacy_key := _line_identity(row_id)
+		if not legacy_key.is_empty():
 			segment = JSON.stringify(legacy_key.slice(0, 2))
 	var candidate: Dictionary = candidates.get(node_id, {})
 	if candidate.is_empty() or candidate["segment"] != segment:

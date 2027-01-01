@@ -486,23 +486,19 @@ func _age_mask_placements(route: Dictionary) -> void:
 				"current":false,"choice_options":[],"title":"","guide_kind":""},true)
 
 
-func _age_log_blocked(id: String) -> bool:
+func _age_log_blocked(id: String, prelude: bool) -> bool:
 	if not _age_reference_check.is_valid():
 		return false
-	var key: Variant = JSON.parse_string(id)
-	if not key is Array or key.size()!=4:
-		return false
-	var scene: String = str(key[2])
-	var boundary := scene.find(":")
-	return boundary>0 and _age_reference_check.call({"source":scene.left(boundary),
-		"scene":scene.substr(boundary+1),"step":key[3]})
+	var ref := _history.log_reference(id, prelude)
+	return ref.is_empty() or _age_reference_check.call(ref)
 
 
 func _age_log_row(index: int, prelude: bool) -> Dictionary:
-	var row: Dictionary = _history.prelude_log_entry(index, true) if prelude else _history.log_entry(index, true)
-	if not _age_log_blocked(str(row.get("id",""))):
-		return row
-	return {"text":"全年龄模式下隐藏此句。","speaker":"","can_jump":false}
+	var row := (_history.prelude_log_entry(index, true, _age_reference_check) if prelude
+		else _history.log_entry(index, true, _age_reference_check))
+	if row.get("age_locked", false):
+		return {"text":"全年龄模式下隐藏此句。","speaker":"","can_jump":false}
+	return row
 
 
 func project_view(page_id: String) -> Dictionary:
@@ -913,10 +909,10 @@ func bind_log_voice_settings(prelude: Callable, speaker_gain: Callable, np_graph
 
 
 func _log_voice_descriptor(id: String) -> Dictionary:
-	if _age_log_blocked(id):
+	var prelude := _prelude_log_view or _history.has_prelude_line(id)
+	if _age_log_blocked(id, prelude):
 		return {}
-	var row_key: Variant = JSON.parse_string(id)
-	if _prelude_log_view or (row_key is Array and row_key.size()==4 and str(row_key[2]).begins_with("Prelude:")):
+	if prelude:
 		return LogVoice.from_prelude(_history.prelude_stored_line(id, true), _log_prelude_player())
 	return _log_voice_lookup.read_bookmark(_history.read_confirmed_line_bookmark(id, true), _log_voice_np_graph)
 
@@ -1183,7 +1179,7 @@ func _choose_slot(slot: Dictionary) -> void:
 
 
 func _choose_line(row_id: String) -> void:
-	if _age_log_blocked(row_id):
+	if _age_log_blocked(row_id, _prelude_log_view):
 		return
 	if has_confirmation():
 		return
@@ -1227,6 +1223,10 @@ func _confirm_jump() -> void:
 		cancel_confirmation()
 		_set_notice("该章节入口已失效。")
 		return
+	if _pending_prelude_replay and _age_reference_check.is_valid() \
+			and _age_reference_check.call(_pending_prelude.get("reference", {})):
+		cancel_confirmation()
+		return
 	if not _pending_chapter.is_empty() or not _pending_entry.is_empty() or not _pending_prelude.is_empty():
 		_begin_restore()
 		if not _pending_chapter.is_empty():
@@ -1240,6 +1240,10 @@ func _confirm_jump() -> void:
 	if target.is_empty():
 		cancel_confirmation()
 		_set_notice("书签已失效。")
+		return
+	if target.replay_voice and _age_reference_check.is_valid() \
+			and _age_reference_check.call(target.bookmark.runtime.reference):
+		cancel_confirmation()
 		return
 	_begin_restore()
 	restore_requested.emit(target["bookmark"], target["replay_voice"])

@@ -78,6 +78,17 @@ func entry(index: int) -> Dictionary:
 		"can_jump": not row.checkpoint.is_empty()}
 
 
+func contains(id: String) -> bool:
+	return _ids.has(id)
+
+
+func line_reference(id: String) -> Dictionary:
+	var row := _rows.row(_ids.get(id, -1))
+	if row.get("id") != id:
+		return {}
+	return {"source": "Prelude", "scene": row.node_id.trim_prefix("Prelude:"), "step": row.step}
+
+
 func line_checkpoint(id: String, expected_source_sha: String, for_voice := false) -> Dictionary:
 	var row: Dictionary = _rows.row(_ids.get(id, -1))
 	if row.is_empty() or row.id != id:

@@ -1008,7 +1008,7 @@ func _build_voice_list() -> void:
 
 func _resolve_voice(row:Dictionary) -> Dictionary:
 	var nav=_host._navigation
-	if nav._age_log_blocked(row.row_id):return {}
+	if nav._age_log_blocked(row.row_id,row.prelude):return {}
 	if row.prelude:
 		return Voice.from_prelude(nav._history.prelude_stored_line(row.row_id,true),nav._log_prelude_player())
 	return _voice_lookup.read_bookmark(nav._history.read_confirmed_line_bookmark(row.row_id,true),nav._log_voice_np_graph)
