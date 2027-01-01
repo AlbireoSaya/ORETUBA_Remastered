@@ -50,13 +50,19 @@ func load_scene(source: String, scene: String, revision := "") -> Dictionary:
 func _position(steps: Array, step_id: String) -> int:
 	if is_same(_indexed_steps, steps) and _indexed_count == steps.size():
 		var hit: int = _step_positions.get(step_id, -1)
-		if hit >= 0 and steps[hit].get("id") == step_id:
-			return hit
+		if hit >= 0:
+			var found: Variant = steps[hit]
+			if found is Dictionary and is_same(found.get("id"), step_id):
+				return hit
 	_indexed_steps = steps
 	_indexed_count = steps.size()
 	_step_positions = {}
 	for i in steps.size():
-		var key: String = steps[i]["id"]
+		var step: Variant = steps[i]
+		if not step is Dictionary or not step.get("id") is String:
+			_indexed_count = -1
+			return -1
+		var key: String = step.id
 		if not _step_positions.has(key):
 			_step_positions[key] = i
 	return _step_positions.get(step_id, -1)
@@ -64,7 +70,9 @@ func _position(steps: Array, step_id: String) -> int:
 
 func step_at(scene: Dictionary, step_id: String) -> Dictionary:
 	last_error = ""
-	var steps: Array = scene.get("steps", [])
+	var steps: Variant = scene.get("steps")
+	if not steps is Array:
+		return _fail_object("Missing scene steps")
 	var index := _position(steps, step_id)
 	if index >= 0:
 		return steps[index]
@@ -73,7 +81,9 @@ func step_at(scene: Dictionary, step_id: String) -> Dictionary:
 
 func next_reference(scene: Dictionary, step_id: String, option_id: String = "") -> Dictionary:
 	last_error = ""
-	var steps: Array = scene.get("steps", [])
+	var steps: Variant = scene.get("steps")
+	if not steps is Array:
+		return _fail_object("Missing scene steps")
 	var index := _position(steps, step_id)
 	if index >= 0:
 		var step: Dictionary = steps[index]

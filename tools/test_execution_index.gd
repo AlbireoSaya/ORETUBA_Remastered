@@ -58,6 +58,7 @@ func _initialize() -> void:
 	var manifest := {"schema": "vn-execution/1", "entry": START, "scenes": [row]}
 	for store in [Prelude.new(), Story.new()]:
 		_reload(store, manifest)
+		_damaged_steps(store, document)
 		_branches(store)
 		_host(store)
 		_menu(store)
@@ -110,6 +111,21 @@ func _branches(store: RefCounted) -> void:
 			_check(result is Dictionary and result.is_empty() and not store.last_error.is_empty(), "invalid " + kind)
 
 
+func _damaged_steps(store: RefCounted, document: Dictionary) -> void:
+	for steps in [false, [null], [{}], [{"id": 2, "kind": "line"}]]:
+		var scene := {"steps": steps}
+		var entry: Variant = store.step_at(scene, "bad")
+		_check(entry is Dictionary and entry.is_empty() and not store.last_error.is_empty(), "broken step lookup")
+	for step in [false, null, {}, {"id": " "}, {"id": 3, "kind": "end"}, {"id": "x", "kind": false},
+			{"id": "x", "kind": "unknown"}, {"id": "first", "kind": "end"}]:
+		var bad := document.duplicate(true)
+		bad.steps.append(step)
+		var result: Variant = store._validate_scene(bad, "OT", "demo", "test", {})
+		_check(result is Dictionary and result.is_empty() and not store.last_error.is_empty(), "bad step accepted")
+	var correct: Dictionary = store.load_scene("OT", "demo")
+	_check(store.step_at(correct, "first").get("id") == "first", "step lookup recovery")
+
+
 func _projection(store: Story) -> void:
 	var scene := store.load_scene("OT", "demo")
 	var original: Array = scene.steps
@@ -125,6 +141,10 @@ func _projection(store: Story) -> void:
 	scene.steps = [original[1], inserted]
 	_check(is_same(store.step_at(scene, "first"), scene.steps[0]) and store.step_at(scene, "last").is_empty(),
 			"replacement array")
+	scene.steps[0] = null
+	_check(store.step_at(scene, "first").is_empty(), "damaged cached step")
+	scene.steps[0] = original[1]
+	_check(is_same(store.step_at(scene, "first"), original[1]), "recover damaged cached step")
 	var view := RevisionView.new()
 	store.install_np_r10_view(view)
 	var target := {"source": "NP", "scene": "demo", "step": "target"}

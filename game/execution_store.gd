@@ -61,9 +61,14 @@ func _is_registered_scene(scene: Dictionary) -> bool:
 func _find_step_index(scene: Dictionary, step_id: String) -> int:
 	if _is_registered_scene(scene):
 		return _registered_steps.get(step_id, -1)
-	var steps: Array = scene.get("steps", [])
-	for index in range(steps.size()):
-		if steps[index]["id"] == step_id:
+	var steps: Variant = scene.get("steps")
+	if not steps is Array:
+		return -1
+	for index in steps.size():
+		var step: Variant = steps[index]
+		if not step is Dictionary or not step.get("id") is String:
+			return -1
+		if step.id == step_id:
 			return index
 	return -1
 
