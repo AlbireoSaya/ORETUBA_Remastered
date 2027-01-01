@@ -1499,6 +1499,8 @@ func _input(event: InputEvent) -> void:
 func clear_ota_input() -> void:
 	if _ota_original_stage != null:
 		_ota_original_stage.clear_input()
+	if _ota_notice != null:
+		_ota_notice.clear_input()
 
 
 func request_story_action_input(event: InputEvent) -> bool:
