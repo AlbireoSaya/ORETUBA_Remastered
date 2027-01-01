@@ -191,7 +191,7 @@ func _event_ownership() -> bool:
 	var session := Session.new()
 	session._reference = {"source": "OT", "scene": "s01_05.sob", "step": "cue"}
 	session._ot_host = NextAction.new()
-	var step := {"kind": "action", "id": "cue", "command": "stage.sprite_show",
+	var step := {"kind": "action", "id": "cue", "command": "stage.sprite_show", "wait": "complete",
 		"args": {"rows": [{"value": "source"}]}}
 	var original := step.duplicate(true)
 	var operation := {"tag": ["unit"]}
@@ -205,7 +205,8 @@ func _event_ownership() -> bool:
 	event.action.args.rows.clear()
 	event.reference.clear()
 	var retry := session.current()
-	for wrong in [{"epoch": [9]}, {"visit_id": 0}, {"operation_id": "old"}, {"ok": "yes"}]:
+	for wrong in [{"epoch": [9]}, {"visit_id": 0}, {"operation_id": "old"}, {"ok": "yes"},
+			{"status": 1}, {"status": {}}, {"status": &"submitted"}]:
 		if session.complete(event.token, {"ok": true}.merged(wrong, true)) != retry:
 			return false
 	if retry.args != original.args or retry.action.args != original.args \

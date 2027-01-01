@@ -93,6 +93,8 @@
 
 另外在 Linux 分别对比完整回执的 6,151 条和简化回执的 6,061 条记录。除每次恢复随机生成的会话编号外，逐条事件、状态和进度的摘要全部一致。[会话测试](../tools/test_session_hooks.gd) 还检查错误编号和不兼容的字段类型，改写导出快照、回执和宿主参数后仍能接收正确回执。
 
+[首章回执测试](../tools/test_chapter_receipts.gd) 用合成台词和首章调度器生成的跳过提示，检查过期或错误类型的事件不会写入已读、消耗等待或阻止下一次正确输入。另测旧档恢复、异常字段、自动阅读与手动确认。这里未安装可选的 `ot-chapter01-contract-r02.json`，不包含这份合同驱动的完整首章演出。
+
 ### 剧情演出和鉴赏记录
 
 [演出回执测试](../tools/test_story_receipts.gd) 向播放器注入模拟结果，覆盖普通影片、片尾服务、前奏诗完成后的登记，以及过期编号、被剧情拒绝的回执、取消、释放失败、影片不符和完成回调中退出。测试读取实际影片目录，不播放媒体。
@@ -755,6 +757,7 @@ run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
 run_perf bench_history.gd --export-blocks
 run_perf test_session_hooks.gd --stress-session-hooks
+run_perf test_chapter_receipts.gd
 run_perf test_story_receipts.gd
 run_perf bench_story_media.gd
 run_perf bench_session.gd

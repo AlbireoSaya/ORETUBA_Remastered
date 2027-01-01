@@ -1,5 +1,6 @@
 extends RefCounted
 const FastRoute:=preload("res://fast/route.gd")
+const ReceiptFields := preload("res://formal/receipt_fields.gd")
 const FastArchive := preload("res://fast/archive.gd")
 const Refusal := preload("res://formal/otr_refusal.gd")
 
@@ -842,19 +843,6 @@ func _boot_product(product_id: String, flow_entry := "", cold_main := false, np_
 	return _pump()
 
 
-# Unlike Dictionary equality, GDScript's == operator can raise a script
-# error for unrelated Variant types. A malformed receipt cannot consume
-# the pending operation. Preserve ordinary JSON numeric comparisons.
-static func _receipt_matches(value: Variant, expected: Variant) -> bool:
-	if typeof(value) == typeof(expected):
-		return value == expected
-	if (value is int or value is float) and (expected is int or expected is float):
-		return value == expected
-	if (value is String or value is StringName) and (expected is String or expected is StringName):
-		return value == expected
-	return false
-
-
 func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	var receipt: Dictionary = confirm if confirm is Dictionary else {}
 	if confirm is bool:
@@ -862,9 +850,9 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	if _event.get("kind") != "line":
 		return current()
 	if _np_r10 and (_event.get("np_r10_sha256") != NP_R10_SHA or not is_same(receipt.get("np_page_retired"), true)
-			or not _receipt_matches(receipt.get("node"), _reference.get("step"))
-			or not _receipt_matches(receipt.get("epoch"), _epoch)
-			or not _receipt_matches(receipt.get("visit_id"), _visit_id)):
+			or not ReceiptFields.matches(receipt.get("node"), _reference.get("step"))
+			or not ReceiptFields.matches(receipt.get("epoch"), _epoch)
+			or not ReceiptFields.matches(receipt.get("visit_id"), _visit_id)):
 		return current()
 	if _compiled_chapter_owns(_reference):
 		if not _chapter01.advance_line(_state, _event, receipt):
@@ -874,7 +862,7 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 		return _pump()
 	var ota_page: Dictionary = _event.get("ota_source_line", {})
 	if not ota_page.is_empty():
-		if not _receipt_matches(receipt.get("ota_wait_pc"), ota_page.wait_pc) or not is_same(receipt.get("confirmed"), true):
+		if not ReceiptFields.matches(receipt.get("ota_wait_pc"), ota_page.wait_pc) or not is_same(receipt.get("confirmed"), true):
 			return current()
 		ota_source_committed.emit(_native_cursor.duplicate(true), {"phase": "line_confirmed",
 			"step": _reference["step"], "message": ota_page.message})
@@ -977,13 +965,15 @@ func choose(option_id: String,post_choice_admission:Dictionary={}) -> Dictionary
 func complete(token: String, receipt: Dictionary) -> Dictionary:
 	if _event.get("kind") != "action" or token.is_empty() or token != _event.get("token"):
 		return current()
-	if receipt.has("epoch") and not _receipt_matches(receipt["epoch"], _epoch):
+	if receipt.has("epoch") and not ReceiptFields.matches(receipt["epoch"], _epoch):
 		return current()
-	if receipt.has("visit_id") and not _receipt_matches(receipt["visit_id"], _visit_id):
+	if receipt.has("visit_id") and not ReceiptFields.matches(receipt["visit_id"], _visit_id):
 		return current()
-	if receipt.has("operation_id") and not _receipt_matches(receipt["operation_id"], _event.get("operation_id")):
+	if receipt.has("operation_id") and not ReceiptFields.matches(receipt["operation_id"], _event.get("operation_id")):
 		return current()
 	if receipt.has("ok") and not receipt.ok is bool:
+		return current()
+	if receipt.has("status") and not (receipt.status is String or receipt.status is StringName):
 		return current()
 	if _np_r10:
 		return _complete_np_device(receipt)
@@ -1150,7 +1140,7 @@ func complete(token: String, receipt: Dictionary) -> Dictionary:
 
 func _complete_np_device(receipt: Dictionary) -> Dictionary:
 	var request: Dictionary = _event.get("action", {}).get("np_request", {})
-	if request.is_empty() or not _receipt_matches(receipt.get("np_request"), request) \
+	if request.is_empty() or not ReceiptFields.matches(receipt.get("np_request"), request) \
 			or not is_same(receipt.get("reference_fixture", false), false):
 		return current()
 	if receipt.get("ok") != true:
