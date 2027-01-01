@@ -156,11 +156,15 @@ func _adopt_logical(staged:Dictionary):
  staged.instance=n;staged.priority=int(staged.priority)-100;staged.node.z_index=-int(staged.priority)
  _front_rows={str(n):staged};_spare_rows={};_transition["adopted"]=true
 func _anim(seconds:float,generation:int,update:Callable)->bool:
+ if generation!=_epoch:return false
  if seconds<=0.0:
   update.call(1.0);return generation==_epoch
  var elapsed:=0.0
  while elapsed<seconds and generation==_epoch:
   await get_tree().process_frame
+  # A load or a return to title can reuse the same overlay and dialogue
+  # during this wait. Retire before any callback touches the new scene.
+  if generation!=_epoch or not is_inside_tree():return false
   if not _paused:elapsed+=get_process_delta_time()
   update.call(clampf(elapsed/seconds,0.0,1.0))
  return generation==_epoch
