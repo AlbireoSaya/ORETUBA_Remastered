@@ -7,6 +7,7 @@ const Fit:=preload("res://fast/scale.gd")
 const KNOWN_WORDS=[0,1,2,3,4,5,6,131072,262144,524288]
 const SOURCE_INPUTS=[1,2,3,131072,262144,524288]
 const SOURCE_SCALES=["1.3","1.5","1.8","2.0","2"]
+const STRIP_BYTES:=524288
 static func valid_word(word:int)->bool:
  return word>=0 and (word&0xffff) in [0,1,2,3,4,5,6] and (word>>16) in [0,2,4,8]
 static func next_effect(old:int,requested:int)->Dictionary:
@@ -57,13 +58,7 @@ static func _raster_plane(image:Image,word:int,native_size:Vector2i)->Image:
  if processed!=null:
   return Fit.resize(processed,original_raster) if processed.get_size()!=original_raster else processed
  if tone!=0:
-  var bytes:=image.get_data()
-  if tone in [5,6]:
-   _apply_lighting_tone(bytes,tone)
-  else:
-   for i in range(0,bytes.size(),4):
-    var c:=color_sample(bytes[i],bytes[i+1],bytes[i+2],tone)
-    bytes[i]=c.x;bytes[i+1]=c.y;bytes[i+2]=c.z
+  var bytes:=_colored(image.get_data(),tone)
   image=Image.create_from_data(image.get_width(),image.get_height(),false,Image.FORMAT_RGBA8,bytes)
  if high!=0:
   # H389 receives source x/y radius 2,4 or8. Two-pass box kernel projected
@@ -83,9 +78,67 @@ static func _raster_plane(image:Image,word:int,native_size:Vector2i)->Image:
   image=Image.create_from_data(w,h,false,Image.FORMAT_RGBA8,bytes)
  if image.get_size()!=original_raster:image.resize(original_raster.x,original_raster.y,Image.INTERPOLATE_BILINEAR)
  return image
-static func _apply_lighting_tone(bytes:PackedByteArray,tone:int)->void:
- # Each lighting channel depends only on itself. Reuse color_sample's
- # rounding and clamping while avoiding a GDScript call per HD pixel.
+
+static func _colored(bytes:PackedByteArray,tone:int)->PackedByteArray:
+ # The native kernel already ran if available. Only split large fallback
+ # rasters on the main thread. Each worker owns a disjoint RGBA slice.
+ if bytes.size()>=2*STRIP_BYTES and Thread.is_main_thread() and not OS.has_feature("nothreads") and OS.get_processor_count()>=4:
+  var free:=preload("res://fast/pressure.gd").headroom()
+  if free<0 or free>=maxi(256*1048576,bytes.size()*6):
+   var result:=_parallel_tone(bytes,tone)
+   if result.size()==bytes.size():return result
+ _apply_tone(bytes,tone)
+ return bytes
+
+# Keep only the output plane and the active strips. The buffer cursor is
+# shared, so only the final seek/write pair runs under the lock.
+class ToneOutput:
+ var data:=StreamPeerBuffer.new()
+ var lock:=Mutex.new()
+ var written:=0
+ func publish(begin:int,part:PackedByteArray)->void:
+  lock.lock()
+  data.seek(begin)
+  if data.put_data(part)==OK:written+=part.size()
+  lock.unlock()
+
+static func _parallel_tone(bytes:PackedByteArray,tone:int)->PackedByteArray:
+ var target:=ToneOutput.new()
+ target.data.resize(bytes.size())
+ var count:=(bytes.size()+STRIP_BYTES-1)/STRIP_BYTES
+ var lanes:=mini(count,mini(6,OS.get_processor_count()))
+ var group:=WorkerThreadPool.add_group_task(_color_strip.bind(target,bytes,tone),count,lanes,true,"Portrait color")
+ if group<0:return PackedByteArray()
+ WorkerThreadPool.wait_for_group_task_completion(group)
+ return target.data.data_array if target.written==bytes.size() else PackedByteArray()
+
+static func _color_strip(index:int,target:ToneOutput,bytes:PackedByteArray,tone:int)->void:
+ var begin:=index*STRIP_BYTES
+ var part:=bytes.slice(begin,mini(begin+STRIP_BYTES,bytes.size()))
+ _apply_tone(part,tone)
+ target.publish(begin,part)
+
+static func _apply_tone(bytes:PackedByteArray,tone:int)->void:
+ if bytes.size()<1024:
+  for i:int in range(0,bytes.size(),4):
+   var sample:=color_sample(bytes[i],bytes[i+1],bytes[i+2],tone)
+   bytes[i]=sample.x
+   bytes[i+1]=sample.y
+   bytes[i+2]=sample.z
+  return
+ if tone==3:
+  for i:int in range(0,bytes.size(),4):
+   bytes.encode_u32(i,bytes.decode_u32(i)^0x00ffffff)
+  return
+ if tone==1:
+  for i:int in range(0,bytes.size(),4):
+   var l:=roundi(0.299*bytes[i]+0.587*bytes[i+1]+0.114*bytes[i+2])
+   bytes[i]=l
+   bytes[i+1]=l
+   bytes[i+2]=l
+  return
+ # Sepia uses the rounded luminance as its key. Lighting uses the
+ # individual channels. Both tables retain color_sample's rounding.
  var red:=PackedByteArray()
  var green:=PackedByteArray()
  var blue:=PackedByteArray()
@@ -97,7 +150,13 @@ static func _apply_lighting_tone(bytes:PackedByteArray,tone:int)->void:
   red[value]=color.x
   green[value]=color.y
   blue[value]=color.z
- if tone==5:
+ if tone==2:
+  for i:int in range(0,bytes.size(),4):
+   var l:=roundi(0.299*bytes[i]+0.587*bytes[i+1]+0.114*bytes[i+2])
+   bytes[i]=red[l]
+   bytes[i+1]=l
+   bytes[i+2]=blue[l]
+ elif tone==5:
   for i:int in range(0,bytes.size(),4):
    bytes[i]=red[bytes[i]]
    bytes[i+2]=blue[bytes[i+2]]

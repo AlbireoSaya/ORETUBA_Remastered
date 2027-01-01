@@ -86,15 +86,29 @@ func _blur(input: PackedByteArray, size: Vector2i, radius: int) -> PackedByteArr
 
 
 func _large() -> bool:
+	# Exercise the script fallback even in a release with the native filter.
+	# Leave a partial final strip, and also call it from a background worker.
+	var edge := _pattern(Vector2i(641, 411))
+	for tone in range(1, 7):
+		var expected := _reference(edge.get_data(), tone)
+		if Effects._colored(edge.get_data(), tone) != expected:
+			return false
+		if not OS.has_feature("nothreads"):
+			var worker := Thread.new()
+			if worker.start(Effects._colored.bind(edge.get_data(), tone)) != OK or worker.wait_to_finish() != expected:
+				return false
 	var size := Vector2i(1980, 3486)
 	var source := _pattern(size)
 	var input := source.get_data()
 	for tone: int in [5, 6]:
+		var base := OS.get_static_memory_usage()
 		var start := Time.get_ticks_usec()
 		var image := Effects.raster(source, tone, size)
 		var elapsed := Time.get_ticks_usec() - start
+		var peak := OS.get_static_memory_peak_usage()
 		if image == null or image.get_size() != size or image.get_data() != _reference(input, tone) or input != source.get_data():
 			printerr("Large portrait ", tone)
 			return false
-		print("TONE", tone, " ", JSON.stringify({"ms": elapsed / 1000.0, "pixels": size.x * size.y}))
+		print("TONE", tone, " ", JSON.stringify({"ms": elapsed / 1000.0, "pixels": size.x * size.y,
+			"peak_over_start": maxi(0, peak - base)}))
 	return true
