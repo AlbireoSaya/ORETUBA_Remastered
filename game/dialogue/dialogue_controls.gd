@@ -78,8 +78,6 @@ func _ready() -> void:
 	set_note("")
 
 func configure(values:Dictionary) -> void:
-	_button_styles.clear()
-	_marker_tone=-1
 	_duration = float(values.get("chapter_duration",7))
 	_chapter_hover=values.get("chapter_hover",true)
 	_toolbar_mode=values.get("toolbar_mode","常驻")
@@ -279,7 +277,7 @@ func set_selection(favorite:bool,mode:String) -> void:
 		var dark:=_night or b==_menu or b==_return
 		# State changes include every source action and automatic wait.
 		# The visual properties depend only on these three bits. A fresh
-		# button, a palette change or a configuration refresh reapplies all.
+		# button or a palette change reapplies its theme overrides.
 		var style:=int(active)+2*int(dark)+4*int(b.text.is_empty())
 		var id:=b.get_instance_id()
 		if _button_styles.get(id,-1)==style:continue

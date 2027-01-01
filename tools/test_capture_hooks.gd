@@ -90,6 +90,11 @@ func _routes(managed: bool) -> bool:
 	note.attach(host)
 	var start := Time.get_ticks_msec()
 	note.present("test")
+	note._process(0.1)
+	note.configure({"note_duration": 4.0, "note_hover_pause": true})
+	ok = ok and is_equal_approx(note._elapsed, 0.1) and note._duration == 4.0
+	note.present("test")
+	ok = ok and note._elapsed == 0.0 and note._pages[0].visible
 	if managed:
 		ok = ok and note.shown_at == floori(float(Engine.get_process_frames()) * 1000.0 / 60.0)
 	else:

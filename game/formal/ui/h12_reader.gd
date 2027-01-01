@@ -83,9 +83,9 @@ func apply() -> void:
 	ui.actions.configure(v)
 	ui.actions.set_selection(ui.favorites.has(ui._favorite_key()),ui.mode)
 	ui.sidebar.edge_menu = v.get("edge_menu",true)
+	var keys: Array = v.bindings.keyboard if v.has("bindings") else Bindings.KEYS
 	for i in 8:
 		var bind: int = [6,12,13,7,8,9,10,11][i]
-		var keys: Array = v.get("bindings",Bindings.defaults()).keyboard
 		ui.sidebar._rows[i].get_node("Shortcut").text = Bindings.describe("keyboard",keys[bind])
 	if host._state.get("kind") in ["line","choice"]:
 		_refresh_note(host._state,host._reference(host._state))

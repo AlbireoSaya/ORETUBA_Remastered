@@ -99,8 +99,34 @@ func _reading_note() -> bool:
 	note._process(0.14)
 	note._process(0.14)
 	ok = ok and requests == ["one\ntwo\nthree"] and note._current == 1
+	var measured := note._pages[0].get_theme_stylebox("normal")
+	note.configure({"note_fade": false, "note_interval": 0.25, "note_opacity": 0.5})
+	ok = ok and note._pages[0].get_theme_stylebox("normal") == measured and note._current == 1 \
+		and note._pages[1].visible and is_equal_approx(note._elapsed, 0.28)
 	note._process(0.14)
 	note._process(0.14)
 	ok = ok and not note.visible and not note.is_processing()
+	note.present("one\ntwo\nthree")
+	note._question.button_down.emit()
+	note._process(0.14)
+	note._process(0.14)
+	note.present("one\ntwo\nthree")
+	note._question.pressed.emit()
+	ok = ok and requests.size() == 1 and note._current == 0 and note._pages[0].visible \
+		and not note._pages[1].visible and note._elapsed == 0.0
+	note.configure({"note_interval": 0.75, "note_size": 32, "note_outline": 3, "note_pages": false})
+	ok = ok and not note._folio.visible and note._duration == 1.5 \
+		and note._pages[0].get_theme_constant("outline_size") == 6 \
+		and note._pages[0].get_theme_font_size("normal_font_size") == roundi(32 * note.K)
+	note.configure({"note_mode": "仅图标", "note_duration": 1.5})
+	ok = ok and not note.visible
+	note.present("short", true)
+	note.configure({"note_mode": "仅图标", "note_duration": 2.5})
+	ok = ok and note.visible and note._pages[0].text == "short" and note._pages[1].text.is_empty() \
+		and note._duration == 2.5
+	note.configure({"dialogue_notes": false})
+	ok = ok and not note.visible and not note.is_processing()
+	if not ok:
+		printerr("Reading note layout, timing or input ownership failed")
 	parent.free()
 	return ok and not is_instance_valid(note)
