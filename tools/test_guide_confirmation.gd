@@ -88,6 +88,9 @@ func _stale_guide() -> bool:
 	var atlas := folder.path_join(route.get_file())
 	if DirAccess.copy_absolute(route, atlas) != OK or DirAccess.copy_absolute(context, path) != OK:
 		return false
+	var probe: RefCounted = load(_nav.FLOW_GUIDE_PATH).new()
+	if not probe.configure_path(atlas) or not probe.inputs_match(atlas):
+		return false
 	_nav._guide_route_path = atlas
 	_nav._guide_context_path = path
 	_nav._flow_screen._open_guide()
@@ -102,12 +105,24 @@ func _stale_guide() -> bool:
 	if file == null or not file.store_string(source.replace(expected, "0".repeat(expected.length()))):
 		return false
 	file.close()
-	var rejected: bool = not _nav.set_flow_guide_hero(HERO) and not worker.is_started() \
+	var rejected: bool = not probe.inputs_match(atlas) and not _nav.set_flow_guide_hero(HERO) and not worker.is_started() \
 		and _nav._guide == null and _nav._guide_cg == null and _nav.flow_guide_hero().is_empty()
 	_nav._flow_screen.cancel_modal()
 	_nav._guide_route_path = route
 	_nav._guide_context_path = context
-	return rejected
+	if not rejected:
+		return false
+	# Even with matching source bytes, the graph must be a dictionary.
+	var bad_graph := JSON.stringify({"main_reachability":[]})
+	file = FileAccess.open(atlas, FileAccess.WRITE)
+	if file == null or not file.store_string(bad_graph):
+		return false
+	file.close()
+	file = FileAccess.open(path, FileAccess.WRITE)
+	if file == null or not file.store_string(source.replace(expected, bad_graph.sha256_text())):
+		return false
+	file.close()
+	return not probe.configure_path(atlas)
 
 
 func _cancel_preparation() -> bool:

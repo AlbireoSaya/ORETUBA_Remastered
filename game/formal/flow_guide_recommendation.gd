@@ -25,6 +25,10 @@ var _last_result := {}
 
 
 func configure_path(atlas_path: String) -> bool:
+	_atlas_hash = ""
+	_context_hash = ""
+	if not FileAccess.file_exists(atlas_path):
+		return false
 	var atlas := FileAccess.get_file_as_bytes(atlas_path)
 	var context_path := atlas_path.get_base_dir().path_join(CONTEXT)
 	if atlas.is_empty() or not FileAccess.file_exists(context_path):
@@ -35,8 +39,9 @@ func configure_path(atlas_path: String) -> bool:
 	var original: Variant = Ledger.from_bytes(atlas_path, atlas)
 	var context: Variant = Ledger.from_bytes(context_path, source)
 	var digest := Integrity.digest(atlas)
-	if not (original is Dictionary and context is Dictionary and not digest.is_empty()
-			and context.get("atlas_sha256") == digest and configure(original.get("main_reachability", {}), context)):
+	if not (original is Dictionary and original.get("main_reachability") is Dictionary
+			and context is Dictionary and not digest.is_empty() and context.get("atlas_sha256") == digest
+			and configure(original.main_reachability, context)):
 		return false
 	_atlas_hash = digest
 	_context_hash = Integrity.digest(source)
@@ -63,6 +68,11 @@ func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
 	if (not graph.chapters.all(func(name: Variant) -> bool: return name is String and not name.is_empty())
 			or not graph.menus.all(func(name: Variant) -> bool: return name is String and not name.is_empty())):
 		return false
+	# The context and atlas may agree on an invalid index. Both the live
+	# recommendation and the route preview index packed arrays by root.
+	for root: Variant in graph.roots:
+		if not _integer_in(root, 0, graph.states.size() - 1):
+			return false
 	for profile: Variant in context.root_states:
 		if not profile is String or profile.length() != 4 or not graph.roots.has(context.root_states[profile]):
 			return false

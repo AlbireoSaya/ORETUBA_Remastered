@@ -29,7 +29,25 @@ func _initialize() -> void:
 	quit(0 if ok else 1)
 
 
+func _check_roots() -> bool:
+	var graph := {"chapters":["chapter"], "states":[[0, 1, []]], "menus":[],
+		"routes":["asuka", "kyo", "hiyoko", "naru", "ai", "kobato", "misaki"], "roots":[0]}
+	var context := {"schema":Guide.SCHEMA, "flag_order":["1", "2", "3", "681"],
+		"root_states":{"0000":0}, "scores":[[]], "chapter_count":1, "state_count":1}
+	if not Guide.new().configure(graph, context):
+		return false
+	for index: Variant in [1, -1, 0.5, "0", true, null, INF]:
+		graph.roots = [index]
+		context.root_states["0000"] = index
+		if Guide.new().configure(graph, context):
+			printerr("Invalid guide state accepted ", index)
+			return false
+	return true
+
+
 func _test() -> bool:
+	if not _check_roots():
+		return false
 	var folder := Paths.flow_dir()
 	var history := History.new()
 	var atlas := Atlas.new()
