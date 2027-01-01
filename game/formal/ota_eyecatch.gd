@@ -80,20 +80,24 @@ func current_state() -> Dictionary:
 func set_paused(paused: bool) -> void:
 	_paused = paused
 	if paused:
-		_pressed_edge = false
+		clear_input()
+
+
+func clear_input() -> void:
+	_pressed_edge = false
+	_modifier_held = false
 
 
 func cancel() -> void:
 	_session += 1
 	_active = false
 	_phase = ""
-	_pressed_edge = false
-	_modifier_held = false
+	clear_input()
 	_release_layers()
 
 
 func request_input(event: InputEvent) -> bool:
-	if not _active:
+	if not _active or _paused:
 		return false
 	var key := event as InputEventKey
 	if key != null:
@@ -106,7 +110,7 @@ func request_input(event: InputEvent) -> bool:
 			return false
 	elif not event is InputEventMouseButton or event.button_index != MOUSE_BUTTON_LEFT:
 		return false
-	if not _paused and event.is_pressed() and not event.is_echo() and not event.is_canceled():
+	if event.is_pressed() and not event.is_echo() and not event.is_canceled():
 		_pressed_edge = true
 	return true
 

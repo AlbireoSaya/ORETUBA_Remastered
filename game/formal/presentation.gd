@@ -1495,6 +1495,11 @@ func _input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 
+func clear_ota_input() -> void:
+	if _ota_original_stage != null:
+		_ota_original_stage.clear_input()
+
+
 func request_story_action_input(event: InputEvent) -> bool:
 	if _otr_aya06 != null and _otr_aya06.request_input(event):
 		return true

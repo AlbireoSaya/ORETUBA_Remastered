@@ -4075,6 +4075,7 @@ func _set_story_paused(paused: bool) -> void:
 		_prelude_opening.set_paused(paused)
 	if paused:
 		_np_fast_input.clear()
+		_clear_ota_input()
 	_presentation.set_paused(paused)
 	_np_legacy_visual.set_paused(paused)
 	if _dialogue_fade != null and _dialogue_fade.is_valid():
@@ -4464,6 +4465,11 @@ func _observe_reference_input(event: InputEvent) -> void:
 	_reference_audio_context.observe(event)
 
 
+func _clear_ota_input() -> void:
+	_ota_choice_cancel_press.clear()
+	_ota_audio_wait_confirmed = false
+
+
 func _poll_ota_audio_wait(owner: String, token: Variant) -> Dictionary:
 	if token != _action_token or owner != _ota_audio_wait_owner:
 		return {"abort": true}
@@ -4791,6 +4797,9 @@ func _notification(what: int) -> void:
 		_reference_effect_context.focus_gained()
 	var pausing := what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused)
 	if pausing or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+		_clear_ota_input()
+		if is_instance_valid(_presentation):
+			_presentation.clear_ota_input()
 		if is_instance_valid(_ui):
 			_ui.reader.cancel_prompt_press()
 		for gesture: String in _age_gestures:
