@@ -213,6 +213,22 @@ static func _collect_conditions(combined: Dictionary, conditions: Dictionary) ->
 			rows[row] = true
 
 
+func _resolve_slot(page: String, placement: Dictionary, history: RefCounted, catalog_slot: Callable) -> Dictionary:
+	var id: String = placement.node_id
+	var slot: Dictionary = catalog_slot.call(id) if catalog_slot.is_valid() else history.route_slot(id)
+	if page == itinerary.get("hero", "") and id == itinerary.get("entry", "") and placement.section_kind == "main":
+		# Exactly one source-checked start may be offered in personal mode.
+		# Keep real read status. It is not a free chapter catalog entitlement.
+		if slot.locked:
+			slot["node_id"] = id
+			slot["title"] = history._chapter_directory.title(id)
+			slot["preview_read"] = false
+			slot["locked"] = false
+		slot["planned_entry"] = true
+		slot["can_jump"] = true
+	return slot
+
+
 func project_view(page: String, history: RefCounted, proof: RefCounted,
 		catalog_slot := Callable(), show_all := false) -> Dictionary:
 	if not _views.has(page):
@@ -237,17 +253,7 @@ func project_view(page: String, history: RefCounted, proof: RefCounted,
 		if pending_branch and not locating:
 			continue
 		var id: String = placement.node_id
-		var slot: Dictionary = catalog_slot.call(id) if cleared else history.route_slot(id)
-		if page==itinerary.get("hero","") and id==itinerary.get("entry","") and placement.section_kind=="main":
-			# Exactly one source-checked start may be offered in personal mode.
-			# Keep real read status. It is not a free chapter catalog entitlement.
-			if slot.locked:
-				slot["node_id"]=id
-				slot["title"]=history._chapter_directory.title(id)
-				slot["preview_read"]=false
-				slot["locked"]=false
-			slot["planned_entry"]=true
-			slot["can_jump"]=true
+		var slot := _resolve_slot(page, placement, history, catalog_slot)
 		if locating:
 			if slot.locked:
 				continue
@@ -293,6 +299,7 @@ func project_view(page: String, history: RefCounted, proof: RefCounted,
 	var pairs: Dictionary = history.route_traversal_index()
 	var frontier := {}
 	var lines := {}
+	var drafts: Dictionary = _overrides.get(page, {})
 	var catalog_links: Array[Dictionary] = []
 	for edge: Dictionary in view.edges:
 		var from: Dictionary = slots.get(edge.from.slot_id, {})
@@ -301,17 +308,19 @@ func project_view(page: String, history: RefCounted, proof: RefCounted,
 		if (from.is_empty() or to.is_empty() or from.section_id != to.section_id
 				or (not show_all and not follows_route)):
 			continue
-		var identity := JSON.stringify([from.slot_id, to.slot_id])
-		if lines.has(identity):
+		var destinations: Dictionary = lines.get_or_add(from.slot_id, {})
+		if destinations.has(to.slot_id):
 			continue
-		lines[identity] = true
+		destinations[to.slot_id] = true
 		var conditions: Dictionary = edge.to.when if not edge.to.when.is_empty() else edge.from.when
 		var link := {"from_slot": from.slot_id, "to_slot": to.slot_id}
 		var terms: Dictionary = edge.when if not edge.when.is_empty() else conditions
 		var state := _link_state(terms, decisions)
-		var drafts: Dictionary = _overrides.get(page, {})
-		if terms.keys().any(func(k: String) -> bool: return not str(drafts.get(k, "")).is_empty()):
-			link["trial"] = state == "selected"
+		if not drafts.is_empty():
+			for term: String in terms:
+				if not str(drafts.get(term, "")).is_empty():
+					link["trial"] = state == "selected"
+					break
 		if not edge.gate.is_empty():
 			link["conditional"] = true
 			link["gate"] = {"id": edge.gate.id, "label": edge.gate.label}
@@ -497,11 +506,24 @@ func _visible_nodes(page: String, proof: RefCounted, show_all: bool) -> Dictiona
 
 
 func select_choice(page: String, slot_id: String, menu: String, id: String,
-		history: RefCounted, proof: RefCounted, catalog_slot := Callable(), show_all := false) -> bool:
-	for slot: Dictionary in project_view(page, history, proof, catalog_slot, show_all).get("placements", []):
-		if slot.slot_id != slot_id or slot.locked:
+		history: RefCounted, proof: RefCounted, catalog_slot := Callable(), show_all := false,
+		age_locked := Callable()) -> bool:
+	if not _views.has(page):
+		return false
+	var view: Dictionary = _views[page]
+	# The expanded chart contains every placement. Recheck this card against
+	# live progress and source options, never trust a previously drawn button.
+	# A filtered chart must additionally prove the card is still visible.
+	var cards: Array = view.placements if show_all else project_view(page, history, proof, catalog_slot).placements
+	for card: Dictionary in cards:
+		if card.slot_id != slot_id:
 			continue
-		for option: Dictionary in slot.get("choice_options", []):
+		var slot := _resolve_slot(page, card, history, catalog_slot) if show_all else card
+		if slot.locked or (age_locked.is_valid() and age_locked.call(slot)):
+			return false
+		var options: Array = (_options(page, view, proof.menus_for_node(card.node_id), proof, catalog_slot.is_valid())
+			if show_all else slot.get("choice_options", []))
+		for option: Dictionary in options:
 			if option.menu_id == menu and option.id == id and option.enabled and not option.trial:
 				_overrides.get_or_add(page, {})[menu] = id
 				_located.erase(page)

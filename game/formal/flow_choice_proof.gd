@@ -17,10 +17,16 @@ var _groups := {}
 var _evidence := {}
 var _pending := {}
 var _source_choices := SourceChoices.new()
+var _source_options := {}
 
 
 func configure(history: RefCounted, formal_data_root := "", flow_dir := "") -> void:
+	if _history != history:
+		_evidence.clear()
+	clear_pending()
 	_history = history
+	_source_choices = SourceChoices.new()
+	_source_options.clear()
 	_cells.clear()
 	_incoming.clear()
 	_groups.clear()
@@ -252,13 +258,18 @@ func scoped_selected_row(menu: String, epoch: String) -> String:
 
 
 func _group_options(menu: String) -> Dictionary:
-	var options: Dictionary = _groups.get(menu, {})
-	var source: Array = _source_choices.menu_for_group(menu)
+	# Index only the immutable script rows. Visits, offers and choices must
+	# still be read live on each projection, including after loading a slot.
+	if _source_options.has(menu):
+		return _source_options[menu]
+	var source: Array = _source_choices._menu_rows(menu)
 	if source.is_empty():
-		return options
+		return _groups.get(menu, {})
 	var verified := {}
 	for row: Dictionary in source:
 		verified[row.id] = row
+	verified.make_read_only()
+	_source_options[menu] = verified
 	return verified
 
 
@@ -267,7 +278,7 @@ func menus_for_node(node: String) -> Dictionary:
 
 
 func selectable_source_rows(menu: String) -> Array:
-	return _source_choices.menu_for_group(menu).filter(
+	return _source_choices._menu_rows(menu).filter(
 		func(row: Dictionary) -> bool: return row.get("enabled", false)
 	).map(func(row: Dictionary) -> String: return row.id)
 

@@ -273,15 +273,13 @@ func _neighbor_choice_slot(page_id: String, direction: int, anchor_slot_id: Stri
 	if not _choice_positions.has(page_id):
 		project_view(page_id)
 	var positions: Dictionary = _choice_positions.get(page_id, {})
-	var cards: Array = positions.get("cards", [])
+	var index: Dictionary = positions.get("index", {})
 	var choices: Array = positions.get("choices", [])
-	var anchor: int = positions.get("index", {}).get(anchor_slot_id, -1 if direction == 1 else cards.size())
-	var targets := choices if direction == 1 else choices.duplicate()
-	if direction == -1:
-		targets.reverse()
-	for index: int in targets:
-		if (index - anchor) * direction > 0:
-			return cards[index].slot_id
+	var anchor: int = index.get(anchor_slot_id, -1 if direction == 1 else index.size())
+	for offset in choices.size():
+		var slot: String = choices[offset if direction == 1 else -1 - offset]
+		if (index[slot] - anchor) * direction > 0:
+			return slot
 	return ""
 
 
@@ -301,13 +299,15 @@ func _remember_choice_positions(page_id: String, view: Dictionary) -> void:
 			return a.column < b.column
 		return a.slot_id < b.slot_id)
 	var index := {}
-	var choices: Array[int] = []
+	# Retain the order only. Keeping the cards here pins every projected
+	# title, menu and recommendation until the next progress change.
+	var choices: Array[String] = []
 	for i in cards.size():
 		var card: Dictionary = cards[i]
 		index[card.slot_id] = i
 		if not card.locked and not card.get("choice_options", []).is_empty():
-			choices.append(i)
-	_choice_positions[page_id] = {"cards": cards, "choices": choices, "index": index}
+			choices.append(card.slot_id)
+	_choice_positions[page_id] = {"choices": choices, "index": index}
 
 
 func _locate_page(preferred_page: String) -> String:
@@ -451,6 +451,8 @@ func bind_age_mode(chapter_check: Callable, reference_check: Callable) -> void:
 
 
 func age_mode_changed() -> void:
+	_choice_positions.clear()
+	_latest_chapters.clear()
 	_stop_preview()
 	_speech_log.stop_voice()
 	cancel_confirmation()
@@ -471,11 +473,13 @@ func _age_chapter_locked(id: String) -> bool:
 	return _age_chapter_check.is_valid() and not id.is_empty() and _age_chapter_check.call(id)
 
 
+func _age_slot_locked(slot: Dictionary) -> bool:
+	return _age_chapter_locked(str(slot.get("node_id", ""))) or _age_chapter_locked(str(slot.get("entry_id", "")))
+
+
 func _age_mask_placements(route: Dictionary) -> void:
 	for slot: Dictionary in route.get("placements",[]):
-		var node: String = str(slot.get("node_id",""))
-		var alternate: String = str(slot.get("entry_id",""))
-		if _age_chapter_locked(node) or _age_chapter_locked(alternate):
+		if _age_slot_locked(slot):
 			slot["keep_visible_when_locked"] = not slot.get("locked",true)
 			slot["age_locked"] = true
 			slot.merge({"locked":true,"preview_read":false,"can_jump":false,"chapter_start_available":false,
@@ -537,17 +541,10 @@ func select_flow_choice(page_id: String, slot_id: String, menu_id: String, optio
 	if _route_atlas == null or _mode != "flow" or _restoring or has_confirmation() \
 			or not _flow_screen.is_open() or _flow_screen.active_page_id() != page_id:
 		return false
-	var cleared := _cleared_domain_confirmed()
-	var slot_resolver := Callable(self, "_catalog_slot") if cleared else Callable()
-	var found := false
-	for slot: Dictionary in project_view(page_id).get("placements", []):
-		if slot.get("slot_id") == slot_id:
-			found = not slot.get("locked", true) and not slot.get("age_locked", false)
-			break
-	if not found:
-		return false
+	MapRoute.project(self)
+	var slot_resolver := Callable(self, "_catalog_slot") if _cleared_domain_confirmed() else Callable()
 	var changed := _route_atlas.select_choice(page_id, slot_id, menu_id, option_id, _history, _choice_proof,
-		slot_resolver, true)
+		slot_resolver, true, _age_slot_locked)
 	if changed:
 		_choice_positions.erase(page_id)
 		_stop_preview()
@@ -1440,7 +1437,7 @@ func validate_route_choices(proofs: Array) -> bool:
 				matches = true
 		if not matches and option.get("target") != receipt.target:
 			return false
-		receipt["options"] = options
+		receipt["options"] = options.duplicate(true)
 	return true
 
 

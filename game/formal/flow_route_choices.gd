@@ -69,6 +69,12 @@ func menus_for_node(node_id: String) -> Dictionary:
 
 
 func menu_for_group(group: String) -> Array[Dictionary]:
+	return _menu_rows(group).duplicate(true)
+
+
+# Only the choice proof borrows these localized source rows. Callers outside
+# the model still receive detached copies, including nested outcome cases.
+func _menu_rows(group: String) -> Array[Dictionary]:
 	var site: Dictionary = _by_group.get(group, {})
 	if site.is_empty():
 		return []
@@ -80,8 +86,7 @@ func menu_for_group(group: String) -> Array[Dictionary]:
 			if label is String and not label.is_empty():
 				row.text = label
 		_rows[group] = native
-	var rows: Array[Dictionary] = _rows[group]
-	return rows.duplicate(true)
+	return _rows[group]
 
 
 func all_menus() -> Dictionary:
