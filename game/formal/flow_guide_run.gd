@@ -7,15 +7,36 @@ const Navigation := preload("res://formal/vendor/flow_navigation.gd")
 const Execution := preload("res://formal/vendor/execution_store.gd")
 const Joint := "OT:s04_05i.sob"
 
-# enter, resolve, choose and _jump read the same immutable scene several times.
-# Keep one scene, never the entire execution tree or another player's state.
+# The source and the destination alternate during branch validation.
+# Keep just this pair of validated scenes for one manifest and one plan.
 class BranchStore extends Execution:
 	var last := {}
+	var prior := {}
+
+	func open_manifest(path: String, text_root: String) -> bool:
+		last = {}
+		prior = {}
+		return super(path, text_root)
+
+	func _position(steps: Array, step_id: String) -> int:
+		# Only this private store can assume unmodified, unique step IDs.
+		# Most lookups check a scene entrance or its final jump.
+		if not steps.is_empty() and is_same(steps, last.get("steps")):
+			if steps[-1].id == step_id:
+				return steps.size() - 1
+			if steps[0].id == step_id:
+				return 0
+		return super(steps, step_id)
+
 	func load_scene(source: String, scene: String, revision := "") -> Dictionary:
 		if not revision.is_empty():
 			return super.load_scene(source,scene,revision)
+		last_error = ""
 		if last.get("source") != source or last.get("scene") != scene:
-			last = super.load_scene(source,scene)
+			var reuse: bool = prior.get("source") == source and prior.get("scene") == scene
+			var loaded := prior if reuse else super.load_scene(source, scene)
+			prior = last
+			last = loaded
 		return last
 
 var _store := BranchStore.new()
@@ -40,7 +61,15 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 		return _fail("正式剧本或分支表无法核对。")
 	_epoch = runtime.epoch
 	_flow.begin_epoch(_epoch)
-	var initial := _control.initial_state(profile)
+	# Every simulated entry makes its own state. Keep OT, OTR and R24's
+	# actual inputs, without copying unrelated read lists at every step.
+	# The resulting chapter still starts from the original verified ticket.
+	var branch_profile := {}
+	for key in ["ot_flags", "otr_flags", "ot_mode", "opening_settings", "credits_presentation",
+			preload("res://formal/flow_product_progress.gd").BANK]:
+		if profile.has(key):
+			branch_profile[key] = profile[key]
+	var initial := _control.initial_state(branch_profile)
 	var root: int = guide._root(initial.ot.flags)
 	var model = atlas._reachability
 	if root < 0 or not guide.matches_model(model):
@@ -104,6 +133,8 @@ func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:
 			state.otr[key] = _source.otr[key]
 	if scene == "s04_06j1.sob" and _control._is_r_active(state,_epoch):
 		var capture := _store.step_at(module,"r-aya-capture-06j1-104")
+		if capture.is_empty():
+			return {}
 		var head := _control.resolve(ref,capture,state,_epoch,visit)
 		if head.get("kind") != "continue":
 			return head
@@ -111,6 +142,8 @@ func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:
 	var result := _control.resolve(ref,tail,state,_epoch,visit)
 	if result.get("kind") == "jump" and result.target.scene == "s03c_04c.tob" and state.otr.has("active_04c"):
 		var r_scene := _store.load_scene("OTR",result.target.scene)
+		if r_scene.is_empty():
+			return {}
 		var bridge := _store.step_at(r_scene,r_scene.entry)
 		if bridge.get("resolver") != "otr.ai_04c_canonical_body" or bridge.args.native_entry_at != state.otr.active_04c.offset:
 			return {}
@@ -143,7 +176,11 @@ func _aya_menu(edge: Dictionary, state: Dictionary, ref: Dictionary, tail: Dicti
 		return {}
 	var r: Dictionary = _source.otr
 	var scene := _store.load_scene("OTR","s03c_01d.tob")
+	if scene.is_empty():
+		return {}
 	var step := _store.step_at(scene,"host-otr.ai_choice_01d")
+	if step.is_empty():
+		return {}
 	var at := {"source":"OTR","scene":scene.scene,"step":step.id}
 	var input := state.duplicate(true)
 	for key: String in ["owner","handoff","common_choices"]:
@@ -154,6 +191,8 @@ func _aya_menu(edge: Dictionary, state: Dictionary, ref: Dictionary, tail: Dicti
 	if submit.get("kind") != "jump" or submit.state.otr.r_01d != r.r_01d or submit.target.scene != "s03c_01d1.tob":
 		return {}
 	var donor := _store.load_scene("OTR",submit.target.scene)
+	if donor.is_empty():
+		return {}
 	var end: Dictionary = donor.steps[-1]
 	return _control._r_rejoin({"source":"OTR","scene":donor.scene},end,submit.state)
 
