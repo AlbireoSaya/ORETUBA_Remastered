@@ -1533,9 +1533,15 @@ func validate_snapshot(bookmark: Dictionary) -> bool:
 			or event.get("visit_id") != bookmark["visit_id"] or event.get("epoch") != bookmark["epoch"]):
 		return false
 	if event.get("kind") in ["line","choice"]:
+		# A prior migration rebuilt the root cursor but left the event cursor
+		# empty. Only repair a line whose page AND root match the source wait
+		# below. Never reconcile two different non-empty cursors.
+		var migrated: bool = is_same(ref.get("source"), "OTA") and event.kind == "line" \
+				and event.has("ota_source_line") and is_same(continuation.get("origin"), "step") \
+				and Manuscript.same_source_value(event.get("native_cursor", {}), {})
 		if bookmark.entry_pending or event.get("source") != ref.get("source") or event.get("scene") != ref.get("scene") \
 				or event.get("step") != ref.get("step") or not ref.get("step") is String \
-				or not Manuscript.same_source_value(event.get("native_cursor",{}),bookmark.native_cursor):
+				or (not migrated and not Manuscript.same_source_value(event.get("native_cursor",{}),bookmark.native_cursor)):
 			return false
 	var source_line: bool = continuation.get("origin") == "before_line"
 	var cursor: Variant = continuation.get("anchor") if source_line else ref
@@ -1586,13 +1592,11 @@ func validate_snapshot(bookmark: Dictionary) -> bool:
 				return false
 			if not np_revision.is_empty() and event.get("np_line") != line.get("np_line"):
 				return false
-			if step.has("ota_page") and event.has("ota_source_line"):
-				var saved_page: Variant = event["ota_source_line"]
-				if not saved_page is Dictionary:
+			if step.has("ota_page"):
+				if not _valid_ota_line(bookmark, step.ota_page):
 					return false
-				for key: String in step["ota_page"]:
-					if saved_page.get(key) != step["ota_page"][key]:
-						return false
+			elif event.has("ota_source_line"):
+				return false
 			if legacy_ot and _chapter01.owns(ref) and not _chapter01.valid_line_snapshot(bookmark["state"], ref, event,
 					bookmark["epoch"], bookmark["visit_id"]):
 				return false
@@ -3054,6 +3058,28 @@ func _ota_old_native_entry(bookmark: Dictionary, cursor: Dictionary, doc: Dictio
 		and site.get("offset") == pin.site and site.get("opcode") == 18 and site.get("record_sha256") == pin.record_sha
 
 
+func _valid_ota_line(bookmark: Dictionary, page: Dictionary) -> bool:
+	var side: Variant = bookmark.state.get("side")
+	var local: Variant = side.get("OTA") if side is Dictionary else null
+	if bookmark.product_id != "after-story" or not local is Dictionary \
+			or not is_same(local.get("epoch"), bookmark.epoch) or not local.get("flags") is Dictionary:
+		return false
+	var native: Dictionary = bookmark.native_cursor
+	var expected := _ota_cursor(bookmark.reference.scene, page.wait_pc, page.wait_sha256)
+	if bookmark.event.has("ota_source_line"):
+		var saved: Variant = bookmark.event.ota_source_line
+		if not saved is Dictionary:
+			return false
+		for key: String in page:
+			if not Manuscript.same_source_value(saved.get(key), page[key]):
+				return false
+	elif native.is_empty():
+		return true
+	elif not native.has("record_sha256"):
+		expected.erase("record_sha256")
+	return Manuscript.same_source_value(native, expected)
+
+
 func _restore_ota_position() -> void:
 	if _event.get("kind") != "line":
 		if _event.is_empty() and _reference.has("step"):
@@ -3066,16 +3092,23 @@ func _restore_ota_position() -> void:
 	var old_missing_flags: bool = not _event.has("ota_source_line")
 	if old_missing_flags:
 		var flags: Dictionary = _state.get("side", {}).get("OTA", {}).get("flags", {})
-		if _reference["scene"] == "11_1b" or page.literal_pc > 1441:
+		# Offsets are local to one TOB. G207 is written in 11_1a and
+		# inherited by 11_1b, which in turn writes G32.
+		if _reference["scene"] == "11_1b" or (_reference["scene"] == "11_1a" and page.literal_pc > 1441):
 			flags["207"] = 1
 		if _reference["scene"] == "11_1b" and page.literal_pc > 32129:
 			flags["32"] = 1
 	_attach_ota_page(page, _event)
+	_event["native_cursor"] = _native_cursor.duplicate(true)
 	_resume["step"] = step.duplicate(true)
 
 
 func _set_ota_cursor(site: int, raw_sha: String) -> void:
-	_native_cursor = {"source": "OTA", "scene": _reference["scene"], "coordinate": "TOB_FILE",
+	_native_cursor = _ota_cursor(_reference["scene"], site, raw_sha)
+
+
+func _ota_cursor(scene: String, site: int, raw_sha: String) -> Dictionary:
+	return {"source": "OTA", "scene": scene, "coordinate": "TOB_FILE",
 		"site": site, "record_sha256": raw_sha}
 
 
