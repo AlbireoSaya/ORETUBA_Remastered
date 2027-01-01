@@ -4,6 +4,7 @@ The editor sees a separate snow data file. Windows PCKs embed it in the
 source. A passing editor-only check cannot detect a stale PCK identity.
 After changing an input, requalify the full parsers in test_startup_catalogs.gd.
 """
+import json
 import re
 import unittest
 
@@ -53,6 +54,18 @@ class StartupSources(unittest.TestCase):
 
     def test_optional(self):
         self.check_inventory('presentation_optional_inputs.gd', 'CODE_SCRIPTS', 'CODE_RESOURCES', 'CODE')
+
+    def test_capture_hooks(self):
+        clock = (build.GAME / 'fast/clock.gd').read_text(encoding='utf-8')
+        pins = json.loads(clock.split('const SCRIPTS := ', 1)[1].split('\nconst ', 1)[0])
+        self.assertEqual(set(pins), {'formal/presentation.gd', 'formal/np_r10_audio.gd',
+                                     'formal/age_intermission.gd', 'formal/ui/h12_reading_note.gd'})
+        # Same ordered JSON as the offline clock's original integration tool.
+        digest = pack.sha(json.dumps(pins, sort_keys=True).encode())
+        self.assertIn(f'const OVERLAY_SHA256 := "{digest}"', clock)
+        for name, item in pins.items():
+            with self.subTest(hook=name):
+                self.assertEqual(pack.sha((build.GAME / name).read_bytes()), item['patched_sha256'])
 
 
 if __name__ == '__main__':
