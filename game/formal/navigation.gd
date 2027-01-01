@@ -40,6 +40,7 @@ var _choice_positions := {}
 var _latest_chapters := {}
 var _guide: RefCounted
 var _guide_cg: RefCounted
+var _guide_worker: Thread
 var _guide_context: Callable
 var _guide_profile: Callable
 var _guide_progress_mode: Callable
@@ -135,6 +136,7 @@ func configure(flow_dir: String, formal_data_root: String, prepare_preview := Ca
 		_choice_proof.configure(_history, formal_data_root, flow_dir)
 	_choice_positions.clear()
 	_latest_chapters.clear()
+	_collect_guide()
 	_guide = null
 	_guide_cg = null
 	_guide_hero = ""
@@ -573,6 +575,51 @@ func flow_guide_voice_root() -> String:
 	return _guide_data_root
 
 
+# Only read the two optional tables on the worker. No live player, profile,
+# progress domain, selected route or gallery permission is captured.
+func prepare_flow_guide() -> void:
+	if _guide != null or _guide_worker != null or not is_inside_tree() or not flow_guide_available():
+		return
+	var worker := Thread.new()
+	if worker.start(_read_guide.bind(_guide_route_path, _guide_data_root)) == OK:
+		_guide_worker = worker
+		get_tree().process_frame.connect(_discard_closed_guide)
+
+
+func _discard_closed_guide() -> void:
+	if _guide_worker == null or _guide_worker.is_alive():
+		return
+	if not is_instance_valid(_flow_screen) or not _flow_screen._sheets.is_visible_in_tree() \
+			or _flow_screen._sheets.mode != "Guide":
+		_collect_guide()
+
+
+func _collect_guide() -> Dictionary:
+	if _guide_worker == null:
+		return {}
+	get_tree().process_frame.disconnect(_discard_closed_guide)
+	var result: Variant = _guide_worker.wait_to_finish()
+	_guide_worker = null
+	return result if result is Dictionary else {}
+
+
+static func _read_guide(route_path: String, data_root: String) -> Dictionary:
+	var script := load(FLOW_GUIDE_PATH) as GDScript
+	if script == null or not script.can_instantiate():
+		return {}
+	var guide: RefCounted = script.new()
+	if not guide.configure_path(route_path):
+		return {}
+	var gallery: RefCounted
+	if ResourceLoader.exists(FLOW_GUIDE_CG_PATH):
+		var optional := load(FLOW_GUIDE_CG_PATH) as GDScript
+		if optional != null and optional.can_instantiate():
+			gallery = optional.new()
+			if not gallery.configure(data_root, route_path):
+				gallery = null
+	return {"guide":guide, "gallery":gallery}
+
+
 func set_flow_guide_hero(hero_id: String) -> bool:
 	if not _flow_can_locate() or hero_id == _guide_hero:
 		return false
@@ -595,14 +642,14 @@ func _load_guide_target(hero_id: String) -> bool:
 		if hero_id not in ["asuka", "kyo", "hiyoko", "naru", "ai", "kobato", "misaki"] or not flow_guide_available():
 			return false
 		if _guide == null:
-			var guide: RefCounted = load(FLOW_GUIDE_PATH).new()
-			if not guide.configure_path(_guide_route_path):
+			var result := _collect_guide()
+			if result.is_empty() or not result.guide.inputs_match(_guide_route_path) \
+					or result.gallery == null or not result.gallery.inputs_match(_guide_data_root, _guide_route_path):
+				result = _read_guide(_guide_route_path, _guide_data_root)
+			if result.is_empty():
 				return false
-			_guide = guide
-			if ResourceLoader.exists(FLOW_GUIDE_CG_PATH):
-				var guide_cg: RefCounted = load(FLOW_GUIDE_CG_PATH).new()
-				if guide_cg.configure(_guide_data_root, _guide_route_path):
-					_guide_cg = guide_cg
+			_guide = result.guide
+			_guide_cg = result.gallery
 	_guide_hero = hero_id
 	return true
 
@@ -1419,6 +1466,7 @@ func _reserve_guide_runner() -> void:
 
 
 func _exit_tree() -> void:
+	_collect_guide()
 	if _map_worker != null:
 		_discard_map_check()
 

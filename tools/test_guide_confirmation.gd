@@ -69,14 +69,107 @@ func _settle() -> int:
 	return frames
 
 
+func _wait_preparation(worker: Thread) -> bool:
+	var until := Time.get_ticks_msec() + 30000
+	while worker.is_alive() and Time.get_ticks_msec() < until:
+		await process_frame
+	return not worker.is_alive()
+
+
+# Use disposable copies of the two input tables. Change one file after
+# parsing but before the click, without changing its size or the atlas.
+func _stale_guide() -> bool:
+	var folder := OS.get_user_data_dir().path_join("guide-inputs")
+	if DirAccess.make_dir_absolute(folder) != OK:
+		return false
+	var route: String = _nav._guide_route_path
+	var context: String = _nav._guide_context_path
+	var path := folder.path_join(context.get_file())
+	var atlas := folder.path_join(route.get_file())
+	if DirAccess.copy_absolute(route, atlas) != OK or DirAccess.copy_absolute(context, path) != OK:
+		return false
+	_nav._guide_route_path = atlas
+	_nav._guide_context_path = path
+	_nav._flow_screen._open_guide()
+	var worker: Thread = _nav._guide_worker
+	if worker == null or not await _wait_preparation(worker):
+		return false
+	var source := FileAccess.get_file_as_string(path)
+	var expected := FileAccess.get_sha256(atlas)
+	if expected.is_empty() or not source.contains(expected):
+		return false
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null or not file.store_string(source.replace(expected, "0".repeat(expected.length()))):
+		return false
+	file.close()
+	var rejected: bool = not _nav.set_flow_guide_hero(HERO) and not worker.is_started() \
+		and _nav._guide == null and _nav._guide_cg == null and _nav.flow_guide_hero().is_empty()
+	_nav._flow_screen.cancel_modal()
+	_nav._guide_route_path = route
+	_nav._guide_context_path = context
+	return rejected
+
+
+func _cancel_preparation() -> bool:
+	var before: Dictionary = _nav.guide_state._latest()
+	var screen = _nav._flow_screen
+	screen._open_guide()
+	var worker: Thread = _nav._guide_worker
+	if worker == null or not screen.cancel_modal():
+		return false
+	screen._open_guide()
+	if worker != _nav._guide_worker or not screen.cancel_modal() or not await _wait_preparation(worker):
+		return false
+	for i in 2:
+		await process_frame
+	if _nav._guide_worker != null or worker.is_started() or process_frame.is_connected(_nav._discard_closed_guide):
+		return false
+	_failed = "stale guide"
+	return await _stale_guide() and _nav.guide_state._latest() == before
+
+
 func _exercise() -> bool:
 	_host._open_title_flow()
 	if not _nav._flow_can_locate():
 		return false
 	_failed = "planner"
 	_nav.guide_state.advance(2)
+	var args := OS.get_cmdline_user_args()
+	if "--exit-guide-preparation" in args:
+		_failed = "shutdown while preparing"
+		_nav._flow_screen._open_guide()
+		var worker: Thread = _nav._guide_worker
+		_host.free()
+		return worker != null and not worker.is_started()
+	var stress := "--stress-guide-preparation" in args
+	if stress:
+		_failed = "cancel and reopen"
+		if not await _cancel_preparation():
+			return false
+	_failed = "select guide"
 	var t := Time.get_ticks_usec()
-	if not _nav.set_flow_guide_hero(HERO):
+	if stress or "--warm-guide-check" in args:
+		var screen = _nav._flow_screen
+		screen._open_guide()
+		var worker: Thread = _nav._guide_worker
+		if worker == null or not screen._sheets.visible:
+			return false
+		var opened := Time.get_ticks_usec()
+		var previous := opened
+		var peak := 0
+		if not stress:
+			for i in 18:
+				await process_frame
+				var now := Time.get_ticks_usec()
+				peak = maxi(peak, now - previous)
+				previous = now
+		print("GUIDE ", JSON.stringify({"open_ms":(opened - t) / 1000.0, "peak_ms":peak / 1000.0}))
+		t = Time.get_ticks_usec()
+		screen._sheets._pick_hero(HERO)
+		if _nav.flow_guide_hero() != HERO or worker.is_started() or _nav._guide_cg == null \
+				or process_frame.is_connected(_nav._discard_closed_guide) or not screen.cancel_modal():
+			return false
+	elif not _nav.set_flow_guide_hero(HERO):
 		return false
 	var selected := Time.get_ticks_usec()
 	var mapped: Dictionary = _host.apply_guide_route(HERO)

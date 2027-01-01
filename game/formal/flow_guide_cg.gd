@@ -1,5 +1,6 @@
 extends RefCounted
 const FastArt := preload("res://fast/art.gd")
+const Integrity := preload("res://fast/integrity.gd")
 ## Proven branch art is independent from a recommendation. The caller checks option availability.
 
 const Catalog := preload("res://formal/gallery_catalog.gd")
@@ -135,17 +136,25 @@ var _images: Dictionary = {}
 var _root := ""
 
 
+static func _tables_match(data_root: String, atlas_path: String) -> bool:
+	return (not data_root.is_empty() and not atlas_path.is_empty()
+			and _matches(atlas_path, ATLAS_SHA)
+			and _matches(data_root.path_join(WRITE_TABLE), WRITE_TABLE_SHA)
+			and _matches(data_root.path_join(CUE_TABLE), CUE_TABLE_SHA)
+			and _matches(data_root.path_join(SPAN_CUE_TABLE), SPAN_CUE_TABLE_SHA)
+			and _matches(data_root.path_join(SPAN_TABLE), SPAN_TABLE_SHA))
+
+
+func inputs_match(data_root: String, atlas_path: String) -> bool:
+	return data_root == _root and _tables_match(data_root, atlas_path) \
+		and Integrity.file(data_root.path_join(Catalog.FILE)) == Catalog.SHA
+
+
 func configure(data_root: String, atlas_path: String) -> bool:
 	_rows.clear()
 	_images.clear()
 	gate_banks.clear()
-	if (data_root.is_empty() or atlas_path.is_empty()
-			or not _matches(atlas_path, ATLAS_SHA)
-			or not _matches(data_root.path_join(WRITE_TABLE), WRITE_TABLE_SHA)
-			or not _matches(data_root.path_join(CUE_TABLE), CUE_TABLE_SHA)
-			or not _matches(data_root.path_join(SPAN_CUE_TABLE), SPAN_CUE_TABLE_SHA)
-			or not _matches(data_root.path_join(SPAN_TABLE), SPAN_TABLE_SHA)
-			or not _catalog.configure(data_root)):
+	if not _tables_match(data_root, atlas_path) or not _catalog.configure(data_root):
 		return false
 	var expected := {}
 	for options: Dictionary in PROVEN_CG.values():

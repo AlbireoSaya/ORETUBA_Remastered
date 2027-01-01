@@ -4,7 +4,11 @@ extends RefCounted
 const CONTEXT := "flow-guide-context-r01.json"
 const SCHEMA := "wingless-flow-guide-context/1"
 const HEX := "0123456789abcdef"
+const Ledger := preload("res://fast/ledger.gd")
+const Integrity := preload("res://fast/integrity.gd")
 
+var _atlas_hash := ""
+var _context_hash := ""
 var _menus: Array = []
 var _routes: Array = []
 var _chapters: Array = []
@@ -25,16 +29,30 @@ func configure_path(atlas_path: String) -> bool:
 	var context_path := atlas_path.get_base_dir().path_join(CONTEXT)
 	if atlas.is_empty() or not FileAccess.file_exists(context_path):
 		return false
-	var original: Variant = preload("res://fast/ledger.gd").from_bytes(atlas_path,atlas)
-	var context: Variant = preload("res://fast/ledger.gd").document(context_path)
-	var hash := HashingContext.new()
-	hash.start(HashingContext.HASH_SHA256)
-	hash.update(atlas)
-	return (original is Dictionary and context is Dictionary and context.get("atlas_sha256") == hash.finish().hex_encode()
-		and configure(original.get("main_reachability", {}), context))
+	var source := FileAccess.get_file_as_bytes(context_path)
+	if source.is_empty():
+		return false
+	var original: Variant = Ledger.from_bytes(atlas_path, atlas)
+	var context: Variant = Ledger.from_bytes(context_path, source)
+	var digest := Integrity.digest(atlas)
+	if not (original is Dictionary and context is Dictionary and not digest.is_empty()
+			and context.get("atlas_sha256") == digest and configure(original.get("main_reachability", {}), context)):
+		return false
+	_atlas_hash = digest
+	_context_hash = Integrity.digest(source)
+	return true
+
+
+# A prepared graph can only be adopted for the files actually parsed.
+func inputs_match(atlas_path: String) -> bool:
+	return not _atlas_hash.is_empty() and not _context_hash.is_empty() \
+		and Integrity.file(atlas_path) == _atlas_hash \
+		and Integrity.file(atlas_path.get_base_dir().path_join(CONTEXT)) == _context_hash
 
 
 func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
+	_atlas_hash = ""
+	_context_hash = ""
 	if (context.get("schema") != SCHEMA or not graph.get("chapters") is Array or not graph.get("states") is Array
 			or not graph.get("menus") is Array or not graph.get("routes") is Array or graph.routes.size() != 7
 			or not graph.get("roots") is Array or not context.get("root_states") is Dictionary
