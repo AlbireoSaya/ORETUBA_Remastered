@@ -25,13 +25,24 @@ class OtherRoute:
 		return {"kind": "continue", "state": state}
 
 
+class NextAction:
+	extends RefCounted
+
+	func finish(_ref: Dictionary, step: Dictionary, _state: Dictionary, _epoch: String,
+			_visit: String, receipt: Dictionary) -> Dictionary:
+		step.args.rows[0].value = "owner"
+		receipt.rows.clear()
+		return {"kind": "action", "action": step}
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
 
 func _run() -> void:
 	var ok := _session._prepare() and _session._hosts.size() == 2
-	ok = ok and _guards() and _check_ot_actions() and _check_ota_hooks() and _custom_route() and _advance_lines() and _profiles()
+	ok = ok and _guards() and _check_ot_actions() and _check_ota_hooks() and _custom_route() \
+			and _event_ownership() and _advance_lines() and _profiles()
 	print("Session hooks and profile ownership ", "PASS" if ok else "FAIL")
 	quit(0 if ok else 1)
 
@@ -176,6 +187,38 @@ func _custom_route() -> bool:
 			and not _session._state.profile.other.marker and not result.has("ota_read_state")
 
 
+func _event_ownership() -> bool:
+	var session := Session.new()
+	session._reference = {"source": "OT", "scene": "s01_05.sob", "step": "cue"}
+	session._ot_host = NextAction.new()
+	var step := {"kind": "action", "id": "cue", "command": "stage.sprite_show",
+		"args": {"rows": [{"value": "source"}]}}
+	var original := step.duplicate(true)
+	var operation := {"tag": ["unit"]}
+	session._offer_action(step, step, "step", session._ot_host, {"operation_id": operation})
+	var event := session.current()
+	operation.tag.clear()
+	step.args.rows.clear()
+	event.args.rows[0].value = "caller"
+	if event.action.args.rows != original.args.rows:
+		return false
+	event.action.args.rows.clear()
+	event.reference.clear()
+	var retry := session.current()
+	for wrong in [{"epoch": [9]}, {"visit_id": 0}, {"operation_id": "old"}, {"ok": "yes"}]:
+		if session.complete(event.token, {"ok": true}.merged(wrong, true)) != retry:
+			return false
+	if retry.args != original.args or retry.action.args != original.args \
+			or retry.operation_id != {"tag": ["unit"]} or retry.action.operation_id != retry.operation_id \
+			or retry.reference.step != original.id or session._resume.step != original:
+		return false
+	var receipt := {"ok": true, "operation_id": retry.operation_id, "rows": [1, 2]}
+	var next := session.complete(retry.token, receipt)
+	return next.get("kind") == "action" and next.token != retry.token \
+			and next.action.args.rows[0].value == "owner" and receipt.rows == [1, 2] \
+			and session._resume.step == original and session.current() == next
+
+
 func _advance_lines() -> bool:
 	var menu := Menu.new()
 	var rating := Rating.new()
@@ -195,12 +238,20 @@ func _advance_lines() -> bool:
 			if event.get("kind") != "line" or not event.has("ota_source_line") \
 					or event.ota_source_line.was_read != (visit == 1):
 				return false
+			var snapshot := _session.snapshot()
+			var saved_step: Dictionary = snapshot.resume.step.duplicate(true)
+			snapshot.resume.step.clear()
+			snapshot.event.ota_source_line.clear()
+			if saved_step.is_empty() or _session._resume.step != saved_step or _session.current() != event:
+				return false
 			var prior: Dictionary = _session._state.profile
 			var bytes := var_to_bytes(prior)
 			var pc: int = event.ota_source_line.wait_pc
-			if _session.advance({"ota_wait_pc": pc + 1, "confirmed": true}) != event:
-				return false
-			event = _session.advance({"ota_wait_pc": pc, "confirmed": true}, true)
+			for invalid in [{"ota_wait_pc": pc + 1, "confirmed": true},
+					{"ota_wait_pc": str(pc), "confirmed": true}, {"ota_wait_pc": pc, "confirmed": 1}]:
+				if _session.advance(invalid) != event:
+					return false
+			event = _session.advance({"ota_wait_pc": float(pc), "confirmed": true}, true)
 			if bytes != var_to_bytes(prior) or _added != (i + 1 if visit == 0 else 4):
 				return false
 		if event.get("kind") != "action" or _session.profile().get("side_ota_read_count") != 4:

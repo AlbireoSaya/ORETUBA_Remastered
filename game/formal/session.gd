@@ -842,15 +842,29 @@ func _boot_product(product_id: String, flow_entry := "", cold_main := false, np_
 	return _pump()
 
 
+# Unlike Dictionary equality, GDScript's == operator can raise a script
+# error for unrelated Variant types. A malformed receipt cannot consume
+# the pending operation. Preserve ordinary JSON numeric comparisons.
+static func _receipt_matches(value: Variant, expected: Variant) -> bool:
+	if typeof(value) == typeof(expected):
+		return value == expected
+	if (value is int or value is float) and (expected is int or expected is float):
+		return value == expected
+	if (value is String or value is StringName) and (expected is String or expected is StringName):
+		return value == expected
+	return false
+
+
 func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	var receipt: Dictionary = confirm if confirm is Dictionary else {}
 	if confirm is bool:
 		confirmed_manual = confirm
 	if _event.get("kind") != "line":
 		return current()
-	if _np_r10 and (_event.get("np_r10_sha256") != NP_R10_SHA or receipt.get("np_page_retired") != true
-			or receipt.get("node") != _reference.get("step") or receipt.get("epoch") != _epoch
-			or receipt.get("visit_id") != _visit_id):
+	if _np_r10 and (_event.get("np_r10_sha256") != NP_R10_SHA or not is_same(receipt.get("np_page_retired"), true)
+			or not _receipt_matches(receipt.get("node"), _reference.get("step"))
+			or not _receipt_matches(receipt.get("epoch"), _epoch)
+			or not _receipt_matches(receipt.get("visit_id"), _visit_id)):
 		return current()
 	if _compiled_chapter_owns(_reference):
 		if not _chapter01.advance_line(_state, _event, receipt):
@@ -860,7 +874,7 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 		return _pump()
 	var ota_page: Dictionary = _event.get("ota_source_line", {})
 	if not ota_page.is_empty():
-		if receipt.get("ota_wait_pc") != ota_page.wait_pc or receipt.get("confirmed") != true:
+		if not _receipt_matches(receipt.get("ota_wait_pc"), ota_page.wait_pc) or not is_same(receipt.get("confirmed"), true):
 			return current()
 		ota_source_committed.emit(_native_cursor.duplicate(true), {"phase": "line_confirmed",
 			"step": _reference["step"], "message": ota_page.message})
@@ -893,7 +907,9 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	_otr_visual_live.note_line(_event, visual_visit)
 	var completed_ref:Dictionary=_event.get("reference",{}).duplicate(true)
 	if not omitted:_cg_source_predecessor={"source":completed_ref.get("source"),"scene":completed_ref.get("scene"),"step":completed_ref.get("step"),"epoch":_epoch,"visit_id":_visit_id}
-	var continuation := _resume.duplicate(true)
+	# This continuation was copied when offered or restored. Consume it
+	# once. Snapshots and host callbacks still get their own copies.
+	var continuation := _resume
 	_event = {}
 	_resume = {}
 	if continuation.get("origin") == "before_line":
@@ -961,11 +977,13 @@ func choose(option_id: String,post_choice_admission:Dictionary={}) -> Dictionary
 func complete(token: String, receipt: Dictionary) -> Dictionary:
 	if _event.get("kind") != "action" or token.is_empty() or token != _event.get("token"):
 		return current()
-	if receipt.has("epoch") and receipt["epoch"] != _epoch:
+	if receipt.has("epoch") and not _receipt_matches(receipt["epoch"], _epoch):
 		return current()
-	if receipt.has("visit_id") and receipt["visit_id"] != _visit_id:
+	if receipt.has("visit_id") and not _receipt_matches(receipt["visit_id"], _visit_id):
 		return current()
-	if receipt.has("operation_id") and receipt["operation_id"] != _event.get("operation_id"):
+	if receipt.has("operation_id") and not _receipt_matches(receipt["operation_id"], _event.get("operation_id")):
+		return current()
+	if receipt.has("ok") and not receipt.ok is bool:
 		return current()
 	if _np_r10:
 		return _complete_np_device(receipt)
@@ -1097,7 +1115,8 @@ func complete(token: String, receipt: Dictionary) -> Dictionary:
 			_stage_mode = {"source":"OT", "scene":_reference.scene, "epoch":_epoch, "visit_id":_visit_id}
 		else:
 			_stage_mode = {}
-	var pending := _resume.duplicate(true)
+	# The receipt was accepted. Transfer the pending step to this call.
+	var pending := _resume
 	var step: Dictionary = pending["step"]
 	var owner := _owner_for(pending.get("owner", ""))
 	_event = {}
@@ -1131,7 +1150,8 @@ func complete(token: String, receipt: Dictionary) -> Dictionary:
 
 func _complete_np_device(receipt: Dictionary) -> Dictionary:
 	var request: Dictionary = _event.get("action", {}).get("np_request", {})
-	if request.is_empty() or receipt.get("np_request") != request or receipt.get("reference_fixture", false) == true:
+	if request.is_empty() or not _receipt_matches(receipt.get("np_request"), request) \
+			or not is_same(receipt.get("reference_fixture", false), false):
 		return current()
 	if receipt.get("ok") != true:
 		return _block(str(receipt.get("reason", receipt.get("status", "明日香篇实际演出未完成。"))))
@@ -3915,7 +3935,8 @@ func _offer_action(action: Dictionary, step: Dictionary, origin: String, owner: 
 	if not raw.has("source_suffix_scope") and not is_ui and (raw.has("actions") or command.begins_with("stage.") or command.begins_with("background.") or command.begins_with("transition.") or command in ["ot.stage_approx","ot.stage_visual","ot.stage_span","ot.stage_cg_shot","ot.stage_cg_wait","ot.chapter01_visual","ot.stage_entry","control.service"]):
 		_clear_suffix()
 	if plan.has("operation_id"):
-		raw["operation_id"] = plan["operation_id"]
+		var operation: Variant = plan["operation_id"]
+		raw["operation_id"] = operation.duplicate(true) if operation is Dictionary or operation is Array else operation
 	raw["epoch"] = _epoch
 	raw["visit_id"] = _visit_id
 	if command in ["audio.se_play", "audio.bgm_play"] and _reference.get("source") == "OTR":
@@ -4002,7 +4023,9 @@ func _offer_action(action: Dictionary, step: Dictionary, origin: String, owner: 
 		var visit := _ot_recall_visit(step)
 		if not visit.is_empty():
 			raw["ot_recall_visit"] = visit
-	_event = _event_for("action", raw)
+	# The action already owns its payload. Only the top-level envelope is
+	# different. current() deep copies both views for the caller.
+	_event = _stamp_event("action", raw.duplicate())
 	_event["token"] = "%s/%d" % [_epoch, _nonce]
 	_event["action"] = raw
 	_resume = {"step": step.duplicate(true), "origin": origin, "owner": _host_name(owner)}
@@ -4802,7 +4825,10 @@ func _source_line_reference(anchor: Dictionary, native: Dictionary) -> Dictionar
 
 
 func _event_for(kind: String, values: Dictionary) -> Dictionary:
-	var result := values.duplicate(true)
+	return _stamp_event(kind, values.duplicate(true))
+
+
+func _stamp_event(kind: String, result: Dictionary) -> Dictionary:
 	result["kind"] = kind
 	result["source"] = _reference.get("source", "")
 	result["scene"] = _reference.get("scene", "")
