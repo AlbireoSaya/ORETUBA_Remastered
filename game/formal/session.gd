@@ -1801,7 +1801,7 @@ func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false
 	# validate_snapshot has re-admitted this exact original wait and its options.
 	# The original menu can still cancel when an older event omitted that bit.
 	if _event.get("kind") == "choice" and not _event.has("ota_choice_cancel") \
-			and _ota_menu_script.owns(_reference, _resume.get("step", {})):
+			and _ota_menu_script.cancellable_wait(_reference, _resume.get("step", {})):
 		_event["ota_choice_cancel"] = true
 	_otr_restored_visual_visit = _otr_visual_live.bookmark_visit(bookmark, _epoch)
 	if bookmark.has("otr_20a_checkpoint_v1"):
