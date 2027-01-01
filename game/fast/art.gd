@@ -387,6 +387,16 @@ static func poll() -> void:
 			_join(path,true,true)
 
 
+# Gallery and chapter lookahead can run without a Presentation owner.
+# Join even completed tasks before the engine destroys the worker pool.
+static func _watch_shutdown() -> bool:
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree == null or not is_instance_valid(tree.root) or not tree.root.is_inside_tree():
+		return false
+	var closing := tree.root.tree_exiting
+	return closing.is_connected(release) or closing.connect(release, CONNECT_ONE_SHOT) == OK
+
+
 static func warm(path: String, batch := false) -> bool:
 	if not Thread.is_main_thread() or OS.has_feature("nothreads") or OS.get_processor_count() < 3:
 		return false
@@ -404,6 +414,8 @@ static func warm(path: String, batch := false) -> bool:
 	# A single extra parent is permitted on a capable local machine.
 	# Capture always respects the smaller original in-flight limit.
 	if _running.size() >= workers+int(not _spare.is_empty()) or _budget + cost > ceiling * MIB:
+		return false
+	if _running.is_empty() and not _watch_shutdown():
 		return false
 	var task := DecodeTask.new()
 	task.path = path

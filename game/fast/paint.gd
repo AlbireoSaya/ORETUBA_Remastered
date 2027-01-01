@@ -7,7 +7,7 @@ extends RefCounted
 const Art:=preload("res://fast/art.gd")
 const Data:=preload("res://fast/data.gd")
 const DECODER:="4.7.2-stable (official)"
-const CODE:="cd51be10f4ff09646bd8f40b7f60b3e5ccdcb6f21c5293b2cd250b5175a64ded"
+const CODE:="08602ca054a2ca6108571773f37536f19edc936afd7cea90400ba980a08434a2"
 const TABLE:="d2b27c1da7829b5fd4d4721387208de0ddb1a9de81419af46fc275c52be89aed"
 const ACCESS:="8bab28ee387757ae3e197e0bcc2bd7563e79c142248b0bd3943946c425789845"
 static var _keys:Dictionary
