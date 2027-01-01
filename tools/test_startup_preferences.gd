@@ -129,6 +129,15 @@ func _check_fresh(player: Node) -> void:
 		panel._volume.value = percent
 		_check(cfg.load(PATH) == OK and is_same(cfg.get_value("audio", "master_volume"), percent),
 				"explicit volume change to %d" % percent)
+	# Simulate a failed first display write while the master setting is
+	# already on disk. A user-requested retry must commit the live size.
+	cfg.erase_section("display")
+	_check(cfg.save(PATH) == OK, "write audio-only profile")
+	panel._windowed_size = Vector2i(960, 720)
+	panel.persistence_failed.emit()
+	player._ui.system_hub._retry_settings(player.settings_path())
+	_check(cfg.load(PATH) == OK and is_same(cfg.get_value("display", "windowed_size", Vector2i.ZERO),
+			Vector2i(960, 720)), "retry did not persist the first display settings")
 
 
 func _check_player(player: Node, bus: int) -> void:

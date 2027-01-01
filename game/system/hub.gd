@@ -403,7 +403,9 @@ func _retry_settings(domain: String) -> void:
 		return
 	if _retry_window:
 		_retry_window = false
-		host._settings._save_settings()
+		# A manual retry must also save a first display change when the
+		# existing master volume already matches the slider.
+		host._settings._save_settings(true)
 	if _retry_default_volume or not _retry_values.is_empty(): write_settings({})
 	if _retry_values.is_empty() and not _retry_window and not _retry_default_volume:
 		ui._show_feedback("设置已保存",false,["设置已保存","当前偏好已更新","check"])
