@@ -818,7 +818,7 @@ static func _write_revision(key: String, payload: Dictionary, summary: Dictionar
 	file.flush()
 	var succeeded := file.get_error() == OK
 	file.close()
-	var staged := _verify_staged_file(temporary, renew and destination != migration.generation.path) if succeeded else {}
+	var staged := _verify_staged_file(temporary, encoded, binary, renew and destination != migration.generation.path) if succeeded else {}
 	if staged.is_empty():
 		DirAccess.remove_absolute(temporary)
 		return false
@@ -835,16 +835,23 @@ static func _write_revision(key: String, payload: Dictionary, summary: Dictionar
 	return true
 
 
-static func _verify_staged_file(path: String, capture_digest: bool) -> Dictionary:
-	var opened := {}
-	var file := FileAccess.open(path, FileAccess.READ) if capture_digest else null
-	if file != null:
-		opened.file = file
+static func _verify_staged_file(path: String, encoded: PackedByteArray, binary: PackedByteArray,
+		capture_digest: bool) -> Dictionary:
+	# A self-consistent file could still contain the wrong sequence,
+	# marks or payload. Compare against exactly what this writer hashed
+	# and sent to disk, using a single reader through to the last byte.
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return {}
+	var opened := {"file": file}
 	var header := _read_metadata(path, file, opened)
-	var readable := not header.is_empty() and not _verified_payload(header, opened).is_empty()
-	if file != null:
-		file.close()
-	return {"header": header, "digest": opened.get("digest", "")} if readable else {}
+	if header.is_empty() or header.format != FORMAT or header.payload_bytes != binary.size() \
+			or opened.prefix.slice(HEADER_BYTES) != encoded:
+		return {}
+	var actual := _read_payload_bytes(header, opened) if capture_digest else file.get_buffer(binary.size())
+	if actual != binary or file.get_length() != opened.length:
+		return {}
+	return {"header": header, "digest": opened.get("digest", "")}
 
 
 static func _renew_migrated_receipt(migration: Dictionary, generation: Dictionary, staged_digest: String,

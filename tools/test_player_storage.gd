@@ -18,7 +18,7 @@ func _initialize() -> void:
 		return
 	_hub.ui = {"values": {"quick_count": 3}}
 	var ok := true
-	for check: Callable in [_ties, _recovery, _rotation, _domains]:
+	for check: Callable in [_ties, _recovery, _rotation, _domains, _staged]:
 		if not check.call():
 			printerr("FAIL storage ", check.get_method())
 			ok = false
@@ -132,6 +132,34 @@ func _domains() -> bool:
 	switch = Store.prepare_mode_switch(MODE)
 	return not switch.is_empty() and Store.commit_mode_switch(switch) and Store.active_mode() == MODE \
 		and Store.read("slot-01").get("stamp") == 400 and Store.read("slot-01", Domain.CLEARED) == {"new": true}
+
+
+func _staged() -> bool:
+	# A valid replacement from a different write cannot authorize a
+	# rename. Check ordinary commits and receipt-bearing migrations.
+	if not _put("slot-66", 7) or not _put("slot-67", 8):
+		return false
+	var path := Store._path("slot-66", "a")
+	var other := Store._path("slot-67", "a")
+	var bytes := FileAccess.get_file_as_bytes(path)
+	var offset := Store.HEADER_BYTES + bytes.decode_u32(4)
+	var encoded := bytes.slice(Store.HEADER_BYTES, offset)
+	var payload := bytes.slice(offset)
+	for capture in [false, true]:
+		var staged := Store._verify_staged_file(path, encoded, payload, capture)
+		if staged.is_empty() or staged.header.saved_msec != 7 \
+				or staged.digest != (FileAccess.get_sha256(path) if capture else "") \
+				or not Store._verify_staged_file(other, encoded, payload, capture).is_empty():
+			return false
+		var wrong := payload.duplicate()
+		wrong[-1] ^= 1
+		if not Store._verify_staged_file(path, encoded, wrong, capture).is_empty():
+			return false
+		var changed: Dictionary = bytes_to_var(encoded)
+		changed.saved_msec = 8
+		if not Store._verify_staged_file(path, var_to_bytes(changed), payload, capture).is_empty():
+			return false
+	return _damage(path, false) and Store._verify_staged_file(path, encoded, payload, false).is_empty()
 
 
 func _bounded() -> bool:
