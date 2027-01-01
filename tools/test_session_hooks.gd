@@ -14,6 +14,12 @@ var _added := 0
 class OtherRoute:
 	extends RefCounted
 
+	func resolve(ref: Dictionary, step: Dictionary, state: Dictionary, _epoch: String, _visit: String) -> Dictionary:
+		ref.scene = "custom"
+		step.command = "custom"
+		state.profile.other.marker = true
+		return {"kind": "continue", "state": state}
+
 	func after_line(_ref: Dictionary, _step: Dictionary, state: Dictionary) -> Dictionary:
 		state.profile.other.marker = true
 		return {"kind": "continue", "state": state}
@@ -25,7 +31,7 @@ func _initialize() -> void:
 
 func _run() -> void:
 	var ok := _session._prepare() and _session._hosts.size() == 2
-	ok = ok and _guards() and _check_ota_hooks() and _custom_route() and _advance_lines() and _profiles()
+	ok = ok and _guards() and _check_ot_actions() and _check_ota_hooks() and _custom_route() and _advance_lines() and _profiles()
 	print("Session hooks and profile ownership ", "PASS" if ok else "FAIL")
 	quit(0 if ok else 1)
 
@@ -51,6 +57,46 @@ func _guards() -> bool:
 			if _session._skip_empty_hook(main, hook, {"source": "OT", "scene": scene}, {"id": Session._MENU_LINES[scene]}):
 				return false
 	return not _session._skip_empty_hook(side, &"before_step", {"source": "OTA", "scene": "gallery"}, {"id": "blocked-exit"})
+
+
+func _check_ot_actions() -> bool:
+	var sample := {"source": "OT", "scene": "s01_05.sob", "step": "cue"}
+	var cue := {"kind": "action", "id": "cue", "command": "stage.sprite_show"}
+	if _session._skip_empty_hook(RefCounted.new(), &"resolve", sample, cue):
+		return false
+	for host: Object in _session._hosts:
+		if not _session._skip_empty_hook(host, &"resolve", sample, cue):
+			return false
+		for change: Dictionary in [{"kind": "jump"}, {"kind": "parallel"}, {"resolver": "ot.scene_return"},
+				{"id": "different"}, {"command": "flow.r_aya"}, {"command": "control.service"}]:
+			if _session._skip_empty_hook(host, &"resolve", sample, cue.merged(change, true)):
+				return false
+		for scene: String in Session._CROSSOVER_SCENES:
+			if _session._skip_empty_hook(host, &"resolve", sample.merged({"scene": scene}, true), cue):
+				return false
+	var original := {"ot": {"parent": {}}, "otr": {}, "profile": {}}
+	var state := original.duplicate(true)
+	var checked := 0
+	for scene: String in _session._store._scene_files.OT:
+		var ref := {"source": "OT", "scene": scene}
+		var doc := _session._load_target_scene(ref)
+		if doc.is_empty():
+			printerr("Unavailable OT scene ", scene)
+			return false
+		for step: Dictionary in doc.steps:
+			if step.get("kind") != "action":
+				continue
+			ref.step = step.id
+			for host: Object in _session._hosts:
+				if not _session._skip_empty_hook(host, &"resolve", ref, step):
+					continue
+				var result: Dictionary = host.call(&"resolve", ref, step, state, "epoch", "1")
+				if result.get("kind") != "unhandled" or state != original:
+					printerr("Lost OT action at ", ref, " result ", result.get("kind"))
+					return false
+				checked += 1
+	print("OT presentation hooks checked ", checked)
+	return checked == 150316
 
 
 func _check_ota_hooks() -> bool:
@@ -108,6 +154,17 @@ func _same_read(reader: Session, ref: Dictionary, step: Dictionary, mask: Varian
 
 
 func _custom_route() -> bool:
+	var custom := OtherRoute.new()
+	_session._hosts.append(custom)
+	_session._reference = {"source": "OT", "scene": "s01_05.sob", "step": "cue"}
+	_session._state = {"profile": {"other": {"marker": false}}}
+	var cue := {"kind": "action", "id": "cue", "command": "stage.sprite_show"}
+	var action := _session._host_plan(&"resolve", cue)
+	_session._hosts.pop_back()
+	if action.get("owner") != custom or not action.plan.state.profile.other.marker \
+			or _session._state.profile.other.marker or cue.command != "stage.sprite_show" \
+			or _session._reference.scene != "s01_05.sob":
+		return false
 	var side := _session._side_host
 	var story: Object = side.ota
 	side.ota = OtherRoute.new()

@@ -4944,14 +4944,14 @@ func _outgoing_pulse(edge: Dictionary) -> Array:
 		return []
 	return phases.duplicate()
 
-# For these two calls the pinned hosts reject most steps based solely on the
-# source, scene and id. Allocate the full isolated state only after routing.
+# The pinned hosts reject most steps based solely on the reference and
+# command. Allocate the full isolated state only after routing.
 # All ambiguous input and every actual handler use the original call path.
 const _MENU_LINES:={"s01_12b.sob":"line-534","s01_13b.sob":"line-694"}
 const _CROSSOVER_SCENES:=["s03_23a.sob","s03_23a.tob","s03_24.tob","s03c_01d.sob","s03c_01d2.tob","s03c_04b.sob"]
 
 func _skip_empty_hook(host: Object, method: StringName, ref: Dictionary, step: Dictionary) -> bool:
-	if method != &"before_step" and method != &"after_line":
+	if method != &"before_step" and method != &"after_line" and method != &"resolve":
 		return false
 	var source: Variant = ref.get("source")
 	var scene: Variant = ref.get("scene")
@@ -4961,6 +4961,18 @@ func _skip_empty_hook(host: Object, method: StringName, ref: Dictionary, step: D
 	var program: Script = host.get_script()
 	if program == null:
 		return false
+	if method == &"resolve":
+		# The R coda owns specific sprite commands. Keep all crossover
+		# scenes, jumps, named resolvers and custom hosts on the full path.
+		if source != "OT" or scene in _CROSSOVER_SCENES or step.get("kind") != "action" \
+				or ref.get("step") != id or step.has("resolver"):
+			return false
+		var command: Variant = step.get("command")
+		if not command is String or not (command.begins_with("stage.") or command.begins_with("audio.") \
+				or command == "ot.stage_approx" or command == "ot.stage_entry"):
+			return false
+		return (host == _side_host and program.resource_path == SIDE_HOST_PATH) or \
+				(host == _ot_host and program.resource_path in [OT_HOST_PATH, OT_OPENING_HOST_PATH])
 	if host == _side_host and program.resource_path == SIDE_HOST_PATH:
 		if source == "OTA":
 			# Compiled scenes have no legacy pre-step hooks. Keep the
