@@ -49,6 +49,13 @@ var _epoch := ""
 var _clock := 0
 
 func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, previous: Dictionary) -> Dictionary:
+	var job := prepare(atlas, guide, hero, profile, ticket, previous)
+	return job.run.call(null) if job.ok else job
+
+
+# Resolve the graph on its owner thread. Only the selected path, initial
+# state and the chapter ticket travel to the private script interpreter.
+func prepare(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, previous: Dictionary) -> Dictionary:
 	if atlas == null or guide == null or not atlas._entry_nodes.has(hero):
 		return _fail("无法核对个人线入口。")
 	var goal: String = atlas._entry_nodes[hero]
@@ -56,11 +63,6 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	if ticket.get("id") != goal or ticket.get("kind") != "bookmark" or not ticket.get("available",false) \
 			or runtime.get("product_id") != "main" or _node(runtime.get("reference",{})) != goal:
 		return _fail("无法读取该路线的正式章首。")
-	if not _store.open_manifest(Paths.manifest_path(),Paths.text_root()) or not _flow.load_catalog(Paths.flow_dir()) \
-			or not _control.configure(_store,_flow,Paths.flow_dir()).get("ok",false):
-		return _fail("正式剧本或分支表无法核对。")
-	_epoch = runtime.epoch
-	_flow.begin_epoch(_epoch)
 	# Every simulated entry makes its own state. Keep OT, OTR and R24's
 	# actual inputs, without copying unrelated read lists at every step.
 	# The resulting chapter still starts from the original verified ticket.
@@ -77,12 +79,27 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	var path := _solve(model,guide,root,hero,goal,previous)
 	if path.is_empty():
 		return _fail("小鸠线须先满足本篇三线的开放条件。" if hero=="kobato" else "当前进度下无法进入目标路线。")
+	# A method Callable alone doesn't keep its RefCounted target alive.
+	return {"ok": true, "runner": self, "run": _evaluate.bind(hero, goal, ticket.duplicate(true), initial, path)}
+
+
+func _evaluate(stop: Semaphore, hero: String, goal: String, ticket: Dictionary, initial: Dictionary, path: Array) -> Dictionary:
+	if stop != null and stop.try_wait():
+		return _fail("已取消。")
+	if not _store.open_manifest(Paths.manifest_path(),Paths.text_root()) or not _flow.load_catalog(Paths.flow_dir()) \
+			or not _control.configure(_store,_flow,Paths.flow_dir()).get("ok",false):
+		return _fail("正式剧本或分支表无法核对。")
+	var runtime: Dictionary = ticket.bookmark.runtime
+	_epoch = runtime.epoch
+	_flow.begin_epoch(_epoch)
 	_source = runtime.state
 	_clock = 0
 	_accepted.clear()
 	_choices.clear()
 	var state := initial.duplicate(true)
 	for edge: Dictionary in path:
+		if stop != null and stop.try_wait():
+			return _fail("已取消。")
 		_clock += 1
 		var check := _advance(edge,state)
 		if check.get("kind") != "jump" or _node(check.get("target",{})) != edge.to:
@@ -93,9 +110,8 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	var clean := _bind_entry(runtime,state,initial)
 	if clean.is_empty():
 		return _fail("无法核对目标路线的章节状态。")
-	var prepared := ticket.duplicate(true)
-	prepared.bookmark.runtime.state = clean
-	return {"ok":true,"hero":hero,"id":goal,"row":prepared,"choices":_choices.duplicate(),
+	ticket.bookmark.runtime.state = clean
+	return {"ok":true,"hero":hero,"id":goal,"row":ticket,"choices":_choices.duplicate(),
 		"proofs":_accepted.duplicate(true),"steps":path.size()}
 
 func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:

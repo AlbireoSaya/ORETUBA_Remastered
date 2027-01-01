@@ -133,7 +133,7 @@ func _prepare_story()->void:
 
 static func reserve(boot:Node, file:String)->void:
 	if boot==null or not Thread.is_main_thread() or not boot.is_inside_tree():return
-	if file not in ["res://formal/ui/gallery.gd","res://formal/prelude_opening.gd"]:return
+	if file not in ["res://formal/ui/gallery.gd","res://formal/prelude_opening.gd","res://formal/flow_guide_run.gd"]:return
 	if _classes.has(file) or _issued.has(file) or ResourceLoader.has_cached(file):return
 	if OS.has_feature("nothreads") or OS.get_processor_count()<4 or OS.has_environment("WINGLESS_CAPTURE_MANAGED"):return
 	var free:=preload("res://fast/pressure.gd").headroom()

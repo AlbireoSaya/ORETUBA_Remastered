@@ -51,12 +51,21 @@ func _test() -> bool:
 	if not session._prepare_cleared_chapters():
 		return false
 	var results := []
+	var threaded := "--thread-guide-check" in OS.get_cmdline_user_args()
 	for hero: String in atlas._reachability._routes:
 		var projection := Runner.project_choices(atlas, guide, hero, flags, {})
 		if not projection.ok:
 			return false
 		var start := Time.get_ticks_usec()
-		var result := session.prepare_guide_route(atlas, guide, hero, projection.choices)
+		var result: Dictionary
+		if threaded:
+			var job := session.guide_route_request(atlas, guide, hero, projection.choices)
+			var worker := Thread.new()
+			if not job.ok or worker.start(job.run.bind(Semaphore.new())) != OK:
+				return false
+			result = worker.wait_to_finish()
+		else:
+			result = session.prepare_guide_route(atlas, guide, hero, projection.choices)
 		var elapsed := Time.get_ticks_usec() - start
 		if not result.ok or result.choices != projection.choices or session.profile() != profile:
 			printerr("Incorrect or mutating guide plan for ", hero)

@@ -4711,6 +4711,8 @@ func _consume_np_device_input(event: InputEvent) -> bool:
 
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST and is_instance_valid(_navigation) and _navigation._map_worker != null:
+		_navigation.cancel_confirmation()
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and _quick_load_owner != 0:
 		_quick_cancel_requested = true
 		_finish_quick_input(false)
@@ -4859,38 +4861,68 @@ var _applying_route := false
 # Preparing the route is a read-only transaction on original branch data.
 # The projection persists row identifiers only. No simulation ticket is trusted
 # for play until the user selects this exact start and confirms in Navigation.
-func _plan_for_map(hero: String, entering: bool) -> Dictionary:
+func _map_denial(hero: String) -> String:
 	if _applying_route or _storage_busy or _restoring or _progress_modes.busy or _quick_load_owner != 0 or _ui.pending_quick_load != null \
-			or _overlay!=_navigation or _replay_projection_active() or _gallery_recall.active() or not _available or not _title_data_initialized \
+			or _overlay != _navigation or _replay_projection_active() or _gallery_recall.active() or not _available or not _title_data_initialized \
 			or not _navigation.can_apply_guide(hero) or not _navigation._flow_screen.is_open():
-		return {"ok":false,"message":_navigation.guide_unavailable()}
-	var node: String=_navigation._route_atlas._entry_nodes[hero]
-	if age_chapter_locked(node):return {"ok":false,"message":AgeRating.NOTE}
-	if not entering:
-		if not _navigation._flow_can_locate():return {"ok":false,"message":"请先关闭当前窗口。"}
-		return preload("res://formal/flow_guide_path.gd").project_choices(_navigation._route_atlas,_navigation._guide,hero,_flow_guide_flags(),_navigation.actual_route_rows())
-	if not _navigation._restoring or not _navigation.has_confirmation() or _navigation._pending_map!=node or not _navigation.mapped_entry(node):
-		return {"ok":false,"message":"请从流程图确认个人线起点。"}
-	var previous:Dictionary=_navigation.guide_state.mapped
-	var plan:=_session.prepare_guide_route(_navigation._route_atlas,_navigation._guide,hero,previous)
-	if not plan.get("ok",false):return plan
-	if plan.get("id")!=node or plan.get("hero")!=hero or not _navigation.validate_route_choices(plan.proofs) \
-			or not _valid_bookmark(plan.row.bookmark) or plan.choices!=previous:
-		return {"ok":false,"message":"选项与正式章首不一致，请重新设置攻略。"}
-	return plan
+		return _navigation.guide_unavailable()
+	if age_chapter_locked(_navigation._route_atlas._entry_nodes[hero]):
+		return AgeRating.NOTE
+	return ""
+
 
 func apply_guide_route(hero: String) -> Dictionary:
-	var plan:=_plan_for_map(hero,false)
-	if not plan.get("ok",false):return plan
-	return _navigation.map_plan(plan)
+	var reason := _map_denial(hero)
+	if not reason.is_empty():
+		return {"ok": false, "message": reason}
+	if not _navigation._flow_can_locate():
+		return {"ok": false, "message": "请先关闭当前窗口。"}
+	var plan := preload("res://formal/flow_guide_path.gd").project_choices(_navigation._route_atlas,
+		_navigation._guide, hero, _flow_guide_flags(), _navigation.actual_route_rows())
+	return _navigation.map_plan(plan) if plan.ok else plan
 
-func start_mapped_route(hero: String,node: String) -> Dictionary:
-	if not _navigation.mapped_entry(node) or _navigation._flow_screen.active_page_id()!=hero or _navigation._pending_map!=node:
-		return {"ok":false,"message":"当前章节与攻略起点不符。"}
-	if _playing and (_current_product!="main" or _state.get("kind") not in ["line","choice"] or _ui.reader.pending_choice()):
-		return {"ok":false,"message":"请先读完当前页，或回到标题后再进入。"}
-	var plan:=_plan_for_map(hero,true)
-	if not plan.get("ok",false):return plan
+
+func _mapped_start_denial(hero: String, node: String) -> String:
+	if not _navigation.mapped_entry(node) or _navigation._flow_screen.active_page_id() != hero or _navigation._pending_map != node:
+		return "当前章节与攻略起点不符。"
+	if _playing and (_current_product != "main" or _state.get("kind") not in ["line", "choice"] or _ui.reader.pending_choice()):
+		return "请先读完当前页，或回到标题后再进入。"
+	if not _navigation._restoring or not _navigation.has_confirmation() or _navigation._map_worker != null:
+		return "请从流程图确认个人线起点。"
+	return _map_denial(hero)
+
+
+func start_mapped_route(hero: String, node: String) -> Dictionary:
+	var reason := _mapped_start_denial(hero, node)
+	if not reason.is_empty():
+		return {"ok": false, "message": reason}
+	var previous: Dictionary = _navigation.guide_state.mapped.duplicate()
+	var epoch := _progress_epoch
+	var session := _session
+	var playing := _playing
+	var position := _state
+	var job := session.guide_route_request(_navigation._route_atlas, _navigation._guide, hero, previous)
+	if not job.ok:
+		return job
+	var finish := func(plan: Dictionary) -> Dictionary:
+		if not plan.get("ok", false):
+			return plan
+		if epoch != _progress_epoch or session != _session or playing != _playing or not is_same(position, _state) \
+				or previous != _navigation.guide_state.mapped or session.profile() != job.profile:
+			return {"ok": false, "message": "当前进度已更改，请重新确认攻略起点。"}
+		return _enter_mapped_route(hero, node, previous, plan)
+	return _navigation.check_mapped_route(job.run, finish)
+
+
+func _enter_mapped_route(hero: String, node: String, previous: Dictionary, plan: Dictionary) -> Dictionary:
+	# An outstanding calculation owns no rights. Re-read every permission
+	# before touching the presentation, storage or the live session.
+	var reason := _mapped_start_denial(hero, node)
+	if not reason.is_empty():
+		return {"ok": false, "message": reason}
+	if plan.get("id") != node or plan.get("hero") != hero or not _navigation.validate_route_choices(plan.proofs) \
+			or not _valid_bookmark(plan.row.bookmark) or plan.choices != previous:
+		return {"ok": false, "message": "选项与正式章首不一致，请重新设置攻略。"}
 	if not _ensure_full_presentation():
 		return {"ok":false,"message":PRESENTATION_LOAD_ERROR}
 	if _playing and not _flush_profile():

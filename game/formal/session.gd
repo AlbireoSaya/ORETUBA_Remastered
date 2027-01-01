@@ -4855,6 +4855,11 @@ func historical_06c_completed_front() -> Dictionary:
 	return {"context":context.merged({"source":"OTR","actual_source_owner":true,"actual_source_cursor":true},true),"proof":pinned}
 
 func prepare_guide_route(atlas, guide, hero: String, previous: Dictionary) -> Dictionary:
+	var job := guide_route_request(atlas, guide, hero, previous)
+	return job.run.call(null) if job.ok else job
+
+
+func guide_route_request(atlas, guide, hero: String, previous: Dictionary) -> Dictionary:
 	if atlas == null or guide == null or not atlas._entry_nodes.has(hero) or _replay_active() \
 			or not _prepare_cleared_chapters():
 		return {"ok":false,"message":"当前无法核对攻略入口。"}
@@ -4865,7 +4870,10 @@ func prepare_guide_route(atlas, guide, hero: String, previous: Dictionary) -> Di
 	var ticket: Dictionary = _cleared_chapters.selection(node,_store,current_profile)
 	var runner:=preload("res://fast/shelf.gd").obtain("res://formal/flow_guide_run.gd")
 	if runner==null:return {"ok":false,"message":"当前无法核对攻略入口。"}
-	return runner.new().plan(atlas,guide,hero,current_profile,ticket,previous)
+	var job: Dictionary = runner.new().prepare(atlas, guide, hero, current_profile, ticket, previous)
+	if job.ok:
+		job["profile"] = current_profile
+	return job
 
 # Only a real OT jump/dispatch after the last dialogue can carry this
 # overlay. Inspect the executing view, including any native suppression.

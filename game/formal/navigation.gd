@@ -1,6 +1,9 @@
 extends Control
 const MapRoute := preload("res://fast/map_route.gd")
 var _pending_map := ""
+var _map_worker: Thread
+var _map_stop: Semaphore
+var _map_finish := Callable()
 
 signal closed
 signal restore_requested(bookmark: Dictionary, replay_voice: bool)
@@ -959,7 +962,10 @@ func has_confirmation() -> bool:
 
 func cancel_confirmation() -> void:
 	if _restoring:
-		return
+		# A real restore cannot be interrupted. A pending read-only plan can.
+		if _map_worker == null:
+			return
+		_discard_map_check()
 	_arrival.discard()
 	_history.cancel()
 	_pending_entry = ""
@@ -1144,6 +1150,7 @@ func _choose_slot(slot: Dictionary) -> void:
 	if slot.get("planned_entry",false):
 		var node:String=slot.get("node_id","")
 		if not _flow_can_locate() or not mapped_entry(node) or _flow_screen.active_page_id()!=_guide_hero:return
+		_reserve_guide_runner()
 		_pending_map=node
 		_arrival.prepare(node,_arrival_root)
 		_ask("按攻略选项从《%s》进入个人线？\n未保存的进度可能丢失。" % str(slot.get("title","本章")))
@@ -1397,12 +1404,64 @@ func map_plan(plan: Dictionary) -> Dictionary:
 	if not guide_state.stage(plan.choices):
 		return {"ok":false,"message":"流程图设置暂时无法保存，请稍后重试。"}
 	_route_atlas.itinerary=route
+	_reserve_guide_runner()
 	for group: String in _route_atlas._reachability.menus:
 		_route_atlas.clear_choice(group)
 	_route_atlas.clear_located_chapter()
 	_choice_positions.clear()
 	_stop_preview()
 	return {"ok":true,"hero":hero,"node_id":plan.id,"slot_id":entry.slot_id,"choices":plan.choices.duplicate(),"steps":plan.steps}
+
+func _reserve_guide_runner() -> void:
+	if is_inside_tree():
+		preload("res://fast/shelf.gd").reserve(get_node_or_null("/root/WinglessBoot"), "res://formal/flow_guide_run.gd")
+
+
+func _exit_tree() -> void:
+	if _map_worker != null:
+		_discard_map_check()
+
+
+func _discard_map_check() -> void:
+	_map_stop.post()
+	_map_worker.wait_to_finish()
+	_release_map_check()
+	_restoring = false
+
+
+func _release_map_check() -> void:
+	get_tree().process_frame.disconnect(_poll_map_check)
+	_map_worker = null
+	_map_stop = null
+	_map_finish = Callable()
+
+
+func check_mapped_route(run: Callable, finish: Callable) -> Dictionary:
+	var worker := Thread.new()
+	var stop := Semaphore.new()
+	if OS.has_feature("nothreads") or worker.start(run.bind(stop)) != OK:
+		return finish.call(run.call(null))
+	_map_worker = worker
+	_map_stop = stop
+	_map_finish = finish
+	_prompt.text = "正在核对攻略选项和章节入口…"
+	_cancel.disabled = false
+	_cancel.grab_focus()
+	get_tree().process_frame.connect(_poll_map_check)
+	return {"pending": true}
+
+
+func _poll_map_check() -> void:
+	if _map_worker == null or _map_worker.is_alive():
+		return
+	var finish := _map_finish
+	var result: Variant = _map_worker.wait_to_finish()
+	_release_map_check()
+	_cancel.disabled = true
+	if not result is Dictionary:
+		result = {"ok": false, "message": "无法核对攻略入口。"}
+	_finish_mapped_entry(finish.call(result))
+
 
 func _confirm_mapped_entry() -> void:
 	var node:=_pending_map
@@ -1414,7 +1473,12 @@ func _confirm_mapped_entry() -> void:
 		_set_notice("该攻略起点已失效，请重新设置攻略。")
 		return
 	_begin_restore()
-	var result: Dictionary=host.start_mapped_route(_guide_hero,node)
+	var result: Dictionary = host.start_mapped_route(_guide_hero, node)
+	if not result.get("pending", false):
+		_finish_mapped_entry(result)
+
+
+func _finish_mapped_entry(result: Dictionary) -> void:
 	finish_restore(result.get("ok",false))
 	if not result.get("ok",false):
 		_set_notice(result.get("message","未能进入该章节。"))
