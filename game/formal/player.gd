@@ -633,7 +633,8 @@ func age_slot_metadata(record: Dictionary) -> Dictionary:
 	if not _all_ages or record.is_empty():
 		return record
 	var reference: Variant = record.get("source_reference")
-	if reference is Dictionary and not age_reference_locked(reference) and record.get("age_preview_safe") == true \
+	if record.get("age_preview_safe") == true and reference is Dictionary and reference.get("source") in AgeRating.SOURCES \
+			and not age_reference_locked(reference) \
 			and (reference.get("source") not in ["OTA","NP"] or record.get("age_native_checked") == true) \
 			and not AgeRating.Bath.preview_restricted(reference):
 		return record
@@ -642,6 +643,9 @@ func age_slot_metadata(record: Dictionary) -> Dictionary:
 	safe["preview_hidden"] = true
 	safe.erase("thumbnail")
 	safe.erase("speaker")
+	safe.erase("chapter_title")
+	safe.erase("title")
+	safe.erase("memo")
 	safe["line"] = "全年龄模式下隐藏旧档预览。"
 	return safe
 

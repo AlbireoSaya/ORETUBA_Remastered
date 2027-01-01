@@ -381,12 +381,17 @@ func _resume_progress() -> void:
 	_refresh_progress_resume()
 
 func _record(index: int) -> Dictionary:
-	var record := Storage.view_record(storage._scan,storage.key_at(index)) if storage._scan!=null else Storage.metadata(storage.key_at(index))
-	if not record.is_empty():
-		var product: String = record.get("product", "")
-		record["title"] = host._product_labels.get(product, product)
-		record = ScriptTextFormat.slot_metadata(record)
-	return host.age_slot_metadata(record)
+	var view: Storage.DirectoryView = storage._scan if storage._scan != null else Storage.DirectoryView.new()
+	var record := Storage.view_record(view, storage.key_at(index), "", false)
+	# Check the current mode on every display, before touching the JPEG or
+	# looking up dialogue in the manuscript.
+	record = host.age_slot_metadata(record)
+	if record.is_empty() or record.get("preview_hidden") == true:
+		return record
+	Storage.attach_thumbnail(record)
+	var product: String = record.get("product", "")
+	record["title"] = host._product_labels.get(product, product)
+	return ScriptTextFormat.slot_metadata(record)
 
 func can_save() -> bool:
 	return (host._playing and host._state.get("kind") in ["line", "choice"]

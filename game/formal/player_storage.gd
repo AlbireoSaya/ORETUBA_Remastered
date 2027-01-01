@@ -40,6 +40,7 @@ const VERIFIED_WIRE_BUDGET := 16 * 1024 * 1024
 class Revision:
 	var wire := PackedByteArray()
 	var parsed := false
+	var preview_position := PackedStringArray()
 
 
 static var _verified_revisions: Dictionary = {}
@@ -216,7 +217,7 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 	var family := _slot_family(key,root,view)
 	for archived: bool in [false,true]:
 		for candidate: Dictionary in family[archived]:
-			if is_player_slot(key) and not _can_read_revision(candidate):
+			if is_player_slot(key) and not _can_read_revision(candidate, true):
 				rejected = true
 				continue
 			result = candidate
@@ -234,6 +235,7 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 				result.erase(key_name)
 		# Derived UI state never comes from a serialized object.
 		result.erase("texture")
+		result.erase("preview_hidden")
 		var marks := _view_marks(key, root,view.find(root))
 		result["starred"] = result.get("starred") == true
 		result["memo"] = str(result.get("memo","")).left(48)
@@ -241,12 +243,17 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 			result["starred"] = marks.get("starred") == true
 			result["memo"] = str(marks.get("memo", "")).left(48)
 		result["protected"] = marks.get("protected") == true
-		var jpeg: Variant = result.get("thumbnail")
-		if with_texture and jpeg is PackedByteArray and not jpeg.is_empty():
-			var image := Image.new()
-			if image.load_jpg_from_buffer(jpeg) == OK:
-				result["texture"] = ImageTexture.create_from_image(image)
+		if with_texture:
+			attach_thumbnail(result)
 	return result
+
+
+static func attach_thumbnail(record: Dictionary) -> void:
+	var jpeg: Variant = record.get("thumbnail")
+	if record.get("preview_hidden") != true and jpeg is PackedByteArray and not jpeg.is_empty():
+		var image := Image.new()
+		if image.load_jpg_from_buffer(jpeg) == OK:
+			record["texture"] = ImageTexture.create_from_image(image)
 
 
 static func read(key: String, mode := "") -> Dictionary:
@@ -524,7 +531,7 @@ static func _read_candidate(candidate: Dictionary, root: String, custody: Dictio
 	if plan.get(CORRUPT_HISTORY) == true or not _valid_history_container(payload, true, plan):
 		_remember_rejected(candidate)
 		return {}
-	_cache_revision(candidate, compressed, true)
+	_cache_revision(candidate, compressed, true, _slot_position(payload))
 	if prepare:
 		if plan.has("admitted_prefix") and plan.get("rows") is Rows:
 			var blocks: Array = plan.rows.legacy_block_hints()
@@ -576,6 +583,30 @@ static func _readability_key(candidate: Dictionary) -> String:
 	return "%s:%d:%d:%s" % [candidate.path, candidate.format, candidate.decoded_bytes, candidate.hash.hex_encode()]
 
 
+# The header can be replaced without changing the verified payload. Retain
+# only the three strings used by the age check, independent of the reader's
+# mutable bookmark. A position that cannot fit in a header cannot match.
+static func _preview_position(reference: Variant) -> PackedStringArray:
+	if not reference is Dictionary:
+		return PackedStringArray()
+	var result := PackedStringArray()
+	var remaining := MAX_METADATA_BYTES
+	for field: String in ["source", "scene", "step"]:
+		var value: Variant = reference.get(field)
+		if not value is String or value.is_empty() or value.length() > remaining:
+			return PackedStringArray()
+		result.append(value)
+		remaining -= value.length()
+	return result
+
+
+static func _slot_position(payload: Dictionary) -> PackedStringArray:
+	var bookmark: Variant = payload.get("bookmark")
+	if payload.get("schema") != Custody.SLOT or not bookmark is Dictionary or not bookmark.get("runtime") is Dictionary:
+		return PackedStringArray()
+	return _preview_position(bookmark.runtime.get("reference"))
+
+
 # Call under _verified_revisions_mutex.
 static func _forget_readable(key: String) -> void:
 	if _verified_revisions.has(key):
@@ -585,7 +616,8 @@ static func _forget_readable(key: String) -> void:
 
 # Retain small, private buffers authenticated in full. Losing the
 # bytes forces a fresh hash, even if the parser result is still known.
-static func _cache_revision(candidate: Dictionary, wire: PackedByteArray, parsed: bool) -> void:
+static func _cache_revision(candidate: Dictionary, wire: PackedByteArray, parsed: bool,
+		position := PackedStringArray()) -> void:
 	var key := _readability_key(candidate)
 	if wire.size() > VERIFIED_WIRE_LIMIT:
 		if not parsed:
@@ -595,6 +627,7 @@ static func _cache_revision(candidate: Dictionary, wire: PackedByteArray, parsed
 	if _verified_revisions.has(key):
 		if parsed:
 			_verified_revisions[key].parsed = true
+			_verified_revisions[key].preview_position = position
 	else:
 		if _verified_revisions.size() == VERIFIED_REVISION_LIMIT:
 			_forget_readable(_verified_revisions.keys()[0])
@@ -609,6 +642,7 @@ static func _cache_revision(candidate: Dictionary, wire: PackedByteArray, parsed
 		var entry := Revision.new()
 		entry.wire = wire
 		entry.parsed = parsed
+		entry.preview_position = position
 		_verified_revisions[key] = entry
 		_verified_wire_bytes += wire.size()
 	_verified_revisions_mutex.unlock()
@@ -630,7 +664,7 @@ static func _is_rejected_revision(candidate: Dictionary) -> bool:
 	return rejected
 
 
-static func _can_read_revision(candidate: Dictionary) -> bool:
+static func _can_read_revision(candidate: Dictionary, check_preview := false) -> bool:
 	# Reopen and compare the current header, length and every byte even
 	# for hot rotation targets. Timestamps never prove readability.
 	var compressed := _read_payload_bytes(candidate, {})
@@ -642,6 +676,7 @@ static func _can_read_revision(candidate: Dictionary) -> bool:
 	var entry: Revision = _verified_revisions.get(key)
 	var verified := entry.wire if entry != null else PackedByteArray()
 	var parsed := entry != null and entry.parsed
+	var position := entry.preview_position if parsed else PackedStringArray()
 	_verified_revisions_mutex.unlock()
 	if rejected:
 		return false
@@ -650,18 +685,21 @@ static func _can_read_revision(candidate: Dictionary) -> bool:
 			return false
 	elif _digest(compressed) != candidate.hash:
 		return false
-	if parsed:
-		return true
-	var binary := _decoded_payload(candidate, compressed)
-	if compressed.size() > VERIFIED_WIRE_LIMIT:
-		compressed = PackedByteArray()
-	if binary.is_empty():
-		return false
-	var payload := _parse_payload(binary)
-	if payload.is_empty() or not _valid_history_container(payload, true):
-		_remember_rejected(candidate)
-		return false
-	_cache_revision(candidate, compressed, true)
+	if not parsed:
+		var binary := _decoded_payload(candidate, compressed)
+		if compressed.size() > VERIFIED_WIRE_LIMIT:
+			compressed = PackedByteArray()
+		if binary.is_empty():
+			return false
+		var payload := _parse_payload(binary)
+		if payload.is_empty() or not _valid_history_container(payload, true):
+			_remember_rejected(candidate)
+			return false
+		position = _slot_position(payload)
+		_cache_revision(candidate, compressed, true, position)
+	if check_preview and candidate.get("age_preview_safe") == true:
+		candidate["age_preview_safe"] = not position.is_empty() \
+			and position == _preview_position(candidate.get("source_reference"))
 	return true
 
 

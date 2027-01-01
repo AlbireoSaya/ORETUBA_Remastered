@@ -6,6 +6,10 @@ const Bench := preload("bench_slots.gd")
 const Store := preload("res://formal/player_storage.gd")
 const Domain := Store.Domain
 const Hub := preload("res://system/hub.gd")
+const Manuscript := preload("res://formal/manuscript.gd")
+const Player := preload("res://formal/player.gd")
+const PlayerUI := preload("res://formal/ui/player_ui.gd")
+const Grid := preload("res://formal/ui/storage.gd")
 const MODE := Domain.PERSONAL
 var _hub := Hub.new()
 
@@ -18,7 +22,7 @@ func _initialize() -> void:
 		return
 	_hub.ui = {"values": {"quick_count": 3}}
 	var ok := true
-	for check: Callable in [_ties, _recovery, _rotation, _domains, _staged, _pending]:
+	for check: Callable in [_ties, _recovery, _rotation, _domains, _staged, _pending, _previews]:
 		if not check.call():
 			printerr("FAIL storage ", check.get_method())
 			ok = false
@@ -30,7 +34,7 @@ func _initialize() -> void:
 	Domain.finish_autosave()
 	_hub.free()
 	if ok:
-		print("PASS slot order, recovery, marks, quick rotation, autosave snapshot and progress domains")
+		print("PASS slot order, recovery, marks, quick rotation, autosave snapshot, progress domains and previews")
 	quit(0 if ok else 1)
 
 
@@ -192,6 +196,78 @@ func _bounded() -> bool:
 		used += entry.wire.size()
 	return used == Store._verified_wire_bytes and used <= Store.VERIFIED_WIRE_BUDGET \
 		and Store._verified_revisions.size() <= Store.VERIFIED_REVISION_LIMIT
+
+
+func _previews() -> bool:
+	var player := Player.new()
+	var ui := PlayerUI.new()
+	ui.host = player
+	ui.storage = Grid.new()
+	var ok := _preview_cases(ui, player)
+	ui.storage.free()
+	ui.free()
+	player.free()
+	return ok
+
+
+func _preview_cases(ui: PlayerUI, player: Player) -> bool:
+	var ref := {"source": "OT", "scene": "s01_01a.sob", "step": "line-17"}
+	var other := ref.merged({"step": "line-18"}, true)
+	var payload := {"schema": Store.Custody.SLOT, "bookmark": {"runtime": {"reference": ref}}}
+	var image := Image.create(32, 24, false, Image.FORMAT_RGB8)
+	image.fill(Color.SKY_BLUE)
+	var summary := {"source_reference": ref, "age_preview_safe": true, "preview_hidden": true,
+		"thumbnail": image.save_jpg_to_buffer(),
+		"speaker": "speaker", "chapter_title": "chapter", "memo": "note", "line": "sample"}
+	var first := Store.slot_key(116)
+	if not Store.write(first, payload, summary, MODE) \
+			or not Store.write(Store.slot_key(117), payload, summary.merged({"source_reference": other}, true), MODE):
+		return false
+	player._all_ages = true
+	player._age_rating.ready = true
+	# A normal preview still resolves the manuscript and decodes its JPEG.
+	if not ui._record(115).get("texture") is Texture2D:
+		return false
+	player._age_rating._scenes["OT:s01_01a.sob"] = {"full": false, "by_step": {"line-17": {"start": "line-17"}}}
+	# A restricted reference, a stale summary on first read, then a changed
+	# same-length summary over an already verified and cached payload.
+	ui.storage._scan = Store.DirectoryView.new()
+	var path := Store._path(first, "a")
+	for i in [115, 116, 115]:
+		Manuscript.last_error = "not queried"
+		var hidden := ui._record(i)
+		if not hidden.get("preview_hidden", false) or hidden.has("thumbnail") or hidden.has("texture") \
+				or hidden.has("speaker") or hidden.has("chapter_title") or hidden.has("memo") \
+				or Manuscript.last_error != "not queried":
+			return false
+		if i == 116 and not _change_preview_reference(path, other):
+			return false
+	if Store.read(first, MODE) != payload:
+		return false
+	# A slot with an incomplete location can still be loaded for validation,
+	# but no preview should be decoded or offered in this mode.
+	var broken := summary.merged({"source_reference": {}, "thumbnail": PackedByteArray([1, 2, 3])}, true)
+	var no_ref := {"schema": Store.Custody.SLOT, "bookmark": {"runtime": {"reference": {}}}}
+	if not Store.write(Store.slot_key(118), no_ref, broken, MODE) or not ui._record(117).get("preview_hidden", false):
+		return false
+	player._all_ages = false
+	return ui._record(115).get("texture") is Texture2D
+
+
+func _change_preview_reference(path: String, ref: Dictionary) -> bool:
+	var file := FileAccess.open(path, FileAccess.READ_WRITE)
+	if file == null:
+		return false
+	file.seek(4)
+	var length := file.get_32()
+	file.seek(Store.HEADER_BYTES)
+	var header: Dictionary = bytes_to_var(file.get_buffer(length))
+	header.source_reference = ref
+	var bytes := var_to_bytes(header)
+	file.seek(Store.HEADER_BYTES)
+	var ok := bytes.size() == length and file.store_buffer(bytes)
+	file.close()
+	return ok
 
 
 func _check_cache() -> bool:
