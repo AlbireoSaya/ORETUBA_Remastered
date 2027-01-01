@@ -128,6 +128,15 @@
 
 [攻略鉴赏提示测试](../tools/test_guide_gallery.gd) 覆盖普通选项和已核实分支图像的 19 个选项，比较剧情与流程图两处的提示。另在 Linux 编辑器下对 `52461b69` 与 `bb7f5620` 交替测 8 组剧情提示，按空档个人、空档全通关、长档个人、长档全通关的顺序各查 19 次。长档加 16,384 项 NP 已读，复用前两轮的图像验证结果。个人模式从 19 次完整进度读取降至 6 次读取必要标志，总耗时从 260.76 降至 3.01 ms。全通关模式从 19 次降至 0 次，从 268.58 降至 1.97 ms。长档均为 8/8 更快，两种空档均为 4/8 更快。首次校验图像仍有成本。16 次运行的 76 个选项结果摘要一致。
 
+首次点选攻略角色也会加载路线和鉴赏资料。`685161da` 在打开面板时开始读取，点选时按原文件内容复核，未完成时仍需等待读取结束。用 `d1d61306` 和预读版做无头对照，每组从新建进度进入标题流程图，调出攻略面板后等 18 个逻辑帧，再点击明日香。Linux 预读版使用相同的游戏代码，未包含独立的「继续游戏」退出修复。
+
+| 环境，各 8 组 | 面板打开回调，ms | 18 帧间最长间隔，ms | 选中回调，ms | 三者中的最大值，ms |
+| --- | ---: | ---: | ---: | ---: |
+| Linux 编辑器 | 17.33 → 15.69 | 65.01 → 72.56 | 289.65 → 66.36 | 289.65 → 81.33 |
+| Windows x64 / Wine | 33.37 → 46.57 | 76.33 → 138.29 | 287.22 → 163.65 | 287.22 → 180.58 |
+
+最后一列先取每轮最大值，再取中位数。两端各有 7 组这一数值下降，代价是面板打开期间可能出现更长的帧间隔。此处没有测量 GPU 绘制。通过 `--warm-guide-check` 可单独测量预读后的选择和关闭面板。使用 `--stress-guide-preparation` 检查立即点选、取消重开、同长度替换资料和错误图结构。`--exit-guide-preparation` 在预读中释放播放器。
+
 ### 立绘调色
 
 [图像测试](../tools/test_portrait_filters.gd) 用合成 RGBA 数据逐像素核对 7 种色调、4 种模糊半径和 3 种尺寸，验证透明边缘和缩略层。另在没有原生图像扩展的 Linux 编辑器下，交替运行 `720a63bc` 与 `52461b69` 各 8 次，限制在 3 个逻辑核。以 97×151、641×411 和 1,980×3,486 的输入依次调色，16 次运行的完整像素摘要相同。大图只测两种光照，单张中位耗时如下。
@@ -139,6 +148,21 @@
 | 1,980×3,486 | 549.20 → 290.63 | 822.40 → 380.62 |
 
 两个大图样本均为 8/8 更快。小图光照没有稳定收益，1 MiB 以下的像素缓冲继续串行处理。另用相同尺寸的纯色大图测 5 组色调 5，Godot 报告的静态内存峰值减去调色前的用量从 26.33 增至 29.12 MiB。分块路径使用最多 6 个并行任务，每块最多 512 KiB。支持原生调色时仍优先使用原生实现。
+
+### 调色纹理留存
+
+[缓存测试](../tools/test_portrait_cache.gd) 使用合成输入，保留首张立绘模拟转场。普通模式检查 20 张上限和访问顺序，`--large-portrait-cache` 检查大图的 96 MiB 上限。两项限制均只约束调色缓存自身的强引用。旧页面仍需显示的纹理另由舞台持有，最多记录 20 个弱引用。再次访问时仍需匹配原图、效果和画布尺寸。
+
+对照 `a32abfe6` 与 `4e620eb0`，Linux 编辑器加载原生图像扩展，在 Xvfb 和单线程 llvmpipe 环境下交替测试 6 组。每次上传 20 张 1980×3486 的合成 RGBA 立绘，使用色调 5。最后一张完成后再等两帧，按纹理字节数和 `/proc/self/status` 的 VmRSS 测量。
+
+| 指标 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| 调色缓存保留的纹理 | 20 张，526.60 MiB | 3 张，78.99 MiB |
+| 相对调色前的 RSS 增量 | 554.15 MiB | 184.52 MiB |
+| 重新访问仍在显示的首张 | 0.13 ms | 0.15 ms |
+| 重新访问不再显示的第二张 | 0.02 ms | 22.48 ms |
+
+每组首张都复用了原纹理。代价是重新访问已释放的旧图需要再次调色。未启用原生扩展时的调色成本见上表。
 
 ## 完整 beta1 数据的交付版对照
 
@@ -481,9 +505,14 @@ run_perf test_guide_start.gd --stress-guide-start
 run_perf test_guide_start.gd --stress-guide-start --thread-guide-check
 run_perf test_guide_confirmation.gd --without-intro --stress-guide-check
 run_perf test_guide_confirmation.gd --without-intro --exit-guide-check
+run_perf test_guide_confirmation.gd --without-intro --warm-guide-check
+run_perf test_guide_confirmation.gd --without-intro --stress-guide-preparation
+run_perf test_guide_confirmation.gd --without-intro --exit-guide-preparation
 run_perf bench_flow_progress.gd
 run_perf test_guide_gallery.gd
 run_perf test_portrait_filters.gd --large-portrait
+run_perf test_portrait_cache.gd
+run_perf test_portrait_cache.gd --large-portrait-cache
 run_perf test_flow_choices.gd
 run_perf test_title_layout.gd
 run_perf test_ui_lifetime.gd
