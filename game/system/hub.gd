@@ -155,6 +155,8 @@ func _show_pointer() -> void:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 func _exit_tree() -> void:
+	# A frame callback from this player must never choose a slot after exit.
+	_pending.clear()
 	_resume_draws()
 	_show_pointer()
 
@@ -599,13 +601,18 @@ static func thumbnail_region(extent: Vector2i, framed: bool) -> Rect2i:
 	var inner := Vector2i(roundi(h*4./3.),roundi(h))
 	return Rect2i((extent-inner)/2,inner)
 
+func _can_draw_slot() -> bool:
+	return is_inside_tree() and RenderingServer.render_loop_enabled \
+			and DisplayServer.window_can_draw(get_window().get_window_id())
+
+
 func capture_slot() -> void:
 	# A confirmed quick save already captured the scene before its modal.
 	# The last drawn frame here would still contain the prompt.
 	if _quick_approved:
 		return
 	_capture = PackedByteArray()
-	if not host._playing or not ui.values.thumbnail or DisplayServer.get_name() == "headless":
+	if not host._playing or not ui.values.thumbnail or not _can_draw_slot():
 		return
 	# Render once without swapping buffers when a receipt or quick menu
 	# covers the story. Preserve the live UI's focus, timer and animation.
@@ -649,8 +656,6 @@ func enrich(key: String,summary: Dictionary) -> void:
 		var chapter: String = host._navigation._history.chapter_title(host._node_id(ref))
 		if not chapter.is_empty():
 			summary["chapter_title"] = chapter.left(110)
-	if key.begins_with("auto-"):
-		capture_slot()
 	if ui.values.thumbnail and not _capture.is_empty():
 		summary["thumbnail"] = _capture
 
@@ -681,15 +686,26 @@ func _auto_state(state: Dictionary) -> void:
 		_autosave(_pending)
 
 
+func _owns_autosave(ticket: Dictionary) -> bool:
+	return not ticket.is_empty() and is_same(ticket, _pending) and is_inside_tree() and not is_queued_for_deletion() \
+			and is_instance_valid(host) and not host.is_queued_for_deletion() \
+			and is_instance_valid(ui) and not ui.is_queued_for_deletion()
+
+
 func _autosave(ticket: Dictionary) -> void:
-	if DisplayServer.get_name() != "headless":
+	# A minimized window or a suspended renderer may never submit a frame.
+	# Save progress without a thumbnail instead of waiting for an old image.
+	var wait_for_draw := _can_draw_slot()
+	if wait_for_draw:
 		await RenderingServer.frame_post_draw
+		if not _owns_autosave(ticket):
+			return
 		# Never request a clean redraw from inside another draw.
 		if _capturing or ui.feedback.is_visible_in_tree() or ui.sidebar.is_visible_in_tree():
 			await get_tree().process_frame
 	else:
 		await get_tree().process_frame
-	if ticket.is_empty() or not is_same(ticket,_pending) or not is_same(ticket.state,host._state) or ticket.mode != Store.active_mode():
+	if not _owns_autosave(ticket) or not is_same(ticket.state,host._state) or ticket.mode != Store.active_mode():
 		return
 	if not ui.can_save() or not host._slot_access_allowed("save") or host._restoring or host._prelude_restore_pending:
 		return
@@ -708,6 +724,10 @@ func _autosave(ticket: Dictionary) -> void:
 	host._storage_busy = true
 	var label:={"scene":ticket.scene,"choice":ticket.choice}
 	var complete:=_autosave_result.bind(label,event_id,again,key)
+	if wait_for_draw:
+		capture_slot()
+	else:
+		_capture = PackedByteArray()
 	var result:Dictionary=host._write_slot(key,host._bookmark(),{},complete)
 	host._storage_busy = false
 	if result.status!="posting":complete.call(result)

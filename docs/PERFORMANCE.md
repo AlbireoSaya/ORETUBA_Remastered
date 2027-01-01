@@ -38,6 +38,8 @@
 
 ### 自动存档与快速存档
 
+自动存档在没有可用画面时等一个逻辑帧再提交进度，省略本次缩略图。即使窗口在提交前恢复，也不能把前一次截屏带入本次存档。退出界面、切换进度或替换剧情状态后，延迟请求失效。[存档时序测试](../tools/test_autosave_frame.gd) 用内存记录提交，覆盖 14 种时序。窗口测试还会解码缩略图，用绿色底图和红色提示层检查提示是否被排除。磁盘写入和恢复另由 [存档测试](../tools/test_player_storage.gd) 验证。
+
 [存档基准](../tools/bench_slots.gd) 比较对照版与 `bc9ca1ea`，每项 10 组。每进程以 768 KiB 随机数据填充 6 个自动和 12 个快速存档位，先写一代再写第二代。每代连续选位 5 次，首轮指刚写完该代后的第一次选位，重复选位先取余下 4 次的中位数。单位为毫秒，选位计时不含写入。
 
 | 存档位 | 一代首轮 | 一代重复 | 两代首轮 | 两代重复 |
@@ -801,6 +803,7 @@ run_perf test_ot_eyecatch.gd --bench-recipes
 run_perf bench_ot_session.gd
 run_perf bench_ot_session.gd --minimal-receipt
 run_perf test_slot_progress.gd --stress-slot-progress
+run_perf test_autosave_frame.gd
 run_perf test_player_storage.gd --stress-player-storage
 run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
@@ -861,6 +864,7 @@ run_window() {
 }
 run_window bench_title_idle.gd 640 480
 run_window test_title_handoff.gd 800 600
+run_window test_autosave_frame.gd 800 600
 run_window test_joypad_disconnect.gd 800 600
 run_window test_gallery_input.gd 800 600
 run_window test_gallery_listen.gd 800 600
