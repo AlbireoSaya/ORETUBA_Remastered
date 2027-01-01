@@ -109,6 +109,12 @@ func _exercise() -> void:
 	var picture := host.snapshot()
 	if not _check(session.validate_snapshot(saved) and host.stage_entry_validate_snapshot(saved, picture), "save line"):
 		return
+	var empty := picture.duplicate(true)
+	empty.otv_source_stage.front.clear()
+	_check(not host.stage_entry_validate_snapshot(saved, empty), "missing body page")
+	var future := picture.duplicate(true)
+	future.otv_source_stage.front["910"].origin.id = "otv-stage:M01_01:13668"
+	_check(not host.stage_entry_validate_snapshot(saved, future), "future picture on current line")
 	var damaged := saved.duplicate(true)
 	damaged.state.side.OTV.ack = []
 	_check(not session.validate_snapshot(damaged), "invalid parent receipt")
