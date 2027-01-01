@@ -130,6 +130,7 @@ const PROVEN_CG := {
 
 var _catalog := Catalog.new()
 var _rows: Dictionary = {}
+var gate_banks: Array[String] = []
 var _images: Dictionary = {}
 var _root := ""
 
@@ -137,6 +138,7 @@ var _root := ""
 func configure(data_root: String, atlas_path: String) -> bool:
 	_rows.clear()
 	_images.clear()
+	gate_banks.clear()
 	if (data_root.is_empty() or atlas_path.is_empty()
 			or not _matches(atlas_path, ATLAS_SHA)
 			or not _matches(data_root.path_join(WRITE_TABLE), WRITE_TABLE_SHA)
@@ -156,9 +158,22 @@ func configure(data_root: String, atlas_path: String) -> bool:
 			found[row.id] = row
 	if found.size() != expected.size():
 		return false
+	for row: Dictionary in found.values():
+		for gate: Array in row.gates:
+			if gate[0] not in gate_banks:
+				gate_banks.append(gate[0])
 	_rows = found
 	_root = data_root
 	return true
+
+
+func needs_flags(menu_id: String, row_id: String, mode: String) -> bool:
+	if mode != Domain.PERSONAL or _rows.is_empty():
+		return false
+	for image_id: String in PROVEN_CG.get(menu_id, {}).get(row_id, []):
+		if not _rows[image_id].gates.is_empty():
+			return true
+	return false
 
 
 # The title gallery in cleared mode already grants every entry. A choice

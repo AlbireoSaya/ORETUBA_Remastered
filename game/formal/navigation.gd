@@ -658,12 +658,13 @@ func _apply_flow_guide(page_id: String, route: Dictionary) -> void:
 				option["guide_kind"] = "required"
 			option["recommended"] = kind == "required"
 			if gallery_ready and not _guide_hero.is_empty() and (option.enabled or option.get("mapped",false)):
-				if not progress_read:
-					profile = _guide_profile.call()
+				if mode.is_empty():
 					mode = _guide_progress_mode.call()
-					progress_read = true
 				var host: Object = _age_chapter_check.get_object() if _age_chapter_check.is_valid() else null
 				if mode == _history.progress_mode:
+					if not progress_read and _guide_cg.needs_flags(option.menu_id, option.id, mode):
+						profile = _guide_profile.call()
+						progress_read = true
 					var mark: String = _guide_cg.choice_hint(option.menu_id,option.id,profile,mode,_guide_visited,host)
 					if not mark.is_empty():
 						option["guide_kind"] = mark

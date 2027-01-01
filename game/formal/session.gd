@@ -1273,6 +1273,20 @@ func flow_entry_available(entry: Dictionary) -> bool:
 	return entry.get("kind") in ["after_story", "np_asuka"] and FlowProductProgress.allows(entry.page, progress)
 
 
+func guide_gallery_flags(banks: Array[String]) -> Dictionary:
+	# Only flag banks named by the verified CG rows participate. Apply the
+	# same monotonic OT and OTV unions without committing progress on hover.
+	var saved := {}
+	var incoming := {}
+	var live: Variant = _state.get("profile") if not replay_projection_active() else null
+	for bank in banks:
+		if _profile.has(bank):
+			saved[bank] = _profile[bank]
+		if live is Dictionary and live.has(bank):
+			incoming[bank] = live[bank]
+	return _combined_profile(saved, incoming) if live is Dictionary else saved.duplicate(true)
+
+
 func flow_guide_flags(playing: bool) -> Dictionary:
 	var flags: Variant
 	if playing:
@@ -2071,12 +2085,16 @@ func _sync_profile() -> void:
 
 
 func _merge_profile(incoming: Dictionary) -> void:
+	_profile = _combined_profile(_profile, incoming)
+
+
+func _combined_profile(previous: Dictionary, incoming: Dictionary) -> Dictionary:
 	# Both mergers return detached progress. Retain the previous profile
 	# for the optional OTV flag check without copying it on every line.
-	var previous := _profile
-	_profile = _cg_writes.merge_profile(previous, incoming)
+	var merged := _cg_writes.merge_profile(previous, incoming)
 	if _otv_cg_caps != null:
-		_profile = _otv_cg_caps.merge_profile(previous, _profile)
+		merged = _otv_cg_caps.merge_profile(previous, merged)
+	return merged
 
 
 func _rebase(value: Variant, old_epoch: String) -> Variant:

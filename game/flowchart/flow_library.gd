@@ -246,7 +246,8 @@ func story_flags(state: Dictionary, index: int, menu_hints: Variant=null) -> Dic
 	if not nav.flow_guide_hero().is_empty() and nav._guide_cg != null and nav._guide_profile.is_valid() and nav._guide_progress_mode.is_valid() and nav._guide_visited.is_valid():
 		var mode: String=nav._guide_progress_mode.call()
 		if mode==nav._history.progress_mode:
-			var mark: String=nav._guide_cg.choice_hint(id,row,nav._guide_profile.call(),mode,nav._guide_visited,host,result)
+			var flags: Dictionary = nav._guide_profile.call() if nav._guide_cg.needs_flags(id, row, mode) else {}
+			var mark: String = nav._guide_cg.choice_hint(id, row, flags, mode, nav._guide_visited, host, result)
 			if not mark.is_empty():kind=mark
 	if GLYPHS.has(kind):
 		result.guide_kind = kind

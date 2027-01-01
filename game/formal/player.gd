@@ -369,7 +369,7 @@ func _ready() -> void:
 	_dialogue.visibility_changed.connect(_sync_np_message_visibility)
 	_navigation.closed.connect(_navigation_closed)
 	_navigation.bind_flow_guide_context(_flow_guide_flags)
-	_navigation.bind_flow_guide_gallery(func() -> Dictionary: return _session.profile(), Storage.active_mode, _gallery_visited)
+	_navigation.bind_flow_guide_gallery(_flow_gallery_progress, Storage.active_mode, _gallery_visited)
 	_navigation.restore_requested.connect(_restore_navigation)
 	_navigation.entry_requested.connect(_launch_flow_entry)
 	_navigation.prelude_rewind_requested.connect(_restore_prelude_flow)
@@ -2370,6 +2370,10 @@ func _navigation_context(state: Dictionary) -> Dictionary:
 
 func _flow_guide_flags() -> Dictionary:
 	return _session.flow_guide_flags(_playing)
+
+
+func _flow_gallery_progress() -> Dictionary:
+	return _session.guide_gallery_flags(_navigation._guide_cg.gate_banks)
 
 
 func _reference(state: Dictionary) -> Dictionary:
