@@ -53,6 +53,12 @@ func _run() -> void:
 	if AudioServer.get_driver_name() != "Dummy":
 		quit(2)
 		return
+	# Standalone runs have no title scene to install the game's A mapping.
+	var accept := InputEventJoypadButton.new()
+	accept.button_index = JOY_BUTTON_A
+	accept.device = -1
+	if not InputMap.action_has_event(&"ui_accept", accept):
+		InputMap.action_add_event(&"ui_accept", accept)
 	var ok := await _transport()
 	for mode in ["music", "voice"]:
 		var panel := Control.new()
@@ -74,6 +80,9 @@ func _run() -> void:
 		for frame in 3:
 			await process_frame
 		ok = ok and listen._scroll.scroll_vertical == 2011 and listen._index == 89
+		if not await _page_focus(listen):
+			printerr("FAIL page and favorite focus ", mode)
+			ok = false
 		listen.stop()
 		panel.free()
 	for frame in 12:
@@ -331,6 +340,99 @@ func _focused(listen: Listen, index: int) -> bool:
 	var expected: String = "reader　" + listen._rows[index].text if listen._mode == "voice" else listen._track(index)
 	return row.play.has_focus() and row.index == index and label == expected and top >= -1.0 \
 		and top + row.size.y <= listen._scroll.size.y + 1.0
+
+
+func _page_focus(listen: Listen) -> bool:
+	listen._begin(88)
+	listen._choose(88)
+	# Do not move focus back to playback after a newer choice.
+	var newer := listen._list.mounted[88].star
+	var expected_top := listen._scroll.scroll_vertical
+	newer.grab_focus()
+	var stream := listen._player.stream
+	var requests := []
+	listen.favorite_requested.connect(func(id): requests.append(id))
+	for frame in 3:
+		await process_frame
+	if not newer.has_focus() or listen._scroll.scroll_vertical != expected_top:
+		return false
+	for favorite in [false, true]:
+		listen._scroll.scroll_vertical = 0
+		await process_frame
+		var initial := listen._list.mounted[1]
+		var button := initial.star if favorite else initial.play
+		button.grab_focus()
+		# A held accept must not activate a recycled row on release.
+		_accept(true)
+		var armed := button.button_pressed
+		listen.step_page(1)
+		_accept(false)
+		if not armed:
+			printerr("FAIL gamepad press was not received")
+			return false
+		for delta in [1, 1, -1, -1]:
+			listen.step_page(delta)
+		await process_frame
+		var row := listen._list.focused_row()
+		if row == null or not (row.star if favorite else row.play).has_focus() \
+				or row.index <= 1 or (listen._mode == "music" and row.index != 11):
+			return false
+		var y := row.global_position.y - listen._scroll.global_position.y
+		if y < -1 or y + row.size.y > listen._scroll.size.y + 1:
+			return false
+		if not requests.is_empty() or not listen._player.stream_paused or listen._player.stream != stream:
+			return false
+	# Remove a focused favorite far from the paused selection.
+	var target := listen._list.focused_row().index
+	var next: String = listen._rows[target + 1].id
+	_marks.erase(listen._rows[target].id)
+	listen.update_favorites()
+	for frame in 3:
+		await process_frame
+	var focused := listen._list.focused_row()
+	if focused == null or not focused.star.has_focus() or listen._rows[focused.index].id != next \
+			or listen._player.stream != stream or not listen._player.stream_paused:
+		return false
+	for direction in [-1, 1]:
+		for step in 30:
+			listen.step_page(direction)
+		await process_frame
+		focused = listen._list.focused_row()
+		var edge := 0 if direction < 0 else listen._rows.size() - 1
+		if focused == null or not focused.star.has_focus() or not listen._list.mounted.has(edge):
+			return false
+	var last := listen._rows.size() - 1
+	listen._list.mounted[last].star.grab_focus()
+	_marks.erase(listen._rows[last].id)
+	listen.update_favorites()
+	for frame in 3:
+		await process_frame
+	focused = listen._list.focused_row()
+	if focused == null or not focused.star.has_focus() or focused.index != last - 1 \
+			or listen._player.stream != stream or not listen._player.stream_paused:
+		return false
+	var fallback := Button.new()
+	listen.get_parent().add_child(fallback)
+	fallback.grab_focus()
+	listen.step_page(-1)
+	await process_frame
+	if not fallback.has_focus():
+		return false
+	var visible := listen._list._edges.bsearch(listen._scroll.scroll_vertical)
+	listen._list.mounted[visible].star.grab_focus()
+	_marks.clear()
+	listen.update_favorites(fallback)
+	await process_frame
+	var restored := fallback.has_focus()
+	fallback.free()
+	return restored and listen._rows.is_empty()
+
+
+func _accept(down: bool) -> void:
+	var event := InputEventJoypadButton.new()
+	event.button_index = JOY_BUTTON_A
+	event.pressed = down
+	root.push_input(event, true)
 
 
 func _mouse(event: InputEventMouse, point: Vector2, down := false) -> void:

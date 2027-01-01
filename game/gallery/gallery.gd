@@ -288,7 +288,7 @@ func _toggle(key:String) -> void:
 	_saved_list.clear()
 	if _tab=="voice":
 		_voice_entries=_voice_entries.filter(func(row:Dictionary):return row.id!=key)
-	if _tab in ["music","voice"]:_sound.update_favorites()
+	if _tab in ["music","voice"]:_sound.update_favorites(_restore_focus)
 	elif _viewer==null:
 		_view().picked=key
 		_refresh()

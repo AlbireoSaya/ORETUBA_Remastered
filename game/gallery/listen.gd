@@ -68,6 +68,7 @@ var _duration:Label
 var _scroll:ScrollContainer
 var _angle:=0.
 var _list: ListenWindow
+var _focus_request := 0
 
 
 static func _voice_text(row: Dictionary) -> String:
@@ -90,7 +91,7 @@ func _length(index:int) -> float:
 	if index<0 or index>=_rows.size():return 0.
 	return float(Tracks.TRACKS.get(_rows[index].id,["",0.])[1])
 
-func _draw_list() -> void:
+func _draw_list(focus_index := -1, favorite := false) -> void:
 	if not is_instance_valid(_sheet):return
 	if is_instance_valid(_list):
 		_list.retire()
@@ -139,10 +140,12 @@ func _draw_list() -> void:
 				height = voice_height(row)
 		edges.append(edges[-1] + height)
 	_list = ListenWindow.new()
-	var selected := _index if _player.stream != null else -1
+	var selected := focus_index
+	if selected < 0 and _player.stream != null:
+		selected = _index
 	_list.mount(_scroll, width - 14, edges, _build_row, _view, selected)
 	if selected >= 0:
-		_restore_focus.call_deferred(_list.get_instance_id(), selected)
+		_queue_focus(selected, favorite)
 
 
 func _build_row(panel: ListenWindow.Row, idx: int) -> void:
@@ -159,21 +162,23 @@ func _build_row(panel: ListenWindow.Row, idx: int) -> void:
 
 func _focus_selection() -> void:
 	_list.reveal(_index)
-	_restore_focus.call_deferred(_list.get_instance_id(), _index)
+	_queue_focus(_index, false)
 
 
-func _restore_focus(window_id: int, index: int) -> void:
-	# An immediate scroll or a filter change may already have reused this row.
-	if not is_instance_valid(_list) or _list.get_instance_id() != window_id \
-			or index != _index or not _list.mounted.has(index):
+func _queue_focus(index: int, favorite: bool) -> void:
+	_focus_request += 1
+	var owner := get_viewport().gui_get_focus_owner()
+	var prior := owner.get_instance_id() if owner != null else 0
+	_restore_focus.call_deferred(_focus_request, _list.get_instance_id(), index, favorite, prior)
+
+
+func _restore_focus(request: int, window_id: int, index: int, favorite: bool, prior: int) -> void:
+	if request != _focus_request or not is_instance_valid(_list) or _list.get_instance_id() != window_id:
 		return
-	var play := _list.mounted[index].play
-	if play.is_visible_in_tree() and play.get_focus_mode_with_override() != Control.FOCUS_NONE:
-		# The scroll offset is already set. Its transform may still be one
-		# layout pass behind, so don't apply the same movement a second time.
-		_scroll.follow_focus = false
-		play.grab_focus()
-		_scroll.follow_focus = true
+	# A later input may already have moved to another button in this list.
+	var owner := get_viewport().gui_get_focus_owner()
+	if owner == null or owner.get_instance_id() == prior:
+		_list.focus_row(index, favorite)
 
 
 func _record() -> void:
@@ -242,8 +247,9 @@ func _cycle() -> void:
 
 
 func step_page(delta:int) -> void:
-	if is_instance_valid(_scroll):
-		_scroll.scroll_vertical+=roundi(_scroll.size.y*delta)
+	if is_instance_valid(_list):
+		_focus_request += 1
+		_list.step_page(delta)
 
 func _choose(index:int) -> void:
 	if index==_index and _player.stream!=null and (_player.playing or _player.stream_paused):
@@ -260,14 +266,20 @@ func _choose(index:int) -> void:
 func _star(index:int) -> void:
 	if index>=0 and index<_rows.size():favorite_requested.emit(_rows[index].id)
 
-func update_favorites() -> void:
+func update_favorites(empty_focus: Control = null) -> void:
 	if _mode=="voice" or _view.only:
 		var kept := []
 		var selected := -1
 		var next := 0
+		var focused := _list.focused_row() if is_instance_valid(_list) else null
+		var favorite := focused != null and focused.star.has_focus()
+		var focus_index := focused.index if focused != null else -1
+		var target := -1
 		for i in _rows.size():
 			if i == _index:
 				next = kept.size()
+			if i == focus_index:
+				target = kept.size()
 			if _keep.call(_rows[i].id):
 				if i == _index:
 					selected = kept.size()
@@ -282,7 +294,9 @@ func update_favorites() -> void:
 			_index = selected
 			_view.selection = maxi(0, selected)
 			_view.page = floori(_view.selection / float(PER_PAGE))
-			_draw_list()
+			_draw_list(mini(target, kept.size() - 1), favorite)
+			if target >= 0 and kept.is_empty() and is_instance_valid(empty_focus):
+				D.start_focus(empty_focus)
 			return
 	if is_instance_valid(_list):
 		for i: int in _list.mounted:

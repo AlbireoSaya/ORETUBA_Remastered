@@ -53,6 +53,58 @@ func reveal(index: int) -> void:
 		_scroll.scroll_vertical = _reveal(index, _scroll.scroll_vertical)
 
 
+func focused_row() -> Row:
+	var focus := get_viewport().gui_get_focus_owner()
+	if focus == null:
+		return null
+	var row := focus.get_parent() as Row
+	return row if row != null and row.get_parent() == self else null
+
+
+func focus_row(index: int, favorite: bool) -> void:
+	if not _build.is_valid() or not mounted.has(index):
+		return
+	var row := mounted[index]
+	var button := row.star if favorite else row.play
+	if not button.is_visible_in_tree() or button.get_focus_mode_with_override() == FOCUS_NONE:
+		return
+	# Keep the offset chosen by the page or selection during focus transfer.
+	var follow := _scroll.follow_focus
+	_scroll.follow_focus = false
+	button.grab_focus()
+	_scroll.follow_focus = follow
+
+
+func step_page(delta: int) -> void:
+	if not _build.is_valid() or _edges.size() < 2:
+		return
+	var height := int(_scroll.size.y)
+	var top := _initial if _initial >= 0 else _scroll.scroll_vertical
+	var target := clampi(top + height * delta, 0, maxi(0, _edges[-1] - height))
+	if target == top:
+		return
+	# Save the screen position before recycling any controls. Voice rows
+	# have different heights, so moving by a fixed row count loses focus.
+	var row := focused_row()
+	var index := -1
+	var favorite := false
+	if row != null:
+		favorite = row.star.has_focus()
+		var y := clampi(int(row.position.y + row.size.y * .5) - top, 0, height - 1)
+		index = _edges.bsearch(target + y, false) - 1
+		if _edges[index] < target and _edges[index + 1] < target + height:
+			index += 1
+		elif _edges[index + 1] > target + height and _edges[index] > target:
+			index -= 1
+	if _initial >= 0:
+		_initial = target
+		_fill(target)
+	else:
+		_scroll.scroll_vertical = target
+	if index >= 0:
+		focus_row(index, favorite)
+
+
 func retire() -> void:
 	_build = Callable()
 
@@ -60,6 +112,10 @@ func retire() -> void:
 func _scrolled(value: float) -> void:
 	if _initial < 0 and is_visible_in_tree() and _build.is_valid():
 		_view.scroll = int(value)
+		# ScrollContainer normally positions its content at the next layout.
+		# Keep hit testing and follow_focus on the same page as recycled rows
+		# if a second input arrives before that pass.
+		position.y = _scroll.get_theme_stylebox("panel").get_margin(SIDE_TOP) - _view.scroll
 		_fill(_view.scroll)
 
 
