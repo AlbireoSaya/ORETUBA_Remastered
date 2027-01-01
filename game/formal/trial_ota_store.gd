@@ -30,9 +30,18 @@ const ENTRIES := {
 var _legacy_entries := {}
 
 func open_manifest(path: String, text_root: String) -> bool:
+	_legacy_entries.clear()
 	if not super.open_manifest(path, text_root):
 		return false
+	if _install_overlay():
+		return true
+	# An error after a partial overlay invalidates both revisions.
+	_clear_manifest()
 	_legacy_entries.clear()
+	return false
+
+
+func _install_overlay() -> bool:
 	var index := Compiled.read_index(Data.root())
 	if not index.ok:
 		return _fail(index.error)
