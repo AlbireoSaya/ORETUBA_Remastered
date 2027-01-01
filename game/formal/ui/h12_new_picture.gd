@@ -37,7 +37,9 @@ func changed(ui,state:Dictionary) -> void:
 	pending = {}
 	if not ui._story_has_input() or host._story_ui_hidden or host._restoring or host._storage_busy or host._replay_projection_active() or state.get("source")!="OT" or ui.mode=="快进" or not host._force_skip_keys.is_empty():
 		return
-	if not catalog.configure(DataPaths.root()): return
+	if not catalog.configure(DataPaths.root()):
+		clear(ui.feedback)
+		return
 	var profile:Dictionary = host._session.profile()
 	for flag:int in writes:
 		if writes[flag]!=host._progress_epoch: continue
@@ -53,23 +55,20 @@ func changed(ui,state:Dictionary) -> void:
 		return
 
 func newly_available(flag:int,profile:Dictionary,domain:String,rating,restricted:bool) -> Dictionary:
-	if domain=="cleared" or profile.get("ot_flags",{}).get(str(flag))!=1: return {}
-	var prior := profile.duplicate(false)
-	prior.ot_flags = profile.ot_flags.duplicate(false)
-	prior.ot_flags.erase(str(flag))
-	for row:Dictionary in catalog.rows():
-		if row.kind!="cg": continue
-		for gate:Array in row.gates:
-			if gate.size()!=2 or gate[0]!="ot_flags" or int(gate[1])!=flag: continue
-			if restricted and not rating.allows_gallery_entry(row.id,"picture"): break
-			if catalog.available(row,profile,domain,Callable()) and not catalog.available(row,prior,domain,Callable()):
-				return row
+	var bank: Variant = profile.get("ot_flags")
+	if domain=="cleared" or not bank is Dictionary or bank.get(str(flag))!=1: return {}
+	for row:Dictionary in catalog.ot_pictures(flag):
+		if restricted and not rating.allows_gallery_entry(row.id,"picture"): continue
+		if not Catalog.other_picture_gate(row,profile,flag) and catalog.available(row,profile,domain,Callable()):
+			return row
 	return {}
 
 func preview(ui) -> void:
 	var host=ui.host
 	if current.is_empty() or not ui._story_has_input() or not ui.feedback.visible or not ui.feedback._photo.visible: return
-	if (host.all_ages_enabled() and not host._age_rating.allows_gallery_entry(current.id,"picture")) or not catalog.available(current,host._session.profile(),Storage.active_mode(),Callable()):
+	if (host.all_ages_enabled() and not host._age_rating.allows_gallery_entry(current.id,"picture")) \
+			or not catalog.configure(DataPaths.root()) \
+			or not catalog.available(current,host._session.profile(),Storage.active_mode(),Callable()):
 		clear(ui.feedback)
 		return
 	# The title gallery also owns replay and music. The story opens only this

@@ -28,15 +28,19 @@ func bind_age_mode(read_all_ages: Callable) -> void:
 
 func open_gallery() -> void:
 	_refresh_access()
+	_reload_catalog()
+	super()
+	if _rows.is_empty() and _tab in ["cg","recall"]:
+		_status.text = "鉴赏资料暂不可用"
+
+
+func _reload_catalog() -> void:
 	var root := DataPaths.root()
 	var rows: Array[Dictionary] = []
 	if _originals.configure(root):
 		_rating.configure(root)
 		rows = _visible_rows(_originals.rows())
 	configure_catalog(rows, _originals.texture_for, _allowed_card)
-	super()
-	if rows.is_empty() and _tab in ["cg","recall"]:
-		_status.text = "鉴赏资料暂不可用"
 
 
 func age_mode_changed() -> void:
@@ -49,11 +53,15 @@ func age_mode_changed() -> void:
 	_voices_ready=false
 	_voice_entries.clear()
 	_refresh_access()
-	configure_catalog(_visible_rows(_originals.rows()), _originals.texture_for, _allowed_card)
+	_reload_catalog()
+	if _rows.is_empty() and _tab in ["cg","recall"]:
+		_status.text = "鉴赏资料暂不可用"
 
 
 func recall_entry(id: String) -> Dictionary:
 	_refresh_access()
+	if not _originals.configure(DataPaths.root()):
+		return {}
 	var found := _originals.recall(id)
 	return found.duplicate(true) if not found.is_empty() and _allowed_card(found) and _originals.present(found) else {}
 
