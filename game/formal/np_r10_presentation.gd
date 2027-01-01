@@ -1793,7 +1793,10 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 			image.show()
 		_eye_state = value.eye.duplicate(true)
 		_eye_amount(float(_eye_state.get("amount", 0.0)))
-	if not value.audio.is_empty():
+	# Muted chapter previews own only the saved picture. validate_snapshot
+	# already checked the lane descriptors. A missing sound bank must not
+	# erase a valid miniature, and a preview must never start a saved voice.
+	if not _muted and not value.audio.is_empty():
 		if _audio == null or not _audio.restore(value.audio, before_audio):
 			reset()
 			return false
