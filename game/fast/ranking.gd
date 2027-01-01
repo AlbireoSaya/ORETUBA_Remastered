@@ -82,5 +82,30 @@ func ranked(keys:PackedStringArray,roster:Dictionary,threads:=-1)->Array[Diction
 			cap=column[i/total]
 		else:
 			cap=_cap(fallback,folder,key,0)
-		if cap>=0:result.append({"key":key,"cap":cap})
+		if cap>=0:result.append({"key":key,"cap":cap,"order":i})
 	return result
+
+
+func latest(keys: PackedStringArray, roster: Dictionary) -> String:
+	var candidates := ranked(keys, roster)
+	# Godot's sort is unstable. Even unrelated, older files could change
+	# which slot won a tie between saves from the same second.
+	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return a.order < b.order if a.cap == b.cap else a.cap > b.cap)
+	var selected := ""
+	var best := 0
+	var order := keys.size()
+	for item in candidates:
+		# A rejected generation can fall back to an older timestamp. A
+		# later candidate with that cap can still win on natural order.
+		if not selected.is_empty() and (item.cap < best or (item.cap == best and item.order >= order)):
+			break
+		var actual := Store.metadata(item.key, "", false)
+		if actual.is_empty():
+			continue
+		var stamp := _stamp(actual)
+		if selected.is_empty() or stamp > best or (stamp == best and item.order < order):
+			selected = item.key
+			best = stamp
+			order = item.order
+	return selected

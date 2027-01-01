@@ -480,15 +480,8 @@ static func _bank_key(bank: int,i: int) -> String:
 	return Store.QUICK_KEY if i == 0 else "quick-%02d" % (i+1)
 
 
-static func _stamp(record: Dictionary) -> int:
-	if record.get("saved_msec") is int:
-		return record.saved_msec
-	if record.get("time") is String and record.time.length() >= 19:
-		return Time.get_unix_time_from_datetime_string(record.time)*1000 - Time.get_time_zone_from_system().bias*60000
-	return FileAccess.get_modified_time(record.path)*1000
-
-
 const TitleProgress = preload("res://formal/title_opening_progress.gd")
+const Ranking = preload("res://fast/ranking.gd")
 
 func _pick(banks: Array,write: bool,all_quick := false) -> String:
 	var view:=Store.DirectoryView.new()
@@ -496,41 +489,29 @@ func _pick(banks: Array,write: bool,all_quick := false) -> String:
 	var keys:Variant=null if write else TitleProgress.ranking_keys("",roster)
 	if keys==null:roster.clear()
 	var pending:=PackedStringArray()
-	var selected := ""
-	var best := 0
-	var ranked: Array[Dictionary] = []
 	for bank: int in banks:
 		var count := 120 if bank == 0 else (12 if all_quick else quick_capacity()) if bank == 1 else 6
 		for i in count:
 			var key := _bank_key(bank,i)
-			if not write:
-				if keys != null and not keys.has(key.to_lower()):
-					continue
-				pending.append(key)
+			if keys != null and not keys.has(key.to_lower()):
 				continue
-			var entry := Store.view_record(view,key,"",false)
-			if entry.is_empty():
-				if write and not Store.view_exists(view,key) and not Store.slot_marks(key).get("protected",false):
-					return key
-				continue
-			if write and (entry.get("protected",false) or entry.get("damaged_peer",false)):
-				continue
-			var stamp := _stamp(entry)
-			if selected.is_empty() or (stamp < best if write else stamp > best):
-				best = stamp
-				selected = key
-	# Verify the top contenders only. A damaged newest generation may lose
-	# its position to another slot once its readable backup is considered.
-	if not pending.is_empty():
-		ranked=preload("res://fast/ranking.gd").new().ranked(pending,roster)
-	ranked.sort_custom(func(a: Dictionary,b: Dictionary) -> bool: return a.cap>b.cap)
-	for item in ranked:
-		if not selected.is_empty() and item.cap<=best:
-			break
-		var actual := Store.metadata(item.key,"",false)
-		if not actual.is_empty() and (selected.is_empty() or _stamp(actual)>best):
-			selected = item.key
-			best = _stamp(actual)
+			# A free cell always wins. Avoid decoding every preceding save
+			# just to fill the next empty slot in a rotating bank.
+			if write and not Store.view_exists(view, key) and not Store.slot_marks(key).get("protected", false):
+				return key
+			pending.append(key)
+	if not write:
+		return Ranking.new().latest(pending, roster)
+	var selected := ""
+	var best := 0
+	for key in pending:
+		var entry := Store.view_record(view, key, "", false)
+		if entry.is_empty() or entry.get("protected", false) or entry.get("damaged_peer", false):
+			continue
+		var stamp := Ranking._stamp(entry)
+		if selected.is_empty() or stamp < best:
+			selected = key
+			best = stamp
 	return selected
 
 

@@ -1,0 +1,141 @@
+extends SceneTree
+## This test writes and damages synthetic slots. Require a fresh test
+## profile even when launched manually. On Linux set XDG_DATA_HOME to
+## an empty directory created with mktemp -d -t WinglessBench-XXXXXXXX.
+const Store := preload("res://formal/player_storage.gd")
+const Domain := Store.Domain
+const Hub := preload("res://system/hub.gd")
+const MODE := Domain.PERSONAL
+var _hub := Hub.new()
+
+
+func _isolated() -> bool:
+	var user := OS.get_user_data_dir().replace("\\", "/").simplify_path()
+	var name := OS.get_environment("WINGLESS_BENCH_PROFILE")
+	var base := OS.get_environment("XDG_DATA_HOME").simplify_path()
+	var temporary := name.begins_with("WinglessBench-") and user.get_file() == name
+	if OS.get_name() == "Linux" and base.is_absolute_path() and base.get_file().begins_with("WinglessBench-"):
+		temporary = user.get_base_dir() == base.path_join("Wingless")
+	return temporary and Domain.directory_status(Domain.PERSONAL_ROOT) == "absent" \
+		and Domain.directory_status(Domain.CLEARED_ROOT) == "absent" \
+		and Domain.directory_status(Domain.SELECTOR_ROOT) == "absent"
+
+
+func _initialize() -> void:
+	if not _isolated():
+		printerr("Refusing to write outside a fresh WinglessBench- test profile")
+		_hub.free()
+		quit(2)
+		return
+	_hub.ui = {"values": {"quick_count": 3}}
+	var ok := true
+	for check: Callable in [_ties, _recovery, _rotation, _domains]:
+		if not check.call():
+			printerr("FAIL storage ", check.get_method())
+			ok = false
+			break
+	Domain.finish_autosave()
+	_hub.free()
+	if ok:
+		print("PASS slot order, recovery, marks, quick rotation, autosave snapshot and progress domains")
+	quit(0 if ok else 1)
+
+
+func _put(key: String, stamp: int) -> bool:
+	return Store.write(key, {"key": key, "stamp": stamp}, {"saved_msec": stamp}, MODE)
+
+
+func _damage(path: String, truncate: bool) -> bool:
+	var bytes := FileAccess.get_file_as_bytes(path)
+	if bytes.size() <= Store.HEADER_BYTES:
+		return false
+	if truncate:
+		bytes.resize(Store.HEADER_BYTES - 1)
+	else:
+		# Same header, same length. An earlier successful read proves
+		# nothing about a later read until the payload bytes agree.
+		bytes[-1] ^= 1
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		return false
+	var ok := file.store_buffer(bytes)
+	file.close()
+	return ok
+
+
+func _ties() -> bool:
+	# Exercise both the single worker and parallel header scans.
+	for i in 65:
+		if not _put(Store.slot_key(i + 1), 100 if i % 4 == 0 else 90):
+			return false
+		if i in [15, 16, 31, 32, 64] and _hub.latest_slot() != "slot-01":
+			return false
+	# Slot 17 has the highest header, but its readable backup should
+	# lose to the first equally recent slot after payload validation.
+	return _put("slot-17", 500) and _hub.latest_slot() == "slot-17" \
+		and _damage(Store._path("slot-17", "b"), false) and _hub.latest_slot() == "slot-01"
+
+
+func _recovery() -> bool:
+	var key := "slot-01"
+	if not Store.annotate(key, "memo", "   sample   ", 1, MODE) or not Store.annotate(key, "starred", true, 1, MODE) \
+			or not Store.annotate(key, "protected", true, 1, MODE) or _put(key, 200) \
+			or Store.annotate(key, "remove", true, 1, MODE) or not Store.annotate(key, "protected", false, 1, MODE):
+		return false
+	if not _put(key, 300):
+		return false
+	var current := Store.metadata(key, MODE, false)
+	if current.get("memo") != "sample" or not current.starred or current.sequence != 2:
+		return false
+	var expected := Store.slot_expectation(key, current, MODE)
+	if not _damage(current.path, false) or Store.write(key, {"stale": true}, {}, MODE, expected):
+		return false
+	var backup := Store.metadata(key, MODE, false)
+	var read := Store.read_slot(key, {})
+	if backup.get("sequence") != 1 or not backup.backup_recovered or backup.damaged_peer \
+			or read.get("payload") != {"key": key, "stamp": 100} or not read.backup_recovered:
+		return false
+	# Clearing a backup must retire the failed newer generation too.
+	if not Store.annotate(key, "remove", true, 1, MODE) or Store.has_revision(key) or not _put(key, 400):
+		return false
+	var fresh := Store.metadata(key, MODE, false)
+	return fresh.get("sequence") == 3 and fresh.memo.is_empty() and not fresh.starred
+
+
+func _rotation() -> bool:
+	if not _put("quick", 10) or not Store.annotate("quick", "protected", true, 1, MODE) \
+			or not _put("quick-02", 20) or not _put("quick-02", 30):
+		return false
+	var path := Store._path("quick-02", "b")
+	if not _damage(path, true):
+		return false
+	var digest := FileAccess.get_sha256(path)
+	var cell := Store.metadata("quick-02", MODE, false)
+	if not cell.get("damaged_peer") or cell.backup_recovered or _hub.next_quick() != "quick-03" \
+			or _put("quick-02", 40) or Store.annotate("quick-02", "remove", true, 1, MODE):
+		return false
+	if not _put("quick-03", 50) or _hub.next_quick() != "quick-03" or _hub.latest_quick() != "quick-03":
+		return false
+	if not _damage(Store._path("quick-03", "a"), false):
+		return false
+	return _hub.next_quick().is_empty() and _hub.latest_quick() == "quick-02" \
+		and FileAccess.get_sha256(path) == digest and not _put("quick-03", 60)
+
+
+func _domains() -> bool:
+	var snapshot := {"history": {"n": 1}, "progress": {"n": 1}}
+	var receipt := {}
+	var done := func(report: Dictionary, _notify: bool) -> void: receipt.merge(report)
+	if not Store.post_auto("auto-01", snapshot, {}, MODE, "test", done):
+		return false
+	snapshot.progress.n = 2
+	var switch := Store.prepare_mode_switch(Domain.CLEARED)
+	if switch.is_empty() or not receipt.get("slot") or not receipt.get("profile") \
+			or Store.read("profile").get("progress") != {"n": 1} or Store.read("auto-01").get("progress") != {"n": 1}:
+		return false
+	if _put("slot-01", 999) or not Store.commit_mode_switch(switch) or _put("slot-01", 500) \
+			or not _hub.latest_slot().is_empty() or not Store.write("slot-01", {"new": true}):
+		return false
+	switch = Store.prepare_mode_switch(MODE)
+	return not switch.is_empty() and Store.commit_mode_switch(switch) and Store.active_mode() == MODE \
+		and Store.read("slot-01").get("stamp") == 400 and Store.read("slot-01", Domain.CLEARED) == {"new": true}
