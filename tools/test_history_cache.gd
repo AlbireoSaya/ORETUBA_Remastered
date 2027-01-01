@@ -1,14 +1,15 @@
 extends SceneTree
 ## Exercise sealed history reads with deterministic synthetic rows, no user files.
 const Parts := preload("res://formal/navigation_parts.gd")
+const Rows := preload("res://formal/navigation_row_archive.gd")
 
 
 func _initialize() -> void:
-	if not _check_hits() or not _check_limits() or not _check_corruption():
+	if not _check_hits() or not _check_limits() or not _check_corruption() or not _check_eviction():
 		printerr("History cache invariant failed")
 		quit(1)
 		return
-	print("PASS history cache, live and imported IDs, byte and count limits, corrupt refill")
+	print("PASS history cache, live and imported IDs, byte and count limits, corrupt refill, FIFO eviction")
 	if "--stress-history-cache" in OS.get_cmdline_user_args():
 		if not _check_oversized_block() or not _check_long_archive():
 			printerr("History cache stress test failed")
@@ -16,6 +17,25 @@ func _initialize() -> void:
 			return
 		print("PASS history stress, 32 MiB block, 131072 IDs and 12288 repeated lookups per index")
 	quit(0)
+
+
+func _check_eviction() -> bool:
+	return _fifo(Rows._verified_blocks, Rows._remember_block, Rows.VERIFIED_BLOCK_LIMIT) \
+		and _fifo(Parts._verified_blocks, Parts._remember_verified_block, Parts.VERIFIED_STRUCTURE_LIMIT)
+
+
+func _fifo(pool: Dictionary, add: Callable, limit: int) -> bool:
+	for i in limit:
+		add.call(str(i))
+	if pool.size() != limit or not pool.has("0"):
+		return false
+	# Repeating a hit must not advance the FIFO or evict another key.
+	add.call("0")
+	for i in 128:
+		add.call(str(limit + i))
+		if pool.size() != limit or pool.has(str(i)) or not pool.has(str(i + 1)) or not pool.has(str(limit + i)):
+			return false
+	return true
 
 
 func _block(rows: Array) -> Dictionary:

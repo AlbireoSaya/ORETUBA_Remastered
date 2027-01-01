@@ -87,7 +87,9 @@ static func _remember_block(key: String) -> void:
 	_verified_blocks_mutex.lock()
 	if not _verified_blocks.has(key):
 		if _verified_blocks.size() == VERIFIED_BLOCK_LIMIT:
-			_verified_blocks.erase(_verified_blocks.keys()[0])
+			# Every entry is true. Find the oldest without allocating all keys
+			# under the shared lock on each eviction.
+			_verified_blocks.erase(_verified_blocks.find_key(true))
 		_verified_blocks[key] = true
 	_verified_blocks_mutex.unlock()
 
