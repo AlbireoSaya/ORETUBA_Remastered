@@ -66,7 +66,8 @@ static func _shake(job: Dictionary) -> bool:
 	if not _elapsed(job) or not job.get("sustained", false) is bool:
 		return false
 	if not job.get("sustained", false):
-		return _duration(job) and _point(job.get("amplitude"))
+		return not job.has("release_tick") and not job.has("release_length") \
+			and _duration(job) and _point(job.get("amplitude"))
 	# The stop operation installs both fields together. A zero length would
 	# divide by zero on the first sample, even if the game is still paused.
 	if job.has("release_tick") or job.has("release_length"):

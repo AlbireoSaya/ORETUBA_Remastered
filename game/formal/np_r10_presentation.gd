@@ -52,6 +52,7 @@ var _source_meta: Dictionary = {}
 var _wave: Dictionary = {}
 var _scroll: Dictionary = {}
 var _sprite_motion: Dictionary = {}
+var _shake_waits := {}
 var _quake_state: Dictionary = {}
 var _credits: Dictionary = {}
 var _accepted_driver_cancel: Dictionary = {}
@@ -1048,7 +1049,7 @@ func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 				if motion.get("sustained", false):
 					if ticket.node != "a05_b0/CODE/2516":
 						return _reject(ticket, "np_actor_shake_stop_unbound")
-					if not await _release_shake(motion, operands[1], args) \
+					if not await _release_shake(motion, operands[1], args, key) \
 							or not is_same(_sprite_motion.get(key), motion):
 						return _reject(ticket, "np_actor_shake_stop_cancelled")
 				_sprite_motion.erase(key)
@@ -1170,14 +1171,25 @@ static func _shake_sample(motion: Dictionary, peak: int, rebound: bool) -> int:
 	return offset
 
 
-func _release_shake(motion: Dictionary, duration: float, args: Dictionary) -> bool:
+func _release_shake(motion: Dictionary, duration: float, args: Dictionary, slot := "") -> bool:
 	var timing := _motion_timing(args, int(_effective_time(duration, args)))
 	var steps := floori(float(timing.duration_ms) / SHAKE_TICK_MS)
 	if steps <= 0:
 		return true
 	motion.release_tick = floori(float(motion.elapsed_ms) / SHAKE_TICK_MS)
 	motion.release_length = steps
-	return await _elapsed(steps * SHAKE_TICK_MS)
+	_shake_waits[slot] = motion
+	var complete := await _elapsed(steps * SHAKE_TICK_MS)
+	if is_same(_shake_waits.get(slot), motion):
+		_shake_waits.erase(slot)
+	return complete
+
+
+func _restored_release_finished(motion: Dictionary, slot := "") -> bool:
+	# A live stop retires its own job and returns a receipt. A bookmark
+	# keeps the release envelope but has no such coroutine after reset.
+	return motion.has("release_tick") and not is_same(_shake_waits.get(slot), motion) \
+		and floori(float(motion.elapsed_ms) / SHAKE_TICK_MS) - motion.release_tick >= motion.release_length
 
 
 func _set_quake_offset(offset: Vector2) -> void:
@@ -1587,7 +1599,9 @@ func _advance_shakes(step: float) -> void:
 		var motion: Dictionary = _sprite_motion[key]
 		motion.elapsed_ms += step
 		var point := _point(motion.origin)
-		if motion.get("sustained", false):
+		if _restored_release_finished(motion, key):
+			_sprite_motion.erase(key)
+		elif motion.get("sustained", false):
 			point += VisualOptions.offset(Vector2(0, _shake_sample(motion, 22, true)))
 		elif float(motion.elapsed_ms) >= float(motion.duration_ms):
 			_sprite_motion.erase(key)
@@ -1597,7 +1611,9 @@ func _advance_shakes(step: float) -> void:
 	if not _quake_state.is_empty():
 		_quake_state.elapsed_ms += step
 		var point := Vector2.ZERO
-		if _quake_state.get("sustained", false):
+		if _restored_release_finished(_quake_state):
+			_quake_state = {}
+		elif _quake_state.get("sustained", false):
 			point.x = _shake_sample(_quake_state, -14, false)
 		elif float(_quake_state.elapsed_ms) >= float(_quake_state.duration_ms):
 			_quake_state = {}
@@ -1952,6 +1968,7 @@ func reset() -> void:
 	if _audio != null:
 		_audio.reset()
 	_sprite_motion.clear()
+	_shake_waits.clear()
 	if _canvas == null:
 		return
 	_clear_actors()

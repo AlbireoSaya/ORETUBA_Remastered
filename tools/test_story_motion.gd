@@ -212,6 +212,44 @@ func _portrait() -> void:
 	stage.reset()
 
 
+func _resume_release(actor: bool) -> void:
+	stage.reset()
+	if actor:
+		_check((await _execute(DRAW, true)).get("ok", false), "restore actor fixture")
+	var start := SHAKE if actor else START
+	var stop := RELEASE if actor else STOP
+	_check((await _execute(start)).get("ok", false), start + " before stop")
+	stage._process(0.036)
+	stopping = {}
+	_begin_stop(stop)
+	stage._process(0.076)
+	await process_frame
+	var saved := stage.snapshot()
+	var at: Vector2 = stage._actor_nodes["5"].position if actor else stage._layers.position
+	_check(stopping.is_empty() and stage.restore(saved), stop + " restore during release")
+	await process_frame
+	_check(not stopping.is_empty() and not stopping.ok, stop + " cancelled obsolete receipt")
+	stage.set_paused(true)
+	stage._process(1.0)
+	stage.set_paused(false)
+	_check(at == (stage._actor_nodes["5"].position if actor else stage._layers.position), stop + " paused pose")
+	# 19 out of the original 75 ticks have elapsed. A second save must
+	# retain the deadline even without the original waiting coroutine.
+	for tick in 56:
+		stage._process(0.004)
+		var active := not stage._sprite_motion.is_empty() if actor else not stage._quake_state.is_empty()
+		_check(active == (tick < 55), stop + " duration at tick " + str(tick + 20))
+		if tick == 37:
+			_check(stage.restore(stage.snapshot()), stop + " resave")
+	if actor:
+		stage._actor_pose("5", Vector2(150, 0), 1.0)
+		stage._process(0.016)
+		_check(stage._actors["5"].point[0] == 150, stop + " expired job moved new pose")
+	else:
+		_check(stage._layers.position == Vector2.ZERO, stop + " restored screen origin")
+	stage.reset()
+
+
 func _run() -> void:
 	var catalog := Catalog.open(Paths.root())
 	if not graph.configure() or not catalog.error.is_empty():
@@ -224,6 +262,8 @@ func _run() -> void:
 	Options.shake = true
 	await _screen()
 	await _portrait()
+	await _resume_release(false)
+	await _resume_release(true)
 	Options.shake = enabled
 	stage.free()
 	Catalog.FastArt.release()
