@@ -4751,15 +4751,22 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		_reference_audio_context.focus_gained()
 		_reference_effect_context.focus_gained()
-	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+	var pausing := what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused)
+	if pausing or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		for gesture: String in _age_gestures:
 			# A press after refocus is fresh even if its earlier release was lost.
 			_age_gestures[gesture] = false
 		if _age_screen != null and _age_screen.visible:
 			_age_screen.focus_lost()
 		_toolbar_input.clear_pointers()
-		_reference_audio_context.focus_lost()
-		_reference_effect_context.focus_lost()
+		# A scene pause can swallow every release without changing window
+		# focus. Do not require a focus-in notification to enable input again.
+		if pausing:
+			_reference_audio_context.clear_input()
+			_reference_effect_context.clear_input()
+		else:
+			_reference_audio_context.focus_lost()
+			_reference_effect_context.focus_lost()
 		_np_fast_input.clear()
 		_held_gestures.clear()
 		_reading_click = ""

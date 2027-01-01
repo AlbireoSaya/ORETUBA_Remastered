@@ -439,8 +439,8 @@ func _notification(what: int) -> void:
 		NOTIFICATION_DISABLED, NOTIFICATION_PAUSED, NOTIFICATION_APPLICATION_PAUSED, \
 				NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_WM_WINDOW_FOCUS_IN, NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 			_resume_draws()
-	if what == NOTIFICATION_DISABLED:
-		# A modal can pause input processing until after the physical release.
+	if what == NOTIFICATION_DISABLED or what == NOTIFICATION_PAUSED or what == NOTIFICATION_APPLICATION_PAUSED:
+		# A modal or app pause can keep us from seeing the physical release.
 		for source in _skip_holds.keys():
 			_retire_skip(source,false)
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:

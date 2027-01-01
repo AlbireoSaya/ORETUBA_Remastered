@@ -336,9 +336,19 @@ func focus_changed(focused: bool) -> void:
 	else:
 		_audio.focus_lost()
 		_effects.focus_lost()
-		_held.clear()
-		for gesture: String in _cinema_gestures:
-			_cinema_gestures[gesture] = {}
+		_clear_gestures()
+
+
+func clear_input() -> void:
+	_audio.clear_input()
+	_effects.clear_input()
+	_clear_gestures()
+
+
+func _clear_gestures() -> void:
+	_held.clear()
+	for gesture: String in _cinema_gestures:
+		_cinema_gestures[gesture] = {}
 
 
 func joy_connection_changed(device: int, connected: bool) -> void:

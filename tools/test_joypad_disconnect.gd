@@ -31,6 +31,10 @@ func _run() -> void:
 		return
 	var initial := Input.joy_connection_changed.get_connections().size()
 	var title := load("res://formal/title_startup.tscn").instantiate() as Control
+	# A product list can arrive before the panel is in the tree. Its buttons
+	# must not be wired again when the other title controls become ready.
+	var early: Array[Dictionary] = [{"id": "main", "label": "本篇"}]
+	title.get_node("Title").set_products(early, false)
 	root.add_child(title)
 	await process_frame
 	_check_title(title)
@@ -72,11 +76,50 @@ func _check_title(title: Control) -> void:
 	Input.joy_connection_changed.emit(1, true)
 	root.push_input(_pad(1, JOY_BUTTON_A, false), true)
 	_check(title._product.is_empty(), "late release activated a button")
+	root.push_input(accept, true)
+	_check(button.button_pressed, "confirm not accepted after reconnect")
+	paused = true
+	root.push_input(_pad(1, JOY_BUTTON_A, false), true)
+	paused = false
+	_check(not button.button_pressed and button.has_focus() and not title._opening._held.has(key)
+			and title._product.is_empty(), "stuck title press across a pause")
+	var keyboard := InputEventKey.new()
+	keyboard.keycode = KEY_ENTER
+	keyboard.physical_keycode = KEY_ENTER
+	keyboard.pressed = true
+	_pause_title(title, button, keyboard)
+	var mouse := InputEventMouseButton.new()
+	mouse.position = button.get_global_transform_with_canvas() * (button.size * .5)
+	mouse.global_position = mouse.position
+	mouse.button_index = MOUSE_BUTTON_LEFT
+	mouse.button_mask = MOUSE_BUTTON_MASK_LEFT
+	mouse.pressed = true
+	_pause_title(title, button, mouse)
+
+
+func _pause_title(title: Control, button: Button, event: InputEvent) -> void:
+	root.push_input(event, true)
+	Input.joy_connection_changed.emit(1, false)
+	_check(button.button_pressed, "unrelated disconnect or missing press for " + event.get_class())
+	paused = true
+	if event is InputEventMouseButton:
+		event.button_mask = 0
+		event.pressed = false
+	elif event is InputEventKey:
+		event.pressed = false
+	root.push_input(event, true)
+	paused = false
+	_check(not title._has_pressed_button() and button.has_focus() and title._product.is_empty(),
+			"lost title release during pause for " + event.get_class())
 
 
 func _check_products(player: Node) -> void:
 	var title = player._title
-	title.show_products()
+	var trigger: Button = title.get_node("Artwork/Products")
+	trigger.grab_focus()
+	root.push_input(_pad(10, JOY_BUTTON_A), true)
+	root.push_input(_pad(10, JOY_BUTTON_A, false), true)
+	_check(title.get_node("Card").visible, "ordinary activation after handoff")
 	var button := root.gui_get_focus_owner() as Button
 	_check(button != null and title.get_node("Card/Products").is_ancestor_of(button), "product focus")
 	if button:
@@ -124,6 +167,7 @@ func _check_player(player: Node) -> void:
 	_check(player._force_skip_keys.is_empty() and player._chapter_modifier_keys.is_empty()
 			and player._reference_audio_context._held.is_empty() and player._reference_effect_context._held.is_empty(),
 			"stuck skip modifier after all releases")
+	_check_pause(player, ctrl)
 	player._state = {"kind": "line", "np_r10_sha256": "synthetic"}
 	player._input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER))
 	_check(not player._np_fast_input.is_empty(), "NP modifier not held")
@@ -131,3 +175,23 @@ func _check_player(player: Node) -> void:
 	_check(player._np_fast_input.is_empty(), "stuck NP modifier")
 	player._state = original
 	player._playing = false
+
+
+func _check_pause(player: Node, ctrl: InputEventKey) -> void:
+	ctrl.pressed = true
+	player._input(ctrl)
+	player._input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER))
+	_check(player._force_skip_keys.size() == 2, "pause setup")
+	paused = true
+	ctrl.pressed = false
+	root.push_input(ctrl, true)
+	root.push_input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER, false), true)
+	paused = false
+	_check(player._ui.system_hub._skip_holds.is_empty() and player._force_skip_keys.is_empty()
+			and player._chapter_modifier_keys.is_empty() and player._reference_audio_context._held.is_empty()
+			and player._reference_effect_context._held.is_empty(), "release lost while paused")
+	player._input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER))
+	_check(player._force_skip_keys.size() == 1 and player._reference_audio_context._held.size() == 1
+			and player._reference_effect_context._held.size() == 1, "new press ignored after resume")
+	player._input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER, false))
+	_check(player._force_skip_keys.is_empty(), "release ignored after resume")

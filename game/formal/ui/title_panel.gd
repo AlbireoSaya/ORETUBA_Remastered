@@ -39,14 +39,25 @@ func _forget_accept(button: Button) -> void:
 
 
 func _joy_connection_changed(device: int, connected: bool) -> void:
-	if connected or device != _pad_device:
+	if not connected and device == _pad_device:
+		if is_instance_valid(_pad_button):
+			_cancel_accept(_pad_button)
+		_pad_button = null
+		_pad_device = -1
+
+
+func _notification(what: int) -> void:
+	if what != NOTIFICATION_APPLICATION_PAUSED and what != NOTIFICATION_WM_WINDOW_FOCUS_OUT and what != NOTIFICATION_PAUSED:
 		return
-	_pad_device = -1
-	if not is_instance_valid(_pad_button):
+	if not is_inside_tree() or (what == NOTIFICATION_PAUSED and not get_tree().paused):
 		return
-	var button := _pad_button
-	_pad_button = null
-	if button.button_pressed and button.has_focus():
+	var button := get_viewport().gui_get_focus_owner() as Button
+	if button and is_ancestor_of(button):
+		_cancel_accept(button)
+
+
+func _cancel_accept(button: Button) -> void:
+	if button.button_pressed and button.has_focus() and not button.toggle_mode:
 		# Cancel the press without activating the item. Startup waits for
 		# all buttons to be up before reparenting the title into Player.
 		button.release_focus()
@@ -190,7 +201,8 @@ func set_products(entries: Array[Dictionary], disabled: bool) -> void:
 		var button: Button = _buttons.get(id)
 		if button == null:
 			button = Button.new()
-			_watch_accept(button)
+			if is_node_ready():
+				_watch_accept(button)
 			H.button(button,"normal",28)
 			button.custom_minimum_size.y = 76
 			button.add_theme_font_override("font",H.tracked(H.face_for("hui"),2))

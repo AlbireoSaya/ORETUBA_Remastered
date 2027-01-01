@@ -482,6 +482,10 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 
 [启动设置测试](../tools/test_startup_preferences.gd) 用独立用户目录检查标题交接前后的音量、亮度、内容分级及阅读偏好。无效字段按项处理，保留同一文件中的有效选择。加上 `--fresh-exit` 时，测试从未修改过的档案发出关窗信号，确认不会提前生成 `settings.cfg` 阻止导入旧设置，再检查主动调至 100% 和 80% 都能保存。测试还模拟首次写入窗口设置失败，确认选择「重新保存」后，磁盘记录与当前窗口尺寸一致。
 
+## 手柄断开与输入取消
+
+[输入回归](../tools/test_joypad_disconnect.gd) 在独立进程中发送手柄断连信号和按键事件。按住确认键的手柄断开后，标题应保留焦点并继续加载，不触发当前选项。测试还同时按住两只手柄的快进键和键盘 Ctrl，确认只清除断开的设备。在场景暂停期间松开手柄、键盘或鼠标，恢复时不应有残留按压。该用例覆盖标题交接、动态篇目按钮和正文输入，无法验证操作系统或实体手柄驱动。
+
 ## 标题加载中退出
 
 标题有时会提前创建玩家场景，等待资料准备完成后再挂入场景树。若在这段时间退出，原实现会留下 25 个无父节点的对象。现在等到场景准备挂接这些控件时再创建它们。[退出回归](../tools/test_title_exit.gd) 的 `--staged-player` 用例固定了这个时序。Linux 编辑器的孤立节点计数在退出前后均为零，未再出现相关渲染资源泄漏警告。
@@ -518,6 +522,9 @@ run_perf() {
     fi
     if [ "$script" = test_startup_preferences.gd ]; then
         grep -q '^Startup preferences PASS' "$profile/engine.log" || return 1
+    fi
+    if [ "$script" = test_joypad_disconnect.gd ]; then
+        grep -q '^Joypad disconnect PASS' "$profile/engine.log" || return 1
     fi
     return "$status"
 }
@@ -591,10 +598,10 @@ run_perf test_title_exit.gd
 run_window() {
     local profile status=0
     profile=$(mktemp -d "$work/WinglessBench-XXXXXXXX") || return 1
-    mkdir -p "$profile/data/Wingless/Candidate-20261212-RC02" || return 1
+    mkdir -p "$profile/Wingless/Candidate-20261212-RC02" || return 1
     printf '[display]\nwindowed_size=Vector2i(%s, %s)\nfullscreen=false\n' "$2" "$3" \
-        > "$profile/data/Wingless/Candidate-20261212-RC02/settings.cfg" || return 1
-    HOME="$profile" XDG_DATA_HOME="$profile/data" XDG_CONFIG_HOME="$profile/config" \
+        > "$profile/Wingless/Candidate-20261212-RC02/settings.cfg" || return 1
+    HOME="$profile" XDG_DATA_HOME="$profile" XDG_CONFIG_HOME="$profile/config" \
     XDG_CACHE_HOME="$profile/cache" LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 \
     godot --display-driver x11 --rendering-method gl_compatibility --audio-driver Dummy \
         --max-fps 60 --path "$work/game" --script "$repo/tools/$1" -- \
@@ -605,9 +612,13 @@ run_window() {
         | grep -E 'ERROR:|leaked|invalid UID|FAIL|WARNING:' >/dev/null; then
         return 1
     fi
+    if [ "$1" = test_joypad_disconnect.gd ]; then
+        grep -q '^Joypad disconnect PASS' "$profile/engine.log" || return 1
+    fi
     return "$status"
 }
 run_window bench_title_idle.gd 640 480
+run_window test_joypad_disconnect.gd 800 600
 run_window test_capture_window.gd 640 480
 run_window test_capture_window.gd 1280 720
 ```

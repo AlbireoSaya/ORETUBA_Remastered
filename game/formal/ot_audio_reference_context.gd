@@ -48,13 +48,16 @@ func observe(event: InputEvent) -> void:
 	elif _focused:
 		_held[name]=code
 
+func clear_input() -> void:
+	_held.clear()
+
 func focus_lost() -> void:
 	_focused=false
-	_held.clear()
+	clear_input()
 
 func focus_gained() -> void:
 	_focused=true
-	_held.clear()
+	clear_input()
 
 func held(poll_actual: bool = true) -> bool:
 	if not _focused or _settings.is_empty():

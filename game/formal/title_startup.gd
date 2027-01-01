@@ -318,6 +318,8 @@ func _notification(what: int) -> void:
 			_opening.focus_changed(true)
 		elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 			_opening.focus_changed(false)
+		elif what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused):
+			_opening.clear_input()
 
 
 func _take_player() -> Node:
