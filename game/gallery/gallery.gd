@@ -988,9 +988,12 @@ func _build_voice_list() -> void:
 	if is_instance_valid(_host) and not _host._ui.favorites.is_empty():
 		var nav=_host._navigation
 		for prelude:bool in [false,true]:
+			var positions:Variant=nav._history.favorite_positions(_host._ui.favorites,prelude)
 			var length:int=nav._history.prelude_log_size() if prelude else nav.history_size()
+			if positions!=null:length=positions.size()
 			var budget:=Time.get_ticks_msec()
-			for i in range(length-1,-1,-1):
+			for cursor in range(length-1,-1,-1):
+				var i:int=positions[cursor] if positions!=null else cursor
 				if Time.get_ticks_msec()-budget>7:
 					await get_tree().process_frame
 					if _scan!=epoch or _tab!="voice" or not visible:return

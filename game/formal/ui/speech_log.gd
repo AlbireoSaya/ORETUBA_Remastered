@@ -22,7 +22,11 @@ var people: OptionButton
 var all_tab: Button
 var favorites_tab: Button
 var _favorites_only := false
+var _find_favorites: Callable
+var _prelude_prefix := 0
+var _candidates: Variant
 var _person := ""
+var _query := ""
 var _full_count := 0
 var _matched := PackedInt32Array()
 var _scanning := false
@@ -122,18 +126,21 @@ func _turn(delta: int) -> void:
 	_fill_window(clampi(first + delta,0,maxi(0,total-WINDOW)),delta<0)
 
 
-func open_history(count: int,provider: Callable,has_voice := Callable()) -> void:
+func open_history(count: int,provider: Callable,has_voice := Callable(),find_favorites := Callable()) -> void:
 	if hub != null:
 		set_meta("wheel_scale",hub.wheel_scale())
 	var album:bool=hub!=null and hub.ui._history_from_gallery
 	_full_count = count
 	read_row = provider
+	_find_favorites = find_favorites
+	_prelude_prefix = 0
 	if album:
 		# The two archives have independent row indices and age gates. Merge
 		# providers only for the title's read-only gallery, never live playback.
 		var nav=hub.host._navigation
 		var earlier:int=nav._history.prelude_log_size()
 		if earlier>0:
+			_prelude_prefix = earlier
 			_full_count+=earlier
 			read_row=func(i:int)->Dictionary:
 				return nav._age_log_row(i,true) if i<earlier else provider.call(i-earlier)
@@ -170,18 +177,18 @@ func _start_filter() -> void:
 	_stop_scroll()
 	_drop_window()
 	_matched.clear()
-	_scanning = _favorites_only or not _person.is_empty() or not search.text.strip_edges().is_empty()
-	_scan_index = _full_count - 1
+	_query = search.text.strip_edges()
+	_scanning = _favorites_only or not _person.is_empty() or not _query.is_empty()
+	_candidates = null
+	if _favorites_only and hub != null and _find_favorites.is_valid():
+		_candidates = _find_favorites.call(hub.ui.favorites, _prelude_prefix)
+	_scan_index = (_full_count if _candidates == null else _candidates.size()) - 1
 	total = 0 if _scanning else _full_count
 	notice.text = "正在查找…" if _scanning else "%d 句" % total
 	_empty.text = "" if _scanning or total > 0 else "还没有已读台词。"
 	_empty.get_node("EmptyArchive").visible=not _empty.text.is_empty()
 	_fill_window(maxi(0,total-WINDOW))
 	set_process(true)
-
-
-func _filtered() -> bool:
-	return _favorites_only or not _person.is_empty() or not search.text.strip_edges().is_empty()
 
 
 func _speaker(entry: Dictionary) -> String:
@@ -196,12 +203,15 @@ func _is_favorite(entry: Dictionary) -> bool:
 func _scan_rows() -> void:
 	# Query only through the age-filtered provider. Avoid loading the complete archive
 	# or building its UI in one frame, including when searching older saves.
+	if not _filter_timer.is_stopped():
+		return
 	var deadline := Time.get_ticks_usec()+3500
-	var query := search.text.strip_edges()
 	while Time.get_ticks_usec() < deadline and (_scanning or _name_scan >= 0):
 		var index := _scan_index if _scanning else _name_scan
 		if index < 0:
 			break
+		if _scanning and _candidates != null:
+			index = _candidates[index]
 		var entry: Dictionary = read_row.call(index)
 		var who := _speaker(entry)
 		if not _names.has(who) and entry.has("id"):
@@ -210,7 +220,10 @@ func _scan_rows() -> void:
 		if _name_scan == index:
 			_name_scan -= 1
 		if _scanning:
-			if (not _favorites_only or _is_favorite(entry)) and (_person.is_empty() or who == _person) and (query.is_empty() or who.findn(query) >= 0 or str(entry.get("title","")).findn(query)>=0 or str(entry.get("text","")).findn(query) >= 0):
+			if entry.has("id") and (not _favorites_only or _is_favorite(entry)) \
+					and (_person.is_empty() or who == _person) \
+					and (_query.is_empty() or who.findn(_query) >= 0 or str(entry.get("title","")).findn(_query) >= 0 \
+						or str(entry.get("text","")).findn(_query) >= 0):
 				_matched.append(index)
 			_scan_index -= 1
 	if _scanning and _scan_index < 0:
@@ -218,7 +231,7 @@ func _scan_rows() -> void:
 		_matched.reverse()
 		total = _matched.size()
 		notice.text = "%d 条台词" % total if total else ""
-		_empty.text = ("还没有收藏的台词。" if _favorites_only and query.is_empty() and _person.is_empty() else "没有符合条件的台词。") if total == 0 else ""
+		_empty.text = ("还没有收藏的台词。" if _favorites_only and _query.is_empty() and _person.is_empty() else "没有符合条件的台词。") if total == 0 else ""
 		_empty.get_node("EmptyArchive").visible=total==0
 		_fill_window(maxi(0,total-WINDOW))
 

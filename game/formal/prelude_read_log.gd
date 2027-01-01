@@ -2,6 +2,7 @@ extends RefCounted
 
 const Domain := preload("res://formal/progress_domain.gd")
 const Rows := preload("res://formal/navigation_row_archive.gd")
+const LineIndex := preload("res://formal/navigation_line_index.gd")
 const Storage := preload("res://formal/player_storage.gd")
 const InternalRead := preload("res://formal/prelude_internal_read.gd")
 const KEY := "prelude-read-log"
@@ -13,8 +14,7 @@ var _rows := Rows.new()
 var _ids: Dictionary = {}
 var _first_by_node: Dictionary = {}
 var _internal_lines: Dictionary = {}
-var _last_by_node: Dictionary = {}
-var _positions_by_step := {}
+var _lines := LineIndex.new()
 var _dirty := false
 
 
@@ -27,19 +27,19 @@ func size() -> int:
 
 
 func has_node(id: String) -> bool:
-	return _last_by_node.has(id) and InternalRead.label(id).is_empty()
+	return _lines.last_index(id) >= 0 and InternalRead.label(id).is_empty()
 
 
-func last_index(node: String) -> int:
-	return _last_by_node.get(node, -1)
+func latest(candidates: Dictionary) -> String:
+	return _lines.latest(candidates)
 
 
-func line_positions(node: String, step: String) -> Array:
-	return _positions_by_step.get(node, {}).get(step, []).duplicate()
+func line_positions(node: String, step: String) -> PackedInt32Array:
+	return _lines.positions(node, step)
 
 
-static func _index_line(positions: Dictionary, node: String, step: String, index: int) -> void:
-	positions.get_or_add(node, {}).get_or_add(step, []).append(index)
+func favorite_positions(marks: Dictionary) -> Variant:
+	return _lines.favorite_positions(marks)
 
 
 func has_node_checkpoint(id: String) -> bool:
@@ -70,8 +70,7 @@ func note(reference: Dictionary, view: Dictionary, expected_source_sha: String) 
 	if not _rows.append(row):
 		return false
 	_ids[id] = index
-	_last_by_node[node] = index
-	_index_line(_positions_by_step, node, step, index)
+	_lines.add(row, index)
 	if internal:
 		_internal_lines[identity] = true
 	if not checkpoint.is_empty() and not _first_by_node.has(node):
@@ -154,8 +153,7 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 	if archive == null:
 		return false
 	var ids := {}
-	var last := {}
-	var positions := {}
+	var lines := LineIndex.new()
 	var first := {}
 	var internal_lines := {}
 	var rejected := []
@@ -167,8 +165,8 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 		var has_fields: bool = (node is String and id is String and not ids.has(id)
 			and row.get("step") is String and row.get("speaker") is String and row.get("text") is String
 			and not row.text.is_empty() and row.get("checkpoint") is Dictionary)
-		var address: Variant = JSON.parse_string(id) if has_fields else null
-		if not address is Array or address.size() != 4 or address[2] != node or address[3] != row.step \
+		var address := LineIndex.identity(id) if has_fields else []
+		if address.is_empty() or address[2] != node or address[3] != row.step \
 				or not address[0] is String or address[0].is_empty() or not address[1] is String or address[1].is_empty():
 			if not internal:
 				return false
@@ -185,8 +183,7 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 			return false
 		# Count only admitted rows, including when older internal rows are
 		# dropped and the archive is compacted below.
-		last[node] = ids.size()
-		_index_line(positions, node, row.step, ids.size())
+		lines.add(row, ids.size())
 		ids[id] = i
 		if not internal and not first.has(node) and _matches(row.checkpoint, node, row.step, picture_sources[node]):
 			first[node] = i
@@ -209,8 +206,7 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 	_rows = archive
 	_ids = ids
 	_internal_lines = internal_lines
-	_last_by_node = last
-	_positions_by_step = positions
+	_lines = lines
 	_first_by_node = first
 	_dirty = false
 	return true

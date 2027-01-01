@@ -97,15 +97,15 @@ func _check_prelude() -> bool:
 	var internal: String = Internal.SCENES.keys().front()
 	var saved := {"schema": Prelude.SCHEMA, "rows": [_prelude_row(PRELUDE, "0"),
 		_prelude_row(internal, "missing"), _prelude_row(other, "1"), _prelude_row(PRELUDE, "2")]}
-	if not log._restore_records(saved, sources) or log.size() != 3 or log.last_index(PRELUDE) != 2 \
-			or log.last_index(internal) != -1 or not log.has_node(other) \
-			or log.line_positions(PRELUDE, "2") != [2] or not log.line_positions(internal, "missing").is_empty():
+	if not log._restore_records(saved, sources) or log.size() != 3 or log._lines.last_index(PRELUDE) != 2 \
+			or log._lines.last_index(internal) != -1 or not log.has_node(other) \
+			or log.line_positions(PRELUDE, "2") != PackedInt32Array([2]) or not log.line_positions(internal, "missing").is_empty():
 		return false
 	if h.latest_read_chapter(sources) != PRELUDE:
 		return false
 	if not log.note({"scene": "other", "step": "3"}, {"epoch": "run", "visit_id": "v", "text": "sample"}, ""):
 		return false
-	if h.latest_read_chapter(sources) != other or log.last_index(other) != 3:
+	if h.latest_read_chapter(sources) != other or log._lines.last_index(other) != 3:
 		return false
 	if not _line(h, FIRST, 1):
 		return false

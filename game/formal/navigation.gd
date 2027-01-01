@@ -887,10 +887,20 @@ func open_log(prelude := false) -> void:
 
 func _refresh_log() -> void:
 	var voiced := func(id: String) -> bool: return not _log_voice_descriptor(id).is_empty()
-	if _prelude_log_view:
-		_speech_log.open_history(_history.prelude_log_size(), _age_log_row.bind(true), voiced)
-	else:
-		_speech_log.open_history(history_size(), _age_log_row.bind(false), voiced)
+	var count := _history.prelude_log_size() if _prelude_log_view else history_size()
+	_speech_log.open_history(count, _age_log_row.bind(_prelude_log_view), voiced, _favorite_log_rows)
+
+
+func _favorite_log_rows(marks: Dictionary, prelude_prefix: int) -> Variant:
+	var rows: Variant = _history.favorite_positions(marks, _prelude_log_view)
+	if rows == null or prelude_prefix == 0:
+		return rows
+	var earlier: Variant = _history.favorite_positions(marks, true)
+	if earlier == null:
+		return null
+	for index: int in rows:
+		earlier.append(index + prelude_prefix)
+	return earlier
 
 
 func bind_log_voice_settings(prelude: Callable, speaker_gain: Callable, np_graph: Callable) -> void:

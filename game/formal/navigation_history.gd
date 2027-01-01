@@ -14,6 +14,7 @@ const Layout = preload("res://formal/navigation_layout.gd")
 const PartPool = preload("res://formal/navigation_parts.gd")
 const PreludeLog := preload("res://formal/prelude_read_log.gd")
 const Rows := preload("res://formal/navigation_row_archive.gd")
+const LineIndex := preload("res://formal/navigation_line_index.gd")
 const ScriptTextFormat := preload("res://formal/script_text_format.gd")
 const SCHEMA := "formal-navigation-history/4"
 const PREVIOUS_SCHEMA := "formal-navigation-history/3"
@@ -76,31 +77,6 @@ var _misaki_joined := false
 
 
 var _prepare_preview := Callable()
-
-
-# These positions are derived from admitted rows only. They follow the
-# archive across a prepared handoff and are never serialized into a save.
-class LineIndex:
-	var last_node := ""
-	var last_by_node := {}
-	var steps := {}
-	var np_by_epoch := {}
-
-
-static func _index_line(lines: LineIndex, row: Dictionary, index: int) -> void:
-	var node: String = row.node_id
-	lines.last_node = node
-	lines.last_by_node[node] = index
-	if not lines.steps.has(node):
-		lines.steps[node] = {}
-	lines.steps[node][row.step] = index
-	# The NP credits driver numbers only NP pages from the current epoch.
-	if node.begins_with("NP:"):
-		var identity := _line_identity(row.id)
-		if identity.is_empty() or not identity[0] is String or identity[2] != node or identity[3] != row.step:
-			return
-		var pages: Dictionary = lines.np_by_epoch.get_or_add(identity[0], {})
-		pages[row.id] = pages.size()
 
 
 func _init(mode := "") -> void:
@@ -598,11 +574,15 @@ func was_line_read(ref: Dictionary) -> bool:
 			if not prelude_log_entry(index, false).is_empty():
 				return true
 		return false
-	return _line_index.steps.get(node, {}).has(step)
+	return _line_index.has_step(node, step)
 
 
 func np_page_index(event_epoch: String, id: String) -> int:
-	return _line_index.np_by_epoch.get(event_epoch, {}).get(id, -1)
+	return _line_index.np_page_index(event_epoch, id)
+
+
+func favorite_positions(marks: Dictionary, prelude: bool) -> Variant:
+	return _prelude_log.favorite_positions(marks) if prelude else _line_index.favorite_positions(marks)
 
 
 func _note_latest_read(node: String) -> void:
@@ -622,23 +602,8 @@ func latest_read_chapter(candidates: Dictionary) -> String:
 			return node
 	# Old progress has no common clock. Keep formal rows ahead of Prelude
 	# without parsing every line ID or decompressing the Prelude archive.
-	if candidates.has(_line_index.last_node) and _frames.has(_line_index.last_node):
-		return _line_index.last_node
-	var latest := -1
-	var chapter := ""
-	for node: String in candidates:
-		var index: int = _line_index.last_by_node.get(node, -1)
-		if index > latest and _frames.has(node):
-			latest = index
-			chapter = node
-	if latest >= 0:
-		return chapter
-	for node: String in candidates:
-		var index := _prelude_log.last_index(node)
-		if index > latest:
-			latest = index
-			chapter = node
-	return chapter
+	var chapter := _line_index.latest(candidates)
+	return _prelude_log.latest(candidates) if chapter.is_empty() else chapter
 
 
 func log_entry(index: int, with_title := true, locked := Callable()) -> Dictionary:
@@ -760,7 +725,7 @@ func read_confirmed_line_bookmark(row_id: String, for_voice := false) -> Diction
 func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary, copy := true) -> Dictionary:
 	if bookmark.is_empty():
 		return {}
-	var identity := _line_identity(row_id)
+	var identity := LineIndex.identity(row_id)
 	if identity.is_empty() or row.get("id") != row_id \
 			or row.get("node_id") != identity[2] or row.get("step") != identity[3]:
 		return {}
@@ -776,15 +741,6 @@ func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary
 	bookmark["line"] = {"text": row["text"], "speaker": row["speaker"],
 		"node_id": row["node_id"], "step": row["step"]}
 	return bookmark
-
-
-static func _line_identity(id: String) -> Array:
-	# A legacy identifier can be opaque. An invalid key must not emit a
-	# parser error for every attempt to look up a voice or preview.
-	var parser := JSON.new()
-	if parser.parse(id) != OK or not parser.data is Array or parser.data.size() != 4:
-		return []
-	return parser.data
 
 
 func confirm() -> Dictionary:
@@ -1033,7 +989,7 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 			first_row_by_id[id] = index
 			if stage_row_index:
 				archived_order.append(id)
-				_index_line(archived_lines, row, index)
+				archived_lines.add(row, index)
 				_record_preview(archived_frames, archived_candidates, id, row)
 	rows.finish_verification()
 	if part_reader != null:
@@ -1205,7 +1161,7 @@ func _record_line(row_id: String, row: Dictionary, index := -1) -> bool:
 			return false
 	_rows[row_id] = index
 	_order.append(row_id)
-	_index_line(_line_index, row, index)
+	_line_index.add(row, index)
 	_record_preview(_frames, _frame_candidates, row_id, row)
 	return true
 
@@ -1217,7 +1173,7 @@ static func _record_preview(best_frames: Dictionary, candidates: Dictionary, row
 		return
 	var segment: String = row.get("segment", "")
 	if segment.is_empty():
-		var legacy_key := _line_identity(row_id)
+		var legacy_key := LineIndex.identity(row_id)
 		if not legacy_key.is_empty():
 			segment = JSON.stringify(legacy_key.slice(0, 2))
 	var candidate: Dictionary = candidates.get(node_id, {})
