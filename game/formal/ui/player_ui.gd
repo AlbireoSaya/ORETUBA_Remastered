@@ -137,6 +137,7 @@ func configure(player: Control) -> void:
 			sidebar._rows[index].tooltip_text = "快速档功能暂不可用"
 	preferences.closed.connect(host._close_overlay)
 	preferences.setting_changed.connect(_setting_changed)
+	preferences.range_committed.connect(_commit_setting)
 	preferences.departure_confirmed.connect(_departure)
 	preferences.bind_progress_modes(host)
 	_default_preferences = preferences.settings_snapshot().merged({"wheel_up_log": true, "wheel_down_advance": true}, true)
@@ -484,14 +485,23 @@ func _setting_changed(key: String, value: Variant) -> void:
 	if preferences.progress_mode_switching():
 		preferences.apply_settings(values)
 		return
+	if preferences.dragging(key):
+		if key == "master_volume":
+			host._settings._apply_volume(float(value) * 100.0)
+	else:
+		_commit_setting(key, value)
+	values = preferences.settings_snapshot()
+	_apply_preferences(key)
+
+func _commit_setting(key: String, value: Variant) -> void:
+	if preferences.progress_mode_switching():
+		return
 	if key == "master_volume":
 		host.get_node("Settings/Card/MasterVolume").value = float(value) * 100.0
 	elif key == "window_mode":
 		host._settings._select_mode({"窗口":0,"全屏":1,"无边框":2}[value])
 	else:
 		_write_setting(key, value)
-	values = preferences.settings_snapshot()
-	_apply_preferences(key)
 
 func _write_setting(key:String,value:Variant) -> void:
 	if key in NOTE_TIMERS:

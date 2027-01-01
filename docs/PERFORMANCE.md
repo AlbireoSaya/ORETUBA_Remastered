@@ -528,6 +528,20 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 
 Linux 每项在 6 组中均有改善。Wine 的主音量有 3 组改善，其余操作 5 组均改善。Wine 下字号操作的第 95 百分位中位数从 26.83 升至 30.94 毫秒，独立测写入时也出现过超过 100 毫秒的样本。磁盘、驱动与系统负载会影响这些结果。
 
+### 拖动中断和保存时机
+
+`bench_settings.gd --without-intro --drag` 在实际设置页发送一次按下、40 次移动和一次松开。逐步核对主声道增益和界面数值，松开前检查磁盘仍保留旧值。拖回起点不提交，非拖动编辑仍立即保存。另测背景音乐滑杆在失焦、切页、暂停、取消、关窗、关闭设置、应用挂起、切换阅读进度及销毁播放器时的保存。切换进度后读取两个目录，核对新进度没有继承刚才的拖动。
+
+对比 `f811b5ea` 与合并拖动写入后版本，Linux 和 Windows x64（Wine 10）各交替运行 8 对无头进程，独立配置目录。每个滑杆按上述顺序正反向拖动，预热一次，再取 4 次中位数，表中为 8 组中位数（毫秒）。计时只覆盖 42 次 `Viewport.push_input` 的累计时间，包含同步保存，排除帧绘制和测试读盘。新旧每一步的实时值序列摘要一致。
+
+| 滑杆 | 每次拖动配置值变更次数 | Linux 输入耗时 | Wine 输入耗时 | Wine 松开时耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| 主音量 | 41 → 1 | 37.65 → 11.08 | 240.36 → 15.70 | 0.41 → 4.93 |
+| 背景音乐 | 41 → 1 | 32.90 → 8.75 | 197.72 → 10.14 | 0.43 → 3.26 |
+| 对话字号 | 12 → 1 | 30.85 → 21.38 | 102.96 → 34.16 | 0.30 → 4.92 |
+
+Linux 字号在 8 组中有 5 组改善，其他各项输入总耗时均有改善。代价是松开时需要同步保存一次，Wine 下单次松开最长测到 28.32 毫秒。拖动中进程被直接强制终止会丢失未提交的这次修改。
+
 ## 手柄断开与输入取消
 
 [输入回归](../tools/test_joypad_disconnect.gd) 在独立进程中发送手柄断连信号和按键事件。按住确认键的手柄断开后，标题应保留焦点并继续加载，不触发当前选项。测试还同时按住两只手柄的快进键和键盘 Ctrl，确认只清除断开的设备。在场景暂停期间松开手柄、键盘或鼠标，恢复时不应有残留按压。该用例覆盖标题交接、动态篇目按钮和正文输入，无法验证操作系统或实体手柄驱动。
@@ -574,6 +588,9 @@ run_perf() {
     fi
     if [ "$script" = test_startup_preferences.gd ]; then
         grep -q '^Startup preferences PASS' "$profile/engine.log" || return 1
+    fi
+    if [ "$script" = bench_settings.gd ]; then
+        grep -q '^Live settings PASS' "$profile/engine.log" || return 1
     fi
     if [ "$script" = test_joypad_disconnect.gd ]; then
         grep -q '^Joypad disconnect PASS' "$profile/engine.log" || return 1
@@ -622,6 +639,7 @@ run_perf test_player_storage.gd --stress-player-storage
 run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
 run_perf bench_settings.gd --without-intro
+run_perf bench_settings.gd --without-intro --drag
 run_perf test_startup_preferences.gd --without-intro
 run_perf test_startup_preferences.gd --without-intro --fresh-exit
 run_perf test_joypad_disconnect.gd --without-intro

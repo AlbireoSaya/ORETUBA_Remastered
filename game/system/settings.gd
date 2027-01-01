@@ -5,6 +5,7 @@ signal closed
 signal hover_requested
 signal down_requested
 signal setting_changed(key: String,value: Variant)
+signal range_committed(key: String, value: Variant)
 signal departure_confirmed(action: String)
 const UI = preload("res://system/system_ui.gd")
 const H = preload("res://formal/ui/h12.gd")
@@ -120,6 +121,8 @@ var _pages: Array[Control] = []
 var _tabs: Array[Button] = []
 var _sync: Array[Callable] = []
 var _range_updates: Dictionary[String, Array] = {}
+var _drag_key := ""
+var _drag_start: Variant
 var _active := -1
 var _values := {}
 var _audition_kind := ""
@@ -146,6 +149,7 @@ func _init() -> void:
 		_values.merge(group.duplicate(true))
 
 func _ready() -> void:
+	get_window().close_requested.connect(finish_drag)
 	prepare_layout()
 	_build_page(0)
 	_build_departure()
@@ -801,6 +805,34 @@ func _shown(key: String, value: float) -> float:
 	if key=="dialogue_transparency": return (1.0-value)*100
 	return value*100 if LIMITS.get(key,[0,100,1,"%"])[3]=="%" else value
 
+# Show each step immediately. A finished drag is one edit, including when
+# the slider loses the pointer before Godot sends drag_ended.
+func _start_drag(key: String) -> void:
+	finish_drag()
+	_drag_key = key
+	_drag_start = _values[key]
+
+func dragging(key: String) -> bool:
+	return key == _drag_key
+
+func finish_drag() -> void:
+	if _drag_key.is_empty():
+		return
+	var key := _drag_key
+	_drag_key = ""
+	if _values[key] != _drag_start:
+		range_committed.emit(key, _values[key])
+
+func _notification(what: int) -> void:
+	if _drag_key.is_empty():
+		return
+	match what:
+		NOTIFICATION_WM_WINDOW_FOCUS_OUT, NOTIFICATION_WM_CLOSE_REQUEST, NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_PAUSED, NOTIFICATION_EXIT_TREE:
+			finish_drag()
+		NOTIFICATION_VISIBILITY_CHANGED:
+			if not is_visible_in_tree():
+				finish_drag()
+
 func _apply_range(key: String, number: float) -> void:
 	var spec: Array = LIMITS.get(key,[0,100,1,"%"])
 	number = clampf(snappedf(number,spec[2]),spec[0],spec[1])
@@ -839,6 +871,9 @@ func _range_row(parent: Control,key: String,caption: String,left: float,right: f
 	value.accessibility_name = "精确调整"+caption
 	H.font(value,15,INK,"sans")
 	value.pressed.connect(_exact.bind(key,caption))
+	meter.drag_started.connect(_start_drag.bind(key))
+	meter.drag_ended.connect(func(_changed: bool):
+		if dragging(key): finish_drag())
 	meter.value_changed.connect(func(n: float) -> void: _apply_range(key,n))
 	_watch_range([key], func() -> void:
 		var n := snappedf(_shown(key,_values[key]),spec[2])
@@ -1043,6 +1078,7 @@ func _refresh_preview() -> void:
 	if _audition.playing and _update_audition_gain()<=0: _audition.stop()
 
 func _stop_activity() -> void:
+	finish_drag()
 	_audition.stop()
 	FX.stop_audition()
 	if _preview!=null: _preview.stop()

@@ -932,6 +932,9 @@ func progress_mode_state() -> Dictionary:
 func request_progress_mode(mode: String) -> Dictionary:
 	if _gallery_recall.active():
 		return progress_mode_state()
+	# Finish the edit while the original settings file is still selected.
+	if _ui != null and is_instance_valid(_ui.preferences):
+		_ui.preferences.finish_drag()
 	return _progress_modes.request(self, mode)
 
 
