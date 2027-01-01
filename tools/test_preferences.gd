@@ -47,6 +47,22 @@ func _settings() -> void:
 	_check(current.bindings is Dictionary and current.bindings.keyboard[0] == KEY_V
 		and not current.ask_overwrite and current.quick_count == 12 and is_equal_approx(current.brightness, 1.2)
 		and current.dialogue_notes and current.note_mode == "仅图标", "valid preferences or binding isolation")
+	var invalid := {
+		"keyboard": [KEY_ALT, KEY_META, KEY_UNKNOWN, KEY_SPECIAL, KEY_F35 + 1, KEY_A | KEY_MASK_CTRL,
+			0xd800, 0x110000, 9223372036854775807, -2, KEY_BACKSPACE, KEY_ESCAPE, KEY_F1, KEY_NONE],
+		"gamepad": [-2, JOY_BUTTON_B, Preferences.Bindings.PAD_NAMES.size()]
+	}
+	for device: String in invalid:
+		for code: int in invalid[device]:
+			var bad := Preferences.Bindings.swap(initial.bindings, device, 0, code)
+			panel.apply_settings({"bindings": bad, "text_size": initial.text_size})
+			_check(not Preferences.Bindings.valid(bad) and panel.settings_snapshot().bindings == current.bindings,
+				"accepted invalid %s binding %d" % [device, code])
+	for code: int in ["你".unicode_at(0), KEY_JIS_KANA, KEY_KP_ENTER, KEY_SHIFT, KEY_CTRL, KEY_F35, KEY_F11, -1]:
+		var mapping := Preferences.Bindings.swap(current.bindings, "keyboard", 0, code)
+		_check(Preferences.Bindings.valid(mapping), "rejected keyboard binding %d" % code)
+	_check(Preferences.Bindings.valid(Preferences.Bindings.swap(current.bindings, "gamepad", 0, -1)),
+		"rejected multiple unbound buttons")
 	panel.free()
 
 

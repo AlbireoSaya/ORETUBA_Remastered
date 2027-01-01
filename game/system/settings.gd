@@ -1164,17 +1164,17 @@ func _bind_input(index: int) -> void:
 	panel.on_event = func(event: InputEvent) -> bool:
 		if not (event is InputEventKey or event is InputEventJoypadButton):
 			return false
-		if not event.is_pressed() or event.is_echo() or event.is_canceled():
+		if not event.is_pressed() or event.is_echo() or event.is_canceled() or not Bindings.shortcut_event(event):
 			return true
 		var code := -1
 		if event is InputEventKey and event.keycode == KEY_BACKSPACE:
 			code = -1
 		elif _device == "keyboard" and event is InputEventKey:
-			if event.keycode in [KEY_F1,KEY_ESCAPE,KEY_ALT,KEY_META,KEY_NONE] or event.alt_pressed or event.meta_pressed or (event.ctrl_pressed and event.keycode!=KEY_CTRL):
+			if not Bindings.assignable(_device, event.keycode):
 				return true
 			code = event.keycode
 		elif _device == "gamepad" and event is InputEventJoypadButton:
-			if event.button_index >= Bindings.PAD_NAMES.size() or event.button_index == JOY_BUTTON_B:
+			if not Bindings.assignable(_device, event.button_index):
 				return true
 			code = event.button_index
 		else:

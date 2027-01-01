@@ -863,7 +863,9 @@ func consume(event: InputEvent) -> bool:
 		return false
 	if host._cinema_owns_input() or not host._opening_handoff.is_empty() or host._completion.visible:
 		return false
-	if event is InputEventKey and event.keycode == KEY_F1 and event.pressed and not event.echo:
+	if (event is InputEventKey or event is InputEventJoypadButton) and not Bindings.shortcut_event(event):
+		return false
+	if event is InputEventKey and event.keycode == KEY_F1 and event.pressed and not event.echo and not event.is_canceled():
 		if host._overlay != host._navigation or not host._navigation.has_confirmation():
 			help_page()
 		return true
@@ -872,7 +874,7 @@ func consume(event: InputEvent) -> bool:
 		var device_name := "keyboard" if event is InputEventKey else "gamepad"
 		var value: int = event.keycode if event is InputEventKey else event.button_index
 		var command: int = ui.values.bindings[device_name].find(value)
-		if command in [10,11] and not (event is InputEventKey and (event.alt_pressed or event.meta_pressed or event.ctrl_pressed)):
+		if command in [10,11]:
 			if event.is_pressed() and not event.is_echo() and not event.is_canceled():
 				_quick_from_grid("save" if command==10 else "load")
 			return true
@@ -887,7 +889,7 @@ func consume(event: InputEvent) -> bool:
 	var device := "keyboard" if keyboard else "gamepad"
 	var bindings: Array = ui.values.bindings[device]
 	var index := bindings.find(code)
-	if index == 17 and event.is_pressed() and not event.is_echo():
+	if index == 17 and event.is_pressed() and not event.is_echo() and not event.is_canceled():
 		host._settings._select_mode(0 if host._settings._is_fullscreen() else 1)
 		return true
 	if not host._playing or host._state.get("kind") not in ["line","choice"] or not host._chapter_skip_menu.is_empty():
@@ -895,8 +897,6 @@ func consume(event: InputEvent) -> bool:
 	if index==0 and host._state.kind=="choice" and ui.reader.pending_choice():
 		# The reader owns the complete gesture until its last prompt page.
 		# Forward releases as well so no event can select the revealed choice.
-		return false
-	if keyboard and (event.alt_pressed or event.meta_pressed or (event.ctrl_pressed and code != KEY_CTRL)):
 		return false
 	if keyboard and host._state.has("np_r10_sha256") and code in [KEY_F7,KEY_F8]:
 		return false

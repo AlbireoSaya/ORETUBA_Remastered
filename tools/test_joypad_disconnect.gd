@@ -44,6 +44,7 @@ func _run() -> void:
 		if current_scene and current_scene.name == "FormalPlayer" and current_scene._title_data_initialized:
 			_check(current_scene._available, "title unavailable")
 			_check_products(current_scene)
+			await _check_shortcuts(current_scene)
 			_check_player(current_scene)
 			current_scene.notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
 			current_scene.queue_free()
@@ -131,6 +132,76 @@ func _check_products(player: Node) -> void:
 	title.show_menu()
 
 
+func _key(code: Key, modifier := "") -> InputEventKey:
+	var event := InputEventKey.new()
+	event.keycode = code
+	event.pressed = true
+	if not modifier.is_empty():
+		event.set(modifier, true)
+	return event
+
+
+func _check_shortcuts(player: Node) -> void:
+	var hub = player._ui.system_hub
+	for modifier in ["ctrl_pressed", "alt_pressed", "meta_pressed"]:
+		for code in [KEY_F1, KEY_F11]:
+			_check(not hub.consume(_key(code, modifier)), "modified shortcut " + modifier + " " + OS.get_keycode_string(code))
+	_check(hub.consume(_key(KEY_F1)) and player.has_node("SystemSheet"), "plain F1")
+	if not player.has_node("SystemSheet"):
+		return
+	player.get_node("SystemSheet").dismiss()
+	await process_frame
+	player._ui._title_action(5)
+	var panel = player._ui.preferences
+	panel._activate(6)
+	await process_frame
+	var mapping: Dictionary = panel.settings_snapshot().bindings
+	_check(player._overlay == player._settings and panel._device == "keyboard", "shortcut panel")
+	var edit: Button = panel._binding_buttons[5].get_parent()
+	edit.grab_focus()
+	edit.pressed.emit()
+	for event in [_key(KEY_V, "ctrl_pressed"), _key(KEY_META), _key(KEY_BACKSPACE, "alt_pressed")]:
+		root.push_input(event, true)
+		_check(player.has_node("SystemSheet"), "reserved key closed capture")
+	root.push_input(_key(KEY_V), true)
+	_check(not player.has_node("SystemSheet") and player._ui.values.bindings.keyboard[5] == KEY_V, "remap")
+	await process_frame
+	edit.pressed.emit()
+	root.push_input(_key(KEY_A), true)
+	var clash = player.get_node_or_null("SystemSheet")
+	_check(clash != null and clash.accept != null, "missing collision prompt")
+	if clash == null or clash.accept == null:
+		return
+	clash.accept.pressed.emit()
+	_check(player._ui.values.bindings.keyboard[5] == KEY_A and player._ui.values.bindings.keyboard[2] == KEY_V, "swap")
+	await process_frame
+	panel._select_device(1)
+	edit.pressed.emit()
+	root.push_input(_pad(7, JOY_BUTTON_X), true)
+	_check(player.has_node("SystemSheet"), "missing pad collision")
+	if not player.has_node("SystemSheet"):
+		return
+	player.get_node("SystemSheet").cancel.pressed.emit()
+	_check(player._ui.values.bindings.gamepad == mapping.gamepad, "cancel pad swap")
+	await process_frame
+	edit.pressed.emit()
+	root.push_input(_pad(7, JOY_BUTTON_INVALID), true)
+	_check(player.has_node("SystemSheet"), "invalid pad closed capture")
+	root.push_input(_pad(7, JOY_BUTTON_PADDLE1), true)
+	_check(player._ui.values.bindings.gamepad[5] == JOY_BUTTON_PADDLE1, "pad remap")
+	await process_frame
+	edit.pressed.emit()
+	root.push_input(_key(KEY_BACKSPACE), true)
+	_check(not player.has_node("SystemSheet") and player._ui.values.bindings.gamepad[5] == -1, "clear")
+	await process_frame
+	var saved := ConfigFile.new()
+	_check(saved.load(player.settings_path()) == OK and saved.get_value("formal_ui", "bindings", {}) == player._ui.values.bindings,
+			"shortcut changes were not saved")
+	panel._change("bindings", mapping)
+	player._close_overlay()
+	_check(player._ui.values.bindings == mapping and player._overlay == null, "restored shortcuts")
+
+
 func _check_player(player: Node) -> void:
 	var hub = player._ui.system_hub
 	var original: Dictionary = player._state
@@ -139,6 +210,11 @@ func _check_player(player: Node) -> void:
 	# synthetic line or let a process frame save it.
 	player._playing = true
 	player._state = {"kind": "line"}
+	var buttons: Array = player._ui.values.bindings.gamepad
+	var original_skip: int = buttons[3]
+	buttons[3] = -1
+	_check(not hub.consume(_pad(10, JOY_BUTTON_INVALID)) and hub._skip_holds.is_empty(), "invalid pad matched unbound skip")
+	buttons[3] = original_skip
 	var ctrl := InputEventKey.new()
 	ctrl.keycode = KEY_CTRL
 	ctrl.physical_keycode = KEY_CTRL

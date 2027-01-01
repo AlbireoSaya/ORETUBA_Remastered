@@ -315,11 +315,8 @@ func toggle_page(event:InputEvent) -> bool:
 		return false
 	if event is InputEventKey or event is InputEventJoypadButton:
 		var bindings:Dictionary=ui.values.bindings
-		var mapped:bool
-		if event is InputEventKey:
-			mapped=event.keycode==bindings.keyboard[0] and not (event.alt_pressed or event.meta_pressed or (event.ctrl_pressed and event.keycode!=KEY_CTRL))
-		else:
-			mapped=event.button_index==bindings.gamepad[0]
+		var mapped: bool = Bindings.shortcut_event(event) and (event.keycode == bindings.keyboard[0] \
+				if event is InputEventKey else event.button_index == bindings.gamepad[0])
 		# A removed accept binding must not fall through to the source or GUI.
 		if not mapped:return key
 		key=true

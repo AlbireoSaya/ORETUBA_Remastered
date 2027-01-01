@@ -2,6 +2,7 @@ extends Control
 ## Preview reads the same signed opening manuscript and note as the player.
 ## It owns no session, save cursor, gallery flags or story audio.
 const H := preload("res://formal/ui/h12.gd")
+const Bindings := preload("res://system/bindings.gd")
 const Sheet := preload("res://system/sheet.gd")
 const Pages := preload("res://dialogue/h12_pages.gd")
 const Actions := preload("res://dialogue/dialogue_controls.gd")
@@ -284,13 +285,15 @@ func _input(event: InputEvent) -> void:
 		if event.pressed: _hide_text()
 
 func _event(event: InputEvent) -> bool:
-	if not event.is_pressed() or event.is_echo(): return false
+	if not event.is_pressed() or event.is_echo() or event.is_canceled(): return false
 	if event is InputEventMouseButton:
 		if event.button_index==MOUSE_BUTTON_MIDDLE:
 			_tool("隐藏" if settings._values.middle_click=="隐藏对话框" else settings._values.middle_click)
 		elif event.button_index==MOUSE_BUTTON_WHEEL_DOWN and settings._values.wheel_down_advance: _advance(1)
 		else: return false
 		return true
+	if (event is InputEventKey or event is InputEventJoypadButton) and not Bindings.shortcut_event(event):
+		return false
 	if event.is_action_pressed("ui_accept") and get_viewport().gui_get_focus_owner()==null:
 		_advance(1)
 		return true
