@@ -217,12 +217,26 @@ func _star(index:int) -> void:
 
 func update_favorites() -> void:
 	if _mode=="voice" or _view.only:
-		var kept:=_rows.filter(func(row:Dictionary):return _keep.call(row.id))
+		var kept := []
+		var selected := -1
+		var next := 0
+		for i in _rows.size():
+			if i == _index:
+				next = kept.size()
+			if _keep.call(_rows[i].id):
+				if i == _index:
+					selected = kept.size()
+				kept.append(_rows[i])
 		if kept.size()!=_rows.size():
-			var prior:=_index
-			stop()
-			_rows=kept
-			_index=mini(prior,_rows.size()-1)
+			# Removing another favorite can shift the current row. Keep the
+			# existing stream and its playback position, including a pause.
+			if selected < 0:
+				stop()
+				selected = mini(next, kept.size() - 1)
+			_rows = kept
+			_index = selected
+			_view.selection = maxi(0, selected)
+			_view.page = floori(_view.selection / float(PER_PAGE))
 	_draw_list()
 
 func _step(direction:int) -> void:
@@ -247,6 +261,8 @@ func _begin(index:int) -> void:
 	_player.stop()
 	_player.stream=null
 	_player.stream_paused=false
+	_moving=false
+	set_process(false)
 	var clip:AudioStream
 	var row:Dictionary=_rows[index]
 	var volume:=0.0
@@ -277,7 +293,7 @@ func _begin(index:int) -> void:
 	_view.selection=index
 	_view.page=floori(index/float(PER_PAGE))
 	_draw_list()
-	set_process(true)
+	set_process(_mode=="music")
 
 func _seek_to(changed:bool) -> void:
 	_moving=false
