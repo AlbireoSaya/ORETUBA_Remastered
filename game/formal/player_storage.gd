@@ -7,6 +7,7 @@ const LegacyNavigation := preload("res://formal/navigation_legacy_payload.gd")
 const Custody := preload("res://formal/save_history_custody.gd")
 const Rows := preload("res://formal/navigation_row_archive.gd")
 const Parts := preload("res://formal/navigation_parts.gd")
+const Thumbnails := preload("res://fast/thumbnails.gd")
 
 # Alternate revisions so an interrupted write always leaves the previous readable save.
 const QUICK_KEY := "quick"
@@ -249,11 +250,7 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 
 
 static func attach_thumbnail(record: Dictionary) -> void:
-	var jpeg: Variant = record.get("thumbnail")
-	if record.get("preview_hidden") != true and jpeg is PackedByteArray and not jpeg.is_empty():
-		var image := Image.new()
-		if image.load_jpg_from_buffer(jpeg) == OK:
-			record["texture"] = ImageTexture.create_from_image(image)
+	Thumbnails.attach([record])
 
 
 static func read(key: String, mode := "") -> Dictionary:

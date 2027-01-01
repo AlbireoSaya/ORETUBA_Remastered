@@ -95,6 +95,7 @@ func _render_page(refresh_latest := true) -> void:
 			if _slots[index].is_empty() and Store.view_exists(_scan,key_at(index)):
 				_slots[index] = {"damaged":true,"title":"存档无法读取","line":"请保留此槽及标记文件，从完整备份恢复。"}
 		_scan=null
+		Store.Thumbnails.attach(_slots.slice(first, first + SLOTS_PER_PAGE))
 	super(refresh_latest)
 
 func _change_page(offset: int) -> void:

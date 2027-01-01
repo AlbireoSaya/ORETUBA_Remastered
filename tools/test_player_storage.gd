@@ -226,7 +226,9 @@ func _preview_cases(ui: PlayerUI, player: Player) -> bool:
 	player._all_ages = true
 	player._age_rating.ready = true
 	# A normal preview still resolves the manuscript and decodes its JPEG.
-	if not ui._record(115).get("texture") is Texture2D:
+	var first_record := ui._record(115)
+	Store.attach_thumbnail(first_record)
+	if not first_record.get("texture") is Texture2D:
 		return false
 	player._age_rating._scenes["OT:s01_01a.sob"] = {"full": false, "by_step": {"line-17": {"start": "line-17"}}}
 	# A restricted reference, a stale summary on first read, then a changed
@@ -236,6 +238,7 @@ func _preview_cases(ui: PlayerUI, player: Player) -> bool:
 	for i in [115, 116, 115]:
 		Manuscript.last_error = "not queried"
 		var hidden := ui._record(i)
+		Store.attach_thumbnail(hidden)
 		if not hidden.get("preview_hidden", false) or hidden.has("thumbnail") or hidden.has("texture") \
 				or hidden.has("speaker") or hidden.has("chapter_title") or hidden.has("memo") \
 				or Manuscript.last_error != "not queried":
@@ -251,7 +254,9 @@ func _preview_cases(ui: PlayerUI, player: Player) -> bool:
 	if not Store.write(Store.slot_key(118), no_ref, broken, MODE) or not ui._record(117).get("preview_hidden", false):
 		return false
 	player._all_ages = false
-	return ui._record(115).get("texture") is Texture2D
+	var readable := ui._record(115)
+	Store.attach_thumbnail(readable)
+	return readable.get("texture") is Texture2D
 
 
 func _change_preview_reference(path: String, ref: Dictionary) -> bool:

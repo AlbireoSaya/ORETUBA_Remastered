@@ -388,7 +388,8 @@ func _record(index: int) -> Dictionary:
 	record = host.age_slot_metadata(record)
 	if record.is_empty() or record.get("preview_hidden") == true:
 		return record
-	Storage.attach_thumbnail(record)
+	# The grid decodes all permitted thumbnails together after the page
+	# has passed the same checks as its text.
 	var product: String = record.get("product", "")
 	record["title"] = host._product_labels.get(product, product)
 	return ScriptTextFormat.slot_metadata(record)

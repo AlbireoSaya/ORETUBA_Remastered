@@ -6,6 +6,7 @@ const Help := preload("res://system/help.gd")
 const Sheet := preload("res://system/sheet.gd")
 const Storage := preload("res://system/storage.tscn")
 const Grid := preload("res://formal/ui/storage.tscn")
+const Thumbnails := preload("res://fast/thumbnails.gd")
 const Log := preload("res://dialogue/speech_log.tscn")
 const DETAIL := "请检查文件能否读取，检查文件夹是否拥有读写权限。"
 var _host := Control.new()
@@ -48,6 +49,7 @@ func _run() -> void:
 	await _help_pages()
 	await _issue()
 	await _slot()
+	_thumbnails()
 	await _paging()
 	_host.free()
 	print("UI bounds ", "PASS" if not _failures else "FAIL", " help pages ", Help.PAGES.size())
@@ -128,6 +130,28 @@ func _slot() -> void:
 	sheet.dismiss()
 	await process_frame
 	storage.free()
+
+
+func _thumbnails() -> void:
+	var records: Array[Dictionary] = []
+	for i in 6:
+		var image := Image.create(32 + i * 8, 24, false, Image.FORMAT_RGB8)
+		image.fill(Color.from_hsv(i / 6.0, 0.8, 0.9))
+		records.append({"thumbnail": image.save_jpg_to_buffer()})
+	records[1] = {}
+	records[3]["preview_hidden"] = true
+	var prior := ImageTexture.create_from_image(Image.create(12, 12, false, Image.FORMAT_RGB8))
+	records[4]["texture"] = prior
+	Thumbnails.attach(records)
+	_check(not records[1].has("texture") and not records[3].has("texture")
+		and records[4].texture == prior, "empty, hidden or already supplied preview")
+	for i in [0, 2, 5]:
+		var texture: Texture2D = records[i].get("texture")
+		_check(texture != null and texture.get_width() == 32 + i * 8, "preview order")
+		if texture != null and DisplayServer.get_name() != "headless":
+			var expected := Image.new()
+			_check(expected.load_jpg_from_buffer(records[i].thumbnail) == OK
+				and expected.get_data() == texture.get_image().get_data(), "preview pixels")
 
 
 func _record(index: int) -> Dictionary:
