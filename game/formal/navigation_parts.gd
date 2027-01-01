@@ -472,6 +472,20 @@ func live_part(index: int, cache: Dictionary) -> Variant:
 	return _expand_part(_record, index, cache) if index >= 0 and index < size() else null
 
 
+# Read one field without expanding unrelated branches of the same
+# bookmark. The lookup is private to read-only derived views.
+func live_field(index: int, field: String) -> Variant:
+	if index < 0 or index >= size():
+		return null
+	var record: Variant = _record(index)
+	if not record is Array or record.is_empty() or not record[0] is Dictionary:
+		return null
+	var value: Variant = record[0].get(field)
+	if record.size() == 2 and record[1].has(field):
+		return live_part(value, {}) if value is int and value >= 0 and value < index else null
+	return value
+
+
 static func _expand_part(lookup: Callable, index: int, cache: Dictionary) -> Variant:
 	if cache.has(index):
 		return cache[index]

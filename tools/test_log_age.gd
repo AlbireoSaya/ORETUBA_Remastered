@@ -42,7 +42,7 @@ func _locked(ref: Dictionary) -> bool:
 func _run() -> void:
 	root.add_child(_nav)
 	_nav.bind_age_mode(Callable(), _locked)
-	var ok := _check_formal() and _check_prelude() and _check_reader()
+	var ok := _check_formal() and _check_prelude() and _check_reader() and _check_child_titles()
 	_nav.free()
 	if ok:
 		print("PASS age gates, stale log IDs, live mode changes and read state after switching histories")
@@ -112,6 +112,55 @@ func _check_prelude() -> bool:
 		return false
 	_restricted = false
 	return not _nav._age_log_blocked(id, true) and not h.has_prelude_line(h.log_row_id(0))
+
+
+func _check_child_titles() -> bool:
+	# Use an ordinary line and a synthetic call frame. Only a verified
+	# visit at the exact parent return address has a chapter title.
+	var ref := {"source": "OTA", "scene": "31_1", "step": "line-2"}
+	var node := "OTA:31_1"
+	var line := Manuscript.lookup(ref)
+	if line.is_empty():
+		return false
+	var chapters := History.Chapters.new()
+	chapters.chapters["OTA:parent"] = {"title": "sample", "page": "p"}
+	chapters.ordinary_children[node] = {"story_parent": "OTA:parent", "parent_page": "p", "callee_scene": ref.scene,
+		"caller_scene": "parent", "call": {"parent_resume_pc": 128}, "parent_resume_record_sha256": "known"}
+	var live := _history()
+	live._chapter_directory = chapters
+	live._nodes[node] = true
+	for i in 5:
+		var visit := str(i)
+		var frame := {"native_graph": true, "epoch": "run", "callee": ref.scene, "callee_visit": visit,
+			"caller": "parent", "caller_visit": "start", "resume_record_sha256": "known",
+			"resume": {"source": "OTA", "scene": "parent", "original_offset": 128}}
+		var local := {"mode": "ordinary", "epoch": "run", "subcalls": [frame]}
+		match i:
+			1: frame.callee_visit = "older"
+			2: local.gallery_frame = true
+			3: frame.resume.original_offset = 0
+		var state := {"side": {"OTA": local}, "profile": {"unrelated": [1, 2]}}
+		var typed: Dictionary[String, Variant] = {}
+		typed.assign(state)
+		var event := {"kind": "line", "speaker": line.speaker, "text": line.text, "reference": ref, "visit_id": visit}
+		var runtime := {"epoch": "run", "reference": ref, "visit_id": visit, "event": event,
+			"state": typed if i == 4 else state}
+		if not live.note_line("run", event, {"runtime": runtime, "presentation": {"stage": {"item": 2}}}):
+			return false
+	var loaded := _history()
+	loaded._nodes[node] = true
+	loaded._chapter_directory = chapters
+	if not loaded.import_history(live.export_history(true)):
+		return false
+	for h: History in [live, loaded]:
+		for i in 5:
+			if h.log_entry(i, true, func(_ref): return true) != {"age_locked": true} \
+					or h.log_entry(i).get("title") != ("sample" if i == 0 or i == 4 else ""):
+				return false
+			var jump := h.read_confirmed_line_bookmark(h.log_row_id(i))
+			if jump.is_empty() or jump.runtime.state.profile.unrelated != [1, 2] or jump.presentation.stage.item != 2:
+				return false
+	return true
 
 
 func _check_reader() -> bool:

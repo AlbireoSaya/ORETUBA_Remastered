@@ -630,11 +630,23 @@ func log_entry(index: int, with_title := true, locked := Callable()) -> Dictiona
 	if _chapter_directory != null:
 		var runtime: Dictionary = {}
 		if _chapter_directory.ordinary_children.has(node_id):
-			runtime = _live_bookmark(row["bookmark"]).get("runtime", {})
+			runtime = _title_runtime(saved)
 		title = _chapter_directory.title(node_id, runtime)
 	display["node_id"] = node_id
 	display["title"] = ScriptTextFormat.revised_ot_title(title)
 	return display
+
+
+# Ordinary OTA children use the active call frame, reference, epoch
+# and visit to identify a parent. The full jump bookmark may contain
+# unrelated profile banks and presentation data for every line.
+func _title_runtime(saved: Dictionary) -> Dictionary:
+	var state: Variant = saved.get("state")
+	if not state is int:
+		return saved
+	var side: Variant = _parts.live_field(state, "side")
+	return {"state": {"side": side}, "reference": saved.reference,
+		"epoch": saved.get("epoch"), "visit_id": saved.get("visit_id")}
 
 
 func log_row_id(index: int) -> String:
