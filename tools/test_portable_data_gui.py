@@ -228,7 +228,9 @@ class MakerTest(unittest.TestCase):
         root.update()
         self.assertTrue(app.start_button.instate(['disabled']))
         self.assertTrue(app.audit_button.instate(['disabled']))
-        with patch.object(gui.filedialog, 'askdirectory', side_effect=[str(self.source), str(self.output)]):
+        # Do not keep Tk's parent window alive in a mock's call history.
+        folders = iter((str(self.source), str(self.output)))
+        with patch.object(gui.filedialog, 'askdirectory', lambda **kwargs: next(folders)):
             app.selectors[0].invoke()
             self.assertTrue(app.audit_button.instate(['!disabled']))
             app.audit_button.invoke()
