@@ -193,7 +193,11 @@ static func gradient(parent:Control,bounds:Rect2,a:Color,b:Color) -> TextureRect
 static func pagination(parent:Control,page:int,total:int,go:Callable) -> void:
 	var left:=tool(parent,Rect2(558,894,44,44),go.bind(-1) if page>0 else Callable(),"left","上一页")
 	var right:=tool(parent,Rect2(675,894,44,44),go.bind(1) if page+1<total else Callable(),"right","下一页")
-	for b in [left,right]:b.set_meta("ui_tone","page")
+	left.name="PagePrev"
+	right.name="PageNext"
+	for b: Button in [left,right]:
+		b.set_meta("ui_tone","page")
+		if b.disabled:b.focus_mode=Control.FOCUS_NONE
 	title(parent,"%02d"%(page+1),Rect2(602,886,33,60),18,H.RED,"roman")
 	title(parent,"/",Rect2(635,886,15,60),17,H.INK,"roman")
 	title(parent,"%02d"%total,Rect2(650,886,30,60),18,H.MUTED,"roman")

@@ -259,6 +259,8 @@ func _refresh() -> void:
 		"music","voice":_listen()
 	if not _page_focus.is_empty():
 		var target:=_content.get_node_or_null(NodePath(_page_focus)) as Button
+		if is_instance_valid(target) and target.disabled and _page_focus in ["PagePrev","PageNext"]:
+			target=_content.get_node_or_null("PageNext" if _page_focus=="PagePrev" else "PagePrev") as Button
 		if is_instance_valid(target) and not target.disabled:_restore_focus=target
 		_page_focus=""
 	_page_slot=-1
@@ -349,9 +351,11 @@ func _step_page(delta:int) -> void:
 	var view:=_view()
 	var target:=clampi(int(view.page)+delta,0,maxi(0,ceili(_items.size()/float(7 if _tab=="movies" else PAGE_SIZE))-1))
 	if target!=view.page:
-		if _tab in ["cg","recall"]:
+		if _tab in ["cg","recall","movies"]:
 			var focused:=get_viewport().gui_get_focus_owner()
-			if is_instance_valid(focused):
+			# A second wheel event can arrive before the deferred focus.
+			if focused==null and is_instance_valid(_restore_focus):focused=_restore_focus
+			if is_instance_valid(focused) and _content.is_ancestor_of(focused):
 				if focused.has_meta("slot"):_page_slot=int(focused.get_meta("slot"))
 				elif str(focused.name) in ["PagePrev","PageNext","PageJump"]:_page_focus=str(focused.name)
 		view.page=target
@@ -706,11 +710,18 @@ func _album() -> void:
 		if view.get("picked","")==item.id:
 			_restore_focus=tile
 			D.box(tile,Rect2(10,205,28,2),H.RED,Color.TRANSPARENT,0,1)
-	if _page_slot>=0 and not focus_candidates.is_empty():
-		_restore_focus=focus_candidates[0]
-		for card:Button in focus_candidates:
-			if absi(int(card.get_meta("slot"))-_page_slot)<absi(int(_restore_focus.get_meta("slot"))-_page_slot):_restore_focus=card
+	_restore_page_card(focus_candidates)
 	_cache=next_cache
+
+func _restore_page_card(candidates:Array) -> void:
+	if _page_slot<0:return
+	if candidates.is_empty():
+		_page_focus="PageNext"
+		return
+	_restore_focus=candidates[0]
+	for card:Button in candidates:
+		if absi(int(card.get_meta("slot"))-_page_slot)<absi(int(_restore_focus.get_meta("slot"))-_page_slot):
+			_restore_focus=card
 
 func _tile(bounds:Rect2,fn:Callable) -> Button:
 	var tile:=D.control(_content,"",bounds,fn)
@@ -915,6 +926,7 @@ func _films() -> void:
 		if allowed[key] and key not in covers:
 			needed.append(key)
 	_start_covers(needed)
+	var focus_candidates: Array[Button] = []
 	for slot in keys.size():
 		var key: String = keys[slot]
 		var row: Dictionary = films.get(key, {})
@@ -922,8 +934,11 @@ func _films() -> void:
 		var card:=_tile(Rect2(49+(slot%3)*400,182+226.67*floori(slot/3.0),382,209),_play_movie.bind(key,false) if unlocked else Callable())
 		card.name="Movie_"+key
 		if not unlocked:
+			card.focus_mode=FOCUS_NONE
 			_sealed(card,Rect2(1,1,380,207))
 			continue
+		card.set_meta("slot",slot)
+		focus_candidates.append(card)
 		if key in covers:
 			var art := D.cover(covers[key])
 			if art!=null:_crop(card,art,Rect2(1,1,380,207))
@@ -937,6 +952,7 @@ func _films() -> void:
 		card.tooltip_text=label+"　"+Film._clock(float(row.get("seconds",0.)))
 		D.title(card,label,Rect2(58,155,315,44),22,Color.WHITE,"hui",HORIZONTAL_ALIGNMENT_LEFT)
 		if view.get("picked","")==key:_restore_focus=card
+	_restore_page_card(focus_candidates)
 	_watch_covers()
 
 

@@ -6,6 +6,14 @@ const Paths := preload("res://formal/data_paths.gd")
 var _errors := 0
 
 
+class GalleryProbe:
+	extends "res://gallery/gallery.gd"
+	var attempts := 0
+
+	func _play_movie(_key: String, _with_photo: bool) -> void:
+		attempts += 1
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
@@ -16,11 +24,11 @@ func _check(value: bool, message: String) -> void:
 		printerr("FAIL film covers ", message)
 
 
-func _start() -> Gallery:
+func _start() -> GalleryProbe:
 	Library._cache.clear()
 	Library._ages.clear()
 	Library._visible.clear()
-	var panel := Gallery.new()
+	var panel := GalleryProbe.new()
 	root.add_child(panel)
 	panel.modulate.a = 0
 	panel._tab = "movies"
@@ -74,8 +82,71 @@ func _wheel(panel: Gallery, down: bool) -> bool:
 	return panel.handle_input(input)
 
 
+func _page(panel: Gallery, code: Key, target: String) -> void:
+	var input := InputEventKey.new()
+	input.pressed = true
+	input.keycode = code
+	_check(panel.handle_input(input), "page key")
+	await process_frame
+	await process_frame
+	var selected := root.gui_get_focus_owner()
+	_check(selected != null and selected == panel._content.get_node_or_null(target), "page focus " + target)
+
+
+func _pad(button: JoyButton) -> void:
+	for pressed in [true, false]:
+		var event := InputEventJoypadButton.new()
+		event.button_index = button
+		event.pressed = pressed
+		root.push_input(event, true)
+		await process_frame
+	await process_frame
+
+
+func _check_pages() -> void:
+	# Standalone tests run without TitleMenu._ready() installing A.
+	var accept := InputEventJoypadButton.new()
+	accept.button_index = JOY_BUTTON_A
+	accept.device = -1
+	if not InputMap.action_has_event(&"ui_accept", accept):
+		InputMap.action_add_event(&"ui_accept", accept)
+	var panel := _start()
+	panel._content.get_node("Movie_kobato").grab_focus()
+	await _page(panel, KEY_PAGEDOWN, "Movie_np")
+	var next := panel._content.get_node_or_null("PageNext") as Button
+	_check(next != null and next.disabled and next.focus_mode == Control.FOCUS_NONE, "disabled page arrow")
+	panel._content.get_node("Movie_op2").grab_focus()
+	await _page(panel, KEY_PAGEUP, "Movie_misaki")
+	_check(_wheel(panel, true) and _wheel(panel, false), "paired wheel")
+	await process_frame
+	await process_frame
+	_check(panel._content.get_node("Movie_misaki").has_focus(), "focus during rapid wheel")
+	panel._content.get_node("Movie_asuka").grab_focus()
+	await _pad(JOY_BUTTON_DPAD_RIGHT)
+	_check(panel._content.get_node("Movie_kyo").has_focus(), "directional navigation")
+	panel._content.get_node("PageNext").grab_focus()
+	await _pad(JOY_BUTTON_A)
+	_check(panel._view().page == 1 and panel._content.get_node("PagePrev").has_focus(), "gamepad next")
+	await _pad(JOY_BUTTON_A)
+	_check(panel._view().page == 0 and panel._content.get_node("PageNext").has_focus(), "gamepad previous")
+	panel._domain = "personal"
+	panel._progress = {Library.Progress.BANK: {"asuka": true}}
+	panel._refresh()
+	var locked := panel._content.get_node("Movie_kyo") as Button
+	_check(locked.disabled and locked.focus_mode == Control.FOCUS_NONE, "locked movie")
+	panel._content.get_node("Movie_asuka").grab_focus()
+	await _page(panel, KEY_PAGEDOWN, "PagePrev")
+	await _page(panel, KEY_PAGEUP, "PageNext")
+	Library.mark(panel._progress, Library.SEEN, "op2")
+	panel._content.get_node("Movie_asuka").grab_focus()
+	await _page(panel, KEY_PAGEDOWN, "Movie_op2")
+	_check(panel.attempts == 0, "paging started playback")
+	panel.free()
+
+
 func _run() -> void:
 	var saved := Paths._selected
+	await _check_pages()
 	var panel := _start()
 	var background := panel._cover_job != null
 	_check(panel._content.has_node("Movie_asuka") and panel._content.has_node("Tab_movies"), "usable page")
