@@ -12,6 +12,7 @@ const L=preload("res://formal/ui/ending/library.gd")
 const Photo=preload("res://formal/ui/ending/photo.gd")
 const Film=preload("res://formal/ui/ending/film.gd")
 const Viewer=preload("res://gallery/viewer.gd")
+const Bindings := preload("res://system/bindings.gd")
 const Voice=preload("res://formal/ui/log_voice.gd")
 const Audio=preload("res://gallery/listen.gd")
 const FavoriteCandidates := preload("res://formal/favorite_candidates.gd")
@@ -177,6 +178,8 @@ func handle_input(event:InputEvent) -> bool:
 	if is_instance_valid(_viewer):return _viewer.handle_input(event)
 	if is_instance_valid(_movie):return _movie.handle_input(event)
 	if is_instance_valid(_photo):return _photo.handle_input(event)
+	if event.is_canceled() or (event is InputEventKey and not Bindings.shortcut_event(event)):
+		return false
 	if event.is_pressed() and not event.is_echo():
 		if event.is_action_pressed("ui_cancel") or event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_RIGHT:
 			cancel()
@@ -185,7 +188,7 @@ func handle_input(event:InputEvent) -> bool:
 			if _tab in ["cg","recall","movies"]:
 				_step_page(1 if event.button_index==MOUSE_BUTTON_WHEEL_DOWN else -1)
 				return true
-		if event is InputEventKey and _tab in ["cg","recall"] and not event.alt_pressed and not event.meta_pressed:
+		if event is InputEventKey and _tab in ["cg","recall"]:
 			match event.keycode:
 				KEY_HOME:_step_page(-_items.size())
 				KEY_END:_step_page(_items.size())

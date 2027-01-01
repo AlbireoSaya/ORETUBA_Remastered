@@ -106,6 +106,8 @@
 
 [日志操作测试](../tools/test_log_controls.gd) 从半露的收藏按钮中心按下，下一帧移动 1 像素后松开，再检查键盘焦点、重复访问、筛选重建与重试。[鉴赏列表测试](../tools/test_gallery_listen.gd) 使用静音数据检查播放和暂停时取消其他收藏。[录制接口测试](../tools/test_capture_hooks.gd) 只验证内存与磁盘源码、注释时钟和静音通道分配，不写出影片。
 
+[鉴赏输入测试](../tools/test_gallery_input.gd) 使用渐变纹理和模拟影片命令，在列表、看图、影片和结尾照片中分别检查普通快捷键和带 Ctrl、Alt、Meta 的按键。另测 Shift 加号缩放、F1 帮助、单击、平移和 6 种拖动中断。每次中断后补发松开事件，检查工具栏和画面位置。
+
 ### 鉴赏播放列表
 
 [列表基准](../tools/bench_listen.gd) 对照 `4bba58cc` 与 `a8f0f974`，Linux 无头环境运行 10 组。先预热字体与图标，再传入带序号、长短不同的合成文本。打开计时只包含从已有条目创建界面的同步调用。每进程另测 4 次暂停或继续、向下及向上各翻 5 页，分别取中位数。使用内存中的静音样本，无收藏扫描、音频解码或画面绘制。内存列为打开时 Godot 静态内存增量，节点数在布局后统计。
@@ -648,6 +650,7 @@ run_perf test_log_age.gd
 run_perf test_log_filters.gd
 run_perf test_log_controls.gd
 run_perf test_gallery_listen.gd
+run_perf test_gallery_input.gd
 run_perf bench_listen.gd
 run_perf bench_listen.gd --scan-gallery
 run_perf test_history_navigation.gd --stress-history-lookup
@@ -720,6 +723,7 @@ run_window() {
 }
 run_window bench_title_idle.gd 640 480
 run_window test_joypad_disconnect.gd 800 600
+run_window test_gallery_input.gd 800 600
 run_window test_capture_window.gd 640 480
 run_window test_capture_window.gd 1280 720
 ```

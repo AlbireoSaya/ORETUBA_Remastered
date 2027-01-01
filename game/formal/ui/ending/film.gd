@@ -4,6 +4,7 @@ const Edge=preload("res://fast/last_frame.gd")
 signal decision(retry: bool)
 const D=preload("res://formal/ui/ending/paper.gd")
 const H=preload("res://formal/ui/h12.gd")
+const Bindings := preload("res://system/bindings.gd")
 const Library=preload("res://formal/ui/ending/library.gd")
 const Movie=preload("res://formal/presentation_movie.gd")
 var with_photo:=false
@@ -246,6 +247,8 @@ func _decide(retry:bool) -> void:
 
 func handle_input(event:InputEvent) -> bool:
 	if _leaving:return true
+	if event.is_canceled() or (event is InputEventKey and not Bindings.shortcut_event(event)):
+		return _story_ending
 	if _failed:
 		if _story_ending:
 			if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_RIGHT:
