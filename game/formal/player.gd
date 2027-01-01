@@ -346,6 +346,7 @@ func accept_title_data(work: RefCounted) -> void:
 
 
 func _enter_tree() -> void:
+	H12.install_theme()
 	Input.joy_connection_changed.connect(_joy_connection_changed)
 
 

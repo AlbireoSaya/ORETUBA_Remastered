@@ -56,7 +56,13 @@ func _matches_face(key: String, face: Font) -> bool:
 
 
 func _run() -> void:
-	var ok := _matches_face("sans", H.sans())
+	# Loading scripts for export or on a worker must not replace the authored
+	# styles. The first panel installs the runtime theme on the main thread.
+	var theme := H.GAME_THEME
+	var ok := not theme.has_stylebox("panel", "TooltipPanel")
+	if not ok:
+		printerr("Runtime tooltip already installed before any UI was built")
+	ok = _matches_face("sans", H.sans()) and ok
 	var body := H.GAME_THEME.default_font as SystemFont
 	# A missing font should keep its own fallback list. If a game font is
 	# installed, a second request for that family should not load it again.
@@ -78,11 +84,15 @@ func _run() -> void:
 		left.add_child(direct)
 		right.add_child(staged)
 		staged.prepare_layout()
+		var tooltip := theme.get_stylebox("panel", "TooltipPanel")
+		ok = ok and theme.has_stylebox("panel", "TooltipPanel") and theme.get_font("font", "TooltipLabel") == H.sans()
+		ok = ok and staged.theme.get_font("font", "TooltipLabel") == H.sans()
 		staged.prepare_layout()
 		ok = _matches_face(panel, staged.theme.default_font) and ok
 		root.add_child(left)
 		root.add_child(right)
 		await process_frame
+		ok = ok and theme.get_stylebox("panel", "TooltipPanel") == tooltip
 		ok = _same(direct, staged) and ok
 		for instance in [direct, staged]:
 			if panel == "storage":

@@ -186,7 +186,7 @@ func _open_chooser(folder: bool) -> void:
 		_chooser.access = FileDialog.ACCESS_USERDATA if OS.has_feature("mobile") else FileDialog.ACCESS_FILESYSTEM
 		if OS.has_feature("mobile"):
 			_chooser.current_dir = "user://"
-		_chooser.theme = preload("res://formal/ui/h12.gd").GAME_THEME
+		_chooser.theme = preload("res://formal/ui/h12.gd").install_theme()
 		_chooser.dir_selected.connect(func(path: String): _picked(true, PackedStringArray([path]), 0, true))
 		_chooser.files_selected.connect(func(paths: PackedStringArray): _picked(true, paths, 0, false))
 		_chooser.canceled.connect(func(): _selecting = false)

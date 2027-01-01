@@ -32,6 +32,7 @@ var _master_audio := WindowSettings.MasterVolume.new()
 
 
 func _enter_tree() -> void:
+	preload("res://formal/ui/h12.gd").install_theme()
 	Input.joy_connection_changed.connect(_opening.joy_connection_changed)
 	_opening.request_resources()
 

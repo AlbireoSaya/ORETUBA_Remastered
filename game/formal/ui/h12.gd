@@ -14,11 +14,15 @@ static var _icons := {}
 static var reduced := false
 static var contrast := false
 
-# The title and the player load the same resource. Install once, before either
-# scene is ready, so engine-created tooltip windows and nested menus inherit it.
+# The title and player use the same resource. Apply runtime styles on entry,
+# never while a worker is loading the theme or a build is exporting it.
 const GAME_THEME := preload("res://formal/ui/game_theme.tres")
+static var _theme_installed := false
 
-static func _static_init() -> void:
+static func install_theme() -> Theme:
+	if _theme_installed:
+		return GAME_THEME
+	_theme_installed = true
 	var tip := box(PAPER,Color("#86bbd8"),1,4,5)
 	tip.border_width_left = 4
 	tip.content_margin_left = 15
@@ -66,6 +70,7 @@ static func _static_init() -> void:
 			GAME_THEME.set_icon(name,"PopupMenu",svg(art,18,18,"0 0 24 24"))
 			GAME_THEME.set_icon(name+"_disabled","PopupMenu",svg('<g opacity=".45">%s</g>' % art,18,18,"0 0 24 24"))
 	_default_controls()
+	return GAME_THEME
 
 static func _default_controls() -> void:
 	var idle := box(PAPER,Color("#91a9b9"),1,3,2)
@@ -355,6 +360,7 @@ static func sheet(node:ColorRect, variant:int, base:Color, border:float, band:fl
 	return mat
 
 static func paper(parent:Control,rules:bool = true) -> Control:
+	install_theme()
 	# Preferences and Storage keep a local default face/size, which Godot
 	# resolves ahead of the ancestor's explicit TooltipLabel font settings.
 	if parent.theme and parent.theme != GAME_THEME:
