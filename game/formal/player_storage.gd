@@ -35,6 +35,13 @@ static var _legacy_profile_cache: Dictionary = {}
 const VERIFIED_REVISION_LIMIT := 32
 const VERIFIED_WIRE_LIMIT := 2 * 1024 * 1024
 const VERIFIED_WIRE_BUDGET := 16 * 1024 * 1024
+# A staged write proves the exact bytes, not that the serialized payload
+# will be admitted by the reader (notably during legacy conversion).
+class Revision:
+	var wire := PackedByteArray()
+	var parsed := false
+
+
 static var _verified_revisions: Dictionary = {}
 static var _verified_wire_bytes := 0
 # Keep the last rejected payload per path until the path has a different
@@ -517,7 +524,7 @@ static func _read_candidate(candidate: Dictionary, root: String, custody: Dictio
 	if plan.get(CORRUPT_HISTORY) == true or not _valid_history_container(payload, true, plan):
 		_remember_rejected(candidate)
 		return {}
-	_remember_readable(candidate, compressed)
+	_cache_revision(candidate, compressed, true)
 	if prepare:
 		if plan.has("admitted_prefix") and plan.get("rows") is Rows:
 			var blocks: Array = plan.rows.legacy_block_hints()
@@ -572,29 +579,37 @@ static func _readability_key(candidate: Dictionary) -> String:
 # Call under _verified_revisions_mutex.
 static func _forget_readable(key: String) -> void:
 	if _verified_revisions.has(key):
-		_verified_wire_bytes -= _verified_revisions[key].size()
+		_verified_wire_bytes -= _verified_revisions[key].wire.size()
 		_verified_revisions.erase(key)
 
 
-# Only retain small, private buffers already read and authenticated in
-# full. An empty buffer keeps the parser result but requires a fresh hash.
-static func _remember_readable(candidate: Dictionary, wire: PackedByteArray) -> void:
+# Retain small, private buffers authenticated in full. Losing the
+# bytes forces a fresh hash, even if the parser result is still known.
+static func _cache_revision(candidate: Dictionary, wire: PackedByteArray, parsed: bool) -> void:
 	var key := _readability_key(candidate)
 	if wire.size() > VERIFIED_WIRE_LIMIT:
+		if not parsed:
+			return
 		wire = PackedByteArray()
 	_verified_revisions_mutex.lock()
-	if not _verified_revisions.has(key):
+	if _verified_revisions.has(key):
+		if parsed:
+			_verified_revisions[key].parsed = true
+	else:
 		if _verified_revisions.size() == VERIFIED_REVISION_LIMIT:
 			_forget_readable(_verified_revisions.keys()[0])
 		# Drop the oldest buffers first. A bank larger than the byte
 		# budget must not force every subsequent scan to parse it again.
 		if wire.size() > VERIFIED_WIRE_BUDGET - _verified_wire_bytes:
-			for old: String in _verified_revisions:
-				_verified_wire_bytes -= _verified_revisions[old].size()
-				_verified_revisions[old] = PackedByteArray()
+			for old: Revision in _verified_revisions.values():
+				_verified_wire_bytes -= old.wire.size()
+				old.wire = PackedByteArray()
 				if wire.size() <= VERIFIED_WIRE_BUDGET - _verified_wire_bytes:
 					break
-		_verified_revisions[key] = wire
+		var entry := Revision.new()
+		entry.wire = wire
+		entry.parsed = parsed
+		_verified_revisions[key] = entry
 		_verified_wire_bytes += wire.size()
 	_verified_revisions_mutex.unlock()
 
@@ -624,15 +639,18 @@ static func _can_read_revision(candidate: Dictionary) -> bool:
 	var key := _readability_key(candidate)
 	_verified_revisions_mutex.lock()
 	var rejected: bool = _rejected_revisions.get(candidate.path) == key
-	var verified: Variant = _verified_revisions.get(key)
+	var entry: Revision = _verified_revisions.get(key)
+	var verified := entry.wire if entry != null else PackedByteArray()
+	var parsed := entry != null and entry.parsed
 	_verified_revisions_mutex.unlock()
 	if rejected:
 		return false
-	if verified != null and not verified.is_empty():
-		return compressed == verified
-	if _digest(compressed) != candidate.hash:
+	if not verified.is_empty():
+		if compressed != verified:
+			return false
+	elif _digest(compressed) != candidate.hash:
 		return false
-	if verified != null:
+	if parsed:
 		return true
 	var binary := _decoded_payload(candidate, compressed)
 	if compressed.size() > VERIFIED_WIRE_LIMIT:
@@ -643,7 +661,7 @@ static func _can_read_revision(candidate: Dictionary) -> bool:
 	if payload.is_empty() or not _valid_history_container(payload, true):
 		_remember_rejected(candidate)
 		return false
-	_remember_readable(candidate, compressed)
+	_cache_revision(candidate, compressed, true)
 	return true
 
 
@@ -828,6 +846,9 @@ static func _write_revision(key: String, payload: Dictionary, summary: Dictionar
 	if DirAccess.rename_absolute(temporary, destination) != OK:
 		DirAccess.remove_absolute(temporary)
 		return false
+	if is_player_slot(key):
+		staged.header.path = destination
+		_cache_revision(staged.header, binary, false)
 	if not staged.digest.is_empty():
 		var committed := _generation(PROFILE_KEY, staged.header, false)
 		committed.path = destination

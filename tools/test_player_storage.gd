@@ -18,7 +18,7 @@ func _initialize() -> void:
 		return
 	_hub.ui = {"values": {"quick_count": 3}}
 	var ok := true
-	for check: Callable in [_ties, _recovery, _rotation, _domains, _staged]:
+	for check: Callable in [_ties, _recovery, _rotation, _domains, _staged, _pending]:
 		if not check.call():
 			printerr("FAIL storage ", check.get_method())
 			ok = false
@@ -162,12 +162,34 @@ func _staged() -> bool:
 	return _damage(path, false) and Store._verify_staged_file(path, encoded, payload, false).is_empty()
 
 
+func _pending() -> bool:
+	# The writer's own bytes must still be decoded once. A malformed
+	# legacy container is a valid Variant with an unreadable history.
+	var bad := {"history": {"schema": Store.LegacyNavigation.LEGACY_SCHEMA, "rows": "broken"}}
+	var key := "slot-68"
+	if not Store.write(key, bad):
+		return false
+	var header := Store._read_metadata(Store._path(key, "a"))
+	var cache := Store._readability_key(header)
+	var entries := Store._verified_revisions
+	if not entries.has(cache) or entries[cache].parsed or entries[cache].wire.is_empty() \
+			or not Store.metadata(key, MODE, false).is_empty() or not Store._is_rejected_revision(header) or entries.has(cache):
+		return false
+	key = "slot-69"
+	if not _put(key, 8):
+		return false
+	header = Store._read_metadata(Store._path(key, "a"))
+	cache = Store._readability_key(header)
+	return entries.has(cache) and not entries[cache].parsed and Store.metadata(key, MODE, false).get("sequence") == 1 \
+			and entries[cache].parsed and _bounded()
+
+
 func _bounded() -> bool:
 	var used := 0
-	for buffer: PackedByteArray in Store._verified_revisions.values():
-		if buffer.size() > Store.VERIFIED_WIRE_LIMIT:
+	for entry: Store.Revision in Store._verified_revisions.values():
+		if entry.wire.size() > Store.VERIFIED_WIRE_LIMIT:
 			return false
-		used += buffer.size()
+		used += entry.wire.size()
 	return used == Store._verified_wire_bytes and used <= Store.VERIFIED_WIRE_BUDGET \
 		and Store._verified_revisions.size() <= Store.VERIFIED_REVISION_LIMIT
 
@@ -191,9 +213,9 @@ func _check_cache() -> bool:
 		if i == 70:
 			first = last
 	var entries := Store._verified_revisions
-	if entries.has(Store._readability_key(first)) or entries[Store._readability_key(last)].is_empty():
+	if entries.has(Store._readability_key(first)) or entries[Store._readability_key(last)].wire.is_empty():
 		return false
-	if not entries[Store._readability_key(Store._read_metadata(Store._path("slot-80", "a")))].is_empty():
+	if not entries[Store._readability_key(Store._read_metadata(Store._path("slot-80", "a")))].wire.is_empty():
 		return false
 	for key in ["slot-80", "slot-109"]:
 		if not _damage(Store._path(key, "a"), false) or not Store.metadata(key, MODE, false).is_empty():
@@ -204,7 +226,7 @@ func _check_cache() -> bool:
 	if not Store.write("slot-110", {"data": noise}):
 		return false
 	var large := Store.metadata("slot-110", MODE, false)
-	if large.is_empty() or not entries[Store._readability_key(large)].is_empty() or not _bounded():
+	if large.is_empty() or not entries[Store._readability_key(large)].wire.is_empty() or not _bounded():
 		return false
 	print("Verified revision cache ", entries.size(), " entries, ", Store._verified_wire_bytes, " bytes")
 	return _damage(large.path, false) and Store.metadata("slot-110", MODE, false).is_empty()

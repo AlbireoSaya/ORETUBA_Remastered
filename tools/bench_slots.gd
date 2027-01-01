@@ -29,11 +29,43 @@ func _initialize() -> void:
 		return
 	_hub.ui = {"values": {"quick_count": 12}}
 	var data := Crypto.new().generate_random_bytes(SIZE)
-	var ok := data.size() == SIZE and _measure(data, 1) and _measure(data, 2)
+	var ok := data.size() == SIZE
+	if "--rotate-writes" in OS.get_cmdline_user_args():
+		ok = ok and _rotate(data)
+	else:
+		ok = ok and _measure(data, 1) and _measure(data, 2)
 	_hub.free()
 	if not ok:
 		printerr("Unexpected storage result")
 	quit(0 if ok else 1)
+
+
+# One quick save each turn, one automatic save every other turn. By the
+# third lap both revisions exist. Include actual writes and measure the
+# next scan after changing just one slot, then verify every final payload.
+func _rotate(data: PackedByteArray) -> bool:
+	for turn in 36:
+		for bank in [2, 1]:
+			if bank == 2 and turn % 2 != 0:
+				continue
+			var n: int = turn >> 1 if bank == 2 else turn
+			var count := 6 if bank == 2 else 12
+			var generation := floori(n / float(count)) + 1
+			var expected := _hub._bank_key(bank, n % count)
+			var start := Time.get_ticks_usec()
+			var cell := _hub._pick([bank], true)
+			var picked := Time.get_ticks_usec()
+			if cell != expected or not Store.write(cell, {"n": n, "payload": data}, {"saved_msec": 1000 + n}):
+				return false
+			var end := Time.get_ticks_usec()
+			print("TURN", bank, generation, " ", JSON.stringify({"total": (end - start) / 1000.0,
+				"pick": (picked - start) / 1000.0, "write": (end - picked) / 1000.0}))
+	for bank in [2, 1]:
+		var count := 6 if bank == 2 else 12
+		for i in count:
+			if Store.read(_hub._bank_key(bank, i)) != {"n": 2 * count + i, "payload": data}:
+				return false
+	return true
 
 
 func _measure(data: PackedByteArray, generation: int) -> bool:
