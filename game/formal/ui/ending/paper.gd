@@ -124,6 +124,11 @@ static func rule(parent:Control,x:float,y:float,width:float,dashed:=false,color:
 
 
 static func color_button(b:Button,normal:Color,hover:=H.RED) -> void:
+	b.begin_bulk_theme_override()
+	_apply_colors(b,normal,hover)
+	b.end_bulk_theme_override()
+
+static func _apply_colors(b:Button,normal:Color,hover:Color) -> void:
 	for state:String in ["normal","hover","pressed","hover_pressed","focus","disabled"]:
 		var color:=hover if state in ["hover","pressed","hover_pressed"] else normal
 		if state=="disabled":color.a*=.45
@@ -132,9 +137,11 @@ static func color_button(b:Button,normal:Color,hover:=H.RED) -> void:
 
 static func control(parent:Control,text:String,bounds:Rect2,callback:Callable,glyph:="",px:=22,tint:=H.INK,hot:=H.RED,fill:=Color.TRANSPARENT) -> Button:
 	var b:=action(parent,text,bounds,callback,"flat",glyph,px)
+	b.begin_bulk_theme_override()
 	for state:String in ["normal","hover","pressed","hover_pressed","disabled"]:
 		b.add_theme_stylebox_override(state,H.box(fill if state in ["hover","pressed","hover_pressed"] else Color.TRANSPARENT,Color.TRANSPARENT,0,0))
-	color_button(b,tint,hot)
+	_apply_colors(b,tint,hot)
+	b.end_bulk_theme_override()
 	return b
 
 static func tool(parent:Control,bounds:Rect2,callback:Callable,glyph:String,hint:String,tint:=H.INK,px:=24,hot:=H.RED) -> Button:
@@ -158,10 +165,12 @@ static func tab(parent:Control,caption:String,bounds:Rect2,fn:Callable,selected:
 
 static func rail(b:Button,selected:bool,shelf:=false) -> void:
 	b.set_meta("ui_tone","page")
+	b.begin_bulk_theme_override()
 	for state:String in ["normal","hover","pressed","hover_pressed","disabled"]:
 		var bg:=Color("#d9f2ff99") if state in ["hover","pressed","hover_pressed"] else Color.TRANSPARENT
 		var style:=H.box(Color("#cceaff") if selected and shelf else bg,Color.TRANSPARENT,0,4)
 		b.add_theme_stylebox_override(state,style)
+	b.end_bulk_theme_override()
 	if selected and not shelf:
 		var paint:=gradient(b,Rect2(Vector2.ZERO,b.size),Color("#cceaff"),Color("#d9f2ff00"))
 		paint.texture.width=240

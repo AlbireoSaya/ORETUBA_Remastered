@@ -556,12 +556,14 @@ func _quick(name_key:String,caption:String,x:float,width:float,fn:Callable,glyph
 	button.set_meta("ui_tone","page")
 	button.tooltip_text=hint
 	button.accessibility_name=caption+("，已选中" if on else "")
+	button.begin_bulk_theme_override()
 	button.add_theme_constant_override("h_separation",7)
 	_outline(button,8)
 	for state:String in ["normal","hover","pressed","hover_pressed"]:
 		var active:=state!="normal"
 		var fill:=Color(tone,.15 if active else .09) if on or active else Color.TRANSPARENT
 		button.add_theme_stylebox_override(state,H.box(fill,Color(tone,.32) if on else Color.TRANSPARENT,1,6))
+	button.end_bulk_theme_override()
 	return button
 
 func _footer(view:Dictionary) -> void:
@@ -705,6 +707,7 @@ func _album() -> void:
 
 func _tile(bounds:Rect2,fn:Callable) -> Button:
 	var tile:=D.control(_content,"",bounds,fn)
+	tile.begin_bulk_theme_override()
 	_outline(tile,12)
 	tile.pivot_offset=bounds.size*.5
 	for state:String in ["normal","hover","pressed","hover_pressed","disabled"]:
@@ -712,6 +715,7 @@ func _tile(bounds:Rect2,fn:Callable) -> Button:
 		var style:=H.box(Color.WHITE,H.RED if hot else Color("#bad1e296"),2 if hot else 1,10,5)
 		style.shadow_color=Color("#18456717")
 		tile.add_theme_stylebox_override(state,style)
+	tile.end_bulk_theme_override()
 	if fn.is_valid():
 		tile.mouse_entered.connect(_lift.bind(tile,bounds.position.y,true))
 		tile.mouse_exited.connect(_lift.bind(tile,bounds.position.y,false))

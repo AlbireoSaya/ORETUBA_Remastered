@@ -3,6 +3,7 @@ extends SceneTree
 ## reports the old notification count for a comparison run.
 const H = preload("res://formal/ui/h12.gd")
 const UI = preload("res://system/system_ui.gd")
+const Paper := preload("res://formal/ui/ending/paper.gd")
 const STATES := ["normal", "disabled", "hover", "pressed", "hover_pressed", "focus"]
 
 var _changes := 0
@@ -72,6 +73,16 @@ func _run() -> void:
 	slider.value = 43
 	_watch(slider, UI.style_slider.bind(slider), "slider")
 	_check(slider.get_theme_icon("grabber") == slider.rest_thumb, "slider normal")
+	var gallery := Paper.control(canvas, "Gallery", Rect2(276, 280, 225, 48), func(): pass, "heart")
+	_watch(gallery, Paper.color_button.bind(gallery, H.DEEP, H.RED), "gallery/colors")
+	_watch(gallery, Paper.rail.bind(gallery, true, true), "gallery/rail")
+	for state: String in STATES:
+		var expected: Color = H.RED if state in ["hover", "pressed", "hover_pressed"] else H.DEEP
+		if state == "disabled":
+			expected.a *= .45
+		var suffix := "" if state == "normal" else "_" + state
+		_check(gallery.get_theme_color("font" + suffix + "_color").is_equal_approx(expected), "gallery text " + state)
+		_check(gallery.get_theme_color("icon_" + state + "_color").is_equal_approx(expected), "gallery icon " + state)
 	for text in [Label.new(), RichTextLabel.new()]:
 		canvas.add_child(text)
 		var rich := text is RichTextLabel
