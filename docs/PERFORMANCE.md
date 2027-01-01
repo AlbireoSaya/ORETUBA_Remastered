@@ -437,6 +437,7 @@ run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
 run_perf bench_slots.gd
 run_perf bench_slots.gd --rotate-writes
+run_perf bench_slots.gd --page-turns
 run_perf test_arrival.gd
 run_perf test_startup_catalogs.gd
 run_perf test_title_exit.gd --early

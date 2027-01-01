@@ -28,6 +28,9 @@ func _initialize() -> void:
 		quit(2)
 		return
 	_hub.ui = {"values": {"quick_count": 12}}
+	if "--page-turns" in OS.get_cmdline_user_args():
+		_pages.call_deferred()
+		return
 	var data := Crypto.new().generate_random_bytes(SIZE)
 	var ok := data.size() == SIZE
 	if "--rotate-writes" in OS.get_cmdline_user_args():
@@ -37,6 +40,57 @@ func _initialize() -> void:
 	_hub.free()
 	if not ok:
 		printerr("Unexpected storage result")
+	quit(0 if ok else 1)
+
+
+# Exercise real A/B files and the complete grid, including the thumbnail
+# and the verified latest marker. Keep writes and drawing out of the timer.
+func _pages() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 4173
+	var pixels := PackedByteArray()
+	pixels.resize(480 * 360 * 3)
+	for i in pixels.size():
+		pixels[i] = rng.randi() & 255
+	var image := Image.create_from_data(480, 360, false, Image.FORMAT_RGB8, pixels)
+	var jpeg := image.save_jpg_to_buffer(0.56)
+	var data := Crypto.new().generate_random_bytes(24 * 1024)
+	var ok := data.size() == 24 * 1024 and not jpeg.is_empty()
+	for lap in 2:
+		for i in 120:
+			ok = ok and Store.write(Store.slot_key(i + 1), {"index": i, "data": data},
+				{"thumbnail": jpeg, "line": "sample", "saved_msec": 1000 * (lap + 1) + i})
+	var grid := preload("res://formal/ui/storage.tscn").instantiate()
+	var ui := preload("res://formal/ui/player_ui.gd").new()
+	ui.host = preload("res://formal/player.gd").new()
+	ui.host._all_ages = false
+	ui.values = {"quick_count": 12, "remember_page": false}
+	ui.storage = grid
+	_hub.ui = ui
+	grid.hub = _hub
+	root.add_child(grid)
+	grid.bind_numbered_slots(ui._record, Callable())
+	for page in 20:
+		var start := Time.get_ticks_usec()
+		if page == 0:
+			grid.open_storage("load", [])
+		else:
+			grid._change_page(1)
+		var elapsed := Time.get_ticks_usec() - start
+		print("OPEN" if page == 0 else "TURN", " ", JSON.stringify({"ms": elapsed / 1000.0, "bytes": jpeg.size()}))
+		ok = ok and grid._newest == 119 and grid.selected_slot() == page * 6
+		for i in range(page * 6, page * 6 + 6):
+			var record: Dictionary = grid._slots[i]
+			ok = ok and record.get("sequence") == 2 and record.get("saved_msec") == 2000 + i \
+				and record.get("texture") is Texture2D and record.texture.get_width() == 480
+		await process_frame
+	grid.close()
+	grid.free()
+	ui.host.free()
+	ui.free()
+	_hub.free()
+	if not ok:
+		printerr("Unexpected page contents")
 	quit(0 if ok else 1)
 
 
