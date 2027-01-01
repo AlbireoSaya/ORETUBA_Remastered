@@ -936,10 +936,14 @@ func _play_movie(key:String,with_photo:bool) -> void:
 	else:_resume()
 
 func _listen() -> void:
+	var from_history := _resume_history
+	_resume_history = false
 	if _tab=="voice" and not _voices_ready:
 		_status.text="正在读取收藏语音…"
-		_build_voice_list()
-		return
+		# Finish this tab in place. Rebuilding the whole page would also
+		# steal focus from anyone who moved it during a long scan.
+		if not await _build_voice_list():
+			return
 	var list:Array=[]
 	if _tab=="music":
 		var added:={}
@@ -963,51 +967,65 @@ func _listen() -> void:
 	else:
 		_hint("quill","这里只显示带有语音的收藏。")
 		var history:=D.control(_content,"查看收藏台词",Rect2(1052,894,179,44),_favorite_history,"mail",18)
-		if _resume_history:
+		history.name = "FavoriteHistory"
+		var current := get_viewport().gui_get_focus_owner()
+		if from_history and (current == null or current == _restore_focus or not _content.is_ancestor_of(current)):
 			_restore_focus=history
-			_resume_history=false
+			D.start_focus(history)
 
 func _favorite_history() -> void:
 	if is_instance_valid(_host):
-		_sound.stop()
 		_host._ui.show_favorite_history()
-		if not visible:visibility_changed.connect(_history_returned,CONNECT_ONE_SHOT)
+		# The host can refuse navigation while a profile switch is busy.
+		if not visible:
+			_sound.stop()
+			visibility_changed.connect(_history_returned,CONNECT_ONE_SHOT)
 
 func _history_returned() -> void:
 	if _tab!="voice" or not visible:return
-	_resume_history=true
 	_voices_ready=false
 	_voice_entries=[]
-	_refresh.call_deferred()
+	_scan += 1
+	_reopen_history.call_deferred(_scan)
 
-func _build_voice_list() -> void:
+
+func _reopen_history(epoch: int) -> void:
+	if epoch != _scan or _tab != "voice" or not visible:
+		return
+	_resume_history = true
+	_refresh()
+
+func _build_voice_list() -> bool:
 	_scan+=1
 	var epoch:=_scan
 	var results:=[]
 	var keys:={}
 	if is_instance_valid(_host) and not _host._ui.favorites.is_empty():
 		var nav=_host._navigation
+		var budget:=Time.get_ticks_msec()
 		for prelude:bool in [false,true]:
 			var positions:Variant=nav._history.favorite_positions(_host._ui.favorites,prelude)
 			var length:int=nav._history.prelude_log_size() if prelude else nav.history_size()
 			if positions!=null:length=positions.size()
-			var budget:=Time.get_ticks_msec()
 			for cursor in range(length-1,-1,-1):
 				var i:int=positions[cursor] if positions!=null else cursor
 				if Time.get_ticks_msec()-budget>7:
 					await get_tree().process_frame
-					if _scan!=epoch or _tab!="voice" or not visible:return
+					if _scan!=epoch or _tab!="voice" or not visible:return false
 					budget=Time.get_ticks_msec()
 				var row:Dictionary=nav._age_log_row(i,prelude)
 				var key:=str(row.get("favorite_key",""))
 				if key.is_empty() or not _favorite(key) or keys.has(key) or not row.has("id"):continue
 				var item:Dictionary={"id":key,"row_id":row.id,"speaker":row.get("speaker",""),"text":row.get("text",""),"prelude":prelude}
 				if _resolve_voice(item).is_empty():continue
+				# Charge line breaking to the same frame budget as the scan.
+				# This is private display data, discarded on history changes.
+				item["voice_height"] = Audio.voice_height(item)
 				results.append(item)
 				keys[key]=true
 	_voice_entries=results
 	_voices_ready=true
-	if visible and _tab=="voice":_refresh()
+	return true
 
 func _resolve_voice(row:Dictionary) -> Dictionary:
 	var nav=_host._navigation

@@ -29,22 +29,38 @@ class TestNav extends "res://formal/navigation.gd":
 
 class TestGallery extends "res://gallery/gallery.gd":
 	var silent_visit := ""
+	var slow_lookup := false
 
 	func _resolve_voice(row: Dictionary) -> Dictionary:
+		if slow_lookup:
+			# Force the next lookup past the frame budget even on fast PCs.
+			slow_lookup = false
+			OS.delay_msec(10)
 		return {} if row.row_id == silent_visit else {"present": true}
 
 	func _refresh() -> void:
-		pass
+		if _tab == "voice":
+			super()
+
+
+class TestUI:
+	var _history_from_gallery := true
+	var favorites := {}
+	var open_log := Callable()
+
+	func show_favorite_history() -> void:
+		if open_log.is_valid():
+			open_log.call()
 
 
 class TestHost:
 	var _navigation: TestNav
-	var _ui := {"_history_from_gallery": true, "favorites": {}}
+	var _ui := TestUI.new()
 
 
 class TestHub:
 	var host: TestHost
-	var ui: Dictionary
+	var ui: TestUI
 
 	func wheel_scale() -> float:
 		return 1.0
@@ -173,5 +189,45 @@ func _check_gallery() -> bool:
 	var rows := gallery._voice_entries
 	var ok: bool = gallery._voices_ready and _nav.reads == 5 and rows.size() == 2 \
 		and rows[0].row_id == _nav._history.log_row_id(2) and rows[1].row_id == "earlier"
+	ok = ok and int(rows[0].get("voice_height", 0)) >= 105 and await _gallery_switches(gallery)
 	gallery.free()
 	return ok
+
+
+func _gallery_switches(gallery: TestGallery) -> bool:
+	gallery.slow_lookup = true
+	gallery.open_gallery()
+	if gallery._voices_ready:
+		return false
+	gallery._tab_click("music")
+	for frame in 3:
+		await process_frame
+	if gallery._voices_ready or not gallery._sound._rows.is_empty():
+		return false
+	gallery.slow_lookup = true
+	gallery._tab_click("voice")
+	var tab := gallery._content.get_node("Tab_voice")
+	for frame in 5:
+		await process_frame
+	if not is_instance_valid(tab) or gallery._sound._rows.size() != 2:
+		return false
+	# A blocked request must leave the player and its controls intact.
+	gallery._favorite_history()
+	if not gallery.visible or gallery._sound._rows.size() != 2:
+		return false
+	_host._ui.open_log = gallery.hide
+	gallery._favorite_history()
+	if gallery.visible or not gallery._sound._rows.is_empty():
+		return false
+	gallery.show()
+	for frame in 5:
+		await process_frame
+	var back := gallery._content.get_node_or_null("FavoriteHistory")
+	if back == null or root.gui_get_focus_owner() != back:
+		return false
+	gallery._favorite_history()
+	gallery.show()
+	gallery.close()
+	for frame in 3:
+		await process_frame
+	return not gallery._voices_ready and gallery._content.get_child_count() == 0

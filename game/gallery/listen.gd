@@ -54,7 +54,6 @@ func stop() -> void:
 	set_process(false)
 	_index=-1
 	_rows=[]
-	_labels.clear()
 	if is_instance_valid(_list):
 		_list.retire()
 	_list = null
@@ -64,7 +63,14 @@ var _duration:Label
 var _scroll:ScrollContainer
 var _angle:=0.
 var _list: ListenWindow
-var _labels := PackedStringArray()
+
+
+static func _voice_text(row: Dictionary) -> String:
+	return str(row.get("text", "")).replace("\n", " ")
+
+
+static func voice_height(row: Dictionary) -> int:
+	return ListenWindow.Row.voice_height(_voice_text(row))
 
 func _track(index:int) -> String:
 	if index<0 or index>=_rows.size():return "—"
@@ -85,7 +91,6 @@ func _draw_list() -> void:
 		_list.retire()
 	_scroll=null
 	_list = null
-	_labels.clear()
 	D.clear(_sheet)
 	var voice:=_mode=="voice"
 	var x:=49 if voice else 607
@@ -123,9 +128,9 @@ func _draw_list() -> void:
 	for row: Dictionary in _rows:
 		var height := TRACK_HEIGHT
 		if voice:
-			var text := str(row.get("text", "")).replace("\n", " ")
-			height = ListenWindow.Row.voice_height(text)
-			_labels.append(text)
+			height = int(row.get("voice_height", 0))
+			if height <= 0:
+				height = voice_height(row)
 		edges.append(edges[-1] + height)
 	_list = ListenWindow.new()
 	var selected := _index if _player.stream != null else -1
@@ -140,7 +145,7 @@ func _build_row(panel: ListenWindow.Row, idx: int) -> void:
 		panel.install(_mode == "voice", _choose, _star)
 	panel.bind_entry(idx, _keep.call(row.id))
 	if _mode == "voice":
-		panel.voice_line(str(row.speaker), _labels[idx])
+		panel.voice_line(str(row.speaker), _voice_text(row))
 	else:
 		panel.track(_track(idx), _clock(_length(idx)), " / ".join(row.sources))
 	panel.highlight(idx == _index, idx == _index and _active())

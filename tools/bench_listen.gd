@@ -13,6 +13,12 @@ func _run() -> void:
 	if AudioServer.get_driver_name() != "Dummy":
 		quit(2)
 		return
+	if "--scan-gallery" in OS.get_cmdline_user_args():
+		var passed := true
+		for count in [8, 64, 256, 1024]:
+			passed = await _gallery(count) and passed
+		quit(0 if passed else 1)
+		return
 	# Warm up the UI font and icon caches before the measured lists.
 	var ok := await _measure(8, "voice", false) and await _measure(8, "music", false)
 	for count in [64, 256, 1024]:
@@ -79,5 +85,72 @@ func _measure(count: int, mode: String, report: bool) -> bool:
 	listen.stop()
 	panel.free()
 	for frame in 2:
+		await process_frame
+	return ok
+
+
+# Supply already authorized rows and take the full-scan path. Measure the
+# gallery shell, wrapping and list binding without reading any real history.
+class Archive:
+	var rows := []
+	var _ui := {"favorites": {}}
+	var _history:
+		get: return self
+	var _navigation:
+		get: return self
+
+	func favorite_positions(_marks, _prelude): return null
+	func history_size() -> int: return rows.size()
+	func prelude_log_size() -> int: return 0
+	func _age_log_row(i: int, _prelude: bool, _brief := false) -> Dictionary: return rows[i]
+
+
+class Gallery extends "res://gallery/gallery.gd":
+	var resolved_at := 0
+	var ready_at := 0
+
+	func _resolve_voice(_row: Dictionary) -> Dictionary:
+		resolved_at = Time.get_ticks_usec()
+		return {"available": true}
+
+	func _hint(symbol: String, text: String) -> void:
+		super(symbol, text)
+		ready_at = Time.get_ticks_usec()
+
+
+func _gallery(count: int) -> bool:
+	var archive := Archive.new()
+	for i in count:
+		var id := "sample" + str(i)
+		archive.rows.append({"id": id, "favorite_key": id, "speaker": "reader",
+			"text": "%d " % i + "示例文本 ".repeat(1 + i % 31)})
+		archive._ui.favorites[id] = true
+	var gallery := Gallery.new()
+	root.add_child(gallery)
+	gallery.bind_player(archive)
+	gallery._tab = "voice"
+	gallery.show()
+	var start := Time.get_ticks_usec()
+	gallery._refresh()
+	var first := Time.get_ticks_usec() - start
+	var frames := 0
+	while not gallery.ready_at and frames < 1000:
+		await process_frame
+		frames += 1
+	var ok := gallery.ready_at > 0 and gallery._voices_ready and gallery._sound._rows.size() == count
+	for frame in 3:
+		await process_frame
+	archive._ui.favorites.erase("sample2")
+	var removal := Time.get_ticks_usec()
+	gallery._sound.update_favorites()
+	removal = Time.get_ticks_usec() - removal
+	ok = ok and gallery._sound._rows.size() == count - 1
+	if count > 8:
+		print("SCAN" + str(count), " ", JSON.stringify({"switch_ms": first / 1000.0,
+			"finish_ms": (gallery.ready_at - gallery.resolved_at) / 1000.0, "frames": frames,
+			"wall_ms": (gallery.ready_at - start) / 1000.0, "remove_ms": removal / 1000.0}))
+	gallery.close()
+	gallery.free()
+	for frame in 3:
 		await process_frame
 	return ok
