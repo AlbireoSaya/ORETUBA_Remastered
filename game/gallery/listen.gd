@@ -9,7 +9,7 @@ const TRACK_HEIGHT=67
 const TRACKS_IN_VIEW=10
 var _rows:Array=[]
 var _host
-var _player:=AudioStreamPlayer.new()
+@onready var _player := AudioStreamPlayer.new()
 var _mode:=""
 var _sheet:Control
 var _loop:=0
@@ -43,8 +43,9 @@ func open(parent:Control,host,mode:String,rows:Array,keep:Callable,filter:Callab
 	_draw_list()
 
 func stop() -> void:
-	_player.stop()
-	_player.stream=null
+	if _player != null:
+		_player.stop()
+		_player.stream=null
 	_moving=false
 	set_process(false)
 	_index=-1

@@ -171,7 +171,6 @@ func _check_reader() -> bool:
 	var reader := Reader.new()
 	reader.host = ReaderHost.new()
 	reader.host._navigation = _nav
-	reader.reading_note.attach(_nav)
 	# Two histories with the same mode, length and final ID can still
 	# disagree on earlier steps. A UI cache must not cross this boundary.
 	for step in ["a", "b"]:

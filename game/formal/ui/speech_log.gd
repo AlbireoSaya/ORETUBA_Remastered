@@ -15,7 +15,7 @@ var older: Button
 var newer: Button
 var notice: Label
 var _has_voice: Callable
-var _voice := AudioStreamPlayer.new()
+@onready var _voice := AudioStreamPlayer.new()
 var _window: Dictionary = {}
 
 var search: LineEdit
@@ -427,7 +427,7 @@ func _add_voice_target(row: Control, id: String, speaker: String) -> void:
 
 func play_voice(stream: AudioStream, volume_db: float) -> void:
 	stop_voice()
-	if stream == null:
+	if stream == null or _voice == null:
 		return
 	# An audition has its own player and copy of the stream's loop settings.
 	var clip := stream.duplicate() as AudioStream
@@ -443,8 +443,9 @@ func stop_voice() -> void:
 	if is_instance_valid(_playing_label):
 		_playing_label.add_theme_color_override("default_color",H.INK)
 	_playing_label = null
-	_voice.stop()
-	_voice.stream = null
+	if _voice != null:
+		_voice.stop()
+		_voice.stream = null
 
 func _key_target(target: Control, select: Callable, row: Control = null) -> void:
 	target.focus_mode = FOCUS_ALL

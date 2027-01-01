@@ -3,6 +3,7 @@ const H := preload("res://formal/ui/h12.gd")
 const Notes := preload("res://formal/ui/h12_notes.gd")
 const Bindings := preload("res://system/bindings.gd")
 const Pages := preload("res://dialogue/h12_pages.gd")
+const ReadingNote := preload("res://formal/ui/h12_reading_note.gd")
 var host
 var ui
 var pages := Pages.new()
@@ -14,7 +15,7 @@ var _chapter_title := ""
 var _last_node := ""
 var _last_recall := false
 var boku := false
-var reading_note := preload("res://formal/ui/h12_reading_note.gd").new()
+var reading_note: ReadingNote
 var _note_identity := ""
 var _note_scene := ""
 var _note_boku := false
@@ -23,6 +24,7 @@ var _note_pointers := {}
 func attach(interface) -> void:
 	ui = interface
 	host = ui.host
+	reading_note = ReadingNote.new()
 	reading_note.attach(host._story)
 	reading_note.detail_requested.connect(_open_note_detail)
 	var window:Control = host._dialogue

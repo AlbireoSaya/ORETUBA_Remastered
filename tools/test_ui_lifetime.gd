@@ -1,0 +1,85 @@
+extends SceneTree
+## Cancelling a prepared scene must release its controls even if _ready()
+## never ran. Weak references also work in release builds without monitors.
+const SCENES := [
+	"dialogue/sidebar", "dialogue/speech_log", "formal/player", "formal/title_startup",
+	"formal/ui/preferences", "formal/ui/speech_log", "formal/ui/storage", "formal/ui/title",
+	"formal/ui/title_panel", "settings_overlay", "system/settings", "system/storage",
+]
+const OWNERS := {
+	"formal/navigation": ["_arrival"],
+	"gallery/listen": ["_player"],
+	"formal/ui/player_ui": ["system_hub", "feedback", "feedback_timer", "capture"],
+	"formal/ui/h12_reader": ["reading_note"],
+	"formal/ui/h12_reading_note": ["_measure", "_question"],
+	"formal/ui/h12_chapter": ["_card", "_passage"],
+	"formal/ui/h12_canvas": ["_first", "_last"],
+	"formal/ot_mirror_steam": ["_cover", "_backdrop"],
+	"gallery/gallery": [], "formal/ui/gallery": [],
+	"dialogue/dialogue_controls": ["_caption"], "system/reading_preview": ["bubble"],
+}
+
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+
+func _run() -> void:
+	quit(1)
+	var ok := true
+	for path: String in SCENES:
+		var fields := ["_voice"] if path == "formal/ui/speech_log" else []
+		ok = _discard(path + ".tscn", fields) and ok
+	for path: String in OWNERS:
+		ok = _discard(path + ".gd", OWNERS[path]) and ok
+	ok = _reading_note() and ok
+	print("UI lifetime ", "PASS" if ok else "FAIL", " detached cases ", SCENES.size() + OWNERS.size(), " x 3")
+	if ok:
+		quit(0)
+
+
+func _discard(path: String, fields: Array) -> bool:
+	var resource := load("res://" + path)
+	if resource == null:
+		return false
+	var before := int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
+	var refs: Array[WeakRef] = []
+	for i in 3:
+		var instance: Object = resource.instantiate() if resource is PackedScene else resource.new()
+		refs.append(weakref(instance))
+		for field: String in fields:
+			if instance.get(field) is Node:
+				refs.append(weakref(instance.get(field)))
+		if instance is Node:
+			instance.free()
+		instance = null
+	var delta := int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) - before
+	if delta or refs.any(func(ref: WeakRef): return ref.get_ref() != null):
+		printerr("Retained controls in ", path, " orphan delta ", delta)
+		return false
+	return true
+
+
+func _reading_note() -> bool:
+	var parent := Control.new()
+	root.add_child(parent)
+	var note := preload("res://formal/ui/h12_reading_note.gd").new()
+	var requests: Array[String] = []
+	note.detail_requested.connect(func(value: String): requests.append(value))
+	note.attach(parent)
+	note.configure({"note_fade": false, "note_interval": 0.25})
+	note.present("first")
+	note._question.button_down.emit()
+	note.present("one\ntwo\nthree")
+	note._question.pressed.emit()
+	var ok := requests.is_empty() and note._current == 0 and note._pages.size() == 2
+	note._question.button_down.emit()
+	note._question.pressed.emit()
+	note._process(0.14)
+	note._process(0.14)
+	ok = ok and requests == ["one\ntwo\nthree"] and note._current == 1
+	note._process(0.14)
+	note._process(0.14)
+	ok = ok and not note.visible and not note.is_processing()
+	parent.free()
+	return ok and not is_instance_valid(note)

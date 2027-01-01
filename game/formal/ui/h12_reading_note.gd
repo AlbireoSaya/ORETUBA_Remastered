@@ -30,6 +30,10 @@ var _width:=308.
 var _fade:=true
 var _focus_window:Window
 
+func _init() -> void:
+	add_child(_question)
+	add_child(_measure)
+
 func attach(story:Control) -> void:
 	name="ReadingNote"
 	mouse_filter=MOUSE_FILTER_IGNORE
@@ -39,7 +43,6 @@ func attach(story:Control) -> void:
 	_focus_window=get_window()
 	if story.has_node("Choice"):story.move_child(self,story.get_node("Choice").get_index())
 	set_process(false)
-	add_child(_question)
 	_question.name="Bubble"
 	_question.focus_mode=FOCUS_NONE
 	_question.mouse_filter=MOUSE_FILTER_STOP
@@ -50,7 +53,6 @@ func attach(story:Control) -> void:
 		_held_ticket=_ticket
 		_pressed_note=_body)
 	_question.pressed.connect(_detail)
-	add_child(_measure)
 	_measure.hide()
 	_body_face.base_font=H.sans()
 	_body_face.variation_embolden=.625

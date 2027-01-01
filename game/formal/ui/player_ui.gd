@@ -22,8 +22,10 @@ const SPEAKERS := {
 
 const H := preload("res://formal/ui/h12.gd")
 const Sheet := preload("res://system/sheet.gd")
+const Hub := preload("res://system/hub.gd")
+const Notice := preload("res://formal/ui/h12_notice.gd")
 var reader := preload("res://formal/ui/h12_reader.gd").new()
-var system_hub = preload("res://system/hub.gd").new()
+var system_hub: Hub
 var host
 var artwork
 var preferences
@@ -37,7 +39,7 @@ var gallery:Control:
 	get:
 		if _album==null:_create_album()
 		return _album
-var capture := Capture.new()
+var capture: Capture
 var local_read_mode := ""
 var mode: String:
 	get:
@@ -62,8 +64,8 @@ var quick_sidebar_open := false
 var quick_paused_state: Dictionary = {}
 var quick_held: Dictionary = {}
 var note: Label
-var feedback := preload("res://formal/ui/h12_notice.gd").new()
-var feedback_timer := Timer.new()
+var feedback: Notice
+var feedback_timer: Timer
 var pictures := preload("res://formal/ui/h12_new_picture.gd").new()
 
 func queue_gallery_notice(flag:int) -> void:
@@ -73,6 +75,7 @@ var capturing := false
 
 func configure(player: Control) -> void:
 	host = player
+	system_hub = Hub.new()
 	artwork = host.get_node("Title/Artwork")
 	preferences = host.get_node("Settings/Preferences")
 	storage = host.get_node("Slots/Storage")
@@ -85,6 +88,7 @@ func configure(player: Control) -> void:
 			AudioServer.add_bus()
 			AudioServer.set_bus_name(AudioServer.bus_count - 1, bus)
 	FX.install(self,host)
+	capture = Capture.new()
 	capture.name = "Capture"
 	host.add_child(capture)
 	artwork.selected.connect(_title_action)
@@ -117,10 +121,12 @@ func configure(player: Control) -> void:
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	storage.add_child(note)
 	host._slot_note = note
+	feedback = Notice.new()
 	feedback.name = "StorageFeedback"
 	feedback.z_index = 40
 	host.add_child(feedback)
 	feedback.hide()
+	feedback_timer = Timer.new()
 	feedback_timer.one_shot = true
 	add_child(feedback_timer)
 	feedback_timer.timeout.connect(feedback.retire)
