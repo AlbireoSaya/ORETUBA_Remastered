@@ -164,6 +164,33 @@ Linux 的 Godot 静态内存增量从 2,392 字节变为 419,314 字节，增加
 
 [播放测试](../tools/test_gallery_listen.gd) 还用实际滑块事件检查切曲、自然结束、重建列表、取消拖动、失焦、暂停、挂起、隐藏和丢失按键状态。模拟影片记录跳转和暂停请求，检查鼠标点击、取消后再次拖动和键盘调节。静音样本暂停期间连续选取位置、移除其他收藏再恢复，核对播放时间和滑块读数，切换曲目时清除待跳位置。
 
+### 设置搜索、流程图和历史页
+
+对照 `0fe8f647` 和 `394a2cc9`。每个平台交替启动 7 对独立进程，使用隔离配置。窗口测试用 Xvfb、单线程 llvmpipe 和 60 FPS 上限。Linux 沿用项目默认窗口，Wine 指定 800×600。下表单位均为 ms，跨平台的绝对数值不能直接比较。
+
+[面板基准](../tools/bench_ui_build.gd) 创建全新页面，每类先预热一次。设置页再测 3 次，其余各测 5 次。先取各进程中位数，再取 7 个进程的中位数。无窗口只计构建时间。窗口计至首帧绘制完成，已包含构建时间。比较控件位置、尺寸、最小尺寸、可见性和文字，在可绘制环境中另外比较像素摘要。每个环境内同一页面的摘要都一致。
+
+| 页面 | Linux 无窗口 | Windows / Wine 无窗口 | Linux 窗口，含绘制 | Windows / Wine 窗口，含绘制 |
+| --- | ---: | ---: | ---: | ---: |
+| 设置 | 381.05 → 91.54 | 255.08 → 138.77 | 652.49 → 325.49 | 340.52 → 251.38 |
+| 流程图 | 31.98 → 10.04 | 23.18 → 16.66 | 136.38 → 108.45 | 72.08 → 54.46 |
+| 历史 | 47.71 → 12.97 | 21.74 → 9.41 | 142.11 → 89.75 | 46.02 → 39.98 |
+| 存读档 | 47.12 → 24.13 | 24.31 → 24.03 | 191.41 → 152.62 | 77.90 → 73.14 |
+| 动效与指针选项 | 16.85 → 3.11 | 6.19 → 3.32 | 43.98 → 26.38 | 14.58 → 11.99 |
+
+先设置字体和主题，再交给按钮排版。选项按钮按计算宽度时用的字号排版，避免中文标签把点击范围撑到相邻选项上。设置页在四种环境下 28 对均更快。Wine 窗口中的存读档页仅 3 对更快，未观察到稳定收益。
+
+[设置搜索测试](../tools/test_settings_search.gd) 使用真实面板检查 Ctrl+F、方向键、回车、取消、零命中、结果替换中松开鼠标、过期回调和重新打开。传入 `--bench-search` 时连续筛选 21 次，含中英文、大小写、首尾空格、回删、零命中和清空。每个进程重复 3 次，按轮取中位数。只计文本修改和结果更新，输入之间等待的一帧不计入。每轮创建的不同结果按钮从 175 个降到 75 个。只保留当前命中的按钮，关闭或移除后旧信号不能再切换页面。
+
+| 环境 | 从挂载到打开设置 | 21 次筛选累计 | 每轮最慢一次筛选 |
+| --- | ---: | ---: | ---: |
+| Linux 无窗口 | 673.84 → 345.96 | 726.69 → 33.89 | 68.55 → 5.16 |
+| Windows / Wine 无窗口 | 588.05 → 448.48 | 201.13 → 37.48 | 20.18 → 7.14 |
+| Linux 窗口 | 668.77 → 401.60 | 908.51 → 37.74 | 97.42 → 7.45 |
+| Windows / Wine 窗口 | 607.34 → 530.57 | 242.43 → 45.92 | 39.53 → 9.21 |
+
+两项筛选指标在 28 对中均更快。首次打开的计时包括挂载和打开面板，结束于等待首帧之前。与上表的预热构建和含绘制指标口径不同。
+
 ### 鉴赏目录和新 CG 提示
 
 [目录测试](../tools/test_gallery_catalog.gd) 并发载入攻略和鉴赏使用的真实目录，递归检查共享条目只读。对 355 个本篇解锁标志分别模拟普通进度、全年龄模式、其他标志已解锁和首张图片缺失，与独立线性查找共比较 1,420 次。临时目录另测同长度替换、文件缺失、更换根目录、恢复、分级过滤和回想副本隔离。测试不解码原画。
@@ -792,8 +819,13 @@ run_perf test_ui_bounds.gd
 run_perf test_capture_hooks.gd
 run_perf test_title_routes.gd
 run_perf test_theme_updates.gd
+run_perf test_settings_search.gd
+run_perf test_settings_search.gd --bench-search
+run_perf bench_ui_build.gd
 run_perf test_log_age.gd
 run_perf test_prelude_access.gd
+run_perf test_execution_index.gd
+run_perf audit_execution_lines.gd
 run_perf test_log_filters.gd
 run_perf test_log_controls.gd
 run_perf test_gallery_listen.gd
@@ -891,6 +923,8 @@ run_window test_gallery_listen.gd 800 600
 run_window test_ending_library.gd 800 600
 run_window test_gallery_covers.gd 800 600
 run_window bench_gallery_controls.gd 1440 1080
+run_window test_settings_search.gd 1280 960
+run_window bench_ui_build.gd 1280 960
 run_window test_capture_window.gd 640 480
 run_window test_capture_window.gd 1280 720
 ```
