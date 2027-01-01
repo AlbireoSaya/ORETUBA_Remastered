@@ -149,7 +149,7 @@ func _ready() -> void:
 	_build_page(0)
 	_build_departure()
 	_activate(0)
-	_warm_pages()
+	get_tree().process_frame.connect(_warm_pages, CONNECT_ONE_SHOT)
 
 # Only the frame can be prepared off-tree. Pages measure the live theme's
 # fonts and the departure prompt relies on the final button minimum sizes.
@@ -162,13 +162,15 @@ func prepare_layout() -> void:
 
 # Construct hidden controls one page per frame. Opening the panel early
 # completes the same ordered list, including search targets, exactly once.
+# A bound callback is skipped if an earlier frame listener frees the panel.
 func _warm_pages() -> void:
-	while _pages.size() < TABS.size():
-		await get_tree().process_frame
-		if not is_inside_tree() or _pages.size() == TABS.size():
-			return
-		_build_page(_pages.size())
-	_refresh()
+	if not is_inside_tree() or _pages.size() >= TABS.size():
+		return
+	_build_page(_pages.size())
+	if _pages.size() < TABS.size():
+		get_tree().process_frame.connect(_warm_pages, CONNECT_ONE_SHOT)
+	else:
+		_refresh()
 
 func _ensure_pages() -> void:
 	while _pages.size() < TABS.size():

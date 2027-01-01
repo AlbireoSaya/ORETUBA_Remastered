@@ -25,8 +25,8 @@ func _initialize() -> void:
 
 
 func _run() -> void:
+	var ok := await _settings_frames()
 	quit(1)
-	var ok := true
 	for path: String in SCENES:
 		var fields := ["_voice"] if path == "formal/ui/speech_log" else []
 		ok = _discard(path + ".tscn", fields) and ok
@@ -36,6 +36,27 @@ func _run() -> void:
 	print("UI lifetime ", "PASS" if ok else "FAIL", " detached cases ", SCENES.size() + OWNERS.size(), " x 3")
 	if ok:
 		quit(0)
+
+
+func _settings_frames() -> bool:
+	var scene := preload("res://formal/ui/preferences.tscn")
+	var retired := scene.instantiate()
+	# The first listener may remove the panel in the same emission that
+	# would otherwise resume warming it. Check the engine log for errors.
+	process_frame.connect(retired.free, CONNECT_ONE_SHOT)
+	root.add_child(retired)
+	await process_frame
+	if is_instance_valid(retired):
+		retired.free()
+		return false
+	var panel := scene.instantiate()
+	root.add_child(panel)
+	var ok: bool = panel._pages.size() == 1
+	for count in range(2, panel.TABS.size() + 1):
+		await process_frame
+		ok = ok and panel._pages.size() == count
+	panel.free()
+	return ok
 
 
 func _discard(path: String, fields: Array) -> bool:
