@@ -527,6 +527,8 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 repo=$PWD
 work=$(mktemp -d)
 cp -a game "$work/game"
+HOME="$work" XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" \
+    godot --headless --audio-driver Dummy --recovery-mode --path "$work/game" --import || exit 1
 mkdir -p "$work/game/.godot"
 : > "$work/game/.godot/extension_list.cfg"
 run_perf() {
