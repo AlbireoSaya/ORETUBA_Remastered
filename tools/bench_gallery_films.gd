@@ -1,0 +1,73 @@
+extends SceneTree
+## Refresh a hidden gallery. Do not play movies or present the covers.
+const Gallery := preload("res://gallery/gallery.gd")
+var _panel := Gallery.new()
+
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+
+func _run() -> void:
+	root.add_child(_panel)
+	_panel._tab = "movies"
+	_panel._domain = "personal"
+	_panel._refresh()
+	await process_frame
+	_panel._domain = "cleared"
+	var ids := []
+	var times := []
+	var reuse := []
+	for pass_id in 5:
+		var start := Time.get_ticks_usec()
+		_panel._refresh()
+		times.append((Time.get_ticks_usec() - start) / 1000.0)
+		var current := _ids()
+		if current.size() != Gallery.ORDER.size():
+			printerr("Missing covers at pass ", pass_id)
+			_panel.free()
+			quit(1)
+			return
+		if pass_id:
+			var same := 0
+			for i in ids.size():
+				same += int(ids[i] == current[i])
+			reuse.append(same)
+		ids = current
+		await process_frame
+	var first: float = times.pop_front()
+	times.sort()
+	_panel._view().page = 1
+	_panel._refresh()
+	for frame in 2:
+		await process_frame
+	_panel._view().page = 0
+	var back := Time.get_ticks_usec()
+	_panel._refresh()
+	var reopen := (Time.get_ticks_usec() - back) / 1000.0
+	var returned := _ids()
+	var kept := 0
+	for id: int in returned:
+		kept += int(id in ids)
+	_panel.free()
+	for frame in 3:
+		await process_frame
+	var retained := 0
+	for id: int in returned:
+		retained += int(is_instance_id_valid(id))
+	print("FILMS ", JSON.stringify({"first_ms": first, "refresh_ms": (times[1] + times[2]) * .5,
+		"reuse": reuse, "return_ms": reopen, "warm": kept, "retained": retained}))
+	quit(0 if retained <= 2 and returned.size() == Gallery.ORDER.size() else 1)
+
+
+func _ids() -> Array:
+	var ids := []
+	for key: String in Gallery.ORDER:
+		var crop := _panel._content.get_node_or_null("Movie_" + key + "/Crop")
+		if crop == null or crop.get_child_count() != 1:
+			return []
+		var art := crop.get_child(0) as TextureRect
+		if art == null or art.texture == null:
+			return []
+		ids.append(art.texture.get_instance_id())
+	return ids

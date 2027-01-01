@@ -149,6 +149,19 @@
 
 两平台的三处合计耗时在各自 11 对中均缩短。Linux 三处加载后的 Godot 静态内存增量从 17.13 降至 6.51 MiB，Windows 发行模板未提供这个计数。首次加载增加了索引构建和只读处理。旧版对同一路径直接返回成功，新版每次配置都读取当前内容并核对全部字节，Wine 的重复查询因此变慢。这项检查发生在首次解锁提示、进入鉴赏、切换分级和确认回想等操作时，不在逐帧绘制中执行。
 
+### 影片目录和片尾封面
+
+[影片页基准](../tools/bench_gallery_films.gd) 从 `fa29e7a9` 开始对照。先创建未解锁的页面预热字体和图标，再在全通关模式打开 7 张片尾封面。连续刷新 4 次取中位数，换到片头页等两帧，再返回片尾页。每个平台交替运行 8 对无头进程。下表测量同步创建控件、验证文件和解码并创建原尺寸纹理的总耗时，不含实际显示或影片播放。
+
+| 平台 | 首次打开，ms | 刷新，ms | 返回，ms |
+|---|---:|---:|---:|
+| Linux | 359.19 → 210.28 | 370.90 → 69.52 | 278.93 → 175.64 |
+| Windows / Wine | 382.50 → 166.69 | 302.91 → 42.44 | 297.50 → 146.66 |
+
+三项操作均在两平台的 8/8 对中缩短。刷新时每页复用纹理由 0 增至 7 张，离开两帧后返回由 0 增至 2 张。关闭页面后两版都保留 2 张。工作线程只处理当前页已解锁且尚未持有的 JPEG，纹理在主线程创建。代价是解码时可能同时持有一页的图像数据。
+
+[目录测试](../tools/test_ending_library.gd) 在临时目录中检查索引及 JPEG 缺失、同长度替换与恢复，另测并发读和嵌套只读标记。Linux 与 Wine 窗口检查均从纹理读回 7 张封面，逐字节对比正常加载得到的像素和全部缩略层。完整剧情影片测试还要求提供 `otv.misaki.ed` 和 `ota.op` 对应的影片。
+
 ### 鉴赏播放列表
 
 [播放列表回归测试](../tools/test_gallery_listen.gd) 用 96 行音乐和不同高度的语音条目，分别从播放和收藏按钮翻页。测试在手柄确认键按下后翻页再松开，检查回收的行没有触发播放或收藏，同一帧内转移的焦点也不会被延迟回调覆盖。连续翻到首尾、删除中间项和末项后，焦点应留在同一列，暂停状态和音频流保持不变。最后一项删除后焦点返回标签页。Linux 和 Wine 的窗口测试使用模拟按键和静音样本。
@@ -704,6 +717,8 @@ run_perf test_log_controls.gd
 run_perf test_gallery_listen.gd
 run_perf test_gallery_input.gd
 run_perf test_gallery_catalog.gd
+run_perf test_ending_library.gd
+run_perf bench_gallery_films.gd
 run_perf bench_gallery_catalog.gd
 run_perf bench_listen.gd
 run_perf bench_listen.gd --scan-gallery
@@ -782,6 +797,7 @@ run_window bench_title_idle.gd 640 480
 run_window test_joypad_disconnect.gd 800 600
 run_window test_gallery_input.gd 800 600
 run_window test_gallery_listen.gd 800 600
+run_window test_ending_library.gd 800 600
 run_window test_capture_window.gd 640 480
 run_window test_capture_window.gd 1280 720
 ```

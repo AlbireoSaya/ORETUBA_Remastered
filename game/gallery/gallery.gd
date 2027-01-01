@@ -891,18 +891,25 @@ func _films() -> void:
 	_hint("film","选择片尾曲播放。日和子使用 PSV 版片尾。" if view.page==0 else "通关相应剧情后解锁影片。")
 	D.control(_content,"影片音量",Rect2(1095,894,136,44),_volume.bind("movie_volume"),"sound",18)
 	var covers:={"op1":"ef10","op2":"bg13b","op03":"bg41","ota":"bg47","op00":"bg41","np":"bg13b"}
-	for slot in 7:
-		var index:int=view.page*7+slot
-		if index>=_items.size():break
-		var key:String=_items[index]
-		var row:=L.film(key)
-		var unlocked:=L.feature_allowed(key,_progress,_domain)
+	var films: Dictionary = L.data().get("films", {})
+	var keys := _items.slice(view.page * 7, (view.page + 1) * 7)
+	var allowed := {}
+	var needed: Array[String] = []
+	for key: String in keys:
+		allowed[key] = films.has(key) and L.feature_allowed(key, _progress, _domain)
+		if allowed[key] and key not in covers:
+			needed.append(key)
+	var photos := L.photos(needed)
+	for slot in keys.size():
+		var key: String = keys[slot]
+		var row: Dictionary = films.get(key, {})
+		var unlocked: bool = allowed[key]
 		var card:=_tile(Rect2(49+(slot%3)*400,182+226.67*floori(slot/3.0),382,209),_play_movie.bind(key,false) if unlocked else Callable())
 		card.name="Movie_"+key
 		if not unlocked:
 			_sealed(card,Rect2(1,1,380,207))
 			continue
-		var art:=D.cover(covers[key]) if key in covers else L.photo(key)
+		var art: Texture2D = D.cover(covers[key]) if key in covers else photos.get(key)
 		if art!=null:_crop(card,art,Rect2(1,1,380,207))
 		else:D.title(card,"封面暂不可用",Rect2(10,10,362,159),21,H.MUTED)
 		D.gradient(card,Rect2(1,116,380,92),Color("#091d3800"),Color("#091d38e6"))
