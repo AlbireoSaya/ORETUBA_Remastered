@@ -662,7 +662,7 @@ func preview_frames(node_id: String) -> Array:
 	if not _visits.has(node_id):
 		return []
 	var saved: Array = _frames.get(node_id, {}).get("frames", [])
-	return saved.duplicate()
+	return saved.duplicate(true)
 
 
 func prepare_preview_frame(saved: Dictionary) -> Dictionary:
@@ -722,7 +722,7 @@ func read_confirmed_line_bookmark(row_id: String, for_voice := false) -> Diction
 	return _verify_line_bookmark(row_id, row, _live_bookmark(row["bookmark"]))
 
 
-func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary, copy := true) -> Dictionary:
+func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary, include_line := true) -> Dictionary:
 	if bookmark.is_empty():
 		return {}
 	var identity := LineIndex.identity(row_id)
@@ -735,11 +735,12 @@ func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary
 	if runtime.get("epoch") != identity[0] or runtime.get("visit_id") != identity[1] \
 			or not _matching_line(runtime, row["step"], row["text"]):
 		return {}
-	if not copy:
-		return bookmark
+	# The narrow voice view also borrows references and expanded parts.
+	# No consumer may change a later jump or the archive's identity.
 	bookmark = bookmark.duplicate(true)
-	bookmark["line"] = {"text": row["text"], "speaker": row["speaker"],
-		"node_id": row["node_id"], "step": row["step"]}
+	if include_line:
+		bookmark["line"] = {"text": row["text"], "speaker": row["speaker"],
+			"node_id": row["node_id"], "step": row["step"]}
 	return bookmark
 
 
@@ -1013,6 +1014,16 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 			checkpoint = _unpack_bookmark(requested_row["bookmark"], values)
 		prepared_line = _verify_line_bookmark(wanted_line_id, requested_row, checkpoint)
 
+	# A prepared plan can be committed later, after its input has changed.
+	# Packed readers already own their bytes. Legacy parts are ordinary arrays.
+	if not certify_prefix:
+		visits = visits.duplicate(true)
+		transitions = transitions.duplicate()
+		pairs = pairs.duplicate(true)
+	if part_reader == null:
+		parts = parts.duplicate(true)
+		if not compact:
+			values = parts
 	var plan := {"unique_rows": unique_rows, "visits": visits, "transitions": transitions, "pairs": pairs, "rows": rows,
 		"compact": compact, "parts": parts, "values": [] if compact else values, "joined": joined,
 		"adopt_blocks": adopt_blocks, "block_index": block_index, "prepared_line_bookmark": prepared_line,
@@ -1298,7 +1309,9 @@ func _pack_bookmark(bookmark: Dictionary) -> Dictionary:
 			presentation[field] = _parts.intern_field("presentation."+field,value)
 	packed["runtime"] = runtime
 	packed["presentation"] = presentation
-	return packed
+	# Large fields are now interned IDs. Own the remaining small fields
+	# (especially reference and native_cursor) before the caller reuses them.
+	return packed.duplicate(true)
 
 
 func _import_bookmark(bookmark: Dictionary, values: Array, compact: bool,

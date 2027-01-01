@@ -63,7 +63,7 @@ func note(reference: Dictionary, view: Dictionary, expected_source_sha: String) 
 	elif var_to_bytes(checkpoint).size() > MAX_CHECKPOINT_BYTES:
 		checkpoint = {}
 	var row := {"id": id, "node_id": node, "step": step,
-		"speaker": view.get("speaker", ""), "text": view.text, "checkpoint": checkpoint}
+		"speaker": view.get("speaker", ""), "text": view.text, "checkpoint": checkpoint.duplicate(true)}
 	if internal:
 		row["internal_source"] = source.duplicate(false)
 	var index := _rows.size()
@@ -115,7 +115,7 @@ func _checkpoint(row: Dictionary, node: String, expected_source_sha: String, for
 	if row.get("node_id") != node or not _matches(saved, node, row.get("step", ""), expected_source_sha):
 		return {}
 	if for_voice:
-		return {"reference": saved.reference, "identity": saved.identity, "audio": saved.get("audio", {})}
+		return {"reference": saved.reference, "identity": saved.identity, "audio": saved.get("audio", {})}.duplicate(true)
 	return saved.duplicate(true)
 
 

@@ -9,11 +9,12 @@ const PRELUDE := "Prelude:intro"
 
 
 func _initialize() -> void:
-	if not _check_history() or not _check_prelude() or not _check_np():
+	if not _check_history() or not _check_prelude() or not _check_np() \
+			or not _check_bookmark_ownership() or not _check_prelude_ownership():
 		printerr("FAIL chapter lookup in live, compact or merged history")
 		quit(1)
 		return
-	print("PASS history re-reads, old archives, merges, duplicate IDs, Prelude compaction and NP epochs")
+	print("PASS history re-reads, old archives, merges, duplicate IDs, Prelude compaction, NP epochs and isolated bookmarks")
 	if "--stress-history-lookup" in OS.get_cmdline_user_args() and not _stress_lookup():
 		printerr("FAIL long history lookup")
 		quit(1)
@@ -136,6 +137,66 @@ func _check_np() -> bool:
 				or log.np_page_index("run", h.log_row_id(0)) != -1:
 			return false
 	return true
+
+
+func _check_bookmark_ownership() -> bool:
+	var h := _history()
+	var ref := {"source": "OT", "scene": "first", "step": "1"}
+	var mark := {"runtime": {"reference": ref, "epoch": "run", "visit_id": "v",
+			"event": {"kind": "line", "text": "sample"}, "native_cursor": {"sites": [1]}},
+			"presentation": {"voice": "res://media/test", "metadata": [{"x": 1}]}}
+	if not h.note_line("run", {"visit_id": "v", "reference": ref, "text": "sample"}, mark):
+		return false
+	var id := h.log_row_id(0)
+	var raw := h.export_history()
+	var sealed := h.export_history(true)
+	ref.step = "edited"
+	mark.runtime.native_cursor.sites.append(2)
+	mark.presentation.metadata[0].x = 2
+	if h.export_history() != raw or h.export_history(true) != sealed:
+		return false
+	var visit: Dictionary = raw.rows[0].bookmark.duplicate(true)
+	for input: Dictionary in [raw, sealed]:
+		var loaded := _history()
+		loaded.epoch = ""
+		loaded._members[FIRST] = {}
+		input.visits[FIRST] = {"title": "stable", "bookmark": visit.duplicate(true)}
+		var plan := loaded.prepare_history(input)
+		if plan.is_empty():
+			return false
+		input.visits[FIRST].title = "changed"
+		input.visits[FIRST].bookmark.runtime.reference.step = "changed"
+		if input.rows is Array:
+			input.rows[0].bookmark.runtime.reference.step = "changed"
+		loaded.commit_prepared_history(plan)
+		var voice := loaded.read_confirmed_line_bookmark(id, true)
+		var frames := loaded.preview_frames(FIRST)
+		if voice.is_empty() or frames.is_empty() or voice.has("line"):
+			return false
+		voice.runtime.reference.step = "changed"
+		frames[0].row_id = ""
+		var jump := loaded.read_confirmed_line_bookmark(id)
+		if jump.is_empty() or jump.runtime.reference.step != "1" or loaded.preview_frames(FIRST)[0].row_id != id \
+				or loaded._visits[FIRST].title != "stable" or loaded._visits[FIRST].bookmark.runtime.reference.step != "1":
+			return false
+	return true
+
+
+func _check_prelude_ownership() -> bool:
+	var log := Prelude.new()
+	var ref := {"source": "Prelude", "scene": "intro", "step": "1"}
+	var mark := {"schema": "prelude-chapter-checkpoint/1", "reference": ref,
+			"identity": {"source_sha256": "test", "chapter_row": 1}, "audio": {"volume": 8}}
+	if not log.note(ref, {"epoch": "run", "visit_id": "v", "text": "sample", "checkpoint": mark}, "test"):
+		return false
+	var id: String = log.entry(0).id
+	mark.audio.volume = 7
+	var voice := log.line_checkpoint(id, "test", true)
+	if voice.is_empty() or voice.audio.volume != 8:
+		return false
+	voice.audio.volume = 6
+	voice.reference.step = "changed"
+	return log.line_checkpoint(id, "test").get("audio", {}).get("volume") == 8
 
 
 func _stress_lookup() -> bool:
