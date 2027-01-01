@@ -34,7 +34,8 @@ func _run() -> void:
 		return
 	var ok := true
 	var cases := ["movie", "credits", "prelude", "stale", "failed", "blocked", "cancelled",
-		"not_started", "not_released", "bad_flag", "other_film", "other_use", "unrelated", "exit"]
+		"not_started", "not_released", "bad_flag", "other_film", "other_use", "unrelated", "exit",
+		"wrong_trigger", "wrong_source", "wrong_cue", "bad_use", "unknown_asset"]
 	for scenario: String in cases:
 		if not _check(scenario):
 			printerr("FAIL story receipt ", scenario)
@@ -106,13 +107,20 @@ func _check(scenario: String) -> bool:
 	session._ot_host = owner
 	session._epoch = "epoch"
 	session._visit_id = "1"
-	var key := "asuka" if scenario == "credits" else "op03" if scenario == "prelude" else "op00"
+	var ending := scenario in ["credits", "wrong_trigger", "wrong_source", "wrong_cue", "bad_use"]
+	var key := "asuka" if ending else "op03" if scenario == "prelude" else "op00"
 	var row := Library.film(key)
 	var location := {"source": "OT", "scene": row.get("trigger", "s01_05.sob"), "step": "cue"}
-	session._reference = location
 	var media := {"asset_key": row.key, "use_id": row.get("use")}
+	match scenario:
+		"wrong_trigger": location.scene = "other_scene"
+		"wrong_source": location.source = "OTR"
+		"wrong_cue": media.use_id = int(row.use) + 1
+		"bad_use": media.use_id = str(int(row.use))
+		"unknown_asset": media.asset_key = "unlisted"
+	session._reference = location
 	var action := {"id": "cue", "command": "movie.start", "media": media}
-	if scenario == "credits":
+	if ending:
 		action = {"id": "cue", "command": "control.service",
 				"args": {"service": "ot-credits", "adapter_media": media}}
 	if scenario == "unrelated":

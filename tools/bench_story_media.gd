@@ -29,9 +29,44 @@ func _run() -> void:
 	var ok := Storage.active_mode() == "personal"
 	for size in [0, 4096, 16384]:
 		ok = ok and _measure(size)
+	ok = ok and _measure_films()
 	_player.free()
 	print("Story media progress ", "PASS" if ok else "FAIL")
 	quit(0 if ok else 1)
+
+
+func _measure_films() -> bool:
+	var films: Dictionary = Library.data().get("films", {})
+	if films.size() != Library.PEOPLE.size() + Library.FEATURES.size():
+		return false
+	var samples := []
+	for key: String in films:
+		var row: Dictionary = films[key]
+		var source := "OTR" if key == "ai" else "OTV" if key == "misaki" else "OT"
+		var media := {"asset_key": row.key, "use_id": int(row.use)}
+		var state := {"reference": {"source": source, "scene": row.trigger},
+				"action": {"command": "movie.start", "media": media}}
+		var reply := media.merged({"ok": true, "did_start": true, "released": true, "state": "ended"})
+		samples.append([state, reply])
+	_player._presentation._audio_paths = {}
+	_player._session.load_profile({})
+	var times := []
+	for pass_id in 6:
+		_player._profile_dirty = false
+		var start := Time.get_ticks_usec()
+		for sample: Array in samples:
+			_player._completion.observe_receipt(sample[0], sample[1])
+		times.append((Time.get_ticks_usec() - start) / 1000.0)
+		if _player._profile_dirty != (pass_id == 0):
+			return false
+	var profile := _player._session.profile()
+	for key: String in films:
+		if not Library.marked(profile, Library.SEEN, key):
+			return false
+	var first: float = times.pop_front()
+	times.sort()
+	print("FILM_RECEIPTS ", JSON.stringify({"count": samples.size(), "first_ms": first, "repeat_ms": times[2]}))
+	return true
 
 
 func _measure(size: int) -> bool:

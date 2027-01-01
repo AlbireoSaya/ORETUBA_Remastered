@@ -100,10 +100,8 @@ func observe_receipt(state:Dictionary,reply:Dictionary) -> void:
 	if check_music:
 		changed = _host._session.record_gallery_media(L.HEARD, _music_id)
 	if viewed:
-		for key:String in L.data().get("films",{}):
-			var row:=L.film(key)
-			if row.key!=asset:continue
-			if key in L.PEOPLE and L.match_cue(_host._reference(state),reply)!=key:continue
+		var key := L.film_for_receipt(_host._reference(state), reply)
+		if not key.is_empty():
 			changed = _host._session.record_gallery_media(L.SEEN, key) or changed
 	if changed:
 		_host._profile_dirty=true

@@ -15,6 +15,7 @@ const NAMES = {"asuka":"渡来明日香", "kyo":"山科京", "hiyoko":"玉泉日
 const PHOTOS = {"asuka":"asu21b","kyo":"miy14","hiyoko":"hiy26","naru":"nar26a","ai":"ai_39",
 	"kobato":"kob28a","misaki":"mis79","normal":"bg75","bad":"bg22c","after":"bg19b"}
 const FEATURES = ["op00","op1","op2","op03","ota","np"]
+const ENDING_PREFIX := "loose::media/data/ED_"
 static var _library: Dictionary = {}
 static var _index_bytes := PackedByteArray()
 static var _cache := {}
@@ -53,16 +54,29 @@ static func data() -> Dictionary:
 static func film(key: String) -> Dictionary:
 	return data().get("films", {}).get(key, {})
 
+static func film_for_receipt(location: Dictionary, media: Dictionary) -> String:
+	var asset: Variant = media.get("asset_key")
+	if not asset is String or asset.is_empty():
+		return ""
+	if asset.begins_with(ENDING_PREFIX):
+		return match_cue(location, media)
+	var films: Dictionary = data().get("films", {})
+	for key: String in FEATURES:
+		if is_same(films.get(key, {}).get("key"), asset):
+			return key
+	return ""
+
 static func match_cue(location: Dictionary, media: Dictionary) -> String:
-	var asset := str(media.get("asset_key",""))
-	if not asset.begins_with("loose::media/data/ED_"):
+	var asset: Variant = media.get("asset_key")
+	var use: Variant = media.get("use_id")
+	if not asset is String or not asset.begins_with(ENDING_PREFIX) or not (use is int or use is float):
 		return ""
 	var films: Dictionary = data().get("films", {})
 	for key: String in PEOPLE:
 		var row: Dictionary = films.get(key, {})
 		var source := "OTR" if key == "ai" else "OTV" if key == "misaki" else "OT"
-		if not row.is_empty() and location.get("source")==source and location.get("scene")==row.trigger \
-				and row.key==asset and media.get("use_id")==row.use:
+		if not row.is_empty() and is_same(location.get("source"), source) and is_same(location.get("scene"), row.trigger) \
+				and row.key == asset and use == row.use:
 			return key
 	return ""
 
