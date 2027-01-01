@@ -1,5 +1,33 @@
 # 启动、流程图与长历史实测
 
+## 相对主线 `f05d3af3` 的回归测试
+
+本节以合入 #9 后的主线为对照。下文「完整 beta1 数据的交付版对照」及其后的历史数据使用其他版本和环境，请分开解读。这里使用 Godot 4.7.2、同一份 beta1 脚本和可用的图像资源，跳过影片和实际音频播放。每组用独立进程和临时存档目录，组间交替先后顺序，取各版中位数。共享 Linux 主机上基准进程限用三个逻辑处理器，部分轮次其他核心同时运行回归测试。没有清空系统文件缓存。
+
+### 标题与窗口
+
+无头测试每端 10 组，对照版与 `e6411834` 从切换场景计至标题可见且资料就绪。峰值 RSS 由宿主 `wait4` 统计，覆盖进程的启动和退出。Windows 版在 Wine 10 上运行原程序、DLL 和带测试入口的临时 PCK，只统计所等待的进程。
+
+| 环境 | 标题就绪，秒 | 就绪更快 | 峰值 RSS，MiB | 菜单出现，ms | 最长逻辑帧间隔，ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux 编辑器 | 11.491 → 9.278 | 9/10 | 769.4 → 625.4 | 876 → 853 | 429 → 257 |
+| Windows x64 / Wine | 12.867 → 10.455 | 10/10 | 862.1 → 688.9 | 977 → 902 | 561 → 476 |
+
+另用 Linux Xvfb、单线程 Mesa llvmpipe、800×600 和 60 FPS 上限，测对照版与 `cdda730a` 的真实绘制回调。6 组中，标题就绪后首次绘制从 13.211 秒降至 10.138 秒，最大绘制间隔从 763 ms 降至 519 ms，均为 6/6 组更短。菜单首绘 1,561 → 1,577 ms，最长逻辑帧间隔 796 → 799 ms，这两项没有稳定改善。两版在静止后的两段 180 帧中均为零次重绘。未测原生 Windows、移动设备、独立显卡或实际游玩帧率。
+
+### 自动存档与快速存档
+
+[存档基准](../tools/bench_slots.gd) 比较对照版与 `bc9ca1ea`，每项 10 组。每进程以 768 KiB 随机数据填充 6 个自动和 12 个快速存档位，先写一代再写第二代。每代连续选位 5 次，首轮指刚写完该代后的第一次选位，重复选位先取余下 4 次的中位数。单位为毫秒，选位计时不含写入。
+
+| 存档位 | 一代首轮 | 一代重复 | 两代首轮 | 两代重复 |
+| --- | ---: | ---: | ---: | ---: |
+| 自动 | 22.58 → 12.77 | 25.44 → 3.56 | 26.53 → 9.86 | 26.26 → 3.88 |
+| 快速 | 53.29 → 22.52 | 51.28 → 7.32 | 55.48 → 18.51 | 54.22 → 7.89 |
+
+另开新进程使用 `--rotate-writes`，36 次快速存档中每隔一次插入一次自动存档，最后读回全部 18 个槽位并核对内容。第三轮覆盖时，选位加同步写入的中位数，自动从 39.97 ms 降至 10.87 ms，快速从 62.65 ms 降至 15.39 ms，均为 10/10 组更短。测试未计入生成实际剧情快照、缩略图和调度后台任务的时间。
+
+代价是可保留至多 32 条校验记录，其中正文缓冲区单条上限 2 MiB，合计上限 16 MiB。两代测试中 Godot 静态内存计数增加约 15.9 MiB。每次仍重开文件，核对文件头和完整正文。刚写完的字节不能证明旧存档转换或历史解码成功，首次读取仍需通过解析。缓冲区被淘汰或文件超限时重新计算摘要。
+
 ## 完整 beta1 数据的交付版对照
 
 对照使用前一版选章与分级修复包，箭头右侧为本次交付版。两组使用同一份包含 7,436 个文件的 beta1 运行目录。注入测试入口前，已核对两版 PCK 的摘要、Windows 原程序、DLL 和原始配置，并将 Linux 可执行文件、原生库和 PCK 与交付 ZIP 逐项比对。两端均使用带测试入口的临时 PCK，Windows 还会临时指定启动场景和用户目录。Linux 的计时跳过首次选目录和创建数据入口的过程。Linux 在同一套播放器上分别加载新旧脚本。对照版有一部分索引仅在 Windows 上启用，Linux 的差距也包括启用这些索引带来的收益。Windows 两版都使用这些索引，均运行原始 beta1 程序及其 DLL。Windows 环境为 Wine 10，未测原生 Windows。
@@ -320,19 +348,30 @@ mkdir -p "$work/game/.godot"
 run_perf() {
     local profile script=$1
     shift
-    profile=$(mktemp -d "$work/profile.XXXXXXXX")
-    HOME="$profile" XDG_DATA_HOME="$profile/data" XDG_CONFIG_HOME="$profile/config" \
-    XDG_CACHE_HOME="$profile/cache" godot --headless --audio-driver Dummy \
+    profile=$(mktemp -d "$work/WinglessBench-XXXXXXXX") || return 1
+    HOME="$profile" XDG_DATA_HOME="$profile" XDG_CONFIG_HOME="$profile/config" \
+    XDG_CACHE_HOME="$profile/cache" godot --headless --single-threaded-scene --audio-driver Dummy \
         --path "$work/game" --script "$repo/tools/$script" -- \
-        "--formal-data-root=$WINGLESS_DATA/formal_data" "$@"
+        "--formal-data-root=$WINGLESS_DATA/formal_data" "--np-r10-media-root=$WINGLESS_DATA/np-media" "$@"
 }
 run_perf bench_startup.gd
 run_perf bench_startup.gd --bench-flow
 run_perf bench_routes.gd
+run_perf test_flow_choices.gd
+run_perf test_title_layout.gd
 run_perf test_title_routes.gd
 run_perf test_theme_updates.gd
+run_perf test_log_age.gd
+run_perf test_log_filters.gd
+run_perf test_history_navigation.gd --stress-history-lookup
 run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
+run_perf test_session_hooks.gd --stress-session-hooks
+run_perf bench_session.gd
+run_perf test_slot_progress.gd --stress-slot-progress
+run_perf test_player_storage.gd --stress-player-storage
+run_perf bench_slots.gd
+run_perf bench_slots.gd --rotate-writes
 run_perf test_arrival.gd
 run_perf test_startup_catalogs.gd
 run_perf test_title_exit.gd --early
@@ -343,8 +382,11 @@ run_perf test_title_exit.gd --cancel-start
 run_perf test_title_exit.gd --test-title-queue --formal-opening-probe=hold-until-handoff
 run_perf test_title_exit.gd --test-title-queue --formal-opening-probe=hold-until-bg01
 run_perf test_title_exit.gd --staged-player
+run_perf test_title_exit.gd --staged-panels
 run_perf test_title_exit.gd
 ```
+
+存档测试会写入合成数据并故意破坏部分测试文件。`bench_slots.gd` 和 `test_player_storage.gd` 只在全新的隔离存档目录内执行，每次调用都应重新创建目录。
 
 标题待机需要可绘制的窗口。接上面的临时副本，在 Linux 的独立 X11 显示器或 Xvfb 下运行，期间不要移动指针或按键。
 
