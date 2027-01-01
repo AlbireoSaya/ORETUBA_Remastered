@@ -720,12 +720,10 @@ func _draw_scene(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 				current.erase(keys)
 			PortraitHooks.publish_rows(self,current,_portrait_before,"np",null,null,true)
 		PortraitHooks.mirror_rows(self,_portrait_old,current)
-	var complete := await _dissolve_retired(duration, mask)
-	_clear_captured()
-	if not complete:
+	if not await _dissolve_retired(duration, mask):
 		return _reject(ticket, "np_graphic_transition_cancelled")
-	if has_eye:
-		await _eye_out(eye_exit_time)
+	if has_eye and not await _eye_out(eye_exit_time):
+		return _reject(ticket, "np_graphic_transition_cancelled")
 	return _pass(ticket, "accepted", {"scene_capture_released": true, "background_use_id": row.get("use_id"),
 		"wipe_use_id": wipe.get("use_id")})
 
@@ -773,6 +771,15 @@ func _clear_captured() -> void:
 
 
 func _dissolve_retired(duration: float, mask: Texture2D) -> bool:
+	# reset() already released the cancelled scene. A new scene can own the
+	# same CanvasGroup by the time the old animation resumes.
+	if not await _animate_retired(duration, mask):
+		return false
+	_clear_captured()
+	return true
+
+
+func _animate_retired(duration: float, mask: Texture2D) -> bool:
 	if mask == null:
 		return await _animate(duration, func(p: float) -> void:
 			if p >= 0.5 and not _scene_changed and not _scene_pairs.is_empty():
@@ -1091,10 +1098,24 @@ func _draw_eye(ticket: Dictionary, operands: Array, rows: Array[Dictionary], arg
 	if operands.size() != 4:
 		return _reject(ticket, "np_eyecatch_operands_unbound")
 	var row := _role(rows, "eye")
-	var texture := _media.canvas_texture(row, Vector2i(CANVAS))
-	if texture == null or texture.get_height() % 2 != 0:
+	if not _bind_eye(row):
 		return _reject(ticket, "np_eyecatch_picture_unreadable")
 	show()
+	_eye_state = {"row": row, "amount": 0.0, "owner": ticket.node}
+	var duration := _stage_transition_ms(float(operands[1]))
+	var result := await _wait_input(ticket, duration, "eye_close", args, int(operands[2]) != 0, _eye_amount)
+	result["eye_closed"] = result.get("ok", false)
+	return result
+
+
+func _bind_eye(row: Dictionary) -> bool:
+	# The logical canvas stays at 1280 x 720. Split the selected rendition
+	# in physical pixels, including when it is restored from a bookmark.
+	if row.get("role") != "eye":
+		return false
+	var texture := _media.canvas_texture(row, Vector2i(CANVAS))
+	if texture == null or texture.get_height() % 2 != 0:
+		return false
 	var strip_height := texture.get_height() / 2.0
 	for half: int in 2:
 		var strip := AtlasTexture.new()
@@ -1105,11 +1126,7 @@ func _draw_eye(ticket: Dictionary, operands: Array, rows: Array[Dictionary], arg
 		image.texture = strip
 		image.size = Vector2(1280, 360)
 		image.show()
-	_eye_state = {"row": row, "amount": 0.0, "owner": ticket.node}
-	var duration := _stage_transition_ms(float(operands[1]))
-	var result := await _wait_input(ticket, duration, "eye_close", args, int(operands[2]) != 0, _eye_amount)
-	result["eye_closed"] = result.get("ok", false)
-	return result
+	return true
 
 
 func _eye_amount(amount: float) -> void:
@@ -1120,12 +1137,14 @@ func _eye_amount(amount: float) -> void:
 	_eye_bottom.position.y = 720.0 - 360.0 * amount
 
 
-func _eye_out(duration_ms: float) -> void:
+func _eye_out(duration_ms: float) -> bool:
 	var start := float(_eye_state.get("amount", 1.0))
-	if await _animate(duration_ms, func(p: float) -> void: _eye_amount(lerpf(start, 0.0, p))):
-		_eye_top.texture = null
-		_eye_bottom.texture = null
-		_eye_state = {}
+	if not await _animate(duration_ms, func(p: float) -> void: _eye_amount(lerpf(start, 0.0, p))):
+		return false
+	_eye_top.texture = null
+	_eye_bottom.texture = null
+	_eye_state = {}
+	return true
 
 
 # The two indefinite NP tasks advance at 250 Hz. The first leg starts at
@@ -1490,7 +1509,6 @@ func _credit_picture(ticket: Dictionary, row: Dictionary, duration: float) -> Di
 	_set_picture(_background_image, row, texture)
 	_background = {"row": row, "point": [0, 0], "color": 0}
 	var finished := await _dissolve_retired(duration, null)
-	_clear_captured()
 	return _pass(ticket, "accepted", {"asset_use_id": row.use_id}) if finished else _reject(ticket, "np_credits_background_superseded")
 
 
@@ -1501,7 +1519,6 @@ func _credit_to_black(ticket: Dictionary, duration: float) -> Dictionary:
 	_background = {}
 	_root_layer.color = Color.BLACK
 	var finished := await _dissolve_retired(duration, null)
-	_clear_captured()
 	return _pass(ticket, "accepted") if finished else _reject(ticket, "np_credits_transition_superseded")
 
 
@@ -1779,18 +1796,9 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	_label_style = value.font.duplicate(true)
 	if not value.eye.is_empty():
 		var row: Dictionary = value.eye.get("row", {})
-		var texture := _media.texture(row)
-		if texture == null or texture.get_size() != CANVAS:
+		if not _bind_eye(row):
 			reset()
 			return false
-		for half: int in 2:
-			var strip := AtlasTexture.new()
-			strip.atlas = texture
-			strip.region = Rect2(0, 360.0 * half, 1280, 360)
-			var image := _eye_top if half == 0 else _eye_bottom
-			image.texture = strip
-			image.size = Vector2(1280, 360)
-			image.show()
 		_eye_state = value.eye.duplicate(true)
 		_eye_amount(float(_eye_state.get("amount", 0.0)))
 	# Muted chapter previews own only the saved picture. validate_snapshot
