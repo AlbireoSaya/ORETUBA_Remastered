@@ -108,6 +108,8 @@
 
 [鉴赏输入测试](../tools/test_gallery_input.gd) 使用渐变纹理和模拟影片命令，在列表、看图、影片和结尾照片中分别检查普通快捷键和带 Ctrl、Alt、Meta 的按键。另测 Shift 加号缩放、F1 帮助、单击、平移和 6 种拖动中断。每次中断后补发松开事件，检查工具栏和画面位置。
 
+[播放测试](../tools/test_gallery_listen.gd) 还用实际滑块事件检查切曲、自然结束、重建列表、取消拖动、失焦、暂停、挂起、隐藏和丢失按键状态。模拟影片记录跳转和暂停请求，检查鼠标点击、取消后再次拖动和键盘调节。静音样本暂停期间连续选取位置、移除其他收藏再恢复，核对播放时间和滑块读数，切换曲目时清除待跳位置。
+
 ### 鉴赏目录和新 CG 提示
 
 [目录测试](../tools/test_gallery_catalog.gd) 并发载入攻略和鉴赏使用的真实目录，递归检查共享条目只读。对 355 个本篇解锁标志分别模拟普通进度、全年龄模式、其他标志已解锁和首张图片缺失，与独立线性查找共比较 1,420 次。临时目录另测同长度替换、文件缺失、更换根目录、恢复、分级过滤和回想副本隔离。测试不解码原画。
@@ -739,6 +741,7 @@ run_window() {
 run_window bench_title_idle.gd 640 480
 run_window test_joypad_disconnect.gd 800 600
 run_window test_gallery_input.gd 800 600
+run_window test_gallery_listen.gd 800 600
 run_window test_capture_window.gd 640 480
 run_window test_capture_window.gd 1280 720
 ```

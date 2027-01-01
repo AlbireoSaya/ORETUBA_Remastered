@@ -5,6 +5,7 @@ const D=preload("res://formal/ui/ending/paper.gd")
 const H=preload("res://formal/ui/h12.gd")
 const LogVoice=preload("res://formal/ui/log_voice.gd")
 const ListenWindow := preload("res://gallery/listen_window.gd")
+const SeekSlider := preload("res://gallery/seek_slider.gd")
 const PER_PAGE=8
 const TRACK_HEIGHT=67
 const TRACKS_IN_VIEW=10
@@ -21,9 +22,10 @@ var _filter:Callable
 var _view:Dictionary
 var _resolve:Callable
 var _time:Label
-var _seek:HSlider
+var _seek: SeekSlider
+var _paused_seek := -1.0
+var _last_second := -1
 var _play:Button
-var _moving:=false
 var _platter:Control
 var _song: Label
 var _cycle_button: Button
@@ -47,10 +49,13 @@ func open(parent:Control,host,mode:String,rows:Array,keep:Callable,filter:Callab
 	_draw_list()
 
 func stop() -> void:
+	_paused_seek = -1.0
+	if is_instance_valid(_seek):
+		_seek.cancel_drag()
+		_seek.editable = false
 	if _player != null:
 		_player.stop()
 		_player.stream=null
-	_moving=false
 	set_process(false)
 	_index=-1
 	_rows=[]
@@ -92,6 +97,7 @@ func _draw_list() -> void:
 	_scroll=null
 	_list = null
 	D.clear(_sheet)
+	_seek = null
 	var voice:=_mode=="voice"
 	var x:=49 if voice else 607
 	var width:=1182 if voice else 624
@@ -181,17 +187,15 @@ func _record() -> void:
 	_song.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_song.max_lines_visible = 2
 	_time=D.title(_sheet,"00:00",Rect2(89,676,66,38),16,H.INK,"sans")
+	_last_second = -1
 	_duration=D.title(_sheet,_clock(_length(_index)),Rect2(475,676,66,38),16,H.INK,"sans")
 
-	_seek=HSlider.new()
+	_seek=SeekSlider.new()
 	_sheet.add_child(_seek)
 	H.rect(_seek,161,679,307,32)
 	D.slider(_seek)
 	_seek.step=.1
-	_seek.drag_started.connect(func():_moving=true)
-	_seek.drag_ended.connect(_seek_to)
-	_seek.value_changed.connect(func(v:float):
-		if not _moving and _player.stream!=null:_player.seek(v))
+	_seek.seek_requested.connect(_seek_to)
 	D.tool(_sheet,Rect2(222,753,43,40),_step.bind(-1),"left","上一曲")
 	_play = D.tool(_sheet, Rect2(283,741,64,64), func(): _choose(_index), "start", "播放", Color.WHITE, 24, Color.WHITE)
 	for state in ["normal","hover","pressed","disabled"]:
@@ -210,11 +214,13 @@ func _sync_record() -> void:
 	_seek.editable = _player.stream != null
 	var duration := _player.stream.get_length() if _seek.editable else _length(_index)
 	var position := _player.get_playback_position() if _seek.editable else 0.0
+	if _paused_seek >= 0.0:
+		position = _paused_seek
 	# Clamping an old slider value to a shorter track must not seek it.
 	_seek.set_value_no_signal(0.0)
 	_seek.max_value = maxf(.1, duration)
 	_seek.set_value_no_signal(position)
-	_time.text = _clock(position)
+	_show_time(position)
 	_duration.text = _clock(duration)
 
 
@@ -241,7 +247,13 @@ func step_page(delta:int) -> void:
 
 func _choose(index:int) -> void:
 	if index==_index and _player.stream!=null and (_player.playing or _player.stream_paused):
-		_player.stream_paused=not _player.stream_paused
+		if is_instance_valid(_seek):_seek.cancel_drag()
+		if _player.stream_paused and _paused_seek >= 0.0:
+			_player.play(_paused_seek)
+			_player.stream_paused = false
+			_paused_seek = -1.0
+		else:
+			_player.stream_paused=not _player.stream_paused
 		_refresh_playback()
 	else:_begin(index)
 
@@ -282,6 +294,8 @@ func _step(direction:int) -> void:
 func _end() -> void:
 	if _player.stream == null or _index < 0:
 		return
+	_paused_seek = -1.0
+	if is_instance_valid(_seek):_seek.cancel_drag()
 	var next := _mode == "music" and is_instance_valid(_sheet) and _sheet.is_visible_in_tree()
 	if next and _loop == 1:
 		_begin(_index)
@@ -293,10 +307,11 @@ func _end() -> void:
 
 func _begin(index:int) -> void:
 	if index<0 or index>=_rows.size():return
+	_paused_seek = -1.0
+	if is_instance_valid(_seek):_seek.cancel_drag()
 	_player.stop()
 	_player.stream=null
 	_player.stream_paused=false
-	_moving=false
 	set_process(false)
 	var clip:AudioStream
 	var row:Dictionary=_rows[index]
@@ -331,15 +346,28 @@ func _begin(index:int) -> void:
 	_refresh_playback(previous)
 	_focus_selection()
 
-func _seek_to(changed:bool) -> void:
-	_moving=false
-	if changed and _player.stream!=null:_player.seek(_seek.value)
+func _seek_to(seconds: float) -> void:
+	if _player.stream == null:
+		return
+	# AudioStreamPlayer.seek() ignores a paused stream. Keep this selection
+	# through list rebuilds and start from it on the next explicit resume.
+	if _player.stream_paused:
+		_paused_seek = seconds
+	else:
+		_player.seek(seconds)
+	_show_time(seconds)
+
+func _show_time(seconds: float) -> void:
+	var whole := int(seconds)
+	if _last_second != whole:
+		_last_second = whole
+		_time.text = _clock(seconds)
 
 func _process(delta:float) -> void:
 	if _mode!="music" or not is_instance_valid(_seek) or _player.stream==null:return
 	var pos:=_player.get_playback_position()
-	if not _moving:_seek.set_value_no_signal(pos)
-	_time.text=_clock(pos)
+	if not _seek.dragging:_seek.set_value_no_signal(pos)
+	_show_time(_seek.value if _seek.dragging else pos)
 	if _active() and not H.reduced:
 		_angle=fmod(_angle+delta*TAU/16.,TAU)
 		_platter.rotation=_angle

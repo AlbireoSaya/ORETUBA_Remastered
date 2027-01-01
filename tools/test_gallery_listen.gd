@@ -2,6 +2,19 @@ extends SceneTree
 ## Exercise the gallery's real selection, filter and player lifecycle.
 ## Only synthetic rows and silence in the Dummy mixer are used.
 const Listen := preload("res://gallery/listen.gd")
+const SeekSlider := preload("res://gallery/seek_slider.gd")
+
+
+class Film:
+	extends "res://formal/ui/ending/film.gd"
+	var jumps := []
+	var pauses := 0
+
+	func _seek_movie(seconds: float) -> void:
+		jumps.append(seconds)
+
+	func _pause() -> void:
+		pauses += 1
 
 
 class Host:
@@ -40,7 +53,7 @@ func _run() -> void:
 	if AudioServer.get_driver_name() != "Dummy":
 		quit(2)
 		return
-	var ok := true
+	var ok := await _transport()
 	for mode in ["music", "voice"]:
 		var panel := Control.new()
 		root.add_child(panel)
@@ -67,6 +80,122 @@ func _run() -> void:
 		await process_frame
 	print("Gallery playback, removal, selection, reuse and keyboard paging ", "PASS" if ok else "FAIL")
 	quit(0 if ok else 1)
+
+
+func _transport() -> bool:
+	var panel := Control.new()
+	root.add_child(panel)
+	var listen := Listen.new()
+	panel.add_child(listen)
+	_open(panel, listen, "music", 12)
+	listen._begin(2)
+	for frame in 3:
+		await process_frame
+	var ok := true
+	for cause: String in ["next", "end", "list", "cancel", "focus", "pause", "suspend", "hide", "no button"]:
+		if not _seek_drag(listen._seek, cause, listen):
+			printerr("FAIL music ", cause)
+			ok = false
+	if not _seek_drag(listen._seek, "complete", listen) or listen._player.get_playback_position() < 5.0:
+		printerr("FAIL next music drag")
+		ok = false
+	if not _paused_seek(listen):
+		printerr("FAIL paused seek")
+		ok = false
+	listen.stop()
+	panel.free()
+	var film := Film.new()
+	root.add_child(film)
+	film.set_process(false)
+	film._own_player = true
+	film._seconds = 10.0
+	film.size = Vector2(1280, 960)
+	film._controls()
+	film.scale = Vector2(0.85, 0.85)
+	film.position = Vector2(34, 12)
+	await process_frame
+	for target in [film._bar, film._top, film]:
+		var click := InputEventMouseButton.new()
+		click.position = target.get_global_transform_with_canvas() * (target.size * 0.5)
+		click.button_index = MOUSE_BUTTON_LEFT
+		click.pressed = true
+		if film.handle_input(click) != (target == film):
+			printerr("FAIL film click ", target.name)
+			ok = false
+	for cause: String in ["cancel", "focus", "pause", "suspend", "hide", "no button", "complete"]:
+		if not _seek_drag(film._progress, cause, null):
+			printerr("FAIL film ", cause)
+			ok = false
+	if film.pauses != 1 or film.jumps.size() != 1:
+		printerr("FAIL extra movie action")
+		ok = false
+	film._progress.grab_focus()
+	_key(&"ui_right")
+	if film.jumps.size() != 2 or film.jumps[1] <= film.jumps[0]:
+		printerr("FAIL keyboard seek")
+		ok = false
+	film.free()
+	return ok
+
+
+func _paused_seek(listen: Listen) -> bool:
+	var player := listen._player
+	listen._begin(2)
+	listen._choose(2)
+	if not player.stream_paused or not _seek_drag(listen._seek, "complete", listen):
+		return false
+	listen._seek.value = 4.2
+	if not player.stream_paused or listen._time.text != "00:04":
+		return false
+	var stream := player.stream
+	_marks.erase("0")
+	listen.update_favorites()
+	if player.stream != stream or not player.stream_paused or not is_equal_approx(listen._seek.value, 4.2) \
+			or listen._time.text != "00:04" or not _seek_drag(listen._seek, "cancel", listen):
+		return false
+	listen._choose(listen._index)
+	if not player.playing or absf(player.get_playback_position() - 4.2) > 0.5:
+		return false
+	listen._choose(listen._index)
+	listen._seek.value = 7.0
+	listen._step(1)
+	if not player.playing or player.get_playback_position() > 1.0 or listen._time.text != "00:00":
+		return false
+	listen._choose(listen._index)
+	listen._choose(listen._index)
+	return player.playing and player.get_playback_position() < 1.0
+
+
+func _seek_drag(slider: SeekSlider, cause: String, listen: Listen) -> bool:
+	var requests := []
+	var record := func(value: float): requests.append(value)
+	slider.seek_requested.connect(record)
+	var position := func(ratio: float):
+		return slider.get_global_transform_with_canvas() * (slider.size * Vector2(ratio, 0.5))
+	_mouse(InputEventMouseButton.new(), position.call(0.2), true)
+	_mouse(InputEventMouseMotion.new(), position.call(0.4), true)
+	var active: bool = slider.dragging and requests.is_empty()
+	match cause:
+		"next": listen._step(1)
+		"end": listen._end()
+		"list":
+			_marks.erase("1")
+			listen.update_favorites()
+		"focus": root.focus_exited.emit()
+		"pause":
+			paused = true
+			paused = false
+		"suspend": slider.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+		"hide":
+			slider.get_parent().hide()
+			slider.get_parent().show()
+		"no button": _mouse(InputEventMouseMotion.new(), position.call(0.6))
+	_mouse(InputEventMouseMotion.new(), position.call(0.7), true)
+	var up := InputEventMouseButton.new()
+	up.canceled = cause == "cancel"
+	_mouse(up, position.call(0.7))
+	slider.seek_requested.disconnect(record)
+	return active and not slider.dragging and requests.size() == (1 if cause == "complete" else 0)
 
 
 func _open(panel: Control, listen: Listen, mode: String, count: int, view := {}) -> void:
