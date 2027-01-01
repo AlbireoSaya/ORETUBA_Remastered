@@ -337,30 +337,9 @@ func _populate_row(entry: Dictionary, row: Control) -> void:
 		H.button(star,"flat",20)
 		H.rect(star,1052,(row.size.y-46)/2,46,46)
 		star.set_meta("ui_tone","silent")
-		var refresh := func() -> void:
-			var on := _is_favorite(entry)
-			star.icon = H.icon("heart_filled" if on else "heart",23)
-			star.add_theme_color_override("icon_normal_color",Color("#bc694a") if on else H.INK)
-			star.tooltip_text = "取消收藏" if on else "收藏台词"
-			star.accessibility_name = star.tooltip_text
-		refresh.call()
-		star.focus_entered.connect(show_row.bind(row),CONNECT_DEFERRED)
-		var update := func() -> void:
-			if not is_instance_valid(star):
-				return
-			hub.ui.actions.set_selection(hub.ui.favorites.has(hub.ui._favorite_key()),hub.ui.mode)
-			refresh.call()
-			if _favorites_only and not _is_favorite(entry):
-				_start_filter()
-		star.pressed.connect(func() -> void:
-			if not hub.ui._progress_favorites.toggle(favorite_key):
-				hub.ui.favorite_failure(favorite_key,update)
-				return
-			if _is_favorite(entry):
-				hub.ui._show_feedback("已加入收藏",false,["已加入收藏","请在台词日志中查看","heart"])
-			else:
-				hub.ui.storage_feedback("已取消收藏")
-			update.call())
+		_set_favorite_icon(star, _is_favorite(entry))
+		star.focus_entered.connect(_focus_row.bind(star, row), CONNECT_DEFERRED)
+		star.pressed.connect(_toggle_favorite.bind(favorite_key))
 	var id: Variant = entry.get("id")
 	var has_id: bool = id is String and not id.is_empty()
 	var jump = row.get_node("Jump")
@@ -388,6 +367,41 @@ func _populate_row(entry: Dictionary, row: Control) -> void:
 			_key_target(missing,explain,row)
 		else:
 			icon.mouse_filter=MOUSE_FILTER_PASS
+
+func _set_favorite_icon(star: Button, on: bool) -> void:
+	star.icon = H.icon("heart_filled" if on else "heart", 23)
+	star.add_theme_color_override("icon_normal_color", Color("#bc694a") if on else H.INK)
+	star.tooltip_text = "取消收藏" if on else "收藏台词"
+	star.accessibility_name = star.tooltip_text
+
+
+func _toggle_favorite(key: String) -> void:
+	if not hub.ui._progress_favorites.toggle(key):
+		hub.ui.favorite_failure(key, _favorite_changed.bind(key))
+		return
+	if hub.ui.favorites.has(key):
+		hub.ui._show_feedback("已加入收藏",false,["已加入收藏","请在台词日志中查看","heart"])
+	else:
+		hub.ui.storage_feedback("已取消收藏")
+	_favorite_changed(key)
+
+
+func _favorite_changed(key: String) -> void:
+	hub.ui.actions.set_selection(hub.ui.favorites.has(hub.ui._favorite_key()), hub.ui.mode)
+	if not is_visible_in_tree():
+		return
+	var on: bool = hub.ui.favorites.has(key)
+	if _favorites_only and not on:
+		_start_filter()
+		return
+	# A single script line may have several visits, even within one
+	# window. Resolve buttons again in case the write was retried later.
+	for item: Dictionary in _window.values():
+		if item.entry.get("favorite_key") == key:
+			var star := item.row.get_node_or_null("Favorite") as Button
+			if star != null:
+				_set_favorite_icon(star, on)
+
 
 func _voice_issue(detail:String) -> void:
 	if not is_visible_in_tree():return
@@ -461,7 +475,10 @@ func _key_target(target: Control, select: Callable, row: Control = null) -> void
 func _focus_row(target: Control, row: Control) -> void:
 	# The viewport can give focus before forwarding the left press to the target.
 	# After that dispatch, an armed target must stay put until the mouse releases.
-	if not is_instance_valid(target) or not target.is_visible_in_tree() or not target.has_focus() or target._armed:
+	if not is_instance_valid(target) or not target.is_visible_in_tree() or not target.has_focus():
+		return
+	var pressed: bool = target.button_pressed if target is BaseButton else target._armed
+	if pressed:
 		return
 	show_row(row)
 
