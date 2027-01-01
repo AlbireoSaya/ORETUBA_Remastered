@@ -5,7 +5,7 @@ const Rows := preload("res://formal/navigation_row_archive.gd")
 
 
 func _initialize() -> void:
-	if not _check_hits() or not _check_limits() or not _check_corruption() or not _check_eviction():
+	if not _check_state_intern() or not _check_hits() or not _check_limits() or not _check_corruption() or not _check_eviction():
 		printerr("History cache invariant failed")
 		quit(1)
 		return
@@ -17,6 +17,60 @@ func _initialize() -> void:
 			return
 		print("PASS history stress, 32 MiB block, 131072 IDs and 12288 repeated lookups per index")
 	quit(0)
+
+
+func _check_state_intern() -> bool:
+	var pool := Parts.new()
+	var bank := {}
+	for i in 512:
+		bank[str(i)] = true
+	var trace := []
+	for turn in 24:
+		var current := bank.duplicate()
+		current[str(turn)] = false
+		if turn % 6 == 1:
+			# Same count, changed insertion order.
+			var saved: bool = current["0"]
+			current.erase("0")
+			current["0"] = saved
+		elif turn % 6 == 2:
+			current["child"] = [{"step": turn}]
+		elif turn % 6 == 3:
+			current["empty"] = {}
+		if turn == 4:
+			# A forced hint to the wrong record must not produce a hit.
+			pool._flat_ids[hash([current, []])] = trace[0]
+		var leaf := pool.intern(current)
+		trace.append(leaf)
+		var state := {"profile": {"bank": current, "other": bank.duplicate()}, "page": turn}
+		var prior := var_to_bytes(state)
+		var id := pool.intern_field("runtime.state", state)
+		trace.append(id)
+		# Include misses, repeated complete states and post-seal hits.
+		for j in 3:
+			if pool.intern_field("runtime.state", state) != id:
+				return false
+		if turn % 4 == 3 and not pool._seal_head():
+			return false
+		if pool.intern(current) != leaf or var_to_bytes(state) != prior:
+			return false
+		if current.has("empty"):
+			current.empty.mutated = true
+		if current.has("child"):
+			current.child[0].step = -1
+		current.clear()
+		state.profile.other.clear()
+		if var_to_bytes(pool.live_part(id, {})) != prior:
+			return false
+	var records: Variant = Parts.read_blocks(pool.export_blocks())
+	if not records is Array:
+		return false
+	var context := HashingContext.new()
+	context.start(HashingContext.HASH_SHA256)
+	context.update(var_to_bytes([trace, records]))
+	# Original 4.7.2 writer, covering absolute IDs and all decoded records.
+	return pool._flat_ids.size() <= Parts.BANK_HINT_LIMIT and pool._memo_hits > 0 and records.size() == 77 \
+		and context.finish().hex_encode() == "6c83d14ba82795d9717c57508e34f78867853aa5d85d3cdb3d640dc3fa710669"
 
 
 func _check_eviction() -> bool:

@@ -155,13 +155,27 @@ func size() -> int:
 # The history is append-only. IDs stay absolute when the open tail is
 # sealed. No previous pool or caller-owned container is retained. Equality
 # also checks the ordered wire bytes, including numeric types and key order.
-var _recent_fields:={}
-var _memo_hits:=0
+var _recent_fields := {}
+var _memo_hits := 0
+var _last_state_hash: Variant
+
+# A few large flag dictionaries can recur in thousands of otherwise
+# different states. Remember only IDs of leaves we interned ourselves.
+const LARGE_BANK := 128
+const BANK_HINT_LIMIT := 16
+var _flat_ids := {}
 
 
-func intern_field(field:String,value:Variant)->int:
-	if field=="runtime.state":return _recent_id(&"state",value)
-	return intern(value,&"stage" if field=="presentation.stage" else &"")
+func intern_field(field: String, value: Variant) -> int:
+	if field == "runtime.state":
+		# Avoid serializing and retaining a deep copy of each state in a
+		# run of changing pages. A hash can only rule out a memo hit.
+		var fingerprint := hash(value)
+		if fingerprint != _last_state_hash:
+			_last_state_hash = fingerprint
+			return intern(value)
+		return _recent_id(&"state", value)
+	return intern(value, &"stage" if field == "presentation.stage" else &"")
 
 
 func _recent_id(slot:StringName,value:Variant)->int:
@@ -177,14 +191,28 @@ func _recent_id(slot:StringName,value:Variant)->int:
 	return id
 
 
-func intern(value: Variant, branch:StringName=&"") -> int:
+func intern(value: Variant, branch: StringName = &"") -> int:
 	if not value is Dictionary or value.is_typed():
 		return _insert([value])
-	var stored: Dictionary = value.duplicate(false)
+	var large: bool = value.size() >= LARGE_BANK
+	var fingerprint := 0
+	if large:
+		# Use exactly the record format and full equality check of _insert.
+		# A different bank (even one with the same hash) takes the normal path.
+		var direct := [value, []]
+		fingerprint = hash(direct)
+		var index: int = _flat_ids.get(fingerprint, -1)
+		if index >= 0 and _matches_record(index, direct):
+			return index
+	# Only a parent needs a working copy for its child IDs. _insert
+	# detaches a new record, and never retains the input on a match.
+	var stored: Dictionary = value
 	var children := []
 	for key: Variant in value:
 		var child: Variant = value[key]
 		if (child is Dictionary or child is Array) and not child.is_empty():
+			if children.is_empty():
+				stored = value.duplicate(false)
 			if branch==&"stage" and key is String and key=="ot_approx_stage":
 				stored[key]=intern(child,&"approx")
 			elif branch==&"approx" and key is String and key=="dynamic_selector":
@@ -192,7 +220,12 @@ func intern(value: Variant, branch:StringName=&"") -> int:
 			else:
 				stored[key]=intern(child)
 			children.append(key)
-	return _insert([stored, children])
+	var id := _insert([stored, children])
+	if large and children.is_empty():
+		if _flat_ids.size() >= BANK_HINT_LIMIT:
+			_flat_ids.erase(_flat_ids.keys()[0])
+		_flat_ids[fingerprint] = id
+	return id
 
 
 func _record(index: int) -> Array:
