@@ -866,6 +866,8 @@ func _place_shake(progress: float, strength: Vector2, background_only: bool) -> 
 	var next := preload("res://system/visual_options.gd").offset(wave * strength * (1.0 - progress) * factor)
 	var layer_offset := Vector2.ZERO if background_only else next
 	_stage._background.position += next - _shake_offset
+	var margin := preload("res://system/visual_options.gd").offset(strength.abs() * (1.0 - progress) * factor)
+	_stage.HD.overscan(_stage._background, _stage._background_data.get("asset", {}), _stage.size, margin, next)
 	_stage._layers.position += layer_offset - _shake_layer_offset
 	_shake_offset = next
 	_shake_layer_offset = layer_offset
@@ -995,12 +997,16 @@ func layout() -> void:
 		if entry["args"].get("clip_to_canvas", false):
 			_stage._update_sprite_clip(node, CANVAS)
 	var box: Rect2 = _stage._scaled_rect(Rect2(Vector2.ZERO, CANVAS), CANVAS)
+	if _stage.HD.wide(_stage.size):
+		box = Rect2(Vector2.ZERO, _stage.size)
 	_flash.position = box.position
 	_flash.size = box.size
 	var material := _former_group.material as ShaderMaterial
 	if material != null:
-		var view: Vector2 = _stage.get_viewport_rect().size
-		var area := Rect2(_stage.get_global_transform_with_canvas() * box.position, box.size)
+		var viewport: Viewport = _stage.get_viewport()
+		var view: Vector2 = viewport.get_visible_rect().size
+		var transform: Transform2D = viewport.global_canvas_transform * _stage.get_global_transform_with_canvas()
+		var area := transform * box
 		material.set_shader_parameter("frame_rect", Vector4(area.position.x / view.x,
 			area.position.y / view.y, area.size.x / view.x, area.size.y / view.y))
 

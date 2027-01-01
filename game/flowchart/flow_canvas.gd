@@ -139,7 +139,15 @@ func set_view(projection: Dictionary, saved: Dictionary, current_id := "", _name
 			_links.append({"from_slot":a,"to_slot":b,"points":points,"bounds":border.grow(3),
 				"gate":gate, "active":trial,"dashed":dashed and not trial,"width":4. if trial else 3.,
 				"color":Color("#318473") if trial else Color("#86969d") if dashed else Color("#678ca2")})
-	_zoom = clampf(float(saved.get("zoom",DEFAULT_ZOOM)),MIN_ZOOM,MAX_ZOOM)
+	var initial := DEFAULT_ZOOM
+	if H.Frame.is_wide(self) and saved.is_empty() and not boxes.is_empty():
+		# Include the two outside branches on a four-column spread. Keep
+		# readable type on wider maps and respect every saved zoom level.
+		var cards := boxes[0]
+		for card: Rect2 in boxes:
+			cards = cards.merge(card)
+		initial = clampf(floorf(100.*DEFAULT_ZOOM*(size.x-48.)/cards.size.x)/100., .58, DEFAULT_ZOOM)
+	_zoom = clampf(float(saved.get("zoom",initial)),MIN_ZOOM,MAX_ZOOM)
 	cursor = saved.get("cursor",current_id)
 	if not _slots.has(cursor):
 		cursor = current_id if _slots.has(current_id) else _slot_order[0] if not _slot_order.is_empty() else ""
@@ -147,6 +155,16 @@ func set_view(projection: Dictionary, saved: Dictionary, current_id := "", _name
 	if not Rect2(Vector2.ZERO,size).intersects(slot_rect(cursor)):
 		_follow_camera()
 	zoom_changed.emit(_zoom)
+
+func resize_port(port: Rect2) -> void:
+	var shift := (port.size - size) * 0.5
+	var origin := _origin
+	_stop()
+	clear_pointer()
+	position = port.position
+	size = port.size
+	_move_to(origin + shift)
+
 
 func camera() -> Dictionary:
 	return {"origin":_origin,"zoom":_zoom,"cursor":cursor,"located":located}

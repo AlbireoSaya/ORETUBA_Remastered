@@ -243,8 +243,7 @@ func begin(tree: SceneTree, data_root: String, proof: Dictionary, config: Config
 	_stage.layer = -1
 	tree.root.add_child(_stage)
 	_stage.add_child(_presentation)
-	_presentation.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
-	_presentation.size = Vector2(1280, 960)
+	preload("res://formal/hd_frame.gd").fill(_presentation)
 	_presentation.modulate = tint
 	_presentation.clear_presentation()
 	var ready: bool = _presentation.prepare_main_opening(data_root, warm) if _presentation.get_method_argument_count("prepare_main_opening") == 2 else _presentation.prepare_main_opening(data_root)

@@ -1,5 +1,6 @@
 extends RefCounted
 ## Native watercolor controls. No dependency on a particular player or progress domain.
+const Frame := preload("res://formal/hd_frame.gd")
 const V := preload("res://formal/ui/h12_vectors.gd")
 const InkPaper := preload("res://formal/ui/h12_paper.gdshader")
 const INK := Color("#143b5c")
@@ -343,7 +344,7 @@ static func paper(parent:Control,rules:bool = true) -> Control:
 	bg.name = "H12Paper"
 	parent.add_child(bg)
 	parent.move_child(bg,0)
-	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	Frame.fill(bg)
 	sheet(bg,0,PAPER,13,19,44,rules)
 	return bg
 

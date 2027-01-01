@@ -54,12 +54,15 @@ var _show_mode := "none"
 var _last_current := ""
 var _progress_page := ""
 var _notice_token := 0
+var _wing := 0.0
+var _gestures: Label
+var _ruler: Control
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
 	mouse_force_pass_scroll_events = false
-	H.paper(self)
+	H.paper(self).material.set_shader_parameter("full_width_rules",true)
 	H.heading(self,"流程图","Flowchart")
 	_button("HelpButton","",Rect2(1087,27,45,45),_open_help,"help","flat",22,"本页帮助")
 	_button("ReturnButton","返回",Rect2(1145,27,86,45),cancel,"back","flat",19)
@@ -82,7 +85,7 @@ func _ready() -> void:
 	_canvas.size = PORT.size
 	_canvas.slot_selected.connect(_select)
 	_canvas.slot_hovered.connect(func(slot: Dictionary, bounds: Rect2) -> void:
-		slot_hovered.emit(slot, Rect2(PORT.position+bounds.position,bounds.size)))
+		slot_hovered.emit(slot, Rect2(_canvas.position+bounds.position,bounds.size)))
 	_canvas.chapter_action.connect(_chapter_action)
 	_canvas.browsing.connect(_anchor)
 	_canvas.hover_requested.connect(hover_requested.emit)
@@ -93,8 +96,12 @@ func _ready() -> void:
 		var w := ceilf(H.sans().get_string_size(LEGEND[i][0],HORIZONTAL_ALIGNMENT_LEFT,-1,16).x)+5.
 		_legend.append(UI.caption(self,LEGEND[i][0],Rect2(lx,816,w,40),16,LEGEND[i][1],"sans"))
 		lx += w+10.
-	UI.caption(self,"拖动平移　Ctrl ＋ 滚轮缩放",Rect2(711,816,248,40),14,H.MUTED,"sans",HORIZONTAL_ALIGNMENT_RIGHT)
-	UI.ruler(self,"路线",Rect2(989,159,242,40))
+	_gestures = UI.caption(self,"拖动平移　Ctrl ＋ 滚轮缩放",Rect2(711,816,248,40),14,H.MUTED,"sans",HORIZONTAL_ALIGNMENT_RIGHT)
+	_ruler = Control.new()
+	_ruler.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_ruler)
+	_ruler.size = H.Frame.DESIGN
+	UI.ruler(_ruler,"路线",Rect2(989,159,242,40))
 	_build_routes()
 	_button("ZoomOut","",Rect2(48,891,45,50),_canvas.zoom_by.bind(-1.),"minus","flat",21,"缩小")
 	_zoom = _button("Zoom","74%",Rect2(94,891,69,50),_canvas.zoom_by.bind(0.),"","flat",19,"恢复 74%")
@@ -115,11 +122,35 @@ func _ready() -> void:
 	_sheets.name = "FlowSheets"
 	add_child(_sheets)
 	_sheets.bind_screen(self)
+	H.Frame.watch(self, _layout_map)
 	visibility_changed.connect(_visibility)
 	hide()
 
 func _button(key: String, text: String, rect: Rect2, callback: Callable, icon := "", kind := "flat", px := 22, hint := "") -> Button:
 	return UI.button(self,self,key,text,rect,callback,icon,kind,px,hint)
+
+func _layout_map() -> void:
+	var wing := -H.Frame.bounds(self).position.x
+	var shift := wing - _wing
+	if is_zero_approx(shift):
+		return
+	_wing = wing
+	# The enlarged map keeps the same world point under its centre. Move
+	# both the live camera and remembered section cameras by the same amount.
+	_canvas.resize_port(PORT.grow_individual(wing,0,wing,0))
+	for camera: Dictionary in _page_cameras.values():
+		if camera.has("origin"):
+			camera.origin.x += shift
+	for node: Control in [$H12Heading, _section_button, $ZoomOut, _zoom, $ZoomIn, _jump_previous, _jump_next]:
+		node.position.x -= shift
+	for label: Label in _legend:
+		label.position.x -= shift
+	for node: Control in [_domain, $HelpButton, $ReturnButton, _quick, $Directory, $FullCatalog,
+			_ruler, _gestures, _latest, _locate, _guide_button]:
+		node.position.x += shift
+	for button: Button in _route_buttons.values():
+		button.position.x += shift
+
 
 func _build_routes() -> void:
 	if _provider == null or not _route_buttons.is_empty():
@@ -134,7 +165,7 @@ func _build_routes() -> void:
 		var id: String = ROUTES[i]
 		if not _route_names.has(id):
 			continue
-		var b := _button("Route_"+id,"",Rect2(989,201+i*72.5,243,72.5),_switch_page.bind(id),"","tab",23,_route_names[id])
+		var b := _button("Route_"+id,"",Rect2(989+_wing,201+i*72.5,243,72.5),_switch_page.bind(id),"","tab",23,_route_names[id])
 		_route_buttons[id] = b
 		UI.route_portrait(b,id,Rect2(10,3,65,66))
 		var label := UI.caption(b,_route_names[id],Rect2(86,0,156,72),23)

@@ -1,4 +1,5 @@
 extends Control
+const HDPrelude := preload("res://formal/hd_prelude.gd")
 const FastLedger=preload("res://fast/ledger.gd")
 const FastArt := preload("res://fast/art.gd")
 ## Source-pinned normal-route visual projection. Native geometry, actual textures;
@@ -124,8 +125,7 @@ func _solid(packed:int)->Texture2D:
 
 func _layout()->void:
 	if displays.size()!=2:return
-	var scale_factor:=minf(size.x/CANVAS.x,size.y/CANVAS.y)
-	var s:=CANVAS*maxf(scale_factor,0.0)
+	var s:=HDPrelude.layout(self)
 	var p:=(size-s)/2.0
 	for d in displays:
 		d.position=p
@@ -225,8 +225,10 @@ func rerender(index:int)->void:
 		n.rotation_degrees=float(bg.get("angle",0.0))
 		_apply_processing(n,int(bg.get("processing_word",0)),bg.size)
 		node.add_child(n)
+	HDPrelude.picture(node,bg)
 	var actor_rows:Array=pages[index].actors.values()
 	actor_rows.sort_custom(func(a:Dictionary,b:Dictionary)->bool:return int(a.rank)<int(b.rank))
+	var cast := HDPrelude.cast(node, actor_rows)
 	for a:Dictionary in actor_rows:
 		var pos:Vector2=a.position
 		var native_size:Vector2=a.size
@@ -241,7 +243,8 @@ func rerender(index:int)->void:
 		var n:=_rect_node(a.texture,pos,native_size)
 		n.modulate.a=float(a.alpha)/255.0
 		_apply_processing(n,int(a.get("processing_word",0)),a.size)
-		node.add_child(n)
+		cast.add_child(n)
+		if cast != node: HDPrelude.HD.page_actor(n)
 	if paper_tasks.has(index):
 		var paper:=PaperLayer.new()
 		paper.fragments=_paper_fragments(index)

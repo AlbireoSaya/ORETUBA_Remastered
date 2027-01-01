@@ -9,6 +9,14 @@ const EventHooks := preload("res://motion/events/hooks.gd")
 signal favorite_requested(key:String)
 const H=preload("res://formal/ui/h12.gd")
 const D=preload("res://formal/ui/ending/paper.gd")
+const HD := preload("res://formal/hd_framing.gd")
+var _review := false
+var _frame_toggle: Button
+var upgrade: Callable
+var native_picture: Texture2D
+var _master: Texture2D
+var _use_master := true
+var _quality: Button
 var _port:Control
 var _picture:TextureRect
 const Sheet=preload("res://system/sheet.gd")
@@ -73,14 +81,16 @@ func start(items:Array,group:int,variant:int,resolve:Callable,favorite:Callable)
 	_favorite=favorite
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter=MOUSE_FILTER_STOP
-	D.box(self,Rect2(0,0,1280,960),Color("#0d1826"),Color("#0d1826"),0,0)
+	H.Frame.fill(D.box(self,Rect2(0,0,1280,960),Color("#0d1826"),Color("#0d1826"),0,0))
 	_port=D.layer(self,"Viewport")
 	_port.clip_contents=true
 	_port.mouse_filter=MOUSE_FILTER_STOP
-	_center=_port.size*.5
+	H.Frame.fill(_port)
+	_center = size * .5
 	_picture=D.art(_port,null,Rect2(0,0,1280,960),false)
 	_picture.stretch_mode=TextureRect.STRETCH_SCALE
-	_warning=D.title(_port,"原图读取失败，请重试。",Rect2(60,440,1160,70),30,H.PAPER)
+	_warning=D.title(self,"原图读取失败，请重试。",Rect2(60,440,1160,70),30,H.PAPER)
+	_port.resized.connect(_position)
 	_bar=D.layer(self,"Controls")
 	get_window().size_changed.connect(_position)
 	get_window().focus_exited.connect(_release_drag)
@@ -125,6 +135,8 @@ func retire() -> void:
 	_release_drag()
 	_detach()
 	_picture.texture=null
+	native_picture=null
+	_master=null
 	hide()
 
 func _reject() -> void:
@@ -146,6 +158,8 @@ func _show(group:int,variant:int) -> void:
 	_release_drag()
 	_detach()
 	_picture.texture=null
+	native_picture=null
+	_master=null
 	_group=wrapi(group,0,_items.size())
 	var entry:Dictionary=_items[_group]
 	var variants:Array=entry.variants
@@ -157,10 +171,16 @@ func _show(group:int,variant:int) -> void:
 	_original=false
 	_capable=_row.id in entry.get("motion",[])
 	_verify_clock=0.
-	_picture.texture=_resolve.call(_row)
+	native_picture=_resolve.call(_row)
+	# The animation owner requires the exact original texture and pixel
+	# dimensions. Only static pictures may use an alternate raster.
+	if native_picture!=null and not _capable and upgrade.is_valid():
+		_master=upgrade.call(_row,native_picture)
+	_picture.texture=_master if _use_master and _master!=null else native_picture
 	_warning.visible=_picture.texture==null
 	visible=not _warning.visible
 	missing_changed.emit(_warning.visible)
+	if _review and visible:_review_framing()
 	_position()
 	_bind_motion()
 	selected.emit(_group,_variant)
@@ -198,6 +218,13 @@ func _sync_motion() -> void:
 	var entry:Dictionary=_items[_group]
 	var total:int=entry.get("motion",[]).size()
 	if total>0 and total<entry.variants.size():caption+="　·　本组 %d 张动态"%total
+	if _previewable():
+		caption=("宽屏取景" if _review else "完整原画")+"  ·  "+str(_row.label)
+		if _review and (_row.image.size[1]>600 or _row.image.size[0]>800):
+			caption+="  ·  镜头起点"
+	if _master!=null:
+		var pixels:=_picture.texture.get_size()
+		caption+="  ·  %s %d × %d"%["高清" if _use_master else "原图",pixels.x,pixels.y]
 	_motion_state.text=caption
 	_motion_state.add_theme_color_override("font_color",SKY if next=="playing" else Color.WHITE)
 	if not is_instance_valid(_motion_toggle):return
@@ -248,6 +275,8 @@ func _key(x:float,key:String,hint:String,fn:Callable,glyph:="") -> Button:
 func _redraw() -> void:
 	D.clear(_bar)
 	_motion_toggle=null
+	_frame_toggle=null
+	_quality=null
 	_help_panel=null
 	_strip=null
 	var entry:Dictionary=_items[_group]
@@ -261,10 +290,11 @@ func _redraw() -> void:
 	wash.gradient=Gradient.new()
 	wash.gradient.colors=PackedColorArray([Color("#061627db"),Color("#13223900")])
 	wash.gradient.add_point(.52,Color("#0a1d32a8"))
-	H.pic(_bar,wash,Rect2(0,0,600,171))
-	_tool(_bar,"back",Rect2(24,29,48,48),"","返回鉴赏  ·  Esc / 右键",returned.emit,"back")
-	var caption:=D.title(_bar,entry.title,Rect2(83,16,490,41),26,Color.WHITE,"hui",HORIZONTAL_ALIGNMENT_LEFT)
-	_motion_state=D.title(_bar,"",Rect2(84,54,508,33),16,Color.WHITE,"sans",HORIZONTAL_ALIGNMENT_LEFT)
+	var edge:=H.Frame.bounds(self).position.x
+	H.pic(_bar,wash,Rect2(edge,0,600,171))
+	_tool(_bar,"back",Rect2(edge+24,29,48,48),"","返回鉴赏  ·  Esc / 右键",returned.emit,"back")
+	var caption:=D.title(_bar,entry.title,Rect2(edge+83,16,490,41),26,Color.WHITE,"hui",HORIZONTAL_ALIGNMENT_LEFT)
+	_motion_state=D.title(_bar,"",Rect2(edge+84,54,508,33),16,Color.WHITE,"sans",HORIZONTAL_ALIGNMENT_LEFT)
 	_motion_state.name="MotionState"
 	for label:Label in [caption,_motion_state]:
 		label.add_theme_color_override("font_shadow_color",Color("#08182de6"))
@@ -274,6 +304,8 @@ func _redraw() -> void:
 	var across:=_items.size()>1
 	var mixed:bool=not entry.get("motion",[]).is_empty() and entry.motion.size()<count
 	var width:=380.+(180. if across else 0.)+(192. if multi else 0.)+(135. if _capable or mixed else 0.)+(123. if mixed else 0.)
+	if _previewable():width+=122.
+	if _master!=null:width+=122.
 	var x:=640.-width*.5
 	var plate:=D.box(_bar,Rect2(x,875,width,59),Color("#071d33fa") if H.contrast else NIGHT,HAIRLINE,9,29)
 	plate.name="Palette"
@@ -299,6 +331,14 @@ func _redraw() -> void:
 		_motion_toggle=_tool(_bar,"MotionToggle",Rect2(x,883,124,43),"","",_toggle_motion)
 		D.rule(_bar,x+129,892,25,false,HAIRLINE,true)
 		x+=135.
+	if _master!=null:
+		_quality=_tool(_bar,"Quality",Rect2(x,883,112,43),"","对照原始像素和高清图  ·  Q",_toggle_quality,"",SKY)
+		D.rule(_bar,x+117,892,25,false,HAIRLINE,true)
+		x+=122.
+	if _previewable():
+		_frame_toggle=_tool(_bar,"Framing",Rect2(x,883,112,43),"","对照完整原画和宽屏取景  ·  B",_toggle_review,"",SKY)
+		D.rule(_bar,x+117,892,25,false,HAIRLINE,true)
+		x+=122.
 	_less=_key(x,"less","缩小  ·  −",_zoom_step.bind(-1))
 	_percent=_tool(_bar,"fit",Rect2(x+43,883,66,43),"","恢复完整画面  ·  0",_fit)
 	_more=_key(x+109,"more","放大  ·  +",_zoom_step.bind(1))
@@ -320,7 +360,9 @@ func _help() -> void:
 		_close_popovers()
 		return
 	_close_popovers()
-	_help_panel=D.box(_bar,Rect2(381,595,518,264),NIGHT,HAIRLINE,6,15)
+	var extra:=32 if _previewable() else 0
+	if _master!=null:extra+=32
+	_help_panel=D.box(_bar,Rect2(381,595-extra,518,264+extra),NIGHT,HAIRLINE,6,15)
 	_help_panel.name="Tips"
 	D.title(_help_panel,"看图操作",Rect2(27,9,280,47),23,SKY,"hui",HORIZONTAL_ALIGNMENT_LEFT)
 	_tool(_help_panel,"CloseHelp",Rect2(457,8,43,43),"","关闭说明",_close_popovers,"close")
@@ -332,6 +374,8 @@ func _help() -> void:
 		["单击 / 空格   ·   F","隐藏或恢复工具栏 · 收藏"],
 		["右键 / Esc","返回鉴赏"]
 	]
+	if _previewable():tips.insert(3,["B","对照完整原画与宽屏取景"])
+	if _master!=null:tips.insert(3,["Q","对照原始像素与高清图"])
 	for i in tips.size():
 		D.title(_help_panel,tips[i][0],Rect2(29,54+32*i,178,32),17,SKY,"sans",HORIZONTAL_ALIGNMENT_LEFT)
 		D.title(_help_panel,tips[i][1],Rect2(213,54+32*i,291,32),17,Color.WHITE,"sans",HORIZONTAL_ALIGNMENT_LEFT)
@@ -402,13 +446,60 @@ func _sync_heart() -> void:
 	_heart.accessibility_name=_heart.tooltip_text
 	D.color_button(_heart,Color("#ffb4bf") if liked else Color.WHITE,Color("#ffb4bf"))
 
+func _previewable() -> bool:
+	return H.Frame.is_wide(self) and HD.preview(_row).has_area()
+
+func _review_framing() -> void:
+	_zoom=1.0
+	_pan=Vector2.ZERO
+	if not _review or not _previewable():return
+	var source:=HD.preview(_row)
+	var factor:=_port.size/HD.GATE.size
+	var extent:=source.size*factor
+	var raster:=_picture.texture.get_size()
+	_zoom=extent.x/(raster.x*minf(_port.size.x/raster.x,_port.size.y/raster.y))
+	_pan=(source.position-HD.GATE.position)*factor-(_port.size-extent)*.5
+
+func _toggle_review() -> void:
+	if _retired or _picture.texture==null or not _previewable():return
+	if not access.is_valid() or access.call(_row)!=true:
+		_reject()
+		return
+	_release_drag()
+	_close_popovers()
+	_review=not _review
+	_review_framing()
+	_position()
+	_update_scale()
+
+func _toggle_quality() -> void:
+	if _retired or _master==null or native_picture==null:return
+	if not access.is_valid() or access.call(_row)!=true:
+		_reject()
+		return
+	_release_drag()
+	_close_popovers()
+	_use_master=not _use_master
+	_picture.texture=_master if _use_master else native_picture
+	_position()
+	_update_scale()
+
 func _update_scale() -> void:
+	if is_instance_valid(_quality):
+		_quality.text="原始像素" if _use_master else "高清图"
+		_state=""
+		_sync_motion()
+	if is_instance_valid(_frame_toggle):
+		_frame_toggle.text="完整原画" if _review else "宽屏取景"
+		_state=""
+		_sync_motion()
 	_percent.text="%d%%"%roundi(_zoom*100.)
 	_percent.accessibility_name="缩放 %s，点击复位"%_percent.text
 	_less.disabled=_zoom<=1.
 	_more.disabled=_zoom>=4.
 
 func _fit() -> void:
+	_review=false
 	_zoom_step(0)
 
 func _zoom_step(direction:int,anchor:=Vector2.ZERO) -> void:
@@ -446,7 +537,8 @@ func _position() -> void:
 	_can_move=spare.length_squared()>.1
 	if not _drag:_port.mouse_default_cursor_shape=CURSOR_DRAG if _can_move else CURSOR_ARROW
 	_pan=_pan.clamp(-spare,spare)
-	_picture.position=((_port.size-_picture.size)*.5+_pan).round()
+	var point:=(_port.size-_picture.size)*.5+_pan
+	_picture.position=point if H.Frame.is_wide(self) else point.round()
 
 func _toggle() -> void:
 	favorite_requested.emit(_items[_group].id)
@@ -526,6 +618,12 @@ func handle_input(event:InputEvent) -> bool:
 			match event.keycode:
 				KEY_H,KEY_SPACE:_hide_bar()
 				KEY_0,KEY_KP_0:_fit()
+				KEY_Q:
+					if _master==null:return false
+					_toggle_quality()
+				KEY_B:
+					if not _previewable():return false
+					_toggle_review()
 				KEY_PLUS,KEY_EQUAL,KEY_KP_ADD:_zoom_step(1)
 				KEY_MINUS,KEY_KP_SUBTRACT:_zoom_step(-1)
 				KEY_PAGEUP:_group_step(-1)

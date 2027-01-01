@@ -61,6 +61,16 @@ func _ready() -> void:
 			_restore_artwork())
 	$Shade.hide()
 	$Backdrop.hide()
+	H.Frame.watch(self, _layout_backdrop)
+
+
+func _layout_backdrop() -> void:
+	var frame := H.Frame.bounds(self)
+	var picture: Rect2 = $Artwork.illustration()
+	H.rect($Backdrop, frame.position.x, picture.position.y / H.Frame.DENSITY,
+			frame.size.x, picture.size.y / H.Frame.DENSITY)
+	H.rect($Shade, 0, 0, 1280, 960)
+
 
 var _buttons: Dictionary = {}
 var _backdrop_checked := false

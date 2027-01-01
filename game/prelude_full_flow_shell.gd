@@ -312,16 +312,16 @@ func _external_completed(step_id:String,ctx:Dictionary,observed:Dictionary)->boo
 # The external source registry is always verified separately. The product
 # adapters include the high-resolution view and runtime accessibility settings.
 const PRODUCT_ADAPTER_SHA := {
- "prelude_stage02_next.gd": "41bc436a401ab84899d27559eaafcb6981243d9fee5d2d097454227fccc98574",
- "prelude_stage_03.gd": "834592dec45c3fcaf3afcdc7cf3041c900d5e16d56d88cca0f27da9cc43f76e3",
- "prelude_stage_03_fill.gd": "09736a2f567e3ddfb92c665b60f462afa43cb575345c05ba5fc9e50c56c9db9a",
- "prelude_stage_buru234_paper.gd": "4c9e170da15e0dc572d704ef07fcb4d1e186fa30cdfccbfedc3f66bcae92ed6f",
- "prelude_stage_chapters_wide.gd": "234277d0e608d718db2759d1106ee1a1157c21fed78d5d0c38b16fa389553e03",
- "prelude_stage_p01.gd": "0a6a50665bea1bbf9ace29219c92452b5f069777d03cbbad528c8586efce19a0",
- "prelude_stage_r03.gd": "dbe3aa103d130f6091e1f1d7e08d014a4144065058487a26b444cee38ebfcae1",
- "prelude_stage_staff.gd": "f7a3662dbb9ec44386daeaa0377ec3dc066dde99b16f7cce426fd9e6f32ae31f",
- "prelude_stage_trans69.gd": "8b087e9ee7632059a3a2004bd5f0739330fa386e844b9ade0cba53636a586699",
- "prelude_stage_zoom.gd": "0e53a3e9aba901497b5839ae6ab12e9bbe6452a5f1c8dee4893532c518f94c7a"
+ "prelude_stage02_next.gd": "bf5382c3b891852869f331f8963e3218806095b5905b4cb49318468e61d214dd",
+ "prelude_stage_03.gd": "84fdcf5655f715e15854c588eab3101f08ce341024acd9e28b8fd2083d9ac61e",
+ "prelude_stage_03_fill.gd": "b68dde9494a0bb375bb2bae590ad2234f90edd5c832da8046e2723c2b28da82d",
+ "prelude_stage_buru234_paper.gd": "f0401f25da459899b9ad590c16f062c2d110f12bbc6db85ed3adefb2e40f6f38",
+ "prelude_stage_chapters_wide.gd": "9c16f55969fcd4b30b50c5f912d84ce2ca01617c3cd55a9d461899bbc56a1e64",
+ "prelude_stage_p01.gd": "118c45c3fc98ef161db5b91390db6306480f085beea391dd677d297aa8ef9177",
+ "prelude_stage_r03.gd": "aa5418de74456fb36da1882d2844f1bed8fbcafa84f674ffdf8fe096caeacda6",
+ "prelude_stage_staff.gd": "f09f9dc4b2793e22f223507f3d34824799b181d0bba53803fae4620894eaa5df",
+ "prelude_stage_trans69.gd": "c7f999a41244f3b22f66cb9d0da55b2cde13f37a216df3f75ed0c1b22792ebde",
+ "prelude_stage_zoom.gd": "8094acbb2f4e17980b3af9604f60d20766e6d34acc7df5dab076f0dce6effa88"
 }
 
 const IMAGE_ADAPTER_SHA := {"prelude_stage_03.gd": "4aace1341a84aa31585f290e77738ce388ee1d2c4cffea4c790d53870e18590b", "prelude_stage_03_fill.gd": "efe37894a41e5874c95fb69bbc613691e03e5cd4536fcbbee9e6c9dea9a94860"}

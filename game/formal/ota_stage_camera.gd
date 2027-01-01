@@ -165,3 +165,4 @@ static func at(points: Array, duration_ms: int, elapsed_ms: int) -> Vector2:
 static func _place(stage, index: int, camera: Vector2) -> void:
 	stage._pages[index].camera = camera
 	stage._backgrounds[index].position = -camera
+	stage._fit_background(index)

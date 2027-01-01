@@ -10,7 +10,6 @@ var _prior := -1
 var _painted := false
 var _motions: Array[Tween] = []
 var _dips: Array[Tween] = []
-var _layers: Array[Node2D] = []
 
 # A translucent tapered wash and a glint around the chapter quill.
 # One shared shader, separate phases and opacity envelopes. No backbuffer copy.
@@ -147,8 +146,7 @@ func _ready() -> void:
 	$Status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	$Status.mouse_filter = MOUSE_FILTER_IGNORE
 	_make_rings()
-	get_window().size_changed.connect(_align_art)
-	_align_art()
+	H.Frame.watch(self, _align_art)
 	_refresh()
 	visibility_changed.connect(_refresh)
 	preload("res://formal/ui/interface_audio.gd").title_install(self)
@@ -161,25 +159,22 @@ func _group_art(parent:Control, images:Array[TextureRect]) -> void:
 	parent.add_child(layer)
 	for image in images:
 		image.reparent(layer,false)
-	_layers.append(layer)
 
 
 func _align_art() -> void:
-	# Expand truncates the logical viewport width to 1706 on a 1920x1080
-	# display. Its resulting left edge is 239.7186 instead of 240. Align only
-	# the foreground. Leave fractional windows and all tween sampling linear.
-	var window := get_window()
-	var pixels := Vector2(window.size)
-	var factor := minf(pixels.x/size.x,pixels.y/size.y)
-	var correction := Transform2D.IDENTITY
-	if factor >= 1. and factor == floorf(factor):
-		var center := ((pixels - size*factor)*.5).round()
-		var actual := window.get_stretch_transform().get_scale()*scale
-		correction = Transform2D(0,(center-pixels*.5)/actual+size*.5)
-		correction = correction.scaled_local(Vector2.ONE*factor/actual)
-	for layer in _layers:
-		var local:Transform2D = get_global_transform().affine_inverse()*layer.get_parent().get_global_transform()
-		layer.transform = local.affine_inverse()*correction*local
+	# The illustration can be reframed without scaling the menu, logo or
+	# its button targets. Keep both figures clear of the row highlights.
+	var wide := H.Frame.is_wide(self)
+	var indent := 86.0 if wide else 0.0
+	position = H.Frame.bounds(self).position + Vector2(indent * scale.x, 0)
+	H.rect($Mist, -indent, 0, 450 + indent, 1080)
+	var background := illustration()
+	H.rect($TwinCity, -indent, background.position.y, background.size.x, background.size.y)
+
+
+func illustration() -> Rect2:
+	# Retain the parasol and horizon. Only the outer sky and meadow bleed.
+	return Rect2(0, -99, 1920, 1440) if H.Frame.is_wide(self) else Rect2(0, 0, 1440, 1080)
 
 
 func _clear_button(button:Button) -> void:

@@ -27,8 +27,12 @@ func _ready():
  set_process(true)
 func _layout_overlay():
  if _overlay==null:return
- var sc:=minf(size.x/960.0,size.y/544.0);var extent:=Vector2(960,544)*sc
- _overlay.position=(size-extent)*0.5;_overlay.size=extent
+ var box:=preload("res://formal/hd_framing.gd").device(size)
+ var extent:=box.size
+ _display.stretch_mode=TextureRect.STRETCH_SCALE
+ _display.set_anchors_preset(PRESET_TOP_LEFT)
+ _display.position=box.position;_display.size=extent
+ _overlay.position=box.position;_overlay.size=extent
  _eye_root.position=Vector2.ZERO;_eye_root.size=extent
  _cover.position=Vector2.ZERO;_cover.size=extent
  for i:int in _eye_root.get_child_count():

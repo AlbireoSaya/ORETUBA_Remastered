@@ -1,4 +1,5 @@
 extends Control
+const HDPrelude := preload("res://formal/hd_prelude.gd")
 const FastLedger=preload("res://fast/ledger.gd")
 const FastArt := preload("res://fast/art.gd")
 
@@ -147,8 +148,7 @@ func _solid(packed:int)->Texture2D:
 
 func _layout()->void:
 	if displays.size()!=2:return
-	var scale_factor:=minf(size.x/CANVAS.x,size.y/CANVAS.y)
-	var s:=CANVAS*maxf(scale_factor,0.0)
+	var s:=HDPrelude.layout(self)
 	var p:=(size-s)/2.0
 	for d in displays:
 		d.position=p
@@ -319,15 +319,18 @@ func rerender(index:int)->void:
 			mat.set_shader_parameter("native_size",bg.size)
 			n.material=mat
 		node.add_child(n)
+	HDPrelude.picture(node,bg)
 	if (int(bg.get("processing_word",0))&8)!=0:
 		for y in [0,525]:
 			var bar:=ColorRect.new()
 			bar.color=Color.BLACK
-			bar.position=Vector2(0,y);bar.size=Vector2(800,75)
+			bar.position=Vector2(0,y) if node.clip_contents else Vector2(HDPrelude.HD.GATE.position.x,y)
+			bar.size=Vector2(800,75) if node.clip_contents else Vector2(HDPrelude.HD.GATE.size.x,75)
 			bar.mouse_filter=Control.MOUSE_FILTER_IGNORE
 			node.add_child(bar)
 	var actor_rows:Array=pages[index].actors.values()
 	actor_rows.sort_custom(func(a:Dictionary,b:Dictionary)->bool:return int(a.rank)<int(b.rank))
+	var cast := HDPrelude.cast(node, actor_rows)
 	for a:Dictionary in actor_rows:
 		var pos:Vector2=a.position
 		var native_size:Vector2=a.size
@@ -342,7 +345,8 @@ func rerender(index:int)->void:
 		var n:=_rect_node(a.texture,pos,native_size)
 		n.modulate.a=float(a.alpha)/255.0
 		_apply_processing(n,int(a.get("processing_word",0)),a.size)
-		node.add_child(n)
+		cast.add_child(n)
+		if cast != node: HDPrelude.HD.page_actor(n)
 
 func _apply_processing(n:TextureRect,word:int,native_size:Vector2)->void:
 	if word==0:return

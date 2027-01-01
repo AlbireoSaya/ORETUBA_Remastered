@@ -59,8 +59,9 @@ static func prepare(active_shell, old_stage: Control, canvas: CanvasLayer,
 	replacement.hide()
 	replacement.process_mode = Node.PROCESS_MODE_DISABLED
 	canvas.add_child(replacement)
-	replacement.position = Vector2.ZERO if initial_stage else old_stage.position
-	replacement.size = canvas.get_viewport().get_visible_rect().size if initial_stage else old_stage.size
+	var frame := preload("res://formal/hd_frame.gd").bounds(canvas)
+	replacement.position = frame.position if initial_stage else old_stage.position
+	replacement.size = frame.size if initial_stage else old_stage.size
 	if not Bookmark.apply_stage(checkpoint.stage, pages, replacement):
 		replacement.free()
 		return {}

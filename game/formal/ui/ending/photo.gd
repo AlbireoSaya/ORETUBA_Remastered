@@ -32,7 +32,7 @@ func present(key:String, still:bool) -> void:
 	mouse_filter=MOUSE_FILTER_STOP
 	D.clear(self)
 	set_process(false)
-	D.box(self,Rect2(0,0,1280,960),Color("#101d30"),Color.TRANSPARENT)
+	H.Frame.fill(D.box(self,Rect2(0,0,1280,960),Color("#101d30"),Color.TRANSPARENT))
 	if key in Library.PEOPLE:
 		preload("res://fast/last_frame.gd").acquire(self,key).unveil_photo()
 	var texture:=Library.photo(key)
@@ -45,6 +45,12 @@ func present(key:String, still:bool) -> void:
 		return
 	var image:=D.art(self,texture,Rect2(0,0,1280,960))
 	image.name="Original"
+	# The three scenery cards may open to the full width. Retain the
+	# composition and signature on the seven illustrated character cards.
+	if key in END_LABELS:
+		H.Frame.fill(image)
+	else:
+		H.Frame.watch(image, _picture_frame.bind(image))
 	_stamp=D.layer(self,"Signature")
 	_stamp.modulate.a=0.0
 	_ink=ShaderMaterial.new()
@@ -62,6 +68,10 @@ func present(key:String, still:bool) -> void:
 	if serial!=_serial or not is_visible_in_tree() or frozen or _released: return
 	first_frame=Time.get_ticks_msec()
 	set_process(true)
+
+func _picture_frame(image: TextureRect) -> void:
+	preload("res://formal/hd_framing.gd").matte(image,H.Frame.is_wide(image))
+
 
 func _signature() -> void:
 	var text:=str(END_LABELS.get(_key,"~ Fin ~"))

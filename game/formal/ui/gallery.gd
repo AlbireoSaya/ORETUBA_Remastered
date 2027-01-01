@@ -6,6 +6,7 @@ const Catalog := preload("res://formal/gallery_catalog.gd")
 const DataPaths := preload("res://formal/data_paths.gd")
 
 var _originals := Catalog.new()
+var _stills := preload("res://formal/hd_gallery.gd").new()
 var _rating := AgeRating.new()
 var _profile := Callable()
 var _progress_mode := Callable()
@@ -67,6 +68,10 @@ func _refresh_access() -> void:
 
 func _allowed_card(row: Dictionary) -> bool:
 	return _allowed_by_rating(row) and _originals.entitled(row, _active_profile, _active_mode, _visited)
+
+
+func _viewer_upgrade(row: Dictionary, native: Texture2D) -> Texture2D:
+	return _stills.texture(_originals, row, native, _allowed_card)
 
 
 func _resource_present(row: Dictionary) -> bool:

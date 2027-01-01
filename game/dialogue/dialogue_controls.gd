@@ -186,7 +186,17 @@ func mount_choice_jumps(host:Control) -> void:
 	H.rect(_return,1334.*K,29.*K,72.*K,66.*K)
 	_return.pressed.connect(action_requested.emit.bind("退出回想"))
 	_return.hide()
+	H.Frame.watch(_choice_jump_layer, _layout_chapter)
 	set_selection(_favorite,_mode)
+
+func _layout_chapter() -> void:
+	# Move only the corner controls. The choice buttons below still share
+	# the authored dialogue toolbar and its keyboard navigation order.
+	var box := H.Frame.bounds(_choice_jump_layer)
+	_chapter.position.x = box.position.x + 39.0
+	_chip.position.x = box.position.x + 91.0
+	_menu.position.x = box.end.x - 106.0 * K
+	_return.position.x = _menu.position.x
 
 func _request_jump(direction:int) -> void:
 	action_requested.emit("上一选项" if direction<0 else "下一选项")
@@ -208,7 +218,7 @@ func _process(delta:float) -> void:
 	if not _choice_jump_layer.is_visible_in_tree():return
 	_timer+=delta
 	var pt:=_choice_jump_layer.get_local_mouse_position()
-	var hover:=_chapter_hover and Rect2(0,0,480,115).has_point(pt)
+	var hover:=_chapter_hover and Rect2(_chapter.position.x-39.0,0,480,115).has_point(pt)
 	_hover_alpha=move_toward(_hover_alpha,1. if hover else 0.,delta*4.)
 	var base:=minf(smoothstep(0.,.5,_timer),smoothstep(0.,.6,_duration-_timer))
 	if H.reduced:base=1. if hover or _timer<_duration else 0.

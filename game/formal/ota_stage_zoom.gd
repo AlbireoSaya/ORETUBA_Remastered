@@ -74,6 +74,7 @@ static func layout(stage, index: int) -> void:
 	var scale := VIEW / crop.size
 	background.size = source_size(page, background) * scale
 	background.position = -crop.position * scale
+	stage._fit_background(index)
 
 
 static func source_size(page: Dictionary, background: TextureRect) -> Vector2:

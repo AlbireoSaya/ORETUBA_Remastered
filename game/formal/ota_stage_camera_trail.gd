@@ -61,6 +61,7 @@ func tick(stage, delta: float) -> void:
 		if _rasters[index] != null:
 			_rasters[index].sample(job.history, job.opacity)
 			_project(stage._backgrounds[index], _rasters[index].texture())
+			stage._fit_background(index)
 
 
 func paint(stage, index: int) -> bool:
@@ -91,6 +92,7 @@ func paint(stage, index: int) -> bool:
 	if _rasters[index] == null:
 		return false
 	_project(bg, _rasters[index].texture())
+	stage._fit_background(index)
 	return true
 
 

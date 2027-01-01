@@ -696,7 +696,7 @@ func _adv_init(canvas: CanvasLayer, dialogue: RichTextLabel, generation: int, de
 	# application viewport and preserve the source stage's 800x600 contain.
 	if not get_viewport().size_changed.is_connected(_fit_stage):
 		get_viewport().size_changed.connect(_fit_stage)
-	_fit_stage()
+	preload("res://formal/hd_frame.gd").watch(self, _fit_stage)
 	_dialogue = dialogue.get_parent() as Control
 	if _dialogue == null:
 		_hold("advinit.sob", 2460, "前奏诗缺少实际正文窗口。")
@@ -720,31 +720,22 @@ func _adv_init(canvas: CanvasLayer, dialogue: RichTextLabel, generation: int, de
 
 
 func _fit_stage() -> void:
-	# H12Canvas has already centered all CanvasLayers. Fit both the stage and
-	# picker inside the logical frame, never inside its outer letterbox.
-	var window := get_window()
 	var actual := get_viewport().get_visible_rect().size
+	var origin := Vector2.ZERO
+	var window := get_window()
 	if window.has_node("H12Canvas") or window.has_meta("h12_installing"):
-		actual = preload("res://formal/ui/h12_canvas.gd").DESIGN
+		var box := preload("res://formal/hd_frame.gd").bounds(self)
+		origin = box.position
+		actual = box.size
 	if is_instance_valid(_stage):
+		_stage.position = origin
 		_stage.size = actual
 		if "viewports" in _stage:
-			# The original 800 × 600 page sections still own positions and masks.
-			# Sample their already-selected art at the displayed size.
-			var canvas := Vector2(800, 600)
-			var output := _stage.size
-			if window.content_scale_size.x > 0 and window.content_scale_size.y > 0:
-				var proportions := Vector2(window.size) / Vector2(window.content_scale_size)
-				output *= minf(proportions.x, proportions.y)
-			var size_factor := clampf(minf(output.x / canvas.x, output.y / canvas.y), 1.0, 2.4)
-			var raster := Vector2i((canvas * size_factor).round())
-			for page: SubViewport in _stage.viewports:
-				page.size = raster
-				page.canvas_transform = Transform2D.IDENTITY.scaled(Vector2(raster) / canvas)
+			preload("res://formal/hd_prelude.gd").rasterize(_stage)
 	if is_instance_valid(_service_panel):
 		var scale_value := minf(actual.x / 800.0, actual.y / 600.0)
 		_service_panel.scale = Vector2.ONE * scale_value
-		_service_panel.position = (actual - Vector2(800, 600) * scale_value) * 0.5
+		_service_panel.position = origin + (actual - Vector2(800, 600) * scale_value) * 0.5
 
 
 func _prepare_audio() -> bool:
@@ -884,7 +875,7 @@ func _make_service_panel() -> Control:
 	_service_panel = panel
 	if not get_viewport().size_changed.is_connected(_fit_stage):
 		get_viewport().size_changed.connect(_fit_stage)
-	_fit_stage()
+	preload("res://formal/hd_frame.gd").watch(self, _fit_stage)
 	return panel
 
 

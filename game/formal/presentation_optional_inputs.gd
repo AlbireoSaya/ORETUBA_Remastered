@@ -10,9 +10,9 @@ const NativeSHA = preload("res://formal/presentation_native_sha256.gd")
 ## The baseline default visual configure is deferred and not certified here.
 
 const StageInputs := preload("res://formal/main_opening_stage_witness.gd")
-const SOURCE_CODE_SHA256 := "5e9819e43a69c0d627577b101f7a8a8248d9afc11bfc0f2af609ebc972b7f748"
-const EDITOR_CODE_SHA256 := "d9d05f6d3f3be060aab7edf4ee06830630c5b94f10baaef96784c00e1303f438"
-const EXPORTED_CODE_SHA256 := "a6f690abf9d5b663404fd8043f1ab33a41da57e295c01ebb8588c8cbd03ef6d2"
+const SOURCE_CODE_SHA256 := "cb4103c1d9be83f7a7c70b53855bdf5eb8a891139206ec2079e67315cbca1a84"
+const EDITOR_CODE_SHA256 := "698eaefb45307ef1583f49a021d697e5a8fd885b0efef8c5137f582d7e9f05b6"
+const EXPORTED_CODE_SHA256 := "676ab28ae8c2e2d0b5dada2a603aa0685378438295a78a37687986cac3e97fcb"
 const INPUTS_SHA256 := "dbeaa6b3cf3325f617b93da21ce0be1ead3ac22e68d1056bed26b39244388fff"
 
 const CODE_SCRIPTS := [
@@ -63,6 +63,9 @@ const CODE_SCRIPTS := [
 	"res://formal/otr_target_background_preview.gd",
 	"res://formal/session_cue_catalog.gd",
 	"res://formal/session_cue_packs.gd",
+	"res://formal/hd_frame.gd",
+	"res://formal/hd_framing.gd",
+	"res://formal/hd_sampling.gd",
 ]
 const CODE_RESOURCES := [
 	"res://formal/otr_effect_approx.gdshader",
@@ -72,6 +75,7 @@ const CODE_RESOURCES := [
 	"res://fast/documents.idx",
 	"res://fast/archive.idx",
 	"res://formal/otr_06a_haze_preview.gdshader",
+	"res://formal/ui/h12_sides.gdshader",
 ]
 const INPUTS := [
 	"otr-donors/s03c_06b.tob",

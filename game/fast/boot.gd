@@ -8,10 +8,16 @@ const ACTOR := &"WinglessRaster"
 
 
 func _enter_tree() -> void:
-	# Keep interface geometry at its authored coordinates, even when the
-	# MovieWriter starts from the project's 1440 by 1080 output raster.
+	# Windows beta1 supplies a 1440 x 1080 override.cfg next to the EXE.
+	# Adapt at runtime so existing installations need only the new PCK.
 	if Engine.get_write_movie_path().is_empty():
-		get_window().content_scale_size = Vector2i(1280,960)
+		# Standalone developer probes own their output dimensions. A probe
+		# loading the real title/player still goes through WindowSettings.
+		var args := OS.get_cmdline_args()
+		if "--script" in args or "-s" in args:
+			get_window().content_scale_size = Vector2i(1280,960)
+		else:
+			preload("res://formal/hd_frame.gd").configure(get_window(), "")
 	if OS.get_name() == "Windows" and Engine.get_architecture_name() == "x86_64":
 		var file := OS.get_executable_path().get_base_dir().path_join(DLL)
 		if FileAccess.file_exists(file) and FileAccess.get_sha256(file) == RASTER_SHA and not ClassDB.class_exists(ACTOR):

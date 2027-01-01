@@ -1,4 +1,5 @@
 extends RefCounted
+const HD := preload("res://formal/hd_framing.gd")
 const FastSound := preload("res://fast/sound.gd")
 const FastTint:=preload("res://fast/filters.gd")
 const PortraitHooks := preload("res://motion/actors/hooks.gd")
@@ -311,7 +312,7 @@ func _install(index: int, host) -> bool:
 		stage._background.material = _screen_haze
 	return true
 
-func _entry(viewport: SubViewport, tex: Texture2D, rect: Array, haze: bool, host, actor_color := 0) -> void:
+func _entry(viewport: Node, tex: Texture2D, rect: Array, haze: bool, host, actor_color := 0) -> void:
 	var node: TextureRect = host._stage._texture_node(viewport)
 	node.texture = tex
 	node.position = Vector2(rect[0],rect[1])
@@ -342,27 +343,36 @@ func _surface(frame: Dictionary, host, actors: Dictionary) -> SubViewport:
 			return null
 		textures.append(tx)
 	var viewport := SubViewport.new()
-	viewport.size = host._stage.transition_raster_size(Vector2i(CANVAS))
+	viewport.size = host._stage.transition_raster_size(Vector2i(CANVAS), true)
 	viewport.disable_3d = true
 	var haze: bool = frame.haze and _effects_enabled
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if haze else SubViewport.UPDATE_ONCE
 	var base := ColorRect.new()
 	base.color = Color.BLACK
-	base.size = CANVAS
+	var field := HD.GATE if HD.wide(Vector2(viewport.size)) else HD.NORMAL
+	base.position = field.position
+	base.size = field.size
 	viewport.add_child(base)
 	_entry(viewport,bg,frame.get("bg_rect",BG_ARGS.rect),haze,host,int(frame.get("bg_color_word",0)))
+	var picture := viewport.get_child(-1) as TextureRect
+	HD.bind_page(picture, frame.bg, picture.get_rect(), HD.wide(Vector2(viewport.size)))
+	var cast := HD.cast_group(viewport)
 	for i: int in layers.size():
-		_entry(viewport,textures[i],layers[i].rect,false,host,_actor_color(frame,layers[i]))
+		_entry(cast,textures[i],layers[i].rect,false,host,_actor_color(frame,layers[i]))
+		HD.page_actor(cast.get_child(-1))
 		var slot := str(frame.layers.find_key(layers[i]))
-		actors[slot] = {"node":viewport.get_child(-1),"asset":views[i],"word":_actor_color(frame,layers[i])}
+		actors[slot] = {"node":cast.get_child(-1),"asset":views[i],"word":_actor_color(frame,layers[i])}
 	host._stage.add_child(viewport)
-	viewport.canvas_transform=Transform2D.IDENTITY.scaled(Vector2(viewport.size)/CANVAS)
+	HD.configure_page(viewport)
 	_surfaces.append(viewport)
 	return viewport
 
 func _layout(host) -> void:
 	if is_instance_valid(_overlay):
-		var cell: Rect2 = host._stage._scaled_rect(Rect2(Vector2.ZERO,CANVAS),CANVAS)
+		var raster: Vector2i = host._stage.transition_raster_size(Vector2i(CANVAS), true)
+		for page in _surfaces:
+			HD.resize_page(page, raster)
+		var cell: Rect2 = Rect2(Vector2.ZERO, host._stage.size) if HD.wide(host._stage.size) else HD.safe(host._stage.size)
 		_overlay.position = cell.position
 		_overlay.size = cell.size
 
@@ -884,6 +894,7 @@ func _begin_poses(host, former: Dictionary, incoming: Dictionary, site: int, ren
 		incoming_node.texture = old.texture
 		incoming_node.position = old.position
 		incoming_node.size = old.size
+		HD.page_actor(incoming_node)
 
 
 func _cut_poses(host) -> void:
@@ -898,6 +909,7 @@ func _cut_poses(host) -> void:
 			node.texture = target[0]
 			node.position = target[1]
 			node.size = target[2]
+			HD.page_actor(node)
 	_live_pages.cut_to_target(host._stage)
 	_pose_targets.clear()
 	for surface: SubViewport in _surfaces:

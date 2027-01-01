@@ -158,6 +158,9 @@ static func classify(owner: Node, old: Dictionary, current: CanvasItem, asset: D
 
 
 static func close_page(root: Node, keep: bool) -> Dictionary:
+	var cast := root.get_node_or_null("SourceCast")
+	if cast != null:
+		root = cast
 	# Before rerender the logical page already contains the next request.
 	# Identify the outgoing actors from their still attached physical links.
 	var rows := {}

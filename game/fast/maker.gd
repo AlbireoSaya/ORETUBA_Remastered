@@ -1,5 +1,5 @@
 extends CanvasLayer
-## Run once above both startup owners. The 4:3 main menu is already loading
+## Run once above both startup owners. The main menu is already loading
 ## behind the native 16:9 film and keeps its original focus on handoff.
 const NAME := &"wingless_maker"
 const CLIP := "Navel.mp4"
@@ -72,7 +72,7 @@ func _ready()->void:
 	_start.call_deferred()
 
 func _layout()->void:
-	var extent:=get_window().get_visible_rect().size
+	var extent:=preload("res://formal/hd_frame.gd").bounds(self).size
 	_plate.position=(Vector2(1280,960)-extent)*.5
 	_plate.size=extent
 	var size_v:=Vector2(16.,9.)*minf(extent.x/16.,extent.y/9.)

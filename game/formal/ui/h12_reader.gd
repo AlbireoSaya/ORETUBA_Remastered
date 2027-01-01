@@ -34,7 +34,7 @@ func attach(interface) -> void:
 	window.add_theme_stylebox_override("panel",StyleBoxEmpty.new())
 	window.rotation=0.
 	window.pivot_offset=window.size*.5
-	ui.ink_glass.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	H.Frame.watch(window, _fit_ink)
 	paper=ShaderMaterial.new()
 	paper.shader=preload("res://r40/reading/reader.gdshader")
 	ui.ink_glass.material=paper
@@ -56,6 +56,11 @@ func attach(interface) -> void:
 	H.button(host._return,"dark")
 	host._status.add_theme_stylebox_override("panel",H.box(H.PAPER,H.RULE,1,3,16))
 	H.font(host.get_node("Story/Choice/Prompt"),26,H.INK)
+
+func _fit_ink() -> void:
+	var box := H.Frame.bounds(host._dialogue)
+	H.rect(ui.ink_glass, box.position.x, 0, box.size.x, 371.0 * 8.0 / 9.0)
+
 
 func plate() -> void:
 	var label:Label = host._speaker

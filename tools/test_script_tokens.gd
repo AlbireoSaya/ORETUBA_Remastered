@@ -3,20 +3,22 @@ extends SceneTree
 
 func _initialize() -> void:
 	var args := OS.get_cmdline_user_args()
-	if args.size() != 1:
+	if args.size() != 1 and not (args.size() == 2 and args[1] == "--windows"):
 		quit(2)
 		return
 	var names := FileAccess.get_file_as_string(args[0]).split("\n", false)
 	if names.is_empty():
 		quit(2)
 		return
-	# --script skips the launcher's _ready. Restore the same UID table first.
-	var launcher: Control = load("res://portable.gd").new()
-	var bound: bool = launcher.call("_bind_uids")
-	launcher.free()
-	if not bound:
-		quit(2)
-		return
+	# Windows ships a UID cache in the PCK. Portable Linux builds restore
+	# the UID table in the launcher, whose _ready is skipped by --script.
+	if args.size() == 1:
+		var launcher: Control = load("res://portable.gd").new()
+		var bound: bool = launcher.call("_bind_uids")
+		launcher.free()
+		if not bound:
+			quit(2)
+			return
 	var loaded: Array[Script] = []
 	for name: String in names:
 		var path := "res://" + name

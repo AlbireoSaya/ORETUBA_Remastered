@@ -97,7 +97,13 @@ func present(message:String,card:PackedStringArray,in_story:bool,mode:String,cro
 		var width := minf(1116.,ceilf(face.get_string_size(message,HORIZONTAL_ALIGNMENT_LEFT,-1,20).x)+64)
 		autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		size = Vector2(width,0)
-		size.y = maxf(56.,get_combined_minimum_size().y)
+		# A clipped Label can report a minimum of one pixel plus its
+		# margins. Measure the lines at the actual wrapping width.
+		var lines := get_line_count()
+		var height := toast.get_minimum_size().y + maxf(0.,lines-1)*get_theme_constant("line_spacing")
+		for index in lines:
+			height += get_line_height(index)
+		size.y = maxf(56.,ceilf(height)+2.0)
 		position = Vector2((1280.-size.x)*.5,(628. if crowded else 866.)-size.y)
 	show()
 	if H.reduced: return

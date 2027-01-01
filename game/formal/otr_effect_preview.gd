@@ -1,4 +1,5 @@
 extends RefCounted
+const HD := preload("res://formal/hd_framing.gd")
 const FastArt := preload("res://fast/art.gd")
 ## OTR op96 rendering companion. Isolated static-page preview; not registered
 ## in Session yet. Generic actions while active are intentionally unsupported.
@@ -99,23 +100,31 @@ func prepare_display_page(frame:Dictionary,catalog)->Dictionary:
   if not rect.has_area():return {}
   var texture:=_texture(asset,catalog,true)
   if texture==null:return {}
-  page.append({"rect":rect,"texture":texture,"alpha":float(entry.get("opacity",1.0)),
+  page.append({"rect":rect,"asset":asset,"texture":texture,"alpha":float(entry.get("opacity",1.0)),
    "aya_transform":asset.get("otr_actor_transform",{})})
  return {"entries":page}
 func display_texture(page:Dictionary)->Texture2D:
  var viewport:=SubViewport.new()
- viewport.size=stage.transition_raster_size(CANVAS)
+ viewport.size=stage.transition_raster_size(CANVAS,true)
  viewport.disable_3d=true
  viewport.render_target_update_mode=SubViewport.UPDATE_ONCE
  var base:=ColorRect.new()
  base.color=Color.BLACK
- base.size=Vector2(CANVAS)
+ var field := HD.GATE if HD.wide(Vector2(viewport.size)) else HD.NORMAL
+ base.position = field.position
+ base.size = field.size
  viewport.add_child(base)
- for entry:Dictionary in page.entries:
-  var sprite:TextureRect=stage._texture_node(viewport)
+ var actors:Node
+ for i:int in page.entries.size():
+  var entry:Dictionary=page.entries[i]
+  if i==1:actors=HD.cast_group(viewport)
+  var sprite:TextureRect=stage._texture_node(viewport if i==0 else actors)
   sprite.texture=entry.texture
   sprite.position=Vector2(entry.rect.position)
   sprite.size=Vector2(entry.rect.size)
+  if i > 0 and actors != viewport: HD.page_actor(sprite)
+  if i == 0:
+   HD.bind_page(sprite,entry.asset,Rect2(entry.rect),HD.wide(Vector2(viewport.size)))
   sprite.modulate.a=entry.alpha
   var transform:Dictionary=entry.get("aya_transform",{})
   if not transform.is_empty():
@@ -123,7 +132,7 @@ func display_texture(page:Dictionary)->Texture2D:
    sprite.scale=Vector2.ONE*float(transform.zoom)
    sprite.rotation=-TAU*float(transform.rotation_tick)/512.0
  stage.add_child(viewport)
- viewport.canvas_transform=Transform2D.IDENTITY.scaled(Vector2(viewport.size)/Vector2(CANVAS))
+ HD.configure_page(viewport)
  _display_targets.append(viewport)
  return viewport.get_texture()
 func release_display_targets()->void:
@@ -137,9 +146,17 @@ func _stage_ready()->bool:
   if is_instance_valid(t)and t.is_valid()and t.is_running():return false
  var c=stage._chapter_visual()
  return c._transition.is_empty()and c._prior.is_empty()and c._quake_state.is_empty()and is_zero_approx(c._flash.color.a)
+func resize_pages()->void:
+ if _display_targets.is_empty():return
+ var raster:Vector2i=stage.transition_raster_size(CANVAS,true)
+ for page:SubViewport in _display_targets:
+  HD.resize_page(page,raster)
 func layout()->void:
  if not is_instance_valid(overlay):return
- var box:Rect2=stage._scaled_rect(Rect2(Vector2.ZERO,Vector2(CANVAS)),Vector2(CANVAS));overlay.position=box.position;overlay.size=box.size
+ resize_pages()
+ var box := Rect2(Vector2.ZERO, stage.size) if HD.wide(stage.size) else HD.safe(stage.size)
+ overlay.position = box.position
+ overlay.size = box.size
 func _show_pages(a:Dictionary,b:Dictionary,recipe:Dictionary)->bool:
  if not is_instance_valid(overlay):
   overlay=TextureRect.new();overlay.name="OTRApproxEffectOrdinaryComposite";overlay.expand_mode=TextureRect.EXPAND_IGNORE_SIZE;overlay.stretch_mode=TextureRect.STRETCH_SCALE;overlay.mouse_filter=Control.MOUSE_FILTER_IGNORE;stage.add_child(overlay);stage.move_child(overlay,stage._eye_top.get_index())

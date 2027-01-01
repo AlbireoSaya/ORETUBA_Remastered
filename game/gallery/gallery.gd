@@ -738,6 +738,10 @@ func _sealed(tile:Control,bounds:Rect2) -> void:
 	var locked:=D.surface(tile,null,bounds,1)
 	H.pic(locked,H.icon("lock",42),Rect2(bounds.size.x*.5-21,bounds.size.y*.5-21,42,42),Color("#718fa4"))
 
+func _viewer_upgrade(_row: Dictionary, _native: Texture2D) -> Texture2D:
+	return null
+
+
 func _select(index:int) -> void:
 	if not visible or _tab not in ["cg","recall"] or is_instance_valid(_viewer) or index<0 or index>=_items.size():return
 	var item:Dictionary=_items[index]
@@ -759,6 +763,7 @@ func _select(index:int) -> void:
 	_viewer=Viewer.new()
 	_viewer.name="PictureViewer"
 	_viewer.access=_allowed
+	_viewer.upgrade=_viewer_upgrade
 	_viewer.motion_enabled=_motion_enabled
 	_viewer.locate=_highlight
 	_viewer.fullscreen_requested=_fullscreen
@@ -808,7 +813,7 @@ func _leave_view() -> void:
 	var key:String=_view().get("picked","")
 	_return_index=int(_locations.get(key,-1))
 	if _highlights.has(key) and is_instance_valid(_viewer._picture) and _viewer._picture.texture!=null:
-		_cache[_highlights[key]]=_viewer._picture.texture
+		_cache[_highlights[key]]=_viewer.native_picture
 	_stop_view()
 	# A different group or an unselected difference may have lost access
 	# while this picture was open. Rebuild entitlements before making the

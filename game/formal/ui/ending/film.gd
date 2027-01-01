@@ -58,7 +58,9 @@ func _run(key:String, options:Dictionary, args:Dictionary, external, story:bool)
 	if _own_player:
 		_decoder=Movie.new()
 		add_child(_decoder)
-		_decoder.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+		# The gallery sits in the design canvas, unlike the story decoder
+		# which already belongs to the full presentation stage.
+		H.Frame.fill(_decoder)
 	else:
 		_decoder=external
 	_automatic=not _story_ending and not _own_player and options.get("skip_seen_movies")==true and args.get("h12_seen_film")==true
@@ -105,7 +107,7 @@ func _run(key:String, options:Dictionary, args:Dictionary, external, story:bool)
 		if reply.get("state")=="superseded":return reply
 		_failed=true
 		_bar=D.layer(self,"MovieIssue",Rect2(0,0,1280,960),true)
-		D.box(_bar,Rect2(0,0,1280,960),Color("#102138"),Color.TRANSPARENT)
+		H.Frame.fill(D.box(_bar,Rect2(0,0,1280,960),Color("#102138"),Color.TRANSPARENT))
 		D.title(_bar,"影片暂时无法播放",Rect2(150,344,980,80),39,H.PAPER)
 		var issue:="文件不匹配" if reply.get("status")=="wrong_movie" else "请重试，或跳过这段影片。"
 		if _story_ending:
@@ -135,7 +137,8 @@ var _seeking:=false
 
 func _controls() -> void:
 	_bar=D.layer(self,"MovieControls",Rect2(0,831,1280,129))
-	D.gradient(_bar,Rect2(0,0,1280,129),Color("#00000000"),Color("#000000bb"))
+	var shade:=D.gradient(_bar,Rect2(0,0,1280,129),Color("#00000000"),Color("#000000bb"))
+	shade.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	_play_button=D.tool(_bar,Rect2(38,67,44,44),_pause,"pause","暂停",Color.WHITE,22,Color("#cceaff"))
 	_time=D.title(_bar,"00:00",Rect2(92,67,67,44),17,Color.WHITE,"sans")
 	_progress=HSlider.new()
@@ -163,6 +166,21 @@ func _controls() -> void:
 	_wait=D.title(self,"正在缓冲…",Rect2(527,451,226,58),21,H.PAPER)
 	_wait.add_theme_stylebox_override("normal",H.box(Color("#11253dcb"),Color("#ffffff55"),1,0))
 	_wait.hide()
+	H.Frame.watch(self,_layout_controls)
+
+
+func _layout_controls() -> void:
+	if not is_instance_valid(_bar) or not is_instance_valid(_top):
+		return
+	var view:=H.Frame.bounds(self)
+	var room:=view.size.x-H.Frame.DESIGN.x
+	_bar.position.x=view.position.x
+	_bar.size.x=view.size.x
+	_progress.size.x=930.0+room
+	_duration.position.x=1110.0+room
+	_mute_button.position.x=1195.0+room
+	_top.position.x=view.end.x-_top.size.x-27.0
+
 
 func _back_to_list() -> void:
 	if _leaving:return

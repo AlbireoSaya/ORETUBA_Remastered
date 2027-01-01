@@ -451,8 +451,9 @@ func _begin(args: Dictionary, sequence: bool) -> void:
 
 
 func _video_bounds(native: Vector2) -> Rect2:
-	if preload("res://system/visual_options.gd").fill_video:
-		return Rect2(Vector2.ZERO, size)
+	if preload("res://system/visual_options.gd").fill_video and native.x > 0 and native.y > 0:
+		var covered := native * maxf(size.x / native.x, size.y / native.y)
+		return Rect2((size - covered) * 0.5, covered)
 	return _fit(native)
 
 

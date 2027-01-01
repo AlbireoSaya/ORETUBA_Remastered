@@ -41,12 +41,13 @@ const STORY_NOTES := {
 	"effect_modifier":"开启跳过转场后，按住任一侧的修饰键"}
 const NP_CHOICES := [0,1,2]
 const NP_LABELS := ["原配置","开启","关闭"]
+const Frame := preload("res://formal/hd_frame.gd")
 const OPTIONS := {
 	"motion_quality":["auto","high","low","off"],
 	"credits_presentation":["original","subtitled_mp4"],"effect_modifier":[1,0],
 	"np_effects_enabled":NP_CHOICES,"np_voice_enabled":NP_CHOICES,
 	"np_voice_wait_enabled":NP_CHOICES,"np_ask_read_skip":NP_CHOICES,
-	"window_mode":["窗口","全屏","无边框"],"aspect":["保持原比例","适应屏幕"],"movie_fit":["原始比例","铺满屏幕"],
+	"window_mode":["窗口","全屏","无边框"],"aspect":[Frame.WIDE,Frame.ORIGINAL],"movie_fit":["原始比例","铺满屏幕"],
 	"font_family":["汇文正楷","宋体","黑体"],"dialogue_color":["雾蓝","月白","夜蓝","信纸"],"toolbar_mode":["常驻","悬停","隐藏"],
 	"right_click":["隐藏对话框","快捷菜单","打开设置"],"middle_click":["隐藏对话框","快进","自动"],
 	"auto_save":["关闭","每章","选择前","章节和选择前"],"quick_count":[1,3,6,12],"frame_cap":[30,60,120,0],
@@ -61,7 +62,7 @@ const LABELS := {
 	"note_outline":["无","细","标准"],"text_outline":["无","细","粗"],"skip_read_only":["仅已读","全部文本"],
 	"auto_save":["关闭","每章","选择前","章节和选择前"]}
 const DEFAULT_GROUPS := [
-	{"window_mode":"窗口","brightness":1.0,"vsync":true,"frame_cap":60,"aspect":"保持原比例","movie_fit":"原始比例",
+	{"window_mode":"窗口","brightness":1.0,"vsync":true,"frame_cap":60,"aspect":Frame.WIDE,"movie_fit":"原始比例",
 	"motion_quality":"auto","motion_title":"auto"},
 	{"text_size":34,"font_family":"黑体","line_spacing":12,"text_speed":0.65,"dialogue_transparency":0.41,
 	"dialogue_color":"夜蓝","text_outline":2,"read_tint":true,"show_name":true,"toolbar_mode":"常驻"},
@@ -356,7 +357,7 @@ const SEARCH_TERMS := {
 	"角色片尾":"原版职员表 角色影片 日和子 日文版","画面演出效果":"参考手动演出模式 整章跳过",
 	"参考音效":"参考试听 原音量未标定 下次新开生效","转场加速键":"快进修饰键 Ctrl Shift 按住 转场 演出 快速交接",
 	"跳过转场演出":"允许按住修饰键快速交接演出","语音不中断":"继续播放语音",
-	"操作音效":"按钮 点击 确认 返回 界面音效","悬停提示音":"悬停 移入 掠过 音效","背景音乐":"BGM 音量","快进范围":"跳过 未读 skip","章节标题时长":"章名 章节名","窗口尺寸":"分辨率 窗口大小 1440 1080","显示模式":"全屏 窗口化","阅读字体":"字型 黑体 宋体 楷体","对白背景色":"底色 颜色","底部工具栏":"底栏 菜单 按钮","对话注释":"气泡 便签","文字描边":"黑边","单页停留时间":"秒 时长","多页翻页间隔":"翻页 时间","悬停唤回章名":"章节名 章节提示","显示方式":"气泡 便签 图标","气泡不透明度":"透明度 背景","对白背景不透明度":"背景 透明度","右键操作":"菜单","白色描边":"描边 白边","动效与指针":"光标 动画","减少动态效果":"动画","阅读进度":"通关 存档","界面音量":"提示音 试听","语音音量":"配音 试听 音量","内容分级":"全年龄 R18"}
+	"操作音效":"按钮 点击 确认 返回 界面音效","悬停提示音":"悬停 移入 掠过 音效","背景音乐":"BGM 音量","快进范围":"跳过 未读 skip","章节标题时长":"章名 章节名","窗口尺寸":"分辨率 窗口大小 1920 1080 16:9 宽屏","显示模式":"全屏 窗口化","阅读字体":"字型 黑体 宋体 楷体","对白背景色":"底色 颜色","底部工具栏":"底栏 菜单 按钮","对话注释":"气泡 便签","文字描边":"黑边","单页停留时间":"秒 时长","多页翻页间隔":"翻页 时间","悬停唤回章名":"章节名 章节提示","显示方式":"气泡 便签 图标","气泡不透明度":"透明度 背景","对白背景不透明度":"背景 透明度","右键操作":"菜单","白色描边":"描边 白边","动效与指针":"光标 动画","减少动态效果":"动画","阅读进度":"通关 存档","界面音量":"提示音 试听","语音音量":"配音 试听 音量","内容分级":"全年龄 R18"}
 func _search_for(words: String) -> void:
 	for child in _found.get_children():
 		_found.remove_child(child)
@@ -1112,7 +1113,7 @@ func _choose_size() -> void:
 		return
 	var window = hub.host._settings
 	window._refresh_available_presets()
-	var panel = Sheet.create(self,"窗口尺寸","","",Callable(),404,"Window size")
+	var panel = Sheet.create(self,"窗口尺寸","","",Callable(),473,"Window size")
 	panel.cancel.text = "返回"
 	for i in window.PRESET_SIZES.size():
 		var select := func() -> void:
@@ -1124,14 +1125,14 @@ func _choose_size() -> void:
 	var custom := func() -> void:
 		panel.dismiss()
 		_custom_size()
-	panel.button("自定义尺寸",Rect2(46,241,198,48),custom)
+	panel.button("自定义尺寸",Rect2(46,310,198,48),custom)
 
 
 func _custom_size() -> void:
 	var window = hub.host._settings
 	var panel = Sheet.create(self,"自定义窗口","", "应用",Callable(),325,"Window size")
 	var edit: LineEdit = panel.editor("%d x %d" % [window._windowed_size.x,window._windowed_size.y],19,"宽 x 高，最小 640 x 480")
-	var note: Label = panel.label("输入宽度和高度，例如 1280 x 960。", Rect2(42,84,635,54),21)
+	var note: Label = panel.label("输入宽度和高度，例如 1920 x 1080。", Rect2(42,84,635,54),21)
 	var validate := func(text: String) -> void:
 		var pair := text.to_lower().replace("×","x").replace(" ","").split("x")
 		panel.accept.disabled = pair.size() != 2 or not pair[0].is_valid_int() or not pair[1].is_valid_int() or pair[0].to_int()<640 or pair[1].to_int()<480 or pair[0].to_int()>16384 or pair[1].to_int()>16384

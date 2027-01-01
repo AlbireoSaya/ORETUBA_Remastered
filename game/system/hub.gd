@@ -46,7 +46,7 @@ var _ducking := false
 var _voice_check := 0
 var _movie_playing := false
 var _music_last := -1.0
-var _default_aspect: int
+const Frame := preload("res://formal/hd_frame.gd")
 const STATIC_TITLE_DELAY_MS := 750
 var _title_quiet_since := -1
 var _idle_redraw := false
@@ -68,11 +68,6 @@ func bind_player(interface) -> void:
 	host._settings.persistence_failed.connect(_failed_settings)
 	host.get_node("Settings/Card/MasterVolume").value_changed.connect(_ensure_master_key)
 	ui.preferences.setting_changed.connect(_on_setting)
-	_default_aspect = get_window().content_scale_aspect
-	if get_window().has_meta("h12_installing") or get_window().has_node("H12Canvas"):
-		_default_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND
-		# H12Canvas attaches deferred and initializes the aspect once.
-		_apply_display.call_deferred()
 	get_window().size_changed.connect(_refresh_window_controls,CONNECT_DEFERRED)
 	get_window().window_input.connect(_resume_draws)
 	get_window().size_changed.connect(_resume_draws)
@@ -426,8 +421,7 @@ func _apply_display() -> void:
 	motion.apply_preferences(ui.values)
 	Output.shake = ui.values.get("screen_shake",true)
 	Output.fill_video = ui.values.get("movie_fit","原始比例")=="铺满屏幕"
-	if DisplayServer.get_name() != "headless":
-		get_window().content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE if ui.values.get("aspect")=="适应屏幕" else _default_aspect as Window.ContentScaleAspect
+	Frame.configure(get_window(), ui.values.get("aspect", Frame.WIDE))
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if ui.values.vsync and not Engine.has_meta(&"wingless_movie_recording") else DisplayServer.VSYNC_DISABLED)
 	_update_mute()
@@ -615,8 +609,8 @@ func latest_quick() -> String:
 
 
 static func thumbnail_region(extent: Vector2i, framed: bool) -> Rect2i:
-	# H12Canvas centers the story and draws only the margins outside it.
-	# An expanded movie or a stretched window uses the full frame.
+	# Older 4:3 sessions may include desktop margins. In wide mode
+	# store the whole composed frame, including its sides.
 	if not framed:
 		return Rect2i(Vector2i.ZERO,extent)
 	var h := minf(extent.y,extent.x*.75)

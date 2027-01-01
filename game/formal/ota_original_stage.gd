@@ -1,4 +1,5 @@
 extends RefCounted
+const HD := preload("res://formal/hd_framing.gd")
 const PortraitHooks := preload("res://motion/actors/hooks.gd")
 const StoryEvents := preload("res://motion/events/hooks.gd")
 
@@ -341,6 +342,7 @@ func _apply_scene_visual(pc: int, opcode: int, values: Array, location: Dictiona
 				var camera: Vector2 = _pages[index].camera + Vector2(0, 200)
 				_pages[index].camera = camera
 				bg.position = -camera
+				_fit_background(index)
 				return _ok(pc, "applied").merged({"camera": [camera.x, camera.y],
 					"source_rect": [camera.x, camera.y, SIZE.x, SIZE.y],
 					"native_size": [800, 1200], "raster_size": [1600, 2400]})
@@ -553,6 +555,7 @@ func _place_background_origin(pc: int, values: Array) -> Dictionary:
 		_draw(index)
 	elif changed:
 		background.position = -camera
+		_fit_background(index)
 	return _ok(pc, "applied").merged({"camera": [values[0], values[1]],
 		"source_rect": [values[0], values[1], SIZE.x, SIZE.y], "native_size": [background.size.x, background.size.y],
 		"raster_size": [background.texture.get_width(), background.texture.get_height()], "redraw": changed})
@@ -720,7 +723,7 @@ func _layout() -> void:
 	if _pages.size() != 2 or _stage.size.x <= 0 or _stage.size.y <= 0:
 		return
 	var previous := int(_job.get("outgoing", _front))
-	var wide := _covers_window(_incoming_page()) or _covers_window(previous)
+	var wide := HD.wide(_stage.size) or _covers_window(_incoming_page()) or _covers_window(previous)
 	var canvas := Vector2(SIZE)
 	var box: Rect2 = Rect2(Vector2.ZERO, _stage.size) if wide else _stage._scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
 	_surface.position = box.position
@@ -731,7 +734,11 @@ func _layout() -> void:
 	var grid := Vector2i((box.size * _stage.get_screen_transform().get_scale().abs()).round()) if wide else SIZE
 	var native_kernel: bool = int(_job.get("kind", 0)) in range(4, 12)
 	var detailed := _page_has_extra_detail(_incoming_page()) or (not _job.is_empty() and _page_has_extra_detail(previous))
-	if not native_kernel and (wide or detailed):
+	if HD.wide(_stage.size):
+		# The kernels sample normalized page coordinates. Bound expensive
+		# kernels close to the original height without changing aspect.
+		grid = Vector2i(1072, 603) if native_kernel else HD.page_raster(_stage)
+	elif not native_kernel and (wide or detailed):
 		grid = _physical_grid(box.size)
 	grid = grid.max(Vector2i.ONE)
 	_mix.set_shader_parameter("preserve_detail", grid.x > SIZE.x or grid.y > SIZE.y)
@@ -742,20 +749,77 @@ func _layout() -> void:
 		var key: String = _pages[index].background.get("asset_key", "")
 		var align: Vector2 = COVER_ALIGNMENT[key] if cover else Vector2(0.5, 0.5)
 		_targets[index].size = grid
+		_targets[index].gui_snap_controls_to_pixels = not HD.wide(_stage.size)
 		var plane := _page_roots[index]
+		plane.clip_contents = not HD.wide(_stage.size)
+		_cast[index].size = canvas
+		_cast[index].clip_contents = not HD.wide(_stage.size)
+		for actor: TextureRect in _actor_nodes[index].values():
+			HD.page_actor(actor)
 		plane.scale = Vector2.ONE * zoom
 		plane.position = (Vector2(grid) - canvas * zoom) * align + StageOps.object_offset(_pages[index]) * zoom
+		var field := HD.GATE if HD.wide(_stage.size) and not cover else HD.NORMAL
+		_solids[index].position = field.position
+		_solids[index].size = field.size
+		_fit_background(index)
+	# A cross can refer to either page. Wait for both projections before
+	# copying the peer transform, including during a settings change.
+	for index in 2:
+		var page := _pages[index]
+		var mode: String = page.get("pan",{}).get("mode","")
+		if mode == NumericCamera.MODE or page.effects.has(NumericCamera.STOPPED):
+			_numeric.paint(self, index)
+		if mode == BackgroundCross.MODE:
+			_background_cross.paint(self, index)
 
 
 func _physical_grid(logical_box: Vector2) -> Vector2i:
-	var window := _stage.get_viewport() as Window
-	if window == null or window.content_scale_size.x <= 0 or window.content_scale_size.y <= 0:
-		return Vector2i((logical_box * _stage.get_screen_transform().get_scale().abs()).round())
-	# The root uses canvas_items/keep. Canvas node transforms are still logical here.
-	var output := Vector2(window.size) / Vector2(window.content_scale_size)
-	var root_density := minf(output.x,output.y)
-	var authored_scale := _stage.get_global_transform().get_scale().abs()
-	return Vector2i((logical_box * authored_scale * root_density).round())
+	return Vector2i((logical_box * HD.Frame.density(_stage)).round())
+
+
+func _fit_background(index: int) -> void:
+	var page := _pages[index]
+	var bg := _backgrounds[index]
+	# Keep size and all camera tasks in original pixels. Only the visual
+	# node's scale and position change, including while switching aspect.
+	var native := Rect2(-Vector2(page.camera), bg.size)
+	var crop: Rect2 = page.get("zoom_crop",Rect2())
+	var trail: bool = page.get("pan",{}).get("mode") == Trail.MODE and bg.size == HD.PC
+	if trail:
+		native.position = Vector2.ZERO
+	elif crop.has_area():
+		native.position = -crop.position * HD.PC / crop.size
+	elif page.has("adopted_background_box"):
+		native.position = page.adopted_background_box.position
+	if bg.has_meta(&"hd_projected"):
+		bg.scale = Vector2.ONE
+		bg.position = native.position
+		bg.remove_meta(&"hd_projected")
+	if bg.texture == null or not HD.wide(_stage.size) or _covers_window(index):
+		HD.Sampling.request(bg, false)
+		HD.matte(bg, false)
+		return
+	var box := HD.backdrop(page.background, native)
+	if not HD.family(HD.key(page.background)).is_empty():
+		if crop.has_area() and not trail:
+			box = HD.zoomed(page.background, StageZoom.source_size(page, bg), crop)
+		if page.has("object_quake"):
+			# Use the maximum remaining amplitude to avoid rhythmic zoom
+			# and gaps at the edge when the whole source page translates.
+			var job: Dictionary = page.object_quake
+			var axis := preload("res://system/visual_options.gd").offset(Vector2(job.axis).abs())
+			if job.duration_ms > 0:
+				axis *= 1.0 - clampf(job.elapsed_ms / float(job.duration_ms),0,1)
+			var extra := axis * 2.0 / HD.GATE.size
+			var factor := 1.0 + maxf(extra.x,extra.y)
+			var pivot := HD.GATE.get_center()
+			box = Rect2(pivot+(box.position-pivot)*factor,box.size*factor)
+	if box != native and native.has_area():
+		bg.scale = box.size / native.size
+		bg.position = box.position
+		bg.set_meta(&"hd_projected", true)
+	HD.sample(bg, page.background, page.effects.is_empty() and not trail and not crop.has_area())
+	HD.matte(bg, box.is_equal_approx(HD.NORMAL))
 
 
 func _has_more_samples(node: TextureRect) -> bool:
@@ -796,7 +860,7 @@ func _blank() -> Dictionary:
 
 func _adopt_common_stage() -> void:
 	var previous: Dictionary = _stage.snapshot()
-	var surface_box: Rect2 = _surface.get_rect()
+	var surface_box := HD.safe(_stage.size)
 	if surface_box.size.x <= 0.0 or surface_box.size.y <= 0.0:
 		return
 	var page := _blank()
@@ -804,7 +868,15 @@ func _adopt_common_stage() -> void:
 	var common_bg: TextureRect = _stage.get("_background")
 	if not background.is_empty() and _catalog.texture(background) != null:
 		page.background = background.duplicate(true)
-		page["adopted_background_box"] = _from_common_box(common_bg.get_rect(), surface_box)
+		var source_rect: Array = previous.background.get("args", {}).get("rect", [])
+		if HD.wide(_stage.size) and source_rect.size() == 4:
+			# The page must retain the native crop, never the display crop.
+			var native: Rect2 = _stage._decode_rect(source_rect)
+			page.camera = -native.position
+			if native.size != _stage._vector(background.get("geometry", {}).get("native_size"), HD.PC):
+				page["adopted_background_box"] = native
+		else:
+			page["adopted_background_box"] = _from_common_box(common_bg.get_rect(), surface_box)
 	var live_rows: Dictionary = _stage.get("_sprite_nodes")
 	for key: String in previous.get("layers", {}):
 		if key not in ["0", "1", "2", "3", "4"] or not live_rows.has(key):
@@ -878,7 +950,8 @@ func _draw(index: int) -> void:
 	_event_page(index)
 	bg.texture = cockpit if cockpit != null else (
 		null if page.background.is_empty() else _catalog.texture(page.background))
-	bg.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if cockpit != null else CanvasItem.TEXTURE_FILTER_NEAREST
+	bg.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if cockpit != null or HD.wide(_stage.size) else CanvasItem.TEXTURE_FILTER_NEAREST
+	bg.scale = Vector2.ONE
 	bg.size = Vector2(SIZE)
 	if bg.texture != null:
 		# TOB camera offsets and page rectangles use original image units.
@@ -888,8 +961,10 @@ func _draw(index: int) -> void:
 		bg.position = page.adopted_background_box.position
 		bg.size = page.adopted_background_box.size
 	bg.material = null
+	_fit_background(index)
 	_blur.paint(bg, page, index)
 	if WorkImage.paint(bg, page):
+		_fit_background(index)
 		StageZoom.layout(self, index)
 		_trail.paint(self, index)
 		_numeric.paint(self, index)
@@ -953,13 +1028,14 @@ func _paint_rows(index: int) -> void:
 		var physical_key: String = asset.get("files", {}).get("main", "")
 		var direct_hd: bool = image!=null and image.get_script()==PcMapped and request is Dictionary \
 			and (OtaBan.matches(request, physical_key.get_file().get_basename()) or image.shared_extent.x>0.0)
-		node.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if direct_hd else CanvasItem.TEXTURE_FILTER_NEAREST
+		node.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR if direct_hd or HD.wide(_stage.size) else CanvasItem.TEXTURE_FILTER_NEAREST
 		if image == null:
 			PortraitHooks.drop(node,false)
 			continue
 		var rect: Array = row.get("rect", [0, 0, image.get_width(), image.get_height()])
 		node.position = Vector2(rect[0], rect[1])
 		node.size = Vector2(rect[2], rect[3])
+		HD.page_actor(node)
 		Foreground.apply_render_transform(node, _pages[index].rows.get(key, {}))
 		node.modulate.a = float(row.get("opacity", 1.0))
 		StageOps.paint_actor_tone(node, _pages[index].rows.get(key, {}))

@@ -34,7 +34,7 @@ func _check() -> bool:
 	if not visual.configure(Paths.root(),original.scene_tree) or not host.configure(Paths.root(),true):
 		return false
 	host.set_paused(false)
-	host.size = Vector2(1280,960)
+	host.size = Vector2(1920,1080) if "--wide" in OS.get_cmdline_user_args() else Vector2(1280,960)
 	visit = visual.bookmark_visit(original,"test-reload")
 	if visit.get("aya_20a")!="legacy_line2" or visual.route_opening_for_restore(original.reference,visit).is_empty():
 		return false

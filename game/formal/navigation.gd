@@ -1139,7 +1139,9 @@ func _owns_preview(request: int, slot_id: String) -> bool:
 
 func _preview_position(anchor: Rect2, title_height := 0.0) -> Vector2:
 	var inverse := get_global_transform().affine_inverse()
-	return preload("res://flowchart/flow_ui.gd").preview_position((inverse * _flow_screen.get_global_transform()) * anchor, Preview.PREVIEW_SIZE, title_height)
+	var wing := -preload("res://formal/hd_frame.gd").bounds(_flow_screen).position.x
+	return preload("res://flowchart/flow_ui.gd").preview_position(
+			(inverse * _flow_screen.get_global_transform()) * anchor, Preview.PREVIEW_SIZE, title_height, wing)
 
 
 func _choose_slot(slot: Dictionary) -> void:

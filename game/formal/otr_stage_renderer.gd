@@ -1,4 +1,5 @@
 extends RefCounted
+const HD := preload("res://formal/hd_framing.gd")
 ## OTR native logical/visible page renderer. Still isolated: source Session
 ## calls registration/sample/wait only with actual admitted source cursor.
 const Effect=preload("res://formal/otr_effect_recipe.gd")
@@ -112,7 +113,9 @@ func _create_overlay()->void:
  overlay=TextureRect.new();overlay.name="OTRSourceTransitionComposite";overlay.expand_mode=TextureRect.EXPAND_IGNORE_SIZE;overlay.stretch_mode=TextureRect.STRETCH_SCALE;overlay.mouse_filter=Control.MOUSE_FILTER_IGNORE;stage.add_child(overlay);stage.move_child(overlay,stage._eye_top.get_index());overlay.hide()
 func layout()->void:
  if not is_instance_valid(overlay):return
- var box:Rect2=stage._scaled_rect(Rect2(0,0,800,600),Vector2(800,600));overlay.position=box.position+aya_camera_shift;overlay.size=box.size
+ preview.resize_pages()
+ var box:=Rect2(Vector2.ZERO,stage.size) if HD.wide(stage.size) else HD.safe(stage.size)
+ overlay.position=box.position+aya_camera_shift;overlay.size=box.size
 func _show(a:Dictionary,b:Dictionary,mask:Image,r:Dictionary)->void:
  _create_overlay();old_texture=preview.display_texture(a);new_texture=preview.display_texture(b);mask_texture=ImageTexture.create_from_image(mask)if mask!=null else null
  material=ShaderMaterial.new();material.shader=ShaderCode;material.set_shader_parameter("old_page",old_texture);material.set_shader_parameter("new_page",new_texture)
@@ -133,11 +136,13 @@ func apply_aya_camera_page(physical:int,args:Dictionary)->bool:
  if viewport.get_child_count()<2:return false
  var background:TextureRect=viewport.get_child(1)
  var rect:Array=args.rect
- background.position=Vector2(float(rect[0]),float(rect[1]))
- background.size=Vector2(float(rect[2]),float(rect[3]))
+ var frame:Dictionary=model.logical_frame(1 if layer==0 else 0)
+ if frame.is_empty():return false
+ var box:=Rect2(float(rect[0]),float(rect[1]),float(rect[2]),float(rect[3]))
+ HD.bind_page(background,frame.get("background",{}).get("asset",{}),box,HD.wide(Vector2(viewport.size)))
  viewport.render_target_update_mode=SubViewport.UPDATE_ONCE
- active["old_frame" if layer==0 else "new_frame"]=model.logical_frame(1 if layer==0 else 0)
- return not active["old_frame" if layer==0 else "new_frame"].is_empty()
+ active["old_frame" if layer==0 else "new_frame"]=frame
+ return true
 func _hide()->void:
  if is_instance_valid(overlay):overlay.hide();overlay.material=null;overlay.texture=null
  material=null;old_texture=null;new_texture=null;mask_texture=null

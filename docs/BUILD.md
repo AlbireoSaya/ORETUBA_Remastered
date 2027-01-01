@@ -2,7 +2,7 @@
 
 [返回首页](../README.md)　/　[beta1-preview2 预览页](https://github.com/AlbireoSaya/ORETUBA_Remastered/releases/tag/beta1-preview2)　/　[玩家指南](PLAYER.md)
 
-本页针对 `main` 分支。只想玩游戏时，请按[首页的解压说明](../README.md#在-windows-上开始游戏)操作。以下命令在仓库根目录的同一个 PowerShell 窗口执行。请换成实际路径，每一步成功后再继续。
+本分支构建 1920 × 1080 高清化测试版。已有 Windows 成品时，可直接查看[安装与回退说明](HD1080.md)。以下命令在仓库根目录的同一个 PowerShell 窗口执行。请换成实际路径，每一步成功后再继续。
 
 ## 1　导入原始资源
 
@@ -21,10 +21,10 @@ Godot 应显示 `4.7.2.stable.official.ed1daf0bf`。导入工具按[输入清单
 
 ## 2　生成并检查 Wingless.pck
 
-首次构建和复现当前预览版都要保留 `--modified --optimize-scripts`。下例将输出写入新目录。重复构建时换一个空目录，工具拒绝覆盖已有 PCK。
+首次构建和复现高清测试包时都保留 `--modified --optimize-scripts`。下例将输出写入新目录。重复构建时换一个空目录，工具拒绝覆盖已有 PCK。
 
 ```powershell
-$work = '.\private\preview2'
+$work = '.\private\hd1080'
 New-Item -ItemType Directory -Path $work -ErrorAction Stop
 .\build.cmd --modified --optimize-scripts --godot "$env:GODOT" --output "$work\Wingless.pck"
 ```
@@ -37,6 +37,10 @@ New-Item -ItemType Directory -Path $work -ErrorAction Stop
 python -B tools/test_portable_release.py -v
 & $env:GODOT --headless --audio-driver Dummy --script .\tools\ot_chapter_portraits_check.gd -- "$work\Wingless.pck" "$env:WINGLESS_DATA\formal_data"
 ```
+
+### 宽屏测试
+
+执行 [1080p 检查](HD1080.md#本地复查)可核对画面、存档、图像映射与脚本打包。下面的原版检查仍适用于完整数据。
 
 ### 背景恢复回归（可选）
 

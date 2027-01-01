@@ -60,6 +60,7 @@ func paint(stage, index: int) -> void:
 	layer.texture = peer.texture
 	layer.position = peer.position
 	layer.size = peer.size
+	layer.scale = peer.scale
 	var effects: Dictionary = stage._pages[peer_index].effects
 	layer.material.set_shader_parameter("tone", int(effects.get("filter37", {}).get("mode", 0)))
 	layer.material.set_shader_parameter("amount", float(pan.amount) / 255.0)

@@ -219,10 +219,10 @@ static func confirmation(root: Control, flow: bool) -> void:
 		center_label(b)
 	cancel.set_meta("ui_tone","back")
 
-static func preview_position(anchor: Rect2, extent: Vector2, title_height: float) -> Vector2:
-	var x := anchor.end.x+31. if anchor.end.x+extent.x+36.<1250. else anchor.position.x-extent.x-22.
+static func preview_position(anchor: Rect2, extent: Vector2, title_height: float, wing := 0.0) -> Vector2:
+	var x := anchor.end.x+31. if anchor.end.x+extent.x+36.<1250.+wing else anchor.position.x-extent.x-22.
 	var y := clampf(anchor.position.y-65.,132.,minf(605.,939.-extent.y-title_height))
-	return Vector2(clampf(x,22.,1252.-extent.x),y)
+	return Vector2(clampf(x,22.-wing,1252.+wing-extent.x),y)
 
 # Center the inline pair as one unit, keeping icon and caption distinct.
 static func center_label(b: Button) -> void:

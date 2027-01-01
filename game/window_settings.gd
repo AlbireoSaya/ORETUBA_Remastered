@@ -4,19 +4,23 @@ signal persistence_failed
 
 const Domain := preload("res://formal/progress_domain.gd")
 const SETTINGS_PATH := Domain.PERSONAL_SETTINGS
-const DEFAULT_SIZE := Vector2i(1280, 960)
-const PREFERRED_SIZE := Vector2i(1440, 1080)
+const Frame := preload("res://formal/hd_frame.gd")
+const DEFAULT_SIZE := Vector2i(1280, 720)
+const PREFERRED_SIZE := Frame.OUTPUT
 const MINIMUM_SIZE := Vector2i(640, 480)
 const WINDOWED_ITEM := 0
 const FULLSCREEN_ITEM := 1
 const BORDERLESS_ITEM := 2
 const PRESET_SIZES: Array[Vector2i] = [
-	Vector2i(800, 600),
-	Vector2i(960, 720),
-	Vector2i(1024, 768),
+	Vector2i(960, 540),
 	DEFAULT_SIZE,
+	Vector2i(1600, 900),
 	PREFERRED_SIZE,
-	Vector2i(1600, 1200),
+	Vector2i(2240, 1260),
+	Vector2i(2560, 1440),
+	Vector2i(960, 720),
+	Vector2i(1280, 960),
+	Frame.CLASSIC,
 ]
 
 @export var use_progress_domain := false
@@ -56,12 +60,27 @@ func _is_fullscreen() -> bool:
 	return OS.has_feature("mobile") or _window.mode in [Window.MODE_FULLSCREEN, Window.MODE_EXCLUSIVE_FULLSCREEN]
 
 
-static func _fit_window(window: Window, requested: Vector2i, _use_height := false) -> Vector2i:
-	var fitted := requested.max(MINIMUM_SIZE)
-	if DisplayServer.get_name() != "headless":
-		var area := DisplayServer.screen_get_usable_rect(window.current_screen).size
-		var frame := (window.get_size_with_decorations() - window.size).max(Vector2i.ZERO)
-		fitted = fitted.min((area - frame).max(MINIMUM_SIZE))
+static func _fit_window(window: Window, requested: Vector2i) -> Vector2i:
+	if DisplayServer.get_name() == "headless":
+		return requested.max(MINIMUM_SIZE)
+	var area := DisplayServer.screen_get_usable_rect(window.current_screen).size
+	var frame := (window.get_size_with_decorations() - window.size).max(Vector2i.ZERO)
+	return _fit_area(requested, area - frame)
+
+
+static func _fit_area(requested: Vector2i, available: Vector2i) -> Vector2i:
+	var limit := available.max(MINIMUM_SIZE)
+	var fitted := requested.max(MINIMUM_SIZE).min(limit)
+	# A preset moved to a smaller monitor should still fit without bars.
+	# Freeform sizes retain the user's window shape and center the picture.
+	if fitted != requested:
+		for units: Vector2i in [Vector2i(16,9),Vector2i(4,3)]:
+			if requested.x * units.y != requested.y * units.x:
+				continue
+			var n := floori(minf(float(fitted.x) / units.x,float(fitted.y) / units.y))
+			var exact := units * n
+			if exact.x >= MINIMUM_SIZE.x and exact.y >= MINIMUM_SIZE.y:
+				return exact
 	return fitted
 
 
@@ -84,8 +103,7 @@ func _process(delta: float) -> void:
 	_resize_age += delta
 	if _resize_age < 0.15:
 		return
-	var change := (actual - _windowed_size).abs()
-	_apply_mode(false, _fit_window(_window, actual, change.y * 4 > change.x * 3))
+	_apply_mode(false, actual)
 	_save_settings(true)
 
 
@@ -122,11 +140,14 @@ func _apply_mode(fullscreen: bool, windowed_size: Vector2i) -> void:
 
 
 static func _apply_window_mode(window: Window, fullscreen: bool, windowed_size: Vector2i) -> Vector2i:
-	if window.content_scale_size != DEFAULT_SIZE:
-		window.content_scale_size = DEFAULT_SIZE
 	if OS.has_feature("mobile"):
 		return DEFAULT_SIZE
 	var mode := Window.MODE_FULLSCREEN if fullscreen else Window.MODE_WINDOWED
+	# Godot 4.7 adds two pixels to the Win32 multi-window fullscreen
+	# surface. On OpenGL this can clip the last rows (or columns). Use
+	# the exact monitor extent for this single-window Windows player.
+	if fullscreen and OS.get_name() == "Windows" and DisplayServer.get_name() != "headless":
+		mode = Window.MODE_EXCLUSIVE_FULLSCREEN
 	if window.mode != mode:
 		window.mode = mode
 	if fullscreen:
@@ -145,16 +166,15 @@ static func _apply_window_mode(window: Window, fullscreen: bool, windowed_size: 
 
 
 static func apply_startup_window(window: Window, settings: ConfigFile) -> Vector2i:
+	var preference: Variant = settings.get_value("formal_ui", "aspect", Frame.WIDE)
+	Frame.configure(window, Frame.ORIGINAL if preference == Frame.ORIGINAL else Frame.WIDE)
 	if OS.has_feature("mobile"):
-		window.content_scale_size = DEFAULT_SIZE
 		return DEFAULT_SIZE
 	if Engine.has_meta(&"wingless_movie_recording"):
 		window.mode = Window.MODE_WINDOWED
 		window.borderless = true
-		window.content_scale_size = DEFAULT_SIZE
-		window.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
-		window.size = PREFERRED_SIZE
-		return PREFERRED_SIZE
+		window.size = Frame.CLASSIC
+		return Frame.CLASSIC
 	if window.min_size != MINIMUM_SIZE:
 		window.min_size = MINIMUM_SIZE
 	var borderless: Variant = settings.get_value("display","borderless",false)
@@ -162,13 +182,24 @@ static func apply_startup_window(window: Window, settings: ConfigFile) -> Vector
 	var stored_size: Variant = settings.get_value("display", "windowed_size", DEFAULT_SIZE)
 	var windowed_size := _fit_window(window, stored_size) if stored_size is Vector2i else DEFAULT_SIZE
 	var fullscreen: Variant = settings.get_value("display", "fullscreen", false)
-	if not settings.has_section("display") and DisplayServer.get_name() != "headless":
-		# Use the full screen when the 4:3 client plus its frame will not fit.
-		if _fit_window(window, PREFERRED_SIZE) == PREFERRED_SIZE:
-			windowed_size = PREFERRED_SIZE
-		else:
+	# Preserve explicit window choices. An old stock 4:3 client upgrades
+	# once, without having to delete a player's progress or settings file.
+	var legacy: bool = preference != Frame.ORIGINAL and preference != Frame.WIDE
+	if not settings.has_section_key("formal_ui", "aspect"):
+		legacy = true
+	if not settings.has_section("display") or (legacy and stored_size == Frame.CLASSIC):
+		windowed_size = Frame.CLASSIC if preference == Frame.ORIGINAL else PREFERRED_SIZE
+		if _fit_window(window, windowed_size) != windowed_size:
+			windowed_size = DEFAULT_SIZE
 			fullscreen = true
-	return _apply_window_mode(window, fullscreen is bool and fullscreen, windowed_size)
+	elif legacy and stored_size == Vector2i(1280, 960):
+		windowed_size = DEFAULT_SIZE
+	var fitted := _apply_window_mode(window, fullscreen is bool and fullscreen, windowed_size)
+	# The template initially centers a different-sized 4:3 window. Center
+	# the actual client before the hub restores a saved screen position.
+	if window.mode == Window.MODE_WINDOWED and DisplayServer.get_name() != "headless" and not settings.has_section("display"):
+		window.move_to_center()
+	return fitted
 
 
 func _refresh_controls() -> void:

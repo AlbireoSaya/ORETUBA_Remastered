@@ -47,7 +47,7 @@ func _check_bank() -> bool:
 		printerr("Cannot open the matching beta1 chapter bank, picture library or source program")
 		return false
 	root.add_child(stage)
-	stage.size = Vector2(1440, 1080)
+	stage.size = Vector2(1920,1080) if "--wide" in OS.get_cmdline_user_args() else Vector2(1440,1080)
 	for id: String in menu._bookmarks._entries:
 		if not id.begins_with("OT:"):
 			continue
@@ -132,9 +132,18 @@ func _check_crop(mark: Dictionary) -> bool:
 	var material := stage._background.material as ShaderMaterial
 	var native: Array = stage._background_data.asset.geometry.native_size
 	var dimensions := Vector2(native[0], native[1])
-	if material == null or material.get_shader_parameter("pan_origin") != pos / dimensions \
-			or material.get_shader_parameter("pan_scale") != Vector2(800,600) / dimensions:
-		printerr("Crop sampler ", ref.scene, " expected ", pos / dimensions, " observed ",
+	var origin := pos / dimensions
+	var extent := Vector2(800,600) / dimensions
+	if "--wide" in OS.get_cmdline_user_args():
+		# Independent of the game projection. A vertical strip now reveals
+		# 450 source rows. The horizontal strip reveals 1066 2/3 columns.
+		var horizontal := dimensions.x > 800
+		extent = (Vector2(3200.0/3.0,600) if horizontal else Vector2(800,450)) / dimensions
+		origin = Vector2(pos.x/400.0*(1.0-extent.x),0) if horizontal else \
+				Vector2(0,pos.y/(dimensions.y-600.0)*(1.0-extent.y))
+	if material == null or not origin.is_equal_approx(material.get_shader_parameter("pan_origin")) \
+			or not extent.is_equal_approx(material.get_shader_parameter("pan_scale")):
+		printerr("Crop sampler ", ref.scene, " expected ", origin, " observed ",
 			material.get_shader_parameter("pan_origin") if material != null else null, " notes ", host.approximation_notes)
 		return false
 	if ref.scene == "s02_03i.sob":

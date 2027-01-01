@@ -352,8 +352,7 @@ func _ready() -> void:
 		_stage_canvas = $Stage
 		_presentation = Presentation.new()
 		_stage_canvas.add_child(_presentation)
-		_presentation.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	H12.rect(_presentation,0,0,1280,960)
+	H12Canvas.Frame.fill(_presentation)
 	_presentation.set_process_input(false)
 	add_child(_navigation)
 	_navigation.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)

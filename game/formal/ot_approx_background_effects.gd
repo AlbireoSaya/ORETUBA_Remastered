@@ -1,4 +1,5 @@
 extends RefCounted
+const HD := preload("res://formal/hd_framing.gd")
 const EffectReference=preload("res://formal/ot_effect_reference_context.gd")
 const NamedCamera=preload("res://formal/ot_named_camera_preview.gd")
 const EventHooks=preload("res://motion/events/hooks.gd")
@@ -459,6 +460,11 @@ func paint(node:TextureRect,e:Dictionary,catalog_override=null)->void:
  var native:Variant=e.get("asset",{}).get("geometry",{}).get("native_size",[800,600]);var po:Variant=s.get("pan_origin",[0,0]);var ps:=Vector2.ONE;var pn:=Vector2.ZERO
  if s.has("pan_origin") and native is Array and native.size()==2:
   pn=Vector2(float(po[0])/maxf(1,float(native[0])),float(po[1])/maxf(1,float(native[1])));ps=Vector2(minf(1,800.0/maxf(1,float(native[0]))),minf(1,600.0/maxf(1,float(native[1]))))
+  var view:=node.get_viewport()
+  var wide:bool=HD.wide(Vector2(view.size)) if view is SubViewport else HD.wide(stage.size)
+  if wide and not HD.family(HD.key(e.asset)).is_empty():
+   var sample:=HD.pan_uv(e.asset,Vector2(native[0],native[1]),Vector2(po[0],po[1]))
+   pn=sample.position;ps=sample.size
  m.set_shader_parameter("pan_origin",pn);m.set_shader_parameter("pan_scale",ps)
  var tr:Dictionary=s.get("transform",{});var pivot:Variant=tr.get("center",[400,300]);var shift:Variant=tr.get("offset",[0,0]);m.set_shader_parameter("camera_focus",tr.get("focus_mode",false));m.set_shader_parameter("zoom",float(tr.get("scale",1)));m.set_shader_parameter("angle_rad",deg_to_rad(float(tr.get("angle_degrees",0))));m.set_shader_parameter("pivot",Vector2(float(pivot[0])/800,float(pivot[1])/600));m.set_shader_parameter("translation",Vector2(float(shift[0])/800,float(shift[1])/600));m.set_shader_parameter("particle_amount",float(t.get("amount",0))/255 if t.get("kind")=="particle" else 0.0);m.set_shader_parameter("particle_snow",t.get("particle_kind")=="snow")
  m.set_shader_parameter("elapsed",float(t.get("elapsed_ms",0)));m.set_shader_parameter("haze",_strength(t) if t.get("kind")=="haze" else 0.0);m.set_shader_parameter("period_ms",float(t.get("period_ms",3000)));m.set_shader_parameter("span",float(t.get("span",300)));m.set_shader_parameter("noise_amount",float(t.get("amount",0))/255.0 if t.get("kind")=="noise" else 0.0)
@@ -481,7 +487,11 @@ func _pan_layout(node:TextureRect,e:Dictionary)->void:
  if not s.has("pan_origin"):return
  var n:Variant=e.get("asset",{}).get("geometry",{}).get("native_size")
  if not n is Array or n.size()!=2:return
- var rect:Rect2=stage._scaled_rect(Rect2(0,0,minf(800,float(n[0])),minf(600,float(n[1]))),Vector2(800,600));node.position=rect.position;node.size=rect.size
+ if HD.wide(stage.size) and not HD.family(HD.key(e.asset)).is_empty():
+  HD.place(node,Rect2(Vector2.ZERO,stage.size))
+  HD.matte(node,false)
+ else:
+  HD.place(node,stage._scaled_rect(Rect2(0,0,minf(800,float(n[0])),minf(600,float(n[1]))),Vector2(800,600)))
 func _snapshot_paint(node:TextureRect,e:Dictionary)->bool:
  var state:=_state(e);var frozen:Dictionary=state.get("frozen_frame",{})
  if not frozen.is_empty():
@@ -526,14 +536,20 @@ func _camera_offset(v:Vector2,layers_v:Vector2)->void:
  _bg_offset=next;_layer_offset=layers;_former_offset=layers
 func _sample_cameras(ms:float)->void:
  var bg:=Vector2.ZERO;var layers:=Vector2.ZERO
+ var amplitude:=Vector2.ZERO
  for owner:Variant in camera.keys():
   var c:Dictionary=camera[owner];c.elapsed_ms=float(c.elapsed_ms)+ms
   if int(c.duration_ms)>=0 and float(c.elapsed_ms)>=float(c.duration_ms):camera.erase(owner);continue
   var frame:=float(c.elapsed_ms)/33.3333;var k:=floori(frame);var a:=frame-k;var progress:=float(c.elapsed_ms)/maxf(1,float(c.duration_ms)) if int(c.duration_ms)>=0 else 0.0;var decay:=lerpf(1,clampf(float(c.remaining_ratio),0,1),progress)
   var v:=Vector2(lerpf(_noise_sample(k,0,int(c.seed)),_noise_sample(k+1,0,int(c.seed)),a)*2-1,lerpf(_noise_sample(k,1,int(c.seed)),_noise_sample(k+1,1,int(c.seed)),a)*2-1)*Vector2(c.x,c.y)*decay
+  amplitude+=Vector2(c.x,c.y).abs()*decay
   bg+=v
   if not c.background_only:layers+=v
  _camera_offset(VisualOptions.offset(bg),VisualOptions.offset(layers))
+ var margin:Vector2=VisualOptions.offset(amplitude)*(stage.size.y/600.0)
+ HD.overscan(stage._background,stage._background_data.get("asset",{}),stage.size,margin,_bg_offset)
+ if _chapter()._former_nodes.size()>1:
+  HD.overscan(_chapter()._former_nodes[1],_chapter()._prior.get("background",{}).get("asset",{}),stage.size,margin,_former_bg_offset)
 func tick(delta:float)->void:
  if stage._paused:return
  var ms:=maxf(delta,0)*1000
@@ -561,7 +577,7 @@ func restore(s:Dictionary,catalog=null)->bool:
   if not named.is_empty() and not NamedCamera.state_file_verified(named,_catalog):return false
   if not named.is_empty() and named.get("source_kind","named")=="named" and _catalog.texture(named.descriptor)==null:return false
  layout_reset();return true
-func clear()->void:camera={};_pause_task={};_snapshot_cache={};stage._layers.visible=true;_camera_offset(Vector2.ZERO,Vector2.ZERO);_bg_offset=Vector2.ZERO;_layer_offset=Vector2.ZERO;_former_offset=Vector2.ZERO;_former_bg_offset=Vector2.ZERO
+func clear()->void:HD.steady(stage._background);camera={};_pause_task={};_snapshot_cache={};stage._layers.visible=true;_camera_offset(Vector2.ZERO,Vector2.ZERO);_bg_offset=Vector2.ZERO;_layer_offset=Vector2.ZERO;_former_offset=Vector2.ZERO;_former_bg_offset=Vector2.ZERO
 
 func _path_transform(point:Array)->Dictionary:
  return {"scale":float(point[2]),"angle_degrees":0.0,"center":[float(point[0]),float(point[1])],"offset":[0,0],"focus_mode":true}

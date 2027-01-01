@@ -31,6 +31,7 @@ var _frame: Image
 var _sheet: Control
 var _enlarged: ColorRect
 var _preview_button: Button
+var _mat: Panel
 var _sample: TextureRect
 var _large_sample: TextureRect
 var _dimensions: Label
@@ -147,12 +148,12 @@ func _build_sheet() -> void:
 			hub.help_page("capture")
 	H.heading(_sheet,"截图预览","Screenshot",help,cancel).get_node("Back").hide()
 	_button(_sheet,"Close","返回",Rect2(1132,28,99,44),cancel,"flat").icon=H.icon("back",20)
-	var mat:=Panel.new()
-	_sheet.add_child(mat)
-	mat.add_theme_stylebox_override("panel",H.box(Color.WHITE,H.RULE,1,8,12))
-	H.rect(mat,156,119,968,726)
-	_sample=_picture(_sheet,"Sample",Rect2(162,125,956,714))
-	_preview_button=_button(_sheet,"Preview","",Rect2(156,119,968,726),_open_enlarged,"flat")
+	_mat = Panel.new()
+	_mat.mouse_filter = MOUSE_FILTER_IGNORE
+	_sheet.add_child(_mat)
+	_mat.add_theme_stylebox_override("panel",H.box(Color.WHITE,H.RULE,1,8,12))
+	_sample = _picture(_sheet,"Sample",Rect2())
+	_preview_button = _button(_sheet,"Preview","",Rect2(),_open_enlarged,"flat")
 	_preview_button.tooltip_text="放大预览"
 	_preview_button.accessibility_name="放大预览"
 	for state in ["normal","hover","pressed","hover_pressed"]:
@@ -204,6 +205,17 @@ func _refresh() -> void:
 		texture=part
 	_sample.texture=texture
 	_large_sample.texture=texture
+	# Fit the actual photo, including older captures made at another ratio.
+	# Keep the paper border and the click target together at every size.
+	var source := texture.get_size()
+	var fitted := source * minf(1184.0 / source.x, 714.0 / source.y)
+	var photo := Rect2(Vector2(640,482) - fitted * 0.5, fitted)
+	_sample.position = photo.position
+	_sample.size = photo.size
+	for card: Control in [_mat, _preview_button]:
+		card.position = photo.position - Vector2(6,6)
+		card.size = photo.size + Vector2(12,12)
+	_layout_preview()
 	_dimensions.text="%d × %d　·　PNG"%[_frame.get_width(),_frame.get_height()]
 	_status.text=_previous_name if _showing_last else "保存至 "+_pictures_folder_label()
 	_status.tooltip_text=_previous_name if _showing_last else ""
@@ -215,13 +227,28 @@ func _build_enlarged() -> void:
 	_enlarged.color = Color("#132a41fa")
 	_enlarged.name = "Enlarged"
 	add_child(_enlarged)
-	_enlarged.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	H.Frame.fill(_enlarged)
 	_large_sample = _picture(_enlarged,"Image",Rect2(47,31,1186,898))
 	var back := _button(_enlarged,"Back","",Rect2(1170,44,52,52),_close_enlarged,"dark")
 	back.icon = H.icon("close")
 	back.tooltip_text = "返回截图"
 	back.accessibility_name = back.tooltip_text
+	_enlarged.resized.connect(_layout_preview)
+	_layout_preview()
 	_enlarged.hide()
+
+
+func _layout_preview() -> void:
+	# Center with fractional design units. The standard 1920 x 1080
+	# capture then returns pixel-for-pixel to a 1920 x 1080 window.
+	var extent := _enlarged.size
+	if _large_sample.texture != null:
+		var source := _large_sample.texture.get_size()
+		var scale_factor := minf(extent.x / source.x, extent.y / source.y)
+		_large_sample.stretch_mode = TextureRect.STRETCH_SCALE
+		_large_sample.size = source * scale_factor
+		_large_sample.position = (extent - _large_sample.size) * 0.5
+	_enlarged.get_node("Back").position = Vector2(extent.x - 80.0,28.0)
 
 
 func _open_enlarged() -> void:

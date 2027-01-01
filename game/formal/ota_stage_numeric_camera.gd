@@ -50,7 +50,7 @@ func paint(stage, index: int) -> void:
 	layer.size = Vector2(_grid(stage, index))
 	layer.material = background.material
 	layer.show()
-	_pose(index, job)
+	_pose(stage, index, job)
 
 
 func tick(stage, delta: float) -> void:
@@ -68,7 +68,7 @@ func tick(stage, delta: float) -> void:
 		if job.elapsed_ms >= job.duration:
 			_finish(stage, index, job)
 		elif job.elapsed_ms >= 16.0:
-			_pose(index, job)
+			_pose(stage, index, job)
 
 
 func detach(stage, index: int) -> bool:
@@ -92,7 +92,7 @@ func _finish(stage, index: int, job: Dictionary) -> void:
 	stage._draw(index)
 
 
-func _pose(index: int, job: Dictionary) -> void:
+func _pose(stage, index: int, job: Dictionary) -> void:
 	var layer := _layers[index]
 	if not is_instance_valid(layer):
 		return
@@ -100,6 +100,10 @@ func _pose(index: int, job: Dictionary) -> void:
 	var screen_pivot := Vector2(job.pivot)
 	layer.position = Vector2.ZERO
 	layer.scale = Vector2.ONE * values.x
+	var base: TextureRect = stage._backgrounds[index]
+	if base.has_meta(&"hd_projected"):
+		layer.position = base.position + screen_pivot * (base.scale - Vector2.ONE)
+		layer.scale *= base.scale
 	layer.pivot_offset = screen_pivot
 	layer.rotation = -float(int(values.y)) * TAU / 512.0
 	layer.self_modulate.a = 1.0 if job.elapsed_ms < 16.0 else float(job.opacity) / 255.0

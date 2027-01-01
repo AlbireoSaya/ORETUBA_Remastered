@@ -34,7 +34,7 @@ func _ready()->void:
 	_fit()
 
 func _fit()->void:
-	var extent:=_window.get_visible_rect().size
+	var extent:=preload("res://formal/hd_frame.gd").bounds(self).size
 	_black.position=(Vector2(1280,960)-extent)*.5-Vector2.ONE
 	_black.size=extent+Vector2(2,2)
 

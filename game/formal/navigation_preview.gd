@@ -215,14 +215,20 @@ func _show_frame() -> bool:
 func _prepare_stage() -> void:
 	_stage = Presentation.new()
 	_stage.hide()
-	# Preserve the full 4:3 composition within the 166px-high image window.
-	_place(_scene,_stage,"Stage",Rect2(0,0,1280,960))
-	_stage.scale = Vector2.ONE * minf(_scene.size.x/1280.,_scene.size.y/960.)
-	_stage.position = (_scene.size-_stage.size*_stage.scale)*.5
+	# Match the actual playing field, then fit it inside the preview.
+	# Frame.fill would offset this nested miniature a second time.
+	_place(_scene,_stage,"Stage",Rect2(Vector2.ZERO,H.Frame.bounds(self).size))
+	H.Frame.watch(_stage, _fit_stage)
 	if not _stage.configure_bookmark_preview(_data_root, null if _program_owner == null else _program_owner.get_ref()):
 		_scene.remove_child(_stage)
 		_stage.queue_free()
 		_stage = null
+
+
+func _fit_stage() -> void:
+	_stage.size = H.Frame.bounds(self).size
+	_stage.scale = Vector2.ONE * minf(_scene.size.x/_stage.size.x, _scene.size.y/_stage.size.y)
+	_stage.position = (_scene.size - _stage.size * _stage.scale) * 0.5
 
 
 func _place(parent: Control, child: Control, child_name: String, bounds: Rect2) -> void:

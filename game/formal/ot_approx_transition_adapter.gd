@@ -1,4 +1,5 @@
 extends RefCounted
+const HD := preload("res://formal/hd_framing.gd")
 var _backdrop:=preload("res://fast/backdrop.gd").new()
 const FastMask := preload("res://fast/mask.gd")
 const FastArt := preload("res://fast/art.gd")
@@ -103,7 +104,7 @@ func _filter_bodies(frame: Dictionary, scene: String) -> bool:
 func _split_foreground(page: Dictionary, front: bool) -> void:
 	var group := Control.new()
 	group.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	group.clip_contents = true
+	group.clip_contents = not HD.wide(stage.size)
 	group.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 	group.size = Vector2(CANVAS)
 	group.visible = front
@@ -121,6 +122,7 @@ func _split_foreground(page: Dictionary, front: bool) -> void:
 		node.position = Vector2(entry.rect.position)
 		node.size = Vector2(entry.rect.size)
 		node.modulate.a = entry.opacity
+		if not group.clip_contents: HD.page_actor(node)
 	page.entries.resize(1)
 
 
@@ -228,6 +230,7 @@ func _pose_page(page: Dictionary, node: TextureRect, item: Dictionary) -> void:
 	node.size = Vector2(item.rect.size)
 	node.modulate.a = item.opacity
 	var viewport: SubViewport = page.viewport
+	if HD.wide(Vector2(viewport.size)): HD.page_actor(node)
 	if viewport.render_target_update_mode != SubViewport.UPDATE_ALWAYS:
 		viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 
@@ -541,11 +544,24 @@ func layout()->void:
 	if not is_instance_valid(overlay):
 		return
 	var box:Rect2=stage._scaled_rect(Rect2(Vector2.ZERO,Vector2(CANVAS)),Vector2(CANVAS))
-	overlay.position=box.position
-	overlay.size=box.size
+	# A legacy CPU composite has no separate layers to reproject. Finish
+	# that one wipe at its prepared aspect. Layered pages resize in place
+	# without restarting clocks, changing source poses or reloading files.
+	var full := HD.wide(stage.size) and not (old_texture is ImageTexture or new_texture is ImageTexture)
+	if not effect_pages.is_empty():
+		var raster: Vector2i = stage.transition_raster_size(CANVAS,full)
+		for page: Dictionary in effect_pages:
+			if HD.resize_page(page.viewport,raster):
+				_paint_effect_page(page,null)
+	overlay.position = Vector2.ZERO if full else box.position
+	overlay.size = stage.size if full else box.size
 	_layout_direct()
 	for group: Control in _filter_pose_pages:
-		group.scale = overlay.size / Vector2(CANVAS)
+		group.clip_contents = not full
+		for actor in group.get_children():
+			HD.page_actor(actor)
+		group.position = box.position - overlay.position
+		group.scale = box.size / Vector2(CANVAS)
 
 func is_active()->bool:
 	return not active.is_empty()
@@ -780,8 +796,10 @@ func _ordered_layers(layers:Dictionary)->Array:
 func _prepare_page(frame:Dictionary,catalog,paired:bool=false)->Dictionary:
 	var bg:Dictionary=frame.get("background",{})
 	var args:Dictionary=bg.get("args",{})
-	var raster:Vector2i=stage.transition_raster_size(CANVAS)
-	var needs_canvas:bool=paired or (effects!=null and (args.has("source_noise") or not effects._state(bg).is_empty()))
+	var raster:Vector2i=stage.transition_raster_size(CANVAS, true)
+	# The display pages project the background and actors separately.
+	# The cached native CPU path still serves original-aspect probes.
+	var needs_canvas:bool=HD.wide(stage.size) or paired or (effects!=null and (args.has("source_noise") or not effects._state(bg).is_empty()))
 	var layers:Dictionary=frame.get("layers",{})
 	if not needs_canvas:
 		for layer:Dictionary in layers.values():
@@ -797,14 +815,16 @@ func _prepare_page(frame:Dictionary,catalog,paired:bool=false)->Dictionary:
 	# The transition shader must blend already-processed pages. In particular
 	# grain applies to the backdrop before portraits, and keeps animating on
 	# both pages through a cross. Reuse the ordinary Stage effect sampler.
-	var entries:Array=[{"asset":bg.get("asset",{}),"args":args}]
+	var entries:Array=[]
+	if not bg.is_empty():
+		entries.append({"asset":bg.get("asset",{}),"args":args})
 	for slot:Variant in _ordered_layers(layers):
 		entries.append({"asset":layers[slot].asset,"args":layers[slot],"slot":str(slot)})
 	for i:int in range(entries.size()):
 		var entry:Dictionary=entries[i]
-		var texture:=_asset_texture(entry.asset,catalog,i>0)
+		var texture:=_asset_texture(entry.asset,catalog,entry.has("slot"))
 		if texture==null:return {}
-		var rect:=_target_rect(entry.args,texture.get_size(),i==0)
+		var rect:=_target_rect(entry.args,texture.get_size(),not entry.has("slot"))
 		var opacity:=float(entry.args.get("opacity",1.0))
 		if rect.size.x<=0 or rect.size.y<=0 or rect.size.x>8192 or rect.size.y>8192 or not is_finite(opacity) or opacity<0.0 or opacity>1.0:return {}
 		entry["texture"]=texture
@@ -822,17 +842,22 @@ func _make_effect_page(page:Dictionary,catalog)->Texture2D:
 		page["viewport"]=viewport
 	viewport.size=page.raster
 	viewport.disable_3d=true
-	var bg:Dictionary=page.frame.background
-	var has_task:bool=effects!=null and not effects._state(bg).get("task",{}).is_empty()
-	var legacy_noise:bool=bg.args.has("source_noise")
+	var bg:Dictionary=page.frame.get("background", {})
+	var has_task:bool=not bg.is_empty() and effects!=null and not effects._state(bg).get("task",{}).is_empty()
+	var legacy_noise:bool=bg.get("args", {}).has("source_noise")
 	viewport.render_target_update_mode=SubViewport.UPDATE_ALWAYS if has_task or legacy_noise else SubViewport.UPDATE_ONCE
 	var black:=ColorRect.new()
 	black.color=Color.BLACK
-	black.size=Vector2(CANVAS)
+	var field := HD.GATE if HD.wide(Vector2(viewport.size)) else HD.NORMAL
+	black.position = field.position
+	black.size = field.size
 	viewport.add_child(black)
 	var background:TextureRect
+	var actors: Node
 	for entry:Dictionary in page.entries:
-		var node:TextureRect=stage._texture_node(viewport)
+		if entry.has("slot") and actors == null:
+			actors = HD.cast_group(viewport)
+		var node:TextureRect=stage._texture_node(actors if entry.has("slot") else viewport)
 		if page.get("paired",false) and entry.has("slot"):
 			entry["node"]=node
 			page.nodes[entry.slot]=entry
@@ -841,12 +866,15 @@ func _make_effect_page(page:Dictionary,catalog)->Texture2D:
 		node.position=Vector2(entry.rect.position)
 		node.size=Vector2(entry.rect.size)
 		node.modulate.a=entry.opacity
-		if background==null:
+		if entry.has("slot") and actors != viewport:
+			HD.page_actor(node)
+		if not entry.has("slot"):
 			background=node
+			HD.bind_page(node,entry.asset,Rect2(entry.rect),HD.wide(Vector2(viewport.size)))
 			if legacy_noise:
 				stage._chapter_visual().paint_noise(node,entry.args,catalog)
 	stage.add_child(viewport)
-	viewport.canvas_transform=Transform2D.IDENTITY.scaled(Vector2(viewport.size)/Vector2(CANVAS))
+	HD.configure_page(viewport)
 	var sampled:Dictionary={"viewport":viewport,"background":background,"frame":page.frame,"has_task":has_task,"legacy_noise":legacy_noise}
 	effect_pages.append(sampled)
 	_paint_effect_page(sampled,catalog)
@@ -854,14 +882,16 @@ func _make_effect_page(page:Dictionary,catalog)->Texture2D:
 
 
 func _paint_effect_page(page:Dictionary,catalog)->void:
-	if effects==null:return
-	var bg:Dictionary=page.frame.background
+	if effects==null or page.background==null:return
+	var bg:Dictionary=page.frame.get("background", {})
 	var node:TextureRect=page.background
 	effects.paint(node,bg,catalog)
 	var native:Variant=bg.get("asset",{}).get("geometry",{}).get("native_size")
 	if effects._state(bg).has("pan_origin") and native is Array and native.size()==2:
 		node.position=Vector2.ZERO
 		node.size=Vector2(minf(800,float(native[0])),minf(600,float(native[1])))
+		if HD.wide(Vector2(page.viewport.size)) and not HD.family(HD.key(bg.asset)).is_empty():
+			HD.place(node, HD.GATE)
 
 
 func advance_effect_pages(ms:float,catalog)->void:

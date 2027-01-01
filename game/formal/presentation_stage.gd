@@ -1,4 +1,5 @@
 extends Control
+const HD := preload("res://formal/hd_framing.gd")
 const PortraitHooks := preload("res://motion/actors/hooks.gd")
 const StoryEvents := preload("res://motion/events/hooks.gd")
 const Pictures := preload("res://formal/ot_picture_calls.gd")
@@ -210,17 +211,14 @@ func _texture_node(parent: Node) -> TextureRect:
 	return node
 
 
-func transition_raster_size(native_size: Vector2i) -> Vector2i:
+func transition_raster_size(native_size: Vector2i, full_page := false) -> Vector2i:
 	if not is_inside_tree():
 		return native_size
+	if full_page and native_size == Vector2i(HD.PC) and HD.wide(size):
+		return HD.page_raster(self)
 	var canvas := Vector2(native_size)
 	var box := _scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
-	var density := get_global_transform_with_canvas().get_scale().abs()
-	var window := get_viewport() as Window
-	if window != null and window.content_scale_size.x > 0 and window.content_scale_size.y > 0:
-		# The root uses canvas_items / keep. Keep the source geometry and only increase samples.
-		var proportions := Vector2(window.size) / Vector2(window.content_scale_size)
-		density = get_global_transform().get_scale().abs() * minf(proportions.x, proportions.y)
+	var density := HD.Frame.density(self)
 	var physical := box.size * density / canvas
 	# Bound the two page renders even when the player uses a large display.
 	var factor := clampf(minf(physical.x, physical.y), 1.0, 2.4)
@@ -324,6 +322,7 @@ func _chapter_visual() -> Chapter01:
 
 
 func _layout_background(node: TextureRect, entry: Dictionary) -> void:
+	HD.steady(node)
 	if node.texture == null:
 		return
 	var args: Dictionary = entry.get("args", {})
@@ -331,15 +330,28 @@ func _layout_background(node: TextureRect, entry: Dictionary) -> void:
 		_update_sprite_clip(node,_canvas(args))
 	elif node.material is ShaderMaterial and node.material.shader==_canvas_clip_shader:
 		node.material=null
+	var asset: Dictionary = entry.get("asset", {})
+	var declared := _vector(asset.get("geometry", {}).get("native_size"), node.texture.get_size())
+	var rect := Rect2(Vector2.ZERO, declared)
+	var canvas := declared.max(Vector2.ONE)
 	if args.has("rect"):
-		var rect := _scaled_rect(_decode_rect(args.rect), _canvas(args))
-		node.position = rect.position
-		node.size = rect.size
-		return
-	var declared := _vector(entry.get("asset", {}).get("geometry", {}).get("native_size"), node.texture.get_size())
-	var ratio := minf(size.x / maxf(declared.x, 1), size.y / maxf(declared.y, 1))
-	node.size = declared * ratio
-	node.position = (size - node.size) * 0.5
+		rect = _decode_rect(args.rect)
+		canvas = _canvas(args)
+	var wide := HD.wide(size)
+	if wide and canvas == HD.DEVICE:
+		var device := HD.device(size)
+		var zoom := device.size / HD.DEVICE
+		HD.place(node, Rect2(device.position + rect.position * zoom, rect.size * zoom))
+	elif wide and not args.has("rect") and not HD.family(HD.key(asset)).is_empty() \
+			and not asset.get("geometry", {}).has("native_size"):
+		HD.place(node, _scaled_rect(HD.still(asset, declared), HD.PC))
+	elif wide and (canvas == HD.PC or (not args.has("rect") and not HD.family(HD.key(asset)).is_empty())):
+		HD.place(node, _scaled_rect(HD.backdrop(asset, rect), HD.PC))
+	else:
+		HD.place(node, _scaled_rect(rect, canvas))
+	HD.sample(node, asset, wide)
+	HD.matte(node, wide and node.get_rect().is_equal_approx(HD.safe(size))
+			and not args.get("clip_to_canvas", false) and not asset.has("solid_color"))
 
 
 func _cross(args: Dictionary, catalog) -> bool:
@@ -350,11 +362,12 @@ func _cross(args: Dictionary, catalog) -> bool:
 	_pending_background = {}
 	_previous.texture = _background.texture
 	_previous_data = _background_data
+	_layout_background(_previous, _previous_data)
 	_previous.position = _background.position
 	_previous.size = _background.size
 	_previous.modulate.a = 1.0
 	if not _set_background(incoming.asset, incoming.args, catalog):
-		_previous.texture = null
+		_drop_previous()
 		return false
 	var duration := float(args.get("duration_ms", 0)) / 1000.0
 	if _previous.texture != null and duration > 0.0:
@@ -387,7 +400,11 @@ func _show_sprite(command: String, args: Dictionary, asset: Dictionary, catalog)
 	if args.get("operation") == "chr_expr" and _sprite_nodes.has(key):
 		var current: Dictionary = _sprite_data[key]
 		if args.get("preserve_position", true):
-			rect.position = _sprite_nodes[key].position * canvas / size.max(Vector2.ONE)
+			# Invert the same centered projection used by the existing slot.
+			# Scaling each axis by the view size slides off-centre actors.
+			var frame := _scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
+			if frame.has_area():
+				rect.position = (_sprite_nodes[key].position - frame.position) * canvas / frame.size
 			if canvas == Vector2(1440,1080) and args.get("clip_to_canvas",false) and _ot_projected_portrait(current):
 				var scale_factor := minf(size.x/canvas.x,size.y/canvas.y)
 				if scale_factor > 0.0:
@@ -447,7 +464,6 @@ func _sort_layers() -> void:
 func _move_sprite(key: String, args: Dictionary, animated: bool) -> void:
 	if not _sprite_data.has(key):
 		return
-	var node: TextureRect = _sprite_nodes[key]
 	var data: Dictionary = _sprite_data[key]
 	var canvas := _vector(data.get("canvas"), DESIGN_SIZE)
 	var target := _vector(args.get("position"), Vector2.ZERO) * canvas / _canvas(args)
@@ -462,12 +478,11 @@ func _move_sprite(key: String, args: Dictionary, animated: bool) -> void:
 	if animated and duration > 0.0:
 		var spec := {"kind": "move", "target": [target.x, target.y], "duration": duration}
 		var tween := _tween(key, spec)
-		if data.get("clip_to_canvas", false):
-			data["source_position"] = from
-			tween.tween_method(_set_source_position.bind(key), from, target, duration)
-			tween.tween_callback(func() -> void: data.erase("source_position"))
-		else:
-			tween.tween_property(node, "position", _scaled_rect(rect, canvas).position, duration)
+		# Switching to wide mode midway through an unclipped 4:3 move also
+		# has to retain the source-space target and the current phase.
+		data["source_position"] = from
+		tween.tween_method(_set_source_position.bind(key), from, target, duration)
+		tween.tween_callback(func() -> void: data.erase("source_position"))
 	else:
 		data.erase("source_position")
 		_layout_sprite(key)
@@ -579,6 +594,8 @@ func _layout_eye(amount: float) -> void:
 
 
 func _drop_previous() -> void:
+	HD.Sampling.request(_previous, false)
+	HD.matte(_previous, false)
 	_previous.texture = null
 	_previous_data = {}
 
@@ -700,6 +717,11 @@ func _update_sprite_clip(node: TextureRect, canvas: Vector2, clip_on := true, co
 		material.shader = _canvas_clip_shader
 		node.material = material
 	var bounds := _scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
+	if HD.wide(size):
+		if node == _background or node == _previous:
+			bounds = Rect2(Vector2.ZERO, size)
+		elif clip_on and is_equal_approx(canvas.aspect(), HD.PC.aspect()):
+			bounds = HD.actor_clip(bounds, node.get_rect(), size.x)
 	var transform := get_global_transform()
 	var first := transform * bounds.position
 	var last := transform * bounds.end
@@ -715,10 +737,22 @@ func snapshot() -> Dictionary:
 		entry.erase("source_position")
 		var node: TextureRect = _sprite_nodes[key]
 		var canvas := _vector(entry.canvas, DESIGN_SIZE)
-		var factor := minf(size.x / canvas.x, size.y / canvas.y)
-		if factor > 0.0:
-			var offset := (size - canvas * factor) * 0.5
-			entry.rect = _encode_rect(Rect2((node.position - offset) / factor, node.size / factor))
+		# The transition owner compares both pages exactly, including the
+		# source-space floats in old saves. Inverting a placed sprite through
+		# a new aspect ratio can change its last bit. Only invert components
+		# moved in display space by another owner (e.g. an Aya transition).
+		var native_rect := _decode_rect(entry.rect)
+		native_rect.position = _sprite_data[key].get("source_position", native_rect.position)
+		var placed := _scaled_rect(native_rect, canvas)
+		if not node.get_rect().is_equal_approx(placed):
+			var frame := _scaled_rect(Rect2(Vector2.ZERO, canvas), canvas)
+			if frame.has_area():
+				var factor := frame.size.x / canvas.x
+				if not node.position.is_equal_approx(placed.position):
+					native_rect.position = (node.position - frame.position) / factor
+				if not node.size.is_equal_approx(placed.size):
+					native_rect.size = node.size / factor
+		entry.rect = _encode_rect(native_rect)
 		entry["opacity"] = node.modulate.a
 		var motion := _remaining_motion(key)
 		if not motion.is_empty():
@@ -874,6 +908,9 @@ func clear() -> void:
 	_background_data = {}
 	_pending_background = {}
 	_event_target(_background)
+	HD.steady(_background)
+	HD.matte(_background, false)
+	HD.Sampling.request(_background, false)
 	_background.texture = null
 	_background.material = null
 	if _background.has_meta("source_haze"):
@@ -905,6 +942,8 @@ func _encode_rect(value: Rect2) -> Array:
 func _scaled_rect(value: Rect2, canvas: Vector2) -> Rect2:
 	# Fit the source canvas first, then apply its local coordinates to every layer.
 	var factor := minf(size.x / canvas.x, size.y / canvas.y)
+	if canvas == HD.DEVICE and HD.wide(size):
+		factor = HD.device(size).size.x / canvas.x
 	var offset := (size - canvas * factor) * 0.5
 	return Rect2(offset + value.position * factor, value.size * factor)
 

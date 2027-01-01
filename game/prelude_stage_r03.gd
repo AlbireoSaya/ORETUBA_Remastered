@@ -1,4 +1,5 @@
 extends Control
+const HDPrelude := preload("res://formal/hd_prelude.gd")
 const FastLedger=preload("res://fast/ledger.gd")
 const FastArt := preload("res://fast/art.gd")
 ## Source-pinned normal-route visual projection. Native geometry, actual textures;
@@ -108,8 +109,7 @@ func _solid(packed:int)->Texture2D:
 
 func _layout()->void:
 	if displays.size()!=2:return
-	var scale_factor:=minf(size.x/CANVAS.x,size.y/CANVAS.y)
-	var s:=CANVAS*maxf(scale_factor,0.0)
+	var s:=HDPrelude.layout(self)
 	var p:=(size-s)/2.0
 	for d in displays:
 		d.position=p
@@ -202,12 +202,15 @@ func rerender(index:int)->void:
 		node.add_child(_rect_node(_solid(int(bg.solid)),Vector2.ZERO,CANVAS))
 	elif bg.has("texture"):
 		node.add_child(_rect_node(bg.texture,bg.origin,bg.size))
+	HDPrelude.picture(node,bg)
 	var actor_rows:Array=pages[index].actors.values()
 	actor_rows.sort_custom(func(a:Dictionary,b:Dictionary)->bool:return int(a.rank)<int(b.rank))
+	var cast := HDPrelude.cast(node, actor_rows)
 	for a:Dictionary in actor_rows:
 		var n:=_rect_node(a.texture,a.position,a.size)
 		n.modulate.a=float(a.alpha)/255.0
-		node.add_child(n)
+		cast.add_child(n)
+		if cast != node: HDPrelude.HD.page_actor(n)
 
 func _page(group:int)->int:
 	return front if group==0 else 1-front

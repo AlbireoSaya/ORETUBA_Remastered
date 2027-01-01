@@ -67,18 +67,27 @@ func _ready() -> void:
 		key.clip_text=true
 		key.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS
 		_rows.append(b)
+	H.Frame.fill(self)
+	resized.connect(_layout_edge)
+	_layout_edge()
 	$Rows.hide()
 	visibility_changed.connect(func() -> void:
 		if not visible: _slide_to(false))
+
+func _layout_edge() -> void:
+	if _slide:
+		_slide.kill()
+	_sheet.position.x = size.x - _sheet.size.x
+
 
 func _input(event:InputEvent) -> void:
 	if not is_visible_in_tree() or not event is InputEventMouseMotion:
 		return
 	var pos := get_local_mouse_position()
-	if not _target_open and edge_menu and pos.x>=1274 and pos.x<=1280 and pos.y>0 and pos.y<960:
+	if not _target_open and edge_menu and pos.x >= size.x - 6 and pos.x <= size.x and pos.y>0 and pos.y<960:
 		_slide_to(true)
 	elif _target_open:
-		if pos.x>=1000:
+		if pos.x >= size.x - _sheet.size.x:
 			_close_timer.stop()
 		elif _close_timer.is_stopped():
 			_close_timer.start()
@@ -104,12 +113,12 @@ func _slide_to(opened:bool) -> void:
 		return
 	$Rows.show()
 	if not H.reduced:
-		_sheet.position.x = 1060
+		_sheet.position.x = size.x - _sheet.size.x + 60
 		_slide = create_tween().set_trans(Tween.TRANS_QUART).set_ease(Tween.EASE_OUT)
-		_slide.tween_property(_sheet,"position:x",1000.,.17)
+		_slide.tween_property(_sheet,"position:x",size.x - _sheet.size.x,.17)
 		H.fade_in($Rows,.17)
 	else:
-		_sheet.position.x = 1000
+		_sheet.position.x = size.x - _sheet.size.x
 		$Rows.modulate.a = 1.
 
 func _refresh_row(_i:int) -> void:
@@ -120,6 +129,6 @@ func _auto_close() -> void:
 	var active := get_viewport().gui_get_focus_owner()
 	if active != null and is_ancestor_of(active):
 		return
-	if get_local_mouse_position().x<1000:
+	if get_local_mouse_position().x < size.x - _sheet.size.x:
 		_slide_to(false)
 

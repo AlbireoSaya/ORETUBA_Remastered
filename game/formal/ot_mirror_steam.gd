@@ -12,6 +12,7 @@ var _poses := 0
 var _cover := ColorRect.new()
 var _backdrop := TextureRect.new()
 var _page_id := 0
+var _edges: Array[ColorRect] = []
 
 
 func _init() -> void:
@@ -32,6 +33,15 @@ func _init() -> void:
 	_backdrop.stretch_mode = TextureRect.STRETCH_SCALE
 	_backdrop.mouse_filter = MOUSE_FILTER_IGNORE
 	_cover.add_child(_backdrop)
+	# Even a decorative edge tint must not sample a restricted page.
+	# Allocate the guards before frame_pre_draw just like the main cover.
+	for side in 2:
+		var edge := ColorRect.new()
+		edge.mouse_filter = MOUSE_FILTER_IGNORE
+		edge.color = Color("#0d1826")
+		edge.modulate.a = 0.0
+		_edges.append(edge)
+		add_child(edge)
 
 
 # ColorRect draw commands are queued. Allocate the full rectangle before
@@ -44,6 +54,9 @@ func layout() -> void:
 	_cover.size = get_parent().size
 	_backdrop.position = rect.position
 	_backdrop.size = rect.size
+	for side in 2:
+		_edges[side].size = Vector2(maxf(0.0,rect.position.x),rect.size.y)
+		_edges[side].position = Vector2(-rect.position.x if side==0 else rect.size.x,0)
 
 
 func _background(entry: Dictionary) -> int:
@@ -84,10 +97,16 @@ func _cover_page(page: int) -> void:
 	_backdrop.texture = Safe.backdrop(catalog.get("_pictures") if catalog != null else null, page)
 
 
+func _protect_edges(active: bool) -> void:
+	for edge in _edges:
+		edge.modulate.a = 1.0 if active else 0.0
+
+
 func refresh() -> void:
 	var stage = get_parent()
 	if stage == null or not stage.all_ages:
 		_cover_page(0)
+		_protect_edges(false)
 		self_modulate.a = 0.0
 		return
 	var poses := _background(stage._background_data)
@@ -104,6 +123,7 @@ func refresh() -> void:
 		if pose != 0:
 			poses |= OPAQUE | pose
 	_cover_page(poses & (Safe.ROOM | Safe.HALL))
+	_protect_edges(poses != 0)
 	if poses == 0 or _page_id != 0:
 		self_modulate.a = 0.0
 		return

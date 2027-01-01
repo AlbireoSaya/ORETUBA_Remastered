@@ -14,6 +14,9 @@ READERS = (
     'fast/paint.gd', 'fast/clock.gd', 'motion/events.gd',
     'formal/main_opening_stage_witness.gd', 'formal/ot_approx_scene_catalog.gd',
     'formal/session_cue_catalog.gd', 'formal/presentation_optional_inputs.gd',
+    # The Prelude registry checks the ten adapter digests by source path
+    # when a developer loads the release PCK in the editor.
+    'prelude_full_flow_shell.gd',
 )
 TEXT_TREES = ('fast/', 'motion/', 'ports/')
 PRESET = '''[preset.0]

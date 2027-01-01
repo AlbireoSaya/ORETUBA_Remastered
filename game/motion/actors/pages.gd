@@ -216,6 +216,10 @@ static func mirror(former: CanvasItem, current: CanvasItem) -> void:
 
 
 static func prelude(root: Node, actors: Dictionary, trailing: int) -> Dictionary:
+	var cast := root.get_node_or_null("SourceCast")
+	if cast != null:
+		root = cast
+		trailing = 0
 	var result := {}
 	var rows := actors.values()
 	rows.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a.rank) < int(b.rank))

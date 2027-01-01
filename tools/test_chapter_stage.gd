@@ -66,7 +66,7 @@ func _run() -> void:
 func _restore(mark: Dictionary):
 	var stage := Stage.new()
 	root.add_child(stage)
-	stage.size = Vector2(1440, 1080)
+	stage.size = Vector2(1920,1080) if "--wide" in OS.get_cmdline_user_args() else Vector2(1440, 1080)
 	stage.restore(mark.presentation.stage, catalog, mark.runtime.reference)
 	var host := Stage.ApproxStageHost.new(stage)
 	stage._ot_approx_host = host

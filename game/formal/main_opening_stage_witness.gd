@@ -19,9 +19,9 @@ const DATA_ROOT_ARGUMENT := "--formal-data-root="
 const DATA_DIRECTORY := "formal_data"
 # Each identity is SHA-256 of newline-joined entries, without a final newline.
 # Data entries use the sha256sum format with a root-relative path.
-const SOURCE_VALIDATORS_SHA256 := "08bc0652b9a7c825241d7d9701088389f941981fd23d60064c2e9e819d8ae9fe"
-const EDITOR_VALIDATORS_SHA256 := "87b3325c4aa5c208f480d79115515a47486b31746dba76b3f91d2d7c92c10588"
-const EXPORTED_VALIDATORS_SHA256 := "0ad7a84d7eeaffc787255462b44ea9056cd905165391cff67138f2c25669739f"
+const SOURCE_VALIDATORS_SHA256 := "4cdf2fb3797d253e09d8c0bb7189ec37396d9d2e607b2ddd50b9362540145fb5"
+const EDITOR_VALIDATORS_SHA256 := "f533199e9fc6ec1449dbde15f82227f2a8b53643c986733a7f47d0f57c98ae5d"
+const EXPORTED_VALIDATORS_SHA256 := "854e5d2f60ff16cec21821776a49050d75600edc4330a2bc0344330c9ad173aa"
 const TABLES_SHA256 := "373974d6595a4aa78ec78ed07f10c8d264813f2853152bdd47890eb1c01f995d"
 const SCENES_AND_DONORS_SHA256 := "b08f8947c91c44022daefeb6fb1481d56d8f4f4ed6e090f90fc64349cf494895"
 const VALIDATORS := [
@@ -74,6 +74,9 @@ const VALIDATORS := [
 	"res://formal/ota_ban_native_policy.gd",
 	"res://formal/otr_route_stock_audio.gd",
 	"res://formal/otr_audio_reference_projection.gd",
+	"res://formal/hd_frame.gd",
+	"res://formal/hd_framing.gd",
+	"res://formal/hd_sampling.gd",
 ]
 const VALIDATOR_RESOURCES := [
 	"res://fast/art.idx",
@@ -82,6 +85,7 @@ const VALIDATOR_RESOURCES := [
 	"res://fast/documents.idx",
 	"res://fast/archive.idx",
 	"res://formal/otr_effect_approx.gdshader",
+	"res://formal/ui/h12_sides.gdshader",
 ]
 const TABLES := [
 	"presentation-ot-cg-writes-v1.json",
