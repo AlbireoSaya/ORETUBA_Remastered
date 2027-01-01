@@ -6,8 +6,9 @@ const History := preload("res://formal/navigation_history.gd")
 const Atlas := preload("res://formal/flow_route_atlas.gd")
 const Proof := preload("res://formal/flow_choice_proof.gd")
 const Fast := preload("res://fast/data.gd")
-# Original 4.7.2 projections from the unmodified R01 fixture.
-const VIEWS := "e1fa2c1b8135655064e7e0e57f4fc30266172c49ac5917938ce23a64456d943c"
+# R01 with the revised OTA section label (羽田鹰志). Slot order and branches
+# retain the original 4.7.2 identities.
+const VIEWS := "35e1738a33f1a4696b7f0aa5e365c913c6c26977dbd5e656a757370ba43d4625"
 const SLOTS := "6b053de9c746eebb0b255f3a9204f9184fbc588c774e73e200d74c01485aa7d1"
 const BRANCHES := "a97e4e66bb15b2cdf802d6f0134e6ee8972105a3a791b0df1e8d1932fafc7736"
 

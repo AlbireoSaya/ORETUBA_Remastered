@@ -14,8 +14,9 @@ func _run() -> void:
 		var directory: String = paths.flow_dir()
 		var ok := _flow(history, directory, "chapter-directory-r01.json",
 			"a5b795409c9d1d73cf492b1037489e74f1538e5effd1707fa900fb8847717c12")
+		# The diagnostic page label now reads 后日谈·对决羽田鹰志.
 		ok = ok and _flow(history, directory, "",
-			"2af87597314360f683c51f742e0ed6b040997d5056fba07db7a79e337fa3d699")
+			"5e5a947d32da275d150f3a20f654c308b03d5d093b7726105a4071a64848c536")
 		quit(0 if ok else 1)
 		return
 	var start := Time.get_ticks_usec()
@@ -85,7 +86,7 @@ func _flow(script: Script, directory: String, leaf: String, expected: String) ->
 			state.append(view)
 		last_tokens = tokens
 		if load("res://fast/data.gd").sha(var_to_bytes(state)) != expected:
-			printerr("Flow index or projection changed in ",leaf)
+			printerr("Flow index or projection changed in ", leaf if not leaf.is_empty() else "diagnostics")
 			return false
 	samples.sort()
 	print("FLOW ",JSON.stringify({"display":leaf if not leaf.is_empty() else "diagnostics",
