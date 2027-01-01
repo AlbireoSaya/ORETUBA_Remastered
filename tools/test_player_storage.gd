@@ -2,6 +2,7 @@ extends SceneTree
 ## This test writes and damages synthetic slots. Require a fresh test
 ## profile even when launched manually. On Linux set XDG_DATA_HOME to
 ## an empty directory created with mktemp -d -t WinglessBench-XXXXXXXX.
+const Bench := preload("bench_slots.gd")
 const Store := preload("res://formal/player_storage.gd")
 const Domain := Store.Domain
 const Hub := preload("res://system/hub.gd")
@@ -9,20 +10,8 @@ const MODE := Domain.PERSONAL
 var _hub := Hub.new()
 
 
-func _isolated() -> bool:
-	var user := OS.get_user_data_dir().replace("\\", "/").simplify_path()
-	var name := OS.get_environment("WINGLESS_BENCH_PROFILE")
-	var base := OS.get_environment("XDG_DATA_HOME").simplify_path()
-	var temporary := name.begins_with("WinglessBench-") and user.get_file() == name
-	if OS.get_name() == "Linux" and base.is_absolute_path() and base.get_file().begins_with("WinglessBench-"):
-		temporary = user.get_base_dir() == base.path_join("Wingless")
-	return temporary and Domain.directory_status(Domain.PERSONAL_ROOT) == "absent" \
-		and Domain.directory_status(Domain.CLEARED_ROOT) == "absent" \
-		and Domain.directory_status(Domain.SELECTOR_ROOT) == "absent"
-
-
 func _initialize() -> void:
-	if not _isolated():
+	if not Bench.isolated():
 		printerr("Refusing to write outside a fresh WinglessBench- test profile")
 		_hub.free()
 		quit(2)
