@@ -206,15 +206,34 @@ func _rotation() -> bool:
 
 
 func _domains() -> bool:
-	var snapshot := {"history": {"n": 1}, "progress": {"n": 1}}
+	var navigation := Player.Navigation.new()
+	var walk := navigation.reached_choices
+	walk.begin("run")
+	var ref := {"source": "OT", "scene": "first", "step": "1"}
+	var event := {"kind": "choice", "reference": ref, "options": [{"id": "a"}, {"id": "b"}]}
+	walk.note_menu({"product": "main", "presentation": {}, "runtime": {"epoch": "run",
+		"product_id": "main", "event": event, "reference": ref}})
+	walk.leave_menu("a")
+	var expected := var_to_bytes(navigation.export_history(true))
+	var snapshot := {"history": navigation._history_for_write(), "progress": {"n": 1}}
+	navigation.free()
+	if not snapshot.history.has(Player.ChoiceWalk.KEY) or var_to_bytes(snapshot.history) != expected:
+		return false
 	var receipt := {}
 	var done := func(report: Dictionary, _notify: bool) -> void: receipt.merge(report)
 	if not Store.post_auto("auto-01", snapshot, {}, MODE, "test", done):
 		return false
+	walk.resume(walk.target(-1)[Player.ChoiceWalk.CURSOR], "changed", event)
+	walk.leave_menu("b")
+	if walk.snapshot().entries[0].accepted != "b" or var_to_bytes(snapshot.history) != expected:
+		return false
 	snapshot.progress.n = 2
 	var switch := Store.prepare_mode_switch(Domain.CLEARED)
+	var profile := Store.read("profile")
+	var slot := Store.read("auto-01")
 	if switch.is_empty() or not receipt.get("slot") or not receipt.get("profile") \
-			or Store.read("profile").get("progress") != {"n": 1} or Store.read("auto-01").get("progress") != {"n": 1}:
+			or profile.get("progress") != {"n": 1} or slot.get("progress") != {"n": 1} \
+			or var_to_bytes(profile.get("history")) != expected or var_to_bytes(slot.get("history")) != expected:
 		return false
 	if _put("slot-01", 999) or not Store.commit_mode_switch(switch) or _put("slot-01", 500) \
 			or not _hub.latest_slot().is_empty() or not Store.write("slot-01", {"new": true}):

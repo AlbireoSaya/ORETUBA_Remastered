@@ -3374,7 +3374,7 @@ func _write_slot(key:String,checkpoint:Dictionary,expected:Dictionary={},complet
 			and _restored_slot_row.get("reference") == runtime.reference:
 		checkpoint = checkpoint.merged({"slot_line_origin":_restored_slot_row.duplicate(true)}, true)
 	var payload := {"schema": SAVE_SCHEMA, "bookmark": checkpoint,
-		"history": _navigation.export_history(true), "progress": _session.profile()}
+		"history": _navigation._history_for_write(), "progress": _session.profile()}
 	var summary := {"time": Time.get_datetime_string_from_system(false, true), "product": _current_product,
 		"line": _ui.reader.pages.full().left(180) if _state.get("kind") == "line" else str(_state.get("prompt", "请选择")).left(180)}
 	summary["source_reference"] = runtime.reference
@@ -3569,7 +3569,7 @@ func _flush_profile() -> bool:
 	if not _profile_dirty:
 		return log_saved and flow_saved
 	_last_profile_write = int(Time.get_unix_time_from_system())
-	var profile := {"schema": PROFILE_SCHEMA, "history": _navigation.export_history(true),
+	var profile := {"schema": PROFILE_SCHEMA, "history": _navigation._history_for_write(),
 		"progress": _session.profile()}
 	if Storage.write(PROFILE_KEY, profile, {}, _navigation._history.progress_mode):
 		_profile_dirty = false

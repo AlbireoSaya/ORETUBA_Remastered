@@ -413,11 +413,20 @@ func note_player_choice(previous: Dictionary, following: Dictionary) -> bool:
 
 
 func export_history(for_storage := false) -> Dictionary:
+	return _export_history(for_storage, reached_choices.snapshot())
+
+
+func _history_for_write() -> Dictionary:
+	# Storage.write and post_auto both encode on the main thread before
+	# returning. Only the resulting bytes are passed to an autosave worker.
+	return _export_history(true, reached_choices._storage_view())
+
+
+func _export_history(for_storage: bool, walk: Dictionary) -> Dictionary:
 	var saved := _history.export_history(for_storage)
 	var marks := _choice_proof.export_marks()
 	if not marks.is_empty():
 		saved[ChoiceProof.SAVE_KEY] = marks
-	var walk := reached_choices.snapshot()
 	if not walk.is_empty():
 		saved[ChoiceWalk.KEY] = walk
 	return saved

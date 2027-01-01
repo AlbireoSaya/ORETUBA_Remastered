@@ -472,6 +472,12 @@ python3 -B tools/bench_linux_player.py "$plain" "$release" --rounds 10 --runtime
 
 桌面加压测试另检查 32 MiB 整块能否单独读取并在下一次装入时释放，超过上限 1 字节的声明必须拒绝。再填满 128 块共 131,072 条记录，对现场索引和读档索引各做 12,288 次跨块查找。首轮之后无需再次装入这些块。最后逆序复查每个编号，比较导出的块。Linux x86_64、QEMU 模拟的 Linux ARM64 和 Windows/Wine 三者均通过。
 
+### 已到达的选项
+
+[选项回跳测试](../tools/test_choice_walk.gd) 先走到第二个选项，退回第一个选项改选，再走到新分支的第二个选项。旧游标不能指向新分支，之前存下的路线仍能独立恢复。另测重复选择、超大书签、前奏临时记录、损坏字段、96 项和 4 MiB 上限。坏记录只丢弃这份可选历史。
+
+普通导出及回跳返回独立副本。写盘时在主线程读取内部记录，修改答案会替换对应记录。自动存档只把编码后的字节交给后台。[存档测试](../tools/test_player_storage.gd) 在提交后立即改选，比较自动档、进度文件和提交前历史的字节。
+
 ### 早期发行版的三组历史对照
 
 Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运行分级修复版、上一批跨平台版和早期优化版，轮换启动顺序，每进程单块 8 次、跨 12 块 1 次。单块先取进程内中位数，再和跨块一样取 12 组中位数。表中单位为毫秒。Windows 使用 Wine 10。两批都有 Android 模拟器在另外两个逻辑处理器上运行，共享 CPU 配额。
@@ -508,6 +514,19 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 ## 设置页即时更新
 
 [设置基准](../tools/bench_settings.gd) 在独立用户目录打开实际设置页。每项滑块和角色静音用 6 个输入值，检查局部更新与全页刷新后控件是否一致，并核对播放器和配置文件。计时单独运行，含信号处理和同步保存，不含控件对照、下一帧绘制或磁盘回读。每项预热 5 次，再取 31 次操作的中位数和第 95 百分位。重置在文字页、所有偏好已经是默认值时计时。
+
+使用 Godot 4.7.2 无头模式交替运行 `f033c5ee` 与 `6306aefb`。Linux 6 对进程、Windows x64 在 Wine 10 下 5 对进程，每次使用全新目录。下表为各次进程中位数的中位数，单位为毫秒。
+
+| 操作 | Linux 原值 | Linux 优化后 | Wine 原值 | Wine 优化后 |
+| --- | ---: | ---: | ---: | ---: |
+| 音效音量 | 3.52 | 0.62 | 9.58 | 6.25 |
+| 主音量 | 3.79 | 0.86 | 8.34 | 6.60 |
+| 文字速度 | 8.90 | 2.05 | 15.52 | 10.45 |
+| 对话字号 | 9.98 | 3.96 | 14.96 | 11.04 |
+| 气泡不透明度 | 7.05 | 1.37 | 22.88 | 6.77 |
+| 默认状态下重置全部 | 579.75 | 4.14 | 494.82 | 5.44 |
+
+Linux 每项在 6 组中均有改善。Wine 的主音量有 3 组改善，其余操作 5 组均改善。Wine 下字号操作的第 95 百分位中位数从 26.83 升至 30.94 毫秒，独立测写入时也出现过超过 100 毫秒的样本。磁盘、驱动与系统负载会影响这些结果。
 
 ## 手柄断开与输入取消
 
@@ -591,6 +610,7 @@ run_perf test_gallery_listen.gd
 run_perf bench_listen.gd
 run_perf bench_listen.gd --scan-gallery
 run_perf test_history_navigation.gd --stress-history-lookup
+run_perf test_choice_walk.gd
 run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
 run_perf bench_history.gd --export-blocks

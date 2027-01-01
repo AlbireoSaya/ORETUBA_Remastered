@@ -19,6 +19,10 @@ var _entries: Array[Dictionary] = []
 func begin(epoch: String) -> void:
 	if epoch.is_empty() or epoch == _epoch:
 		return
+	_reset(epoch)
+
+
+func _reset(epoch: String) -> void:
 	_epoch = epoch
 	_walk_id = ""
 	_position = -1
@@ -28,7 +32,7 @@ func begin(epoch: String) -> void:
 
 func note_menu(bookmark: Dictionary) -> bool:
 	var identity := _identity(bookmark)
-	if identity.is_empty() or bookmark.runtime.get("epoch") != _epoch:
+	if identity.is_empty() or bookmark.has(PRELUDE) or bookmark.runtime.get("epoch") != _epoch:
 		return false
 	return _note_menu(identity, bookmark)
 
@@ -52,32 +56,45 @@ func _note_menu(identity: Array, bookmark: Dictionary) -> bool:
 		return false
 	if next >= LIMIT:
 		return false
+	# Remove a different continuation even when the new bookmark is too
+	# large to keep. The caller also needs to persist a truncation alone.
+	var diverged := next < _entries.size()
+	if diverged:
+		_branch_at(next)
 	var saved := bookmark.duplicate(true)
 	saved.erase(CURSOR)
 	var bytes := var_to_bytes(saved).size()
 	if bytes > ENTRY_BYTES:
-		return false
+		return diverged
 	var retained := 0
 	for index in next:
 		retained += int(_entries[index].bytes)
 	if retained + bytes > ARCHIVE_BYTES:
-		return false
+		return diverged
 	if _walk_id.is_empty():
 		_walk_id = Crypto.new().generate_random_bytes(16).hex_encode()
-	_entries.resize(next)
 	_entries.append({"identity": identity, "bookmark": saved, "accepted": "", "bytes": bytes})
 	_position = next
 	_on_choice = true
 	return true
 
 
+func _branch_at(size: int) -> void:
+	# A log entry on a discarded branch may have exactly the same position
+	# as a later choice. Keep the common prefix but retire the old cursors.
+	_entries.resize(size)
+	_walk_id = Crypto.new().generate_random_bytes(16).hex_encode() if size > 0 else ""
+
+
 func leave_menu(option_id: String) -> void:
 	if not _on_choice or _position < 0:
 		return
 	var row: Dictionary = _entries[_position]
-	if not row.accepted.is_empty() and row.accepted != option_id:
-		_entries.resize(_position + 1)
-	row.accepted = option_id
+	if row.accepted != option_id:
+		if not row.accepted.is_empty():
+			_branch_at(_position + 1)
+		# A save in progress can still refer to the previous answer.
+		_entries[_position] = row.merged({"accepted": option_id}, true)
 	_on_choice = false
 
 
@@ -90,7 +107,9 @@ func target(direction: int) -> Dictionary:
 	if not can_jump(direction):
 		return {}
 	var index := _target(direction)
-	return _entries[index].bookmark.merged({CURSOR: _cursor_at(index, true)})
+	var result: Dictionary = _entries[index].bookmark.duplicate(true)
+	result[CURSOR] = _cursor_at(index, true)
+	return result
 
 
 func cursor() -> Dictionary:
@@ -110,19 +129,27 @@ func contains(mark: Variant) -> bool:
 
 func resume(mark: Variant, epoch: String, restored: Dictionary) -> void:
 	if contains(mark):
-		var actual := _event_identity(restored)
-		if not mark.on_choice or (_entries[mark.position].identity == actual and restored.get("kind") == "choice"):
+		if not mark.on_choice or (restored.get("kind") == "choice" \
+				and _entries[mark.position].identity == _event_identity(restored)):
 			_epoch = epoch
 			_position = mark.position
 			_on_choice = mark.on_choice
 			return
-	begin(epoch)
+	_reset(epoch)
 
 
 func snapshot() -> Dictionary:
-	if not _entries.is_empty() and _entries[0].bookmark.has(PRELUDE):
+	if _entries.is_empty() or _entries[0].bookmark.has(PRELUDE):
 		return {}
-	return {"walk": _walk_id, "entries": _entries.duplicate(true)} if not _walk_id.is_empty() else {}
+	return {"walk": _walk_id, "entries": _entries.duplicate(true)}
+
+
+func _storage_view() -> Dictionary:
+	# Only the synchronous serializer borrows these rows. They are detached
+	# on admission and never edited in place. Gameplay always gets a copy.
+	if _entries.is_empty() or _entries[0].bookmark.has(PRELUDE):
+		return {}
+	return {"walk": _walk_id, "entries": _entries.duplicate()}
 
 
 func adopt(saved: Dictionary) -> void:
@@ -137,16 +164,28 @@ static func prepare(raw: Variant) -> Dictionary:
 			or not raw.get("entries") is Array or raw.entries.is_empty() or raw.entries.size() > LIMIT:
 		return {}
 	var archive_bytes := 0
+	var entries: Array[Dictionary] = []
 	for row: Variant in raw.entries:
 		if not row is Dictionary or not row.get("bookmark") is Dictionary or not row.get("identity") is Array \
 				or not row.get("accepted") is String or row.accepted.length() > 256 \
-				or row.identity != _identity(row.bookmark) or row.identity.is_empty():
+				or row.bookmark.has(CURSOR) or row.bookmark.has(PRELUDE) or not row.get("bytes") is int:
 			return {}
-		var bytes := var_to_bytes(row.bookmark).size()
+		var bytes: int = row.bytes
+		if bytes <= 0 or bytes > ENTRY_BYTES or archive_bytes + bytes > ARCHIVE_BYTES:
+			return {}
+		var identity := _identity(row.bookmark)
+		if identity.is_empty() or row.identity != identity:
+			return {}
+		# NP also supports cancelling a source menu with Escape.
+		if not row.accepted.is_empty() and not (identity[0] == "NP" and row.accepted == "original_cancel") \
+				and not identity[3].any(func(item: Array): return item[0] == row.accepted):
+			return {}
+		if var_to_bytes(row.bookmark).size() != bytes:
+			return {}
 		archive_bytes += bytes
-		if bytes > ENTRY_BYTES or row.get("bytes") != bytes or archive_bytes > ARCHIVE_BYTES:
-			return {}
-	return raw.duplicate(true)
+		entries.append({"identity": identity, "bookmark": row.bookmark.duplicate(true),
+			"accepted": row.accepted, "bytes": bytes})
+	return {"walk": raw.walk, "entries": entries}
 
 
 func _target(direction: int) -> int:
@@ -168,16 +207,19 @@ static func _identity(bookmark: Dictionary) -> Array:
 	return _event_identity(runtime.reference, event.options)
 
 
-static func _event_identity(reference: Dictionary, options: Array = []) -> Array:
-	if options.is_empty():
-		options = reference.get("options", [])
-	var ref: Dictionary = reference.get("reference", reference)
+static func _event_identity(reference: Dictionary, options: Variant = null) -> Array:
+	if options == null:
+		options = reference.get("options")
+	var ref: Variant = reference.get("reference", reference)
+	if not ref is Dictionary or not options is Array or options.is_empty():
+		return []
 	var identity: Array = [ref.get("source", ""), ref.get("scene", ""), ref.get("step", "")]
 	if identity.any(func(field: Variant) -> bool: return not field is String or field.is_empty()):
 		return []
 	var rows := []
 	for option: Variant in options:
-		if not option is Dictionary or not option.get("id") is String:
+		if not option is Dictionary or not option.get("id") is String or option.id.is_empty() \
+				or not option.get("enabled", false) is bool:
 			return []
 		rows.append([option.id, option.get("enabled", false)])
 	identity.append(rows)
