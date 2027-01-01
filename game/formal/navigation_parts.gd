@@ -506,7 +506,7 @@ func merge(input: Variant) -> PackedInt32Array:
 			# Re-encode only the new portion of this source block. Previously
 			# merged parts stay compressed even when the destination is live.
 			while not records.is_empty():
-				if not _seal_head():
+				if not _seal_head(true):
 					break
 	else:
 		ids.resize(input.size())
@@ -529,7 +529,7 @@ func _merge_record(record: Array, ids: PackedInt32Array, index: int) -> void:
 
 func export_blocks() -> Variant:
 	while records.size() >= RECORDS_PER_BLOCK:
-		if not _seal_head():
+		if not _seal_head(true):
 			return _all_records()
 	var tail := {}
 	while not records.is_empty():
@@ -552,20 +552,34 @@ func _all_records() -> Array:
 	return all
 
 
-func _seal_head() -> bool:
+func _seal_head(batch := false) -> bool:
+	# Keep the same per-block split and release each encoded group
+	# immediately. A long export copies the reference array only once.
+	batch = batch and records.size() >= 2 * RECORDS_PER_BLOCK
+	if batch:
+		records = records.duplicate(false)
+	var first := 0
 	var count := mini(records.size(), RECORDS_PER_BLOCK)
 	while count > 0:
-		var block := _write_block(count)
-		if not block.is_empty():
-			_prefix.append_block(block)
-			records = records.slice(count)
-			return true
-		count = count >> 1
-	return false
+		var block := _write_block(count, first)
+		if block.is_empty():
+			count = count >> 1
+			continue
+		_prefix.append_block(block)
+		first += count
+		if not batch or records.size() - first < RECORDS_PER_BLOCK:
+			break
+		for index in range(first - count, first):
+			records[index] = null
+		count = RECORDS_PER_BLOCK
+	if first > 0:
+		# Even on failure the earlier blocks have joined the sealed prefix.
+		records = records.slice(first)
+	return count > 0
 
 
-func _write_block(count: int) -> Dictionary:
-	var raw := var_to_bytes(records.slice(0, count))
+func _write_block(count: int, first := 0) -> Dictionary:
+	var raw := var_to_bytes(records if count == records.size() else records.slice(first, first + count))
 	if raw.is_empty() or raw.size() > MAX_DECODED_BLOCK:
 		return {}
 	var encoded := raw.compress(FileAccess.COMPRESSION_ZSTD)

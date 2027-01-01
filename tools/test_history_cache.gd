@@ -11,7 +11,7 @@ func _initialize() -> void:
 		return
 	print("PASS history cache, live and imported IDs, byte and count limits, corrupt refill, FIFO eviction")
 	if "--stress-history-cache" in OS.get_cmdline_user_args():
-		if not _check_oversized_block() or not _check_long_archive():
+		if not _check_oversized_block() or not _check_bad_tail() or not _check_long_archive():
 			printerr("History cache stress test failed")
 			quit(1)
 			return
@@ -243,6 +243,29 @@ func _check_oversized_block() -> bool:
 	return not Parts.PackedBlockSet.new().open({"schema":Parts.BLOCK_SCHEMA, "blocks":[invalid], "count":1})
 
 
+func _check_bad_tail() -> bool:
+	# A single unencodable part at the start of the second block must
+	# leave an exact flat export, with no duplicated or skipped prefix.
+	var pool := Parts.new()
+	var oversized := PackedByteArray()
+	if oversized.resize(Parts.MAX_DECODED_BLOCK) != OK:
+		return false
+	oversized[0] = 17
+	oversized[-1] = 37
+	for i in Parts.RECORDS_PER_BLOCK * 2 + 7:
+		if pool.intern([oversized] if i == Parts.RECORDS_PER_BLOCK else {"id": i}) != i:
+			return false
+	var before := pool.records
+	var all: Variant = pool.export_blocks()
+	if not all is Array or all.size() != pool.size() or pool._prefix.count != Parts.RECORDS_PER_BLOCK \
+			or all != before:
+		return false
+	for i in all.size():
+		if all[i] != ([[oversized]] if i == Parts.RECORDS_PER_BLOCK else [{"id": i}, []]):
+			return false
+	return true
+
+
 func _check_long_archive() -> bool:
 	var live := Parts.new()
 	for block in 128:
@@ -250,9 +273,10 @@ func _check_long_archive() -> bool:
 			var id := block * Parts.RECORDS_PER_BLOCK + offset
 			if live.intern({"id":id}) != id:
 				return false
-		if not live._seal_head():
-			return false
+	# Leave every block in the open tail until the first export.
 	var saved: Dictionary = live.export_blocks()
+	if saved.blocks.size() != 128 or not live.records.is_empty():
+		return false
 	var reader := Parts.PackedBlockSet.new()
 	if not reader.open(saved):
 		return false
