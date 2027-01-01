@@ -71,8 +71,6 @@ var pictures := preload("res://formal/ui/h12_new_picture.gd").new()
 func queue_gallery_notice(flag:int) -> void:
 	pictures.queue(host,flag)
 
-var capturing := false
-
 func configure(player: Control) -> void:
 	host = player
 	system_hub = Hub.new()
@@ -444,7 +442,6 @@ func close_panel(panel: Control) -> void:
 		gallery.close()
 	elif panel == capture:
 		capture.close()
-	capturing = false
 
 func cancel_panel() -> void:
 	if is_gallery(host._overlay):
@@ -863,27 +860,15 @@ func _show_feedback(message:String,persistent:bool,card:PackedStringArray=[]) ->
 		feedback_timer.start(2.3 if not card.is_empty() else (2.05 if message.length()<=12 else 3.0))
 
 func _take_capture() -> void:
-	if DisplayServer.get_name() == "headless" or capturing:
+	if DisplayServer.get_name() == "headless" or host._overlay != null:
 		return
 	host._remember_focus()
 	host._overlay = capture
 	host._set_story_paused(true)
-	capturing = true
 	sidebar.hide()
 	feedback.hide()
 	feedback_timer.stop()
-	await RenderingServer.frame_post_draw
-	if host._overlay != capture or not capturing:
-		return
-	var frame := get_viewport().get_texture().get_image()
-	if frame == null or frame.is_empty():
-		host._close_overlay()
-		storage_feedback("未能取得当前画面，请重试。")
-		return
-	await capture.present_story(frame,host)
-	if host._overlay!=capture or not capturing:
-		return
-	capture.get_node("Sheet/Close").grab_focus()
+	capture.present_story(host)
 
 func sidebar_owns_focus() -> bool:
 	if sidebar == null or not sidebar.is_visible_in_tree():
