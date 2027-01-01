@@ -792,16 +792,7 @@ func np_current_log_index(runtime: Dictionary, epoch: String) -> int:
 		return -1
 	var ref: Dictionary = runtime.get("reference", {})
 	var wanted := JSON.stringify([epoch, runtime.get("visit_id"), History.scene_id(ref), ref.get("step")])
-	var index := 0
-	for pos in _history.history_size():
-		var id: String = _history.log_row_id(pos)
-		var identity: Variant = JSON.parse_string(id)
-		if not identity is Array or identity.size() != 4 or identity[0] != epoch or not str(identity[2]).begins_with("NP:"):
-			continue
-		if id == wanted:
-			return index
-		index += 1
-	return -1
+	return _history.np_page_index(epoch, wanted)
 
 
 func bind_entry_availability(check: Callable) -> void:

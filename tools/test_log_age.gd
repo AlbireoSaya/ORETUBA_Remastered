@@ -3,6 +3,7 @@ extends SceneTree
 ## voice assets or mature source material are required.
 const History := preload("res://formal/navigation_history.gd")
 const Navigation := preload("res://formal/navigation.gd")
+const Reader := preload("res://formal/ui/h12_reader.gd")
 const Manuscript := preload("res://formal/manuscript.gd")
 const REF := {"source": "OT", "scene": "s01_01a.sob", "step": "line-17"}
 const NODE := "OT:s01_01a.sob"
@@ -11,6 +12,13 @@ const HIDDEN := {"text": "全年龄模式下隐藏此句。", "speaker": "", "ca
 var _nav := Navigation.new()
 var _restricted := true
 var _checks := 0
+
+
+class ReaderHost:
+	var _navigation: Navigation
+
+	func _reference(state: Dictionary) -> Dictionary:
+		return state
 
 
 func _initialize() -> void:
@@ -34,10 +42,10 @@ func _locked(ref: Dictionary) -> bool:
 func _run() -> void:
 	root.add_child(_nav)
 	_nav.bind_age_mode(Callable(), _locked)
-	var ok := _check_formal() and _check_prelude()
+	var ok := _check_formal() and _check_prelude() and _check_reader()
 	_nav.free()
 	if ok:
-		print("PASS age gate before manuscript access, formal and Prelude actions, stale IDs and live mode changes")
+		print("PASS age gates, stale log IDs, live mode changes and read state after switching histories")
 	else:
 		printerr("FAIL log restriction or recovery")
 	quit(0 if ok else 1)
@@ -104,3 +112,39 @@ func _check_prelude() -> bool:
 		return false
 	_restricted = false
 	return not _nav._age_log_blocked(id, true) and not h.has_prelude_line(h.log_row_id(0))
+
+
+func _check_reader() -> bool:
+	var reader := Reader.new()
+	reader.host = ReaderHost.new()
+	reader.host._navigation = _nav
+	reader.reading_note.attach(_nav)
+	# Two histories with the same mode, length and final ID can still
+	# disagree on earlier steps. A UI cache must not cross this boundary.
+	for step in ["a", "b"]:
+		_nav._history = _history()
+		for key in [step, "last"]:
+			var ref := REF.merged({"step": key}, true)
+			var bookmark := {"runtime": {"reference": ref, "event": {"kind": "line", "text": "test"}},
+				"presentation": {}}
+			if not _nav._history.note_line("run", {"reference": ref, "text": "test", "visit_id": "v"}, bookmark):
+				return false
+		for key in ["a", "b", "last"]:
+			if reader._already_logged(REF.merged({"step": key}, true)) != (key == step or key == "last"):
+				return false
+	# A stale Prelude transcript alone must not authorize skipping. A
+	# later visit with text confirmed by the manuscript should count.
+	var scene := "02_01a.sob"
+	var steps := Manuscript._steps("Prelude", scene)
+	for step: String in steps:
+		var line := Manuscript.line("Prelude", scene, step)
+		if line.is_empty() or line.text.is_empty():
+			continue
+		var ref := {"source": "Prelude", "scene": scene, "step": step}
+		var view := {"epoch": "run", "visit_id": "v", "text": line.text + "!", "speaker": line.speaker}
+		if not _nav._history._prelude_log.note(ref, view, "") or reader._already_logged(ref):
+			return false
+		view.visit_id = "again"
+		view.text = line.text
+		return _nav._history._prelude_log.note(ref, view, "") and reader._already_logged(ref)
+	return false

@@ -9,11 +9,11 @@ const PRELUDE := "Prelude:intro"
 
 
 func _initialize() -> void:
-	if not _check_history() or not _check_prelude():
+	if not _check_history() or not _check_prelude() or not _check_np():
 		printerr("FAIL chapter lookup in live, compact or merged history")
 		quit(1)
 		return
-	print("PASS history re-reads, old archives, merges, duplicate IDs and Prelude compaction")
+	print("PASS history re-reads, old archives, merges, duplicate IDs, Prelude compaction and NP epochs")
 	if "--stress-history-lookup" in OS.get_cmdline_user_args() and not _stress_lookup():
 		printerr("FAIL long history lookup")
 		quit(1)
@@ -31,7 +31,8 @@ func _history() -> History:
 
 
 func _line(history: History, node: String, step: int) -> bool:
-	var ref := {"source": "OT", "scene": node.trim_prefix("OT:"), "step": str(step)}
+	var source := node.get_slice(":", 0)
+	var ref := {"source": source, "scene": node.trim_prefix(source + ":"), "step": str(step)}
 	var bookmark := {"runtime": {"reference": ref, "epoch": history.epoch, "visit_id": "v",
 		"event": {"kind": "line", "text": "sample"}}, "presentation": {}}
 	return history.note_line(history.epoch, {"visit_id": "v", "reference": ref, "text": "sample"}, bookmark)
@@ -74,6 +75,9 @@ func _check_history() -> bool:
 		extra.erase(History.RECENT_READ_KEY)
 		if not old.import_history(extra) or old.history_size() != 17 or old.latest_read_chapter(candidates) != FIRST:
 			return false
+		if not old.was_line_read({"source": "OT", "scene": "first", "step": "15"}) \
+				or old.was_line_read({"source": "OT", "scene": "other", "step": "15"}):
+			return false
 		if not old.import_history(saved) or old.latest_read_chapter(candidates) != FIRST:
 			return false
 	return true
@@ -94,7 +98,8 @@ func _check_prelude() -> bool:
 	var saved := {"schema": Prelude.SCHEMA, "rows": [_prelude_row(PRELUDE, "0"),
 		_prelude_row(internal, "missing"), _prelude_row(other, "1"), _prelude_row(PRELUDE, "2")]}
 	if not log._restore_records(saved, sources) or log.size() != 3 or log.last_index(PRELUDE) != 2 \
-			or log.last_index(internal) != -1 or not log.has_node(other):
+			or log.last_index(internal) != -1 or not log.has_node(other) \
+			or log.line_positions(PRELUDE, "2") != [2] or not log.line_positions(internal, "missing").is_empty():
 		return false
 	if h.latest_read_chapter(sources) != PRELUDE:
 		return false
@@ -110,6 +115,27 @@ func _check_prelude() -> bool:
 		return false
 	h._note_latest_read(PRELUDE)
 	return h.latest_read_chapter(both) == PRELUDE and h.latest_read_chapter({"missing": true}).is_empty()
+
+
+func _check_np() -> bool:
+	var h := _history()
+	var node := "NP:archive:scene"
+	h._nodes[node] = true
+	if not _line(h, FIRST, 0) or not _line(h, node, 0) or not _line(h, OTHER, 1) or not _line(h, node, 1):
+		return false
+	h.epoch = "second"
+	if not _line(h, node, 0):
+		return false
+	var loaded := _history()
+	loaded._nodes[node] = true
+	if not loaded.import_history(h.export_history(true)):
+		return false
+	for log: History in [h, loaded]:
+		if log.np_page_index("run", h.log_row_id(1)) != 0 or log.np_page_index("run", h.log_row_id(3)) != 1 \
+				or log.np_page_index("second", h.log_row_id(4)) != 0 or log.np_page_index("run", h.log_row_id(4)) != -1 \
+				or log.np_page_index("run", h.log_row_id(0)) != -1:
+			return false
+	return true
 
 
 func _stress_lookup() -> bool:

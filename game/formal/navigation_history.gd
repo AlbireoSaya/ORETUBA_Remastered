@@ -61,7 +61,7 @@ var _observed_pairs: Dictionary = {}
 var _row_archive := Rows.new()
 var _rows: Dictionary = {}
 var _order: Array[String] = []
-var _last_row_by_node := {}
+var _line_index := LineIndex.new()
 var _recent_read_chapters := {}
 var _frames: Dictionary = {}
 var _frame_candidates: Dictionary = {}
@@ -76,6 +76,31 @@ var _misaki_joined := false
 
 
 var _prepare_preview := Callable()
+
+
+# These positions are derived from admitted rows only. They follow the
+# archive across a prepared handoff and are never serialized into a save.
+class LineIndex:
+	var last_node := ""
+	var last_by_node := {}
+	var steps := {}
+	var np_by_epoch := {}
+
+
+static func _index_line(lines: LineIndex, row: Dictionary, index: int) -> void:
+	var node: String = row.node_id
+	lines.last_node = node
+	lines.last_by_node[node] = index
+	if not lines.steps.has(node):
+		lines.steps[node] = {}
+	lines.steps[node][row.step] = index
+	# The NP credits driver numbers only NP pages from the current epoch.
+	if node.begins_with("NP:"):
+		var identity := _line_identity(row.id)
+		if identity.is_empty() or not identity[0] is String or identity[2] != node or identity[3] != row.step:
+			return
+		var pages: Dictionary = lines.np_by_epoch.get_or_add(identity[0], {})
+		pages[row.id] = pages.size()
 
 
 func _init(mode := "") -> void:
@@ -561,6 +586,25 @@ func history_size() -> int:
 	return _order.size()
 
 
+func was_line_read(ref: Dictionary) -> bool:
+	var node := scene_id(ref)
+	var step: Variant = ref.get("step")
+	if node.is_empty() or not step is String or step.is_empty():
+		return false
+	if ref.source == "Prelude":
+		# Prelude records also need a matching manuscript row. Check only
+		# visits to this line, including older visits with valid text.
+		for index: int in _prelude_log.line_positions(node, step):
+			if not prelude_log_entry(index, false).is_empty():
+				return true
+		return false
+	return _line_index.steps.get(node, {}).has(step)
+
+
+func np_page_index(event_epoch: String, id: String) -> int:
+	return _line_index.np_by_epoch.get(event_epoch, {}).get(id, -1)
+
+
 func _note_latest_read(node: String) -> void:
 	if node.is_empty():
 		return
@@ -578,10 +622,12 @@ func latest_read_chapter(candidates: Dictionary) -> String:
 			return node
 	# Old progress has no common clock. Keep formal rows ahead of Prelude
 	# without parsing every line ID or decompressing the Prelude archive.
+	if candidates.has(_line_index.last_node) and _frames.has(_line_index.last_node):
+		return _line_index.last_node
 	var latest := -1
 	var chapter := ""
 	for node: String in candidates:
-		var index: int = _last_row_by_node.get(node, -1)
+		var index: int = _line_index.last_by_node.get(node, -1)
 		if index > latest and _frames.has(node):
 			latest = index
 			chapter = node
@@ -954,7 +1000,7 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 	var requested_row := {}
 	var stage_row_index := adopt_blocks and _rows.is_empty() and _frames.is_empty() and _frame_candidates.is_empty()
 	var archived_order: Array[String] = []
-	var archived_last := {}
+	var archived_lines := LineIndex.new()
 	var archived_frames := {}
 	var archived_candidates := {}
 	var row_ends: PackedInt32Array = rows.sealed_block_ends() if certify_prefix else PackedInt32Array()
@@ -980,14 +1026,14 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 			if stage_row_index:
 				stage_row_index = false
 				archived_order.clear()
-				archived_last.clear()
+				archived_lines = null
 				archived_frames.clear()
 				archived_candidates.clear()
 		else:
 			first_row_by_id[id] = index
 			if stage_row_index:
 				archived_order.append(id)
-				archived_last[row.node_id] = index
+				_index_line(archived_lines, row, index)
 				_record_preview(archived_frames, archived_candidates, id, row)
 	rows.finish_verification()
 	if part_reader != null:
@@ -1017,7 +1063,7 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 		"aya_01e_seen": aya_seen, RECENT_READ_KEY: recent.duplicate()}
 	if stage_row_index:
 		plan.row_index = {"archive": rows, "by_id": first_row_by_id, "order": archived_order,
-			"last_by_node": archived_last, "frames": archived_frames, "candidates": archived_candidates}
+			"lines": archived_lines, "frames": archived_frames, "candidates": archived_candidates}
 		if certify_prefix:
 			plan.admitted_prefix = {"rows": rows.sealed_blocks(), "row_part_limits": row_part_limits,
 				"parts": part_reader.blocks.duplicate(true), "visits": visit_proof}
@@ -1101,7 +1147,7 @@ func commit_prepared_history(plan: Dictionary) -> void:
 			and not plan.has("verified_row_repair")):
 		_rows = row_index.by_id
 		_order = row_index.order
-		_last_row_by_node = row_index.last_by_node
+		_line_index = row_index.lines
 		_frames = row_index.frames
 		_frame_candidates = row_index.candidates
 		if adopt_parts and plan.has("admitted_prefix"):
@@ -1159,7 +1205,7 @@ func _record_line(row_id: String, row: Dictionary, index := -1) -> bool:
 			return false
 	_rows[row_id] = index
 	_order.append(row_id)
-	_last_row_by_node[row.node_id] = index
+	_index_line(_line_index, row, index)
 	_record_preview(_frames, _frame_candidates, row_id, row)
 	return true
 

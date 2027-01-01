@@ -10,10 +10,6 @@ var paper:ShaderMaterial
 var seen := false
 var wait_last := false
 var _prompt_press := ""
-var _seen_ids := {}
-var _seen_count := 0
-var _seen_owner := ""
-var _seen_stamp := ""
 var _chapter_title := ""
 var _last_node := ""
 var _last_recall := false
@@ -133,27 +129,8 @@ func prepare_line(state:Dictionary,chapter:Dictionary) -> void:
 		host._chapter_modifier_keys.clear()
 		ui.stop_fast_reading()
 
-func _history_id(history,index:int,prelude:bool)->String:
-	if prelude:return str(history.prelude_log_entry(index,false).get("id",""))
-	return history.log_row_id(index)
-
 func _already_logged(state:Dictionary) -> bool:
-	var history = host._navigation._history
-	var ref:Dictionary = host._reference(state)
-	var prelude:bool=ref.get("source")=="Prelude"
-	var total:int = history.prelude_log_size() if prelude else history.history_size()
-	var domain := str(history.progress_mode)+("/prelude" if prelude else "/story")
-	if _seen_owner!=domain or total<_seen_count or (_seen_count>0 and _history_id(history,_seen_count-1,prelude)!=_seen_stamp):
-		_seen_ids.clear()
-		_seen_count = 0
-	_seen_owner = domain
-	while _seen_count < total:
-		_seen_stamp = _history_id(history,_seen_count,prelude)
-		var parts:Variant = JSON.parse_string(_seen_stamp)
-		if parts is Array and parts.size()>=4:
-			_seen_ids[JSON.stringify([parts[2],parts[3]])] = true
-		_seen_count += 1
-	return _seen_ids.has(JSON.stringify([host._node_id(ref),ref.get("step","")]))
+	return host._navigation._history.was_line_read(host._reference(state))
 
 func can_skip() -> bool:
 	return not ui.values.get("skip_read_only",false) or seen

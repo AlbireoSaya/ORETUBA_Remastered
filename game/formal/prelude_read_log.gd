@@ -14,6 +14,7 @@ var _ids: Dictionary = {}
 var _first_by_node: Dictionary = {}
 var _internal_lines: Dictionary = {}
 var _last_by_node: Dictionary = {}
+var _positions_by_step := {}
 var _dirty := false
 
 
@@ -31,6 +32,14 @@ func has_node(id: String) -> bool:
 
 func last_index(node: String) -> int:
 	return _last_by_node.get(node, -1)
+
+
+func line_positions(node: String, step: String) -> Array:
+	return _positions_by_step.get(node, {}).get(step, []).duplicate()
+
+
+static func _index_line(positions: Dictionary, node: String, step: String, index: int) -> void:
+	positions.get_or_add(node, {}).get_or_add(step, []).append(index)
 
 
 func has_node_checkpoint(id: String) -> bool:
@@ -62,6 +71,7 @@ func note(reference: Dictionary, view: Dictionary, expected_source_sha: String) 
 		return false
 	_ids[id] = index
 	_last_by_node[node] = index
+	_index_line(_positions_by_step, node, step, index)
 	if internal:
 		_internal_lines[identity] = true
 	if not checkpoint.is_empty() and not _first_by_node.has(node):
@@ -145,6 +155,7 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 		return false
 	var ids := {}
 	var last := {}
+	var positions := {}
 	var first := {}
 	var internal_lines := {}
 	var rejected := []
@@ -175,6 +186,7 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 		# Count only admitted rows, including when older internal rows are
 		# dropped and the archive is compacted below.
 		last[node] = ids.size()
+		_index_line(positions, node, row.step, ids.size())
 		ids[id] = i
 		if not internal and not first.has(node) and _matches(row.checkpoint, node, row.step, picture_sources[node]):
 			first[node] = i
@@ -198,6 +210,7 @@ func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 	_ids = ids
 	_internal_lines = internal_lines
 	_last_by_node = last
+	_positions_by_step = positions
 	_first_by_node = first
 	_dirty = false
 	return true
