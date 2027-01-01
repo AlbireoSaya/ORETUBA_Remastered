@@ -84,6 +84,19 @@
 
 [处理器测试](../tools/test_session_hooks.gd) 直接调用两个内置处理器，检查省掉的 150,316 次本篇动作处理和 128,093 次后日谈步骤处理。另测跨篇场景、显式解析器和会修改参数的自定义处理器。加 `--stress-session-hooks` 后在 18,007 句后日谈上比较 90,035 次已读状态。
 
+再以 `c3e0554e` 和 `60e71990` 各做 8 对独立进程对照。会话接受回执后直接使用已经独立保存的待续步骤。内部动作和事件共用动作参数，返回给播放器的两份视图、交给宿主的参数和存档仍各自独立。完整回执下测得以下中位数。Linux 有 5 对累计耗时缩短，Wine 有 6 对。单步中位数分别有 8 对和 7 对下降。
+
+| 平台 | 累计耗时（秒） | 单步中位数（毫秒） | 单步 P95（毫秒） |
+|---|---:|---:|---:|
+| Linux x86-64 | 5.66 → 5.24 | 0.652 → 0.538 | 1.564 → 1.320 |
+| Windows x64 / Wine 10 | 5.52 → 4.53 | 0.531 → 0.453 | 1.780 → 0.948 |
+
+另外在 Linux 分别对比完整回执的 6,151 条和简化回执的 6,061 条记录。除每次恢复随机生成的会话编号外，逐条事件、状态和进度的摘要全部一致。[会话测试](../tools/test_session_hooks.gd) 还检查错误编号和不兼容的字段类型，改写导出快照、回执和宿主参数后仍能接收正确回执。
+
+### 剧情演出和鉴赏记录
+
+[演出回执测试](../tools/test_story_receipts.gd) 向播放器注入模拟结果，覆盖普通影片、片尾服务、前奏诗完成后的登记，以及过期编号、被剧情拒绝的回执、取消、释放失败、影片不符和完成回调中退出。测试读取实际影片目录，不播放媒体。
+
 ### 长历史首次导出
 
 [历史基准](../tools/bench_history.gd) 用 `--export-blocks` 比较主线与 `aa4052ca`。每个片段含一个编号和一个布尔值，计时只覆盖首次封装。随后再次导出，检查结果相同，并按编号读回每个片段。每档运行 10 组。
@@ -687,6 +700,7 @@ run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
 run_perf bench_history.gd --export-blocks
 run_perf test_session_hooks.gd --stress-session-hooks
+run_perf test_story_receipts.gd
 run_perf bench_session.gd
 run_perf bench_session.gd --with-history
 run_perf test_ot_eyecatch.gd

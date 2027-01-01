@@ -2179,8 +2179,11 @@ func _play_action(state: Dictionary) -> void:
 
 
 func _action_completed(token: Variant, receipt: Dictionary) -> void:
-	if not _playing or token != _action_token:
+	if not _playing or not token is String or not is_same(token, _action_token):
 		return
+	# A return may close a replay before the next state is published.
+	var in_replay := _replay_projection_active()
+	var finished := _state
 	var np_action: bool = _state.has("np_r10_sha256")
 	var next_state: Dictionary = {}
 	if np_action:
@@ -2192,8 +2195,10 @@ func _action_completed(token: Variant, receipt: Dictionary) -> void:
 	_ota_audio_wait_confirmed = false
 	if token == _cinema_token:
 		_cinema_token = null
-	_completion.observe_receipt(_state,receipt)
 	presentation_completed.emit(receipt.duplicate(true))
+	# A signal handler can leave the story or load a different session.
+	if not _playing or not is_same(_state, finished) or _state.get("token") != token:
+		return
 	if _opening_only and _reference(_state).get("step") == MAIN_OPENING_SERVICE_STEP and receipt.get("ok", true):
 		var prepared: bool = await _presentation.finish_main_opening(_presentation_root)
 		if not _playing or _state.get("token") != token:
@@ -2213,6 +2218,8 @@ func _action_completed(token: Variant, receipt: Dictionary) -> void:
 		stopped.reason = "演出回执与当前剧情位置不一致。"
 		_present(stopped)
 		return
+	if not in_replay and next_state.get("kind") != "blocked":
+		_completion.observe_receipt(finished, receipt)
 	_present(next_state)
 
 
@@ -4835,7 +4842,7 @@ func _run_prelude_movie_request(request: Dictionary) -> Dictionary:
 	_toolbar.visible = _story_toolbar_available()
 	receipt["cinema_released_by_same_operation"] = true
 	if PreludeMoviePlay._accepted_decoder_status(receipt,request)=="natural":
-		_completion.observe_receipt(_state,receipt)
+		_completion.observe_receipt(request,receipt)
 	return receipt
 
 

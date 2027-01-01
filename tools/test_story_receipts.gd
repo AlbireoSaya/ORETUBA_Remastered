@@ -1,0 +1,103 @@
+extends SceneTree
+## Run the actual player callback with synthetic movie receipts. No media,
+## save slots or external files are written.
+const Library := preload("res://formal/ui/ending/library.gd")
+
+
+class Route:
+	extends RefCounted
+	var reject := false
+
+	func finish(_ref: Dictionary, step: Dictionary, _state: Dictionary, _epoch: String,
+			_visit: String, _receipt: Dictionary) -> Dictionary:
+		if reject:
+			return {"kind": "blocked", "reason": "invalid return"}
+		return {"kind": "action", "action": step}
+
+
+class Player:
+	extends "res://formal/player.gd"
+	var shown := []
+
+	func _present(state: Dictionary, _restored := false) -> void:
+		shown.append(state.get("kind"))
+
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+
+func _run() -> void:
+	if Library.film("op00").is_empty() or Library.film("asuka").is_empty():
+		printerr("Missing film index")
+		quit(1)
+		return
+	var ok := true
+	var cases := ["movie", "credits", "prelude", "stale", "failed", "blocked", "cancelled",
+		"not_started", "not_released", "bad_flag", "other_film", "other_use", "unrelated", "exit"]
+	for scenario: String in cases:
+		if not _check(scenario):
+			printerr("FAIL story receipt ", scenario)
+			ok = false
+	print("Film receipts ", cases.size(), " ", "PASS" if ok else "FAIL")
+	quit(0 if ok else 1)
+
+
+func _check(scenario: String) -> bool:
+	var player := Player.new()
+	var session := Player.Session.new()
+	player._session = session
+	player._completion = Player.StoryCompletion.new()
+	player.add_child(player._completion)
+	player._presentation = Player.Presentation.new()
+	player.add_child(player._presentation)
+	player._completion.bind_player(player)
+	var owner := Route.new()
+	owner.reject = scenario == "blocked"
+	session._ot_host = owner
+	session._epoch = "epoch"
+	session._visit_id = "1"
+	var key := "asuka" if scenario == "credits" else "op03" if scenario == "prelude" else "op00"
+	var row := Library.film(key)
+	var location := {"source": "OT", "scene": row.get("trigger", "s01_05.sob"), "step": "cue"}
+	session._reference = location
+	var media := {"asset_key": row.key, "use_id": row.get("use")}
+	var action := {"id": "cue", "command": "movie.start", "media": media}
+	if scenario == "credits":
+		action = {"id": "cue", "command": "control.service",
+				"args": {"service": "ot-credits", "adapter_media": media}}
+	if scenario == "unrelated":
+		action.command = "stage.sprite_show"
+	session._offer_action(action, action, "step", owner, {"operation_id": "current"})
+	player._state = session.current()
+	var token: String = player._state.token
+	player._action_token = token
+	player._playing = true
+	var reply := {"ok": scenario != "failed", "operation_id": "old" if scenario == "stale" else "current",
+		"epoch": session._epoch, "visit_id": session._visit_id, "asset_key": media.asset_key,
+		"use_id": media.use_id, "state": "cancelled" if scenario == "cancelled" else "ended",
+		"did_start": scenario != "not_started", "released": scenario != "not_released"}
+	match scenario:
+		"bad_flag": reply.did_start = 1
+		"other_film": reply.asset_key = Library.film("op03").key
+		"other_use": reply.use_id = "different"
+		"exit":
+			player.presentation_completed.connect(func(_receipt):
+				player._playing = false
+				player._state = {})
+	if scenario == "prelude":
+		player._completion.observe_receipt({"action": action, "location": location}, reply)
+	else:
+		player._action_completed(token, reply)
+	var expected := scenario in ["movie", "credits", "prelude"]
+	var profile := session.profile()
+	var ok := player._profile_dirty == expected and Library.marked(profile, Library.SEEN, key) == expected
+	if not expected:
+		ok = ok and not profile.has(Library.SEEN)
+	if scenario == "exit":
+		ok = ok and player.shown.is_empty() and session.current().get("token") == token
+	elif scenario != "prelude":
+		var blocked := scenario in ["stale", "failed", "blocked"]
+		ok = ok and player.shown == ["blocked" if blocked else "action"]
+	player.free()
+	return ok

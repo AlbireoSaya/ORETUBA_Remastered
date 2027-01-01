@@ -60,13 +60,33 @@ func observe_action(state:Dictionary,action:Dictionary) -> void:
 
 
 
+static func _viewed_film(state: Dictionary, reply: Dictionary) -> String:
+	if not is_same(reply.get("state"), "ended") or not is_same(reply.get("did_start"), true) \
+			or not is_same(reply.get("released"), true):
+		return ""
+	# Match the request that supplied Presentation._identity. A released
+	# decoder alone cannot establish which film the player just saw.
+	var action: Dictionary = state.get("action", state)
+	var media: Variant
+	match action.get("command"):
+		"video.play", "movie.play", "movie.start":
+			media = action.get("media")
+		"control.service":
+			media = action.get("args", {}).get("adapter_media")
+	if not media is Dictionary or not media.get("asset_key") is String \
+			or not is_same(media.asset_key, reply.get("asset_key")) \
+			or not is_same(media.get("use_id"), reply.get("use_id")):
+		return ""
+	return media.asset_key
+
+
 func observe_receipt(state:Dictionary,reply:Dictionary) -> void:
-	if not _host._playing or _host._replay_projection_active():return
+	if not _host._playing or _host._replay_projection_active() or not is_same(reply.get("ok"), true):return
 	var music:String=_host._presentation._audio_paths.get("bgm","")
 	var check_music:bool=not music.is_empty() and music!=_last_music and _host._presentation._audio.has("bgm") \
 			and _host._presentation._audio.bgm.playing
-	var asset:=str(reply.get("asset_key",""))
-	var viewed:bool=reply.get("state")=="ended" and reply.get("did_start")==true and reply.get("released")==true and not asset.is_empty()
+	var asset := _viewed_film(state, reply)
+	var viewed := not asset.is_empty()
 	if not viewed and not check_music:return
 	if Storage.active_mode()!="personal":return
 	var progress:Dictionary=_host._session.profile()
