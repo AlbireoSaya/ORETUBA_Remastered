@@ -9,6 +9,7 @@ var _progress_resume_pending := false
 var _progress_resume_focus_anchor: Control
 var _record_provider := Callable()
 var _paging_blocked := Callable()
+var _page_start := -1
 
 
 func bind_numbered_slots(record_provider: Callable, paging_blocked: Callable) -> void:
@@ -42,6 +43,7 @@ func progress_resume_pending() -> bool:
 
 func close() -> void:
 	set_progress_resume_state(false, false, false)
+	_page_start = -1
 	super()
 
 
@@ -72,6 +74,12 @@ func _render_page() -> void:
 	if _record_provider.is_valid():
 		_scan=Store.DirectoryView.new()
 		var first := _page_index() * SLOTS_PER_PAGE
+		# The provider re-reads every visible slot, including on return.
+		# Release both the JPEG bytes and textures from the preceding page.
+		if _page_start >= 0 and _page_start != first:
+			for index in range(_page_start, _page_start + SLOTS_PER_PAGE):
+				_slots[index] = {}
+		_page_start = first
 		for index in range(first, first + SLOTS_PER_PAGE):
 			if index >= _limit():
 				_slots[index] = {}

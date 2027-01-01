@@ -418,9 +418,15 @@ func _pick_page() -> void:
 func _change_page(offset: int) -> void:
 	if _blocked():
 		return
-	var target_page := clampi(_page_index() + offset, 0, _pages()-1)
+	var current := _page_index()
+	var target_page := clampi(current + offset, 0, _pages()-1)
+	if offset != 0 and target_page == current:
+		return
+	var focus_row := _rows.has(get_viewport().gui_get_focus_owner())
 	_selected = mini(target_page * SLOTS_PER_PAGE + _selected % SLOTS_PER_PAGE, _limit() - 1)
 	_render_page()
+	if focus_row:
+		_rows[_selected % SLOTS_PER_PAGE].grab_focus()
 
 
 func _page_index() -> int:

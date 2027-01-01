@@ -5,10 +5,12 @@ const Paper := preload("res://formal/ui/ending/paper.gd")
 const Help := preload("res://system/help.gd")
 const Sheet := preload("res://system/sheet.gd")
 const Storage := preload("res://system/storage.tscn")
+const Grid := preload("res://formal/ui/storage.tscn")
 const Log := preload("res://dialogue/speech_log.tscn")
 const DETAIL := "请检查文件能否读取，检查文件夹是否拥有读写权限。"
 var _host := Control.new()
 var _failures := 0
+var _previews: Array[WeakRef] = []
 
 
 func _initialize() -> void:
@@ -23,6 +25,7 @@ func _run() -> void:
 	await _help_pages()
 	await _issue()
 	await _slot()
+	await _paging()
 	_host.free()
 	print("UI bounds ", "PASS" if not _failures else "FAIL", " help pages ", Help.PAGES.size())
 	quit(1 if _failures else 0)
@@ -102,3 +105,41 @@ func _slot() -> void:
 	sheet.dismiss()
 	await process_frame
 	storage.free()
+
+
+func _record(index: int) -> Dictionary:
+	var picture := ImageTexture.create_from_image(Image.create(8, 8, false, Image.FORMAT_RGB8))
+	_previews.append(weakref(picture))
+	return {"title": "slot" + str(index), "texture": picture}
+
+
+func _paging() -> void:
+	var grid := Grid.instantiate()
+	_host.add_child(grid)
+	grid.bind_numbered_slots(_record, Callable())
+	grid.open_storage("load", [])
+	for page in 19:
+		grid._change_page(1)
+	await process_frame
+	var live := _previews.filter(func(ref: WeakRef): return ref.get_ref() != null)
+	_check(live.size() == 6 and grid._slots[114].title == "slot114", "offscreen slot previews")
+	grid._change_page(1)
+	_check(_previews.size() == 120, "extra reads at last page")
+	grid._change_page(-19)
+	_check(grid._slots[0].title == "slot0", "revisited slot")
+	# A partial page may hide the cell that had keyboard focus.
+	grid._quick_visible = 7
+	grid._switch_bank(1)
+	grid._choose_row(5)
+	grid.focus_selected_row()
+	for pressed in [true, false]:
+		var event := InputEventKey.new()
+		event.keycode = KEY_PAGEDOWN
+		event.pressed = pressed
+		root.push_input(event, true)
+	await process_frame
+	_check(grid.selected_slot() == 6 and root.gui_get_focus_owner() == grid._rows[0], "partial quick page")
+	grid.close()
+	await process_frame
+	_check(_previews.all(func(ref: WeakRef): return ref.get_ref() == null), "retained previews after close")
+	grid.free()
