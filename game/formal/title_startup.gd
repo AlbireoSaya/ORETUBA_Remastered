@@ -1,6 +1,7 @@
 extends Control
 
 const PLAYER_SCENE := "res://formal/player.tscn"
+const STARTUP_PANELS := [^"Slots/Storage", ^"Settings/Preferences"]
 const Domain := preload("res://formal/progress_domain.gd")
 const WindowSettings := preload("res://window_settings.gd")
 const DataPaths := preload("res://formal/data_paths.gd")
@@ -18,6 +19,7 @@ var _opening_requested := false
 var _player_requested := false
 var _player_consumed := false
 var _staged_player: Node
+var _next_panel := 0
 var _hold_player_for_probe := false
 var _hold_player_for_bg01 := false
 var _bg01_draw_pending := false
@@ -227,13 +229,17 @@ func _process(_delta: float) -> void:
 	if not prepared or not _player_requested or _opening_requested or (_opening.active() and not _opening.ready_to_handoff()):
 		return
 	if get_window().has_meta(&"wingless_maker") and get_window().get_meta(&"wingless_maker").hold_install():return
-	# A detached instance can be built on the main thread while the story
-	# worker still owns its Session. Keep all title input here until handoff.
-	if _title_work != null and _title_work.busy() and _staged_player == null and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) == ResourceLoader.THREAD_LOAD_LOADED:
+	# Keep input on the title while we build one hidden panel per frame.
+	# The detached player owns them, including on quit. A running opening
+	# takes the direct handoff below without waiting for extra frames.
+	if _title_work != null and _staged_player == null and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) == ResourceLoader.THREAD_LOAD_LOADED:
 		_staged_player = _take_player()
 		if _staged_player == null:
 			_show_load_failure()
-			return
+		return
+	if _staged_player != null and _next_panel < STARTUP_PANELS.size() and not _opening.ready_to_handoff():
+		_staged_player.get_node(STARTUP_PANELS[_next_panel]).prepare_layout()
+		_next_panel += 1
 		return
 	if _title_work != null and _title_work.busy() and not _opening.ready_to_handoff():
 		return

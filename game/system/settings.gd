@@ -145,13 +145,20 @@ func _init() -> void:
 		_values.merge(group.duplicate(true))
 
 func _ready() -> void:
-	$Street.hide()
-	H.paper(self)
-	_build_frame()
+	prepare_layout()
 	_build_page(0)
 	_build_departure()
 	_activate(0)
 	_warm_pages()
+
+# Only the frame can be prepared off-tree. Pages measure the live theme's
+# fonts and the departure prompt relies on the final button minimum sizes.
+func prepare_layout() -> void:
+	if not _tabs.is_empty():
+		return
+	$Street.hide()
+	H.paper(self)
+	_build_frame()
 
 # Construct hidden controls one page per frame. Opening the panel early
 # completes the same ordered list, including search targets, exactly once.

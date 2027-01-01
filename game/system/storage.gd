@@ -56,6 +56,12 @@ var _newest := -1
 
 
 func _ready() -> void:
+	prepare_layout()
+
+
+func prepare_layout() -> void:
+	if not _rows.is_empty():
+		return
 	get_node("Surround").hide()
 	_bold = FontVariation.new()
 	_bold.base_font = H.hui()
