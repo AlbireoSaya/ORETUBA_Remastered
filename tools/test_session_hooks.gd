@@ -11,13 +11,21 @@ var _session := Session.new()
 var _added := 0
 
 
+class OtherRoute:
+	extends RefCounted
+
+	func after_line(_ref: Dictionary, _step: Dictionary, state: Dictionary) -> Dictionary:
+		state.profile.other.marker = true
+		return {"kind": "continue", "state": state}
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
 
 func _run() -> void:
 	var ok := _session._prepare() and _session._hosts.size() == 2
-	ok = ok and _guards() and _check_ota_hooks() and _advance_lines() and _profiles()
+	ok = ok and _guards() and _check_ota_hooks() and _custom_route() and _advance_lines() and _profiles()
 	print("Session hooks and profile ownership ", "PASS" if ok else "FAIL")
 	quit(0 if ok else 1)
 
@@ -50,6 +58,9 @@ func _check_ota_hooks() -> bool:
 	# may be lost, including at the compiled native choice boundary.
 	var checked := 0
 	var lines := 0
+	var masks: Array = [null, "f".repeat(800), "2", "00000001", "z!"] \
+		if "--stress-session-hooks" in OS.get_cmdline_user_args() else [null]
+	var reader := Session.new()
 	var state := {"ot": {"parent": {}}, "otr": {}, "profile": {}}
 	for scene: String in Session.OTACompiled._scenes:
 		var doc: Dictionary = _session._store.load_scene("OTA", scene)
@@ -60,6 +71,10 @@ func _check_ota_hooks() -> bool:
 			var line: bool = step.get("kind") == "line"
 			if line:
 				lines += 1
+				for mask in masks:
+					if not _same_read(reader, ref, step, mask):
+						printerr("Different read state at ", ref)
+						return false
 			for hook in [&"before_step", &"after_line"]:
 				if hook == &"after_line" and not line:
 					continue
@@ -71,8 +86,37 @@ func _check_ota_hooks() -> bool:
 						printerr("Lost ", hook, " at ", ref, " result ", result.get("kind"))
 						return false
 					checked += 1
-	print("OTA hooks checked ", checked, " lines ", lines)
+	print("OTA hooks checked ", checked, " lines ", lines, " read comparisons ", lines * masks.size())
 	return checked == 128093 and lines == 18007
+
+
+func _same_read(reader: Session, ref: Dictionary, step: Dictionary, mask: Variant) -> bool:
+	var profile := {"np_r10_page_read": {"keep": true}, "ot_flags": {"other": 1}}
+	if mask != null:
+		profile.side_ota_read_slots = {ref.scene: mask, "keep": "2"}
+		profile.side_ota_read_count = 8
+	reader._reference = ref
+	reader._state = {"ot": {"parent": {}}, "side": {"OTA": {"flags": {"x": 1}}}, "profile": profile}
+	var before := var_to_bytes(reader._state)
+	var side := _session._side_host
+	var full: Dictionary = side.call("after_line", ref, step, reader._state.duplicate(true), "epoch", "visit")
+	var result := reader._ota_line_plan(side, step)
+	if result.is_empty() or var_to_bytes(reader._state) != before:
+		return false
+	var next: Dictionary = result.get("ota_read_state", reader._state)
+	return full == result.plan.merged({"state": next}) and var_to_bytes(full.state) == var_to_bytes(next)
+
+
+func _custom_route() -> bool:
+	var side := _session._side_host
+	var story: Object = side.ota
+	side.ota = OtherRoute.new()
+	_session._reference = {"source": "OTA", "scene": "31_1", "step": "line-1"}
+	_session._state = {"profile": {"other": {"marker": false}}}
+	var result := _session._host_plan(&"after_line", {"id": "line-1"})
+	side.ota = story
+	return result.get("owner") == side and result.plan.state.profile.other.marker \
+			and not _session._state.profile.other.marker and not result.has("ota_read_state")
 
 
 func _advance_lines() -> bool:

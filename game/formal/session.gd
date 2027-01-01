@@ -905,6 +905,8 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	if selected.is_empty():
 		_step_forward()
 	else:
+		if selected.has("ota_read_state"):
+			_state = selected.ota_read_state
 		_apply_plan(selected["plan"], step, "after", selected["owner"])
 		if selected["plan"].get("ota_read_added", false) and not _replay_active():
 			ota_line_read_added.emit()
@@ -3364,6 +3366,38 @@ func _np_plan(method: StringName, step: Dictionary, payload: Variant = null, pen
 		_state.duplicate(true), context, payload)
 
 
+# The built-in OTA line handler reads only its page mask and count. Send it
+# a private copy of those fields and apply the returned changes at commit.
+# Other hosts and nonstandard replies still use the full state contract.
+func _ota_line_plan(host: Object, step: Dictionary) -> Dictionary:
+	var program: Script = host.get_script()
+	if program == null or program.resource_path != SIDE_HOST_PATH:
+		return {}
+	var ota: Object = host.get("ota")
+	if not is_instance_valid(ota) or ota.get_script() != host.AfterStory:
+		return {}
+	var profile: Dictionary = _state.get("profile", {})
+	var page := {}
+	for field: String in ["side_ota_read_slots", "side_ota_read_count"]:
+		if profile.has(field):
+			page[field] = profile[field]
+	var isolated := {"profile": page.duplicate(true)}
+	var plan: Dictionary = host.call("after_line", _control_reference(), step.duplicate(true), isolated, _epoch, _visit_id)
+	if plan.get("kind") != "continue" or not plan.get("ota_read_added") is bool or plan.size() != 3 \
+			or not plan.get("state") is Dictionary or plan.state.size() != 1 or not plan.state.get("profile") is Dictionary:
+		return {}
+	var result := {"owner": host, "plan": {"kind": "continue", "ota_read_added": plan.ota_read_added}}
+	if plan.ota_read_added:
+		var patch: Dictionary = plan.state.profile
+		if patch.size() != 2 or not patch.get("side_ota_read_slots") is Dictionary \
+				or not patch.get("side_ota_read_count") is int:
+			return {}
+		result.ota_read_state = _state.merged({"profile": profile.merged(patch, true)}, true)
+	elif not is_same(plan.state, isolated) or plan.state.profile != page:
+		return {}
+	return result
+
+
 func _host_plan(method: StringName, step: Dictionary, payload: Variant = null) -> Dictionary:
 	if _np_r10 and _reference.get("source") == "NP":
 		if method not in [&"resolve", &"after_line"]:
@@ -3383,6 +3417,10 @@ func _host_plan(method: StringName, step: Dictionary, payload: Variant = null) -
 			continue
 		if _skip_empty_hook(host,method,_reference,step):
 			continue
+		if method == &"after_line" and host == _side_host and OTACompiled.owns(_reference):
+			var read := _ota_line_plan(host, step)
+			if not read.is_empty():
+				return read
 		var args := [_control_reference(), _state.duplicate(true), _epoch, _visit_id]
 		if method != &"enter":
 			args.insert(1, step.duplicate(true))
