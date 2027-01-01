@@ -70,7 +70,7 @@ func _blocked() -> bool:
 	return super() or _progress_resume_pending or (_paging_blocked.is_valid() and _paging_blocked.call())
 
 
-func _render_page() -> void:
+func _render_page(refresh_latest := true) -> void:
 	if _record_provider.is_valid():
 		_scan=Store.DirectoryView.new()
 		var first := _page_index() * SLOTS_PER_PAGE
@@ -95,7 +95,7 @@ func _render_page() -> void:
 			if _slots[index].is_empty() and Store.view_exists(_scan,key_at(index)):
 				_slots[index] = {"damaged":true,"title":"存档无法读取","line":"请保留此槽及标记文件，从完整备份恢复。"}
 		_scan=null
-	super()
+	super(refresh_latest)
 
 func _change_page(offset: int) -> void:
 	if not _progress_resume_pending and (not _paging_blocked.is_valid() or not _paging_blocked.call()):

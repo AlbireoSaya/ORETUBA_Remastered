@@ -119,9 +119,7 @@ func resume_storage_settings() -> void:
 	host._open_slots(page.mode)
 	if host._overlay == host._slots:
 		_capture = page.capture
-		ui.storage._switch_bank(page.bank)
-		ui.storage._selected = clampi(page.index,0,ui.storage._limit()-1)
-		ui.storage._render_page()
+		ui.storage._switch_bank(page.bank, page.index)
 		ui.storage.focus_selected_row()
 
 func _restore_position() -> void:
@@ -570,9 +568,7 @@ func load_latest() -> void:
 	if host._overlay == host._slots:
 		var bank := 2 if key.begins_with("auto-") else 1 if key.begins_with("quick") else 0
 		var index := maxi(0,key.get_slice("-",1).to_int()-1)
-		ui.storage._switch_bank(bank)
-		ui.storage._selected = clampi(index,0,ui.storage._limit()-1)
-		ui.storage._render_page()
+		ui.storage._switch_bank(bank, index)
 		ui.storage.focus_selected_row()
 		host._select_slot(key,true)
 

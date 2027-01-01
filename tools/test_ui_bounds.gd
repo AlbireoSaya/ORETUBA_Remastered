@@ -13,6 +13,29 @@ var _failures := 0
 var _previews: Array[WeakRef] = []
 
 
+class SlotInterface:
+	var values := {"remember_page": false}
+
+	func can_load() -> bool:
+		return true
+
+
+class SlotHub:
+	var ui := SlotInterface.new()
+	var newest := "slot-120"
+	var scans := 0
+
+	func _pick(_banks: Array, _write: bool, _all_quick: bool) -> String:
+		scans += 1
+		return newest
+
+	func quick_capacity() -> int:
+		return 7
+
+	func remember_page(_bank: int, _index: int) -> void:
+		pass
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
@@ -34,7 +57,7 @@ func _run() -> void:
 func _check(ok: bool, context: String) -> void:
 	if not ok:
 		_failures += 1
-		printerr("Out of bounds or missing text in ", context)
+		printerr("UI check failed in ", context)
 
 
 func _titles() -> void:
@@ -115,6 +138,8 @@ func _record(index: int) -> Dictionary:
 
 func _paging() -> void:
 	var grid := Grid.instantiate()
+	var hub := SlotHub.new()
+	grid.hub = hub
 	_host.add_child(grid)
 	grid.bind_numbered_slots(_record, Callable())
 	grid.open_storage("load", [])
@@ -127,9 +152,19 @@ func _paging() -> void:
 	_check(_previews.size() == 120, "extra reads at last page")
 	grid._change_page(-19)
 	_check(grid._slots[0].title == "slot0", "revisited slot")
+	_check(hub.scans == 1 and grid._newest == 119, "redundant bank scans on page turns")
+	hub.newest = "slot-14"
+	grid._jump_latest()
+	_check(grid.selected_slot() == 13 and grid._rows[1].get_node("Latest").visible
+		and hub.scans == 2, "latest changed while browsing")
+	hub.newest = "slot-16"
+	grid.refresh_slots([])
+	_check(grid._newest == 15 and hub.scans == 3, "latest after explicit refresh")
 	# A partial page may hide the cell that had keyboard focus.
+	hub.newest = "quick"
 	grid._quick_visible = 7
 	grid._switch_bank(1)
+	_check(grid._newest == 0 and hub.scans == 4, "latest after bank change")
 	grid._choose_row(5)
 	grid.focus_selected_row()
 	for pressed in [true, false]:
@@ -139,6 +174,13 @@ func _paging() -> void:
 		root.push_input(event, true)
 	await process_frame
 	_check(grid.selected_slot() == 6 and root.gui_get_focus_owner() == grid._rows[0], "partial quick page")
+	hub.newest = ""
+	grid._jump_latest()
+	_check(grid.selected_slot() == 6 and grid._latest.disabled, "latest removed while browsing")
+	hub.newest = "slot-18"
+	var count := _previews.size()
+	grid._switch_bank(0, 17)
+	_check(grid.selected_slot() == 17 and _previews.size() == count + 6, "direct bank and page selection")
 	grid.close()
 	await process_frame
 	_check(_previews.all(func(ref: WeakRef): return ref.get_ref() == null), "retained previews after close")

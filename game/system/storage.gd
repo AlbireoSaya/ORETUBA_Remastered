@@ -167,7 +167,7 @@ func _input(event: InputEvent) -> void:
 			if target >= 0 and target < _limit():
 				if floori(target/6.0) != _page_index():
 					_selected = target
-					_render_page()
+					_render_page(false)
 				else:
 					_choose_row(target%6)
 				_rows[target%6].grab_focus()
@@ -394,12 +394,12 @@ func _switch_mode() -> void:
 	mode_changed.emit(_mode, _selected)
 
 
-func _switch_bank(index: int) -> void:
+func _switch_bank(index: int, initial_slot := -1) -> void:
 	if _blocked():
 		return
 	_last[bank] = _selected
 	bank = index
-	_selected = clampi(_last[bank], 0, _limit() - 1)
+	_selected = clampi(_last[bank] if initial_slot < 0 else initial_slot, 0, _limit() - 1)
 	_render_page()
 
 
@@ -424,7 +424,7 @@ func _change_page(offset: int) -> void:
 		return
 	var focus_row := _rows.has(get_viewport().gui_get_focus_owner())
 	_selected = mini(target_page * SLOTS_PER_PAGE + _selected % SLOTS_PER_PAGE, _limit() - 1)
-	_render_page()
+	_render_page(false)
 	if focus_row:
 		_rows[_selected % SLOTS_PER_PAGE].grab_focus()
 
@@ -446,19 +446,28 @@ func _stamp(entry: Dictionary) -> String:
 func _jump_latest() -> void:
 	if _blocked() or _newest < 0:
 		return
-	_selected = _newest
-	_render_page()
+	_refresh_latest()
+	if _newest >= 0:
+		_selected = _newest
+	_render_page(false)
 	_rows[_selected%SLOTS_PER_PAGE].grab_focus()
 
-func _render_page() -> void:
-	var page := _page_index()
-	for i in BANKS.size():
-		_tabs[i].set_pressed_no_signal(bank == i)
+func _refresh_latest() -> void:
 	if hub != null:
 		var key: String = hub._pick([bank],false,true)
 		_newest = -1 if key.is_empty() else maxi(0,key.get_slice("-",1).to_int()-1)
 		if _newest >= _limit():
 			_newest = -1
+
+func _render_page(refresh_latest := true) -> void:
+	var page := _page_index()
+	for i in BANKS.size():
+		_tabs[i].set_pressed_no_signal(bank == i)
+	# The badge is a snapshot of this bank. Page turns still read all
+	# visible records. Refresh on open, bank change, edits and explicit
+	# reloads. Jumping to the latest save rechecks it before moving.
+	if refresh_latest:
+		_refresh_latest()
 	_latest.disabled = _newest < 0
 	for i in SLOTS_PER_PAGE:
 		var index := page*SLOTS_PER_PAGE+i
@@ -480,7 +489,7 @@ func _render_page() -> void:
 		missing.text = _missing(entry)
 		missing.visible = not entry.has("texture")
 		missing.add_theme_font_size_override("font_size",40 if entry.is_empty() else 19)
-		row.get_node("Latest").visible = index == _newest
+		row.get_node("Latest").visible = index == _newest and not entry.is_empty() and not entry.get("damaged", false)
 		row.get_node("Fav").visible = entry.get("starred",false)
 		row.get_node("Lock").visible = entry.get("protected",false)
 		row.accessibility_name = _number(index)+"　"+row.get_node("SlotTitle").text+("　已保护" if entry.get("protected") else "")
