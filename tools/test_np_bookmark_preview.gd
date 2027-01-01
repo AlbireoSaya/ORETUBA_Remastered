@@ -107,9 +107,32 @@ func _check_live(sample: Dictionary, miniature) -> void:
 	_check(not miniature.restore(invalid), "accepted invalid lane list")
 	var live = owner._np_r10
 	live._audio._resolve_asset = _unavailable
+	var silent := sample.merged({"audio": {}}, true)
+	_check(live.restore(silent), "prime the live stage")
+	var generation: int = live._generation
+	var current: Dictionary = live.snapshot()
 	var prior := requests
 	var restored: bool = live.restore(sample, func() -> void: commits += 1)
 	_check(not restored and requests > prior and commits == 0, "live unavailable audio")
 	_check(live._audio._lanes.is_empty(), "failed live restore left audio")
-	var silent := sample.merged({"audio": {}}, true)
+	_check(live._generation == generation and live.snapshot() == current, "live stage cleared before audio admission")
+	var shot := owner.snapshot()
+	shot["np_r10_visual"] = sample
+	generation = live._generation
+	current = live.snapshot()
+	prior = requests
+	_check(not owner.restore(shot, false, {}, {}, func() -> void: commits += 1)
+		and requests > prior and commits == 0, "host accepted an unavailable track")
+	_check(live._generation == generation and live.snapshot() == current, "host erased current picture")
 	_check(live.restore(silent, func() -> void: commits += 1) and commits == 1, "silent live restore")
+	var key: String = sample.audio.lanes.keys()[0]
+	for change: Dictionary in [{"stage":{}}, {"waiting_repeat":2}, {"source_row_valid":[]},
+			{"shared_loop":"yes"}, {"voice_wait_preference":1}, {"repeat_left_ms":1}]:
+		invalid = sample.duplicate(true)
+		invalid.audio.lanes[key].merge(change, true)
+		_check(not miniature.validate_snapshot(invalid), "accepted lane " + str(change))
+	for change: Dictionary in [{"use_id":[]}, {"site":false}, {"scene":42}, {"parts":[false]}, {"parts":[]},
+			{"use_id":0.5}, {"parts":[{"byte_sha256":"bad"}]}, {"parts":[{"relative_path":17,"byte_sha256":"0".repeat(64)}]}]:
+		invalid = sample.duplicate(true)
+		invalid.audio.lanes[key].rows[0].merge(change, true)
+		_check(not miniature.validate_snapshot(invalid), "accepted source " + str(change))

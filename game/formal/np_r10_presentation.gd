@@ -4,6 +4,8 @@ const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const MediaAccess := preload("res://formal/np_r10_media_access.gd")
 const Graph := preload("res://formal/np_r10_graph.gd")
+const SavedStage := preload("res://formal/np_saved_stage.gd")
+const Fields := preload("res://formal/receipt_fields.gd")
 const FaceRegistry := preload("res://formal/np_r10_face_registry.gd")
 const NpWave := preload("res://formal/np_wave_background.gd")
 const CANVAS := Vector2(1280, 720)
@@ -924,7 +926,7 @@ func _valid_actor_batch(job: Variant, actors: Dictionary) -> bool:
 			return false
 	var slot := str(int(values[0]))
 	var owner: Dictionary = actors.get(slot, {}).get("row", {})
-	return values[-1] == 1 and owner.has("use_id") and job.get("use_id") == owner.use_id
+	return values[-1] == 1 and owner.has("use_id") and Fields.matches(job.get("use_id"), owner.use_id)
 
 
 func _actor_leg(key: String, values: Array, fade: bool) -> Dictionary:
@@ -1625,27 +1627,26 @@ func snapshot() -> Dictionary:
 	return saved
 
 
-func validate_snapshot(value: Dictionary) -> bool:
-	if value.get("schema") != SNAPSHOT_SCHEMA or value.get("graph_sha256") != MediaAccess.GRAPH_SHA \
-			or not value.get("visible") is bool:
+func validate_snapshot(value: Dictionary, require_playback := false) -> bool:
+	if not Fields.matches(value.get("schema"), SNAPSHOT_SCHEMA) or not Fields.matches(value.get("graph_sha256"), MediaAccess.GRAPH_SHA) \
+			or not SavedStage.valid(value):
 		return false
-	for name: String in ["background", "actors", "pending", "film", "wave", "eye", "scroll", "sprite_motion", "quake", "face_state", "meta", "font", "audio"]:
-		if not value.get(name) is Dictionary:
-			return false
-	if not _snapshot_binding_valid(value.background.get("row", {})) or not _snapshot_binding_valid(value.eye.get("row", {})):
+	var background: Dictionary = value.background.get("row", {})
+	if not background.is_empty() and not _snapshot_binding_valid(background, ["draw_bg", "scene_main", "scroll_scene_main", "ending_scene"]):
+		return false
+	if not value.eye.is_empty() and not _snapshot_binding_valid(value.eye.row, ["eye"]):
 		return false
 	for layer: Dictionary in [value.actors, value.pending]:
-		for slot: String in layer:
-			var item: Variant = layer[slot]
-			if not slot.is_valid_int() or not item is Dictionary or not _snapshot_binding_valid(item.get("row", {}), true):
+		for actor: Dictionary in layer.values():
+			if not _snapshot_binding_valid(actor.row, ["bustshot"]):
 				return false
 	if value.has("queued_actor") and not _valid_actor_batch(value.queued_actor, value.actors):
 		return false
-	if value.has("paired_pose_version") and (value.paired_pose_version != 1 \
+	if value.has("paired_pose_version") and (not Fields.matches(value.paired_pose_version, 1) \
 			or value.actors.get("3", {}).get("row", {}).get("use_id") != 717322):
 		return false
-	if not value.wave.is_empty() and (value.wave.get("producer_use_id") != value.background.get("row", {}).get("use_id") \
-			or value.wave.get("speed") != 1 or not value.wave.get("origin", "") in ["a01_a0/CODE/448", "a06_c0/CODE/532"]):
+	if not value.wave.is_empty() and (background.is_empty() or not Fields.matches(value.wave.get("producer_use_id"), background.use_id) \
+			or not Fields.matches(value.wave.get("speed"), 1) or value.wave.get("origin") not in ["a01_a0/CODE/448", "a06_c0/CODE/532"]):
 		return false
 	var face: Dictionary = value.face_state
 	if _media.protected_face_snapshot(face):
@@ -1661,20 +1662,31 @@ func validate_snapshot(value: Dictionary) -> bool:
 				or face.get("asset_key", material.get("asset_key")) != material.get("asset_key") \
 				or (request.role == "synchronized_face_crop" and material.use_id != request.use_id):
 			return false
-	return value.audio.is_empty() or (_audio != null and _audio.validate_snapshot(value.audio))
-
-
-func _snapshot_binding_valid(row: Variant, allow_retired_portrait := false) -> bool:
-	if not row is Dictionary:
-		return false
-	if row.is_empty():
+	if value.audio.is_empty():
 		return true
-	if allow_retired_portrait:
+	if _audio == null:
+		return false
+	return _audio.can_restore(value.audio) if require_playback and not _muted else _audio.validate_snapshot(value.audio)
+
+
+func _snapshot_binding_valid(row: Dictionary, roles: Array) -> bool:
+	if not _number(row.get("use_id")) or row.get("role") not in roles \
+			or row.get("selection_status") not in ["selected_original", "selected_hd"]:
+		return false
+	var expected := _media.material(int(row.use_id))
+	if expected.is_empty():
+		return false
+	for field: String in ["role", "kind", "scene", "asset_key", "node", "site"]:
+		if not Fields.matches(row.get(field), expected.get(field)):
+			return false
+	if row.role == "bustshot":
 		return not _saved_actor_material(row).is_empty()
-	var expected := _media.material(int(row.get("use_id", -1)))
-	return (not expected.is_empty() and row.get("scene") == expected.get("scene")
-		and row.get("asset_key") == expected.get("asset_key") and row.get("canonical_id") == expected.get("canonical_id")
-		and row.get("geometry") == expected.get("geometry") and row.get("parts") == expected.get("parts"))
+	return _same_image(row, expected)
+
+
+func _same_image(row: Dictionary, expected: Dictionary) -> bool:
+	return Fields.matches(row.get("canonical_id"), expected.get("canonical_id")) \
+		and Fields.matches(row.get("geometry"), expected.get("geometry")) and Fields.matches(row.get("parts"), expected.get("parts"))
 
 
 func _saved_actor_material(row: Dictionary) -> Dictionary:
@@ -1682,16 +1694,14 @@ func _saved_actor_material(row: Dictionary) -> Dictionary:
 	var expected := _media.material(use_id)
 	if expected.is_empty() or row.get("scene") != expected.get("scene") or row.get("asset_key") != expected.get("asset_key"):
 		return {}
-	if row.get("canonical_id") == expected.get("canonical_id") and row.get("geometry") == expected.get("geometry") \
-			and row.get("parts") == expected.get("parts"):
+	if _same_image(row, expected):
 		return row
 	var retired: Dictionary = _media.retired_portrait_rows.get(str(use_id), {})
 	var prior: Dictionary = retired.get("previous", {})
 	if prior.is_empty() or expected.get("role") != "bustshot" or row.get("site") != expected.get("site") \
 			or expected.get("canonical_id") != retired.get("current_canonical_id") \
 			or row.get("scene") != prior.get("scene") or row.get("asset_key") != prior.get("asset_key") \
-			or row.get("canonical_id") != prior.get("canonical_id") or row.get("geometry") != prior.get("geometry") \
-			or row.get("parts") != prior.get("parts"):
+			or not _same_image(row, prior):
 		return {}
 	return expected
 
@@ -1755,7 +1765,7 @@ func _recover_legacy_draw(actors: Dictionary) -> void:
 func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	if value.is_empty():
 		return true
-	if not validate_snapshot(value):
+	if not validate_snapshot(value, true):
 		return false
 	reset()
 	_background = value.background.duplicate(true)
@@ -1941,6 +1951,7 @@ func reset() -> void:
 	_clock_ms = 0.0
 	if _audio != null:
 		_audio.reset()
+	_sprite_motion.clear()
 	if _canvas == null:
 		return
 	_clear_actors()

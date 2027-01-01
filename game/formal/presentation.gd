@@ -2724,12 +2724,20 @@ func scoped_actor_bookmark_available(value: Dictionary, source_reference: Dictio
 
 func is_valid_snapshot(value: Dictionary) -> bool:
 	return value.get("stage") is Dictionary and value.get("sounds") is Dictionary and value.get("voice") is String \
-		and OTASavedStage.valid(value.get("ota_visual", {})) \
-		and (not value.has("np_r10_visual") or (value.np_r10_visual is Dictionary and _np_r10.validate_snapshot(value.np_r10_visual)))
+		and _valid_native_stages(value)
+
+
+func _valid_native_stages(value: Dictionary, require_playback := false) -> bool:
+	if not OTASavedStage.valid(value.get("ota_visual", {})):
+		return false
+	if not value.has("np_r10_visual"):
+		return true
+	return value.np_r10_visual is Dictionary and _np_r10 != null \
+		and _np_r10.validate_snapshot(value.np_r10_visual, require_playback)
 
 
 func _prepare_restore_value(value: Dictionary, source_reference: Dictionary) -> Dictionary:
-	if not OTASavedStage.valid(value.get("ota_visual", {})):
+	if not _valid_native_stages(value, true):
 		return {}
 	var preview: Dictionary = _otr_actor_target_preview.prepare_bookmark_stage(_catalog, value.get("stage", {}), source_reference)
 	if not preview.get("ok"):
