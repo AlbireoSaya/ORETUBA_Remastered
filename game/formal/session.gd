@@ -1237,6 +1237,40 @@ func load_profile(value: Dictionary) -> void:
 		_state["profile"] = _profile.duplicate(true)
 
 
+func _gallery_media_bank(bank: String) -> Variant:
+	# As in profile(), the live bank replaces the saved one. Neither media
+	# bank participates in the special merges for OT and OTV flags.
+	var live: Variant = _state.get("profile")
+	return live[bank] if live is Dictionary and live.has(bank) else _profile.get(bank)
+
+
+func heard_music(key: String) -> bool:
+	var flags: Variant = _gallery_media_bank("h12_heard_music")
+	return flags is Dictionary and is_same(flags.get(key), true)
+
+
+func record_gallery_media(bank: String, key: String) -> bool:
+	if key.is_empty() or bank not in ["h12_heard_music", "h12_seen_films"] or replay_projection_active():
+		return false
+	var prior: Variant = _gallery_media_bank(bank)
+	if prior is Dictionary and is_same(prior.get(key), true):
+		return false
+	# Copy only the changed bank. Keep prior views intact and never share
+	# a mutable bank between the runtime and saved profile.
+	var marked: Dictionary = prior.duplicate(true) if prior is Dictionary else {}
+	marked[key] = true
+	_profile = _profile.duplicate()
+	_profile[bank] = marked
+	var live: Variant = _state.get("profile")
+	if live is Dictionary:
+		var updated: Dictionary = live.duplicate()
+		updated[bank] = marked.duplicate(true)
+		_state["profile"] = updated
+	elif not _state.is_empty():
+		_state["profile"] = _profile.duplicate(true)
+	return true
+
+
 func note_flow_restored_bookmark(bookmark: Dictionary, history: Object) -> void:
 	if _product != "main" or _replay_active() or _event.get("kind") != "line" 			or _reference.get("source") != "OT" or _reference != bookmark.get("reference") 			or _visit_id != bookmark.get("visit_id"):
 		return

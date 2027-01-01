@@ -40,18 +40,67 @@ func _run() -> void:
 			printerr("FAIL story receipt ", scenario)
 			ok = false
 	print("Film receipts ", cases.size(), " ", "PASS" if ok else "FAIL")
-	quit(0 if ok else 1)
+	var player := _player()
+	var music := _check_music(player)
+	player.free()
+	print("Music progress and profile replacement ", "PASS" if music else "FAIL")
+	quit(0 if ok and music else 1)
 
 
-func _check(scenario: String) -> bool:
+func _player() -> Player:
 	var player := Player.new()
-	var session := Player.Session.new()
-	player._session = session
+	player._session = Player.Session.new()
 	player._completion = Player.StoryCompletion.new()
 	player.add_child(player._completion)
 	player._presentation = Player.Presentation.new()
 	player.add_child(player._presentation)
 	player._completion.bind_player(player)
+	player._playing = true
+	return player
+
+
+func _check_music(player: Player) -> bool:
+	var session := player._session
+	session._state = {"profile": {}}
+	player._presentation._audio_paths = {"bgm": "folder/current.ogg"}
+	var source := {"playing": false}
+	player._presentation._audio = {"bgm": source}
+	var original := {"opaque": [{"x": 1}], Library.HEARD: {"old": true}, Library.SEEN: {"op03": true}}
+	session.load_profile(original)
+	player._completion.observe_receipt({}, {"ok": true})
+	source.playing = true
+	session._event = {"kind": "gallery"}
+	player._completion.observe_receipt({}, {"ok": true})
+	session._event = {}
+	player._completion.observe_receipt({}, {"ok": false})
+	if player._profile_dirty or session.profile() != original:
+		return false
+	# A load or a domain change can replace progress while the track path
+	# stays the same. Preserve both the old runtime view and the caller's data.
+	var expected := original.duplicate(true)
+	Library.mark(expected, Library.HEARD, "current")
+	for pass_id in 2:
+		session.load_profile(original)
+		var prior: Dictionary = session._state.profile
+		var bytes := var_to_bytes(prior)
+		player._profile_dirty = false
+		player._completion.observe_receipt({}, {"ok": true})
+		if not player._profile_dirty or session._profile != expected or session._state.profile != expected \
+				or is_same(session._profile[Library.HEARD], session._state.profile[Library.HEARD]) \
+				or var_to_bytes(prior) != bytes or var_to_bytes(original) != bytes:
+			return false
+		player._profile_dirty = false
+		player._completion.observe_receipt({}, {"ok": true})
+		if player._profile_dirty or session.profile() != expected:
+			return false
+	session._state.profile[Library.HEARD] = {"live": true}
+	player._completion.observe_receipt({}, {"ok": true})
+	return player._profile_dirty and session.profile()[Library.HEARD] == {"live": true, "current": true}
+
+
+func _check(scenario: String) -> bool:
+	var player := _player()
+	var session := player._session
 	var owner := Route.new()
 	owner.reject = scenario == "blocked"
 	session._ot_host = owner
@@ -72,7 +121,6 @@ func _check(scenario: String) -> bool:
 	player._state = session.current()
 	var token: String = player._state.token
 	player._action_token = token
-	player._playing = true
 	var reply := {"ok": scenario != "failed", "operation_id": "old" if scenario == "stale" else "current",
 		"epoch": session._epoch, "visit_id": session._visit_id, "asset_key": media.asset_key,
 		"use_id": media.use_id, "state": "cancelled" if scenario == "cancelled" else "ended",
