@@ -4,6 +4,7 @@ const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const Compiled := preload("res://formal/ota_compiled_program.gd")
 const BackgroundRestore := preload("res://formal/ota_background_restore.gd")
+const SavedStage := preload("res://formal/ota_saved_stage.gd")
 const InheritedForeground := preload("res://formal/ota_inherited_foreground.gd")
 const StageOps := preload("res://formal/ota_stage_ops.gd")
 const StageDisplay := preload("res://formal/ota_stage_display_more.gd")
@@ -571,12 +572,15 @@ func _run_foreground(pc: int, opcode: int, values: Array, location: Dictionary, 
 		_row_waiting = values[3] == 1
 		while serial == _serial and Foreground.busy(_pages, _front, selection):
 			await _stage.get_tree().process_frame
-			if _skip_row and serial == _serial:
+			if _skip_row and not _paused and serial == _serial:
 				for index: int in Foreground.finish(_pages, _front, selection):
 					_paint_rows(index)
 				break
+		if serial != _serial:
+			return _fail(pc, "superseded")
 		_row_waiting = false
-		return _ok(pc, "complete") if serial == _serial else _fail(pc, "superseded")
+		_skip_row = false
+		return _ok(pc, "complete")
 	if Foreground.requires_display_settle(_pages, _front, opcode, values):
 		_complete_display()
 	var target_index := -1
@@ -1091,7 +1095,7 @@ func _wait_display(pc: int, allow_input: bool) -> Dictionary:
 	_skip_display = false
 	await _stage.get_tree().process_frame
 	while serial == _serial and (not _job.is_empty() or _quake != null):
-		if _skip_display:
+		if _skip_display and not _paused:
 			_complete_display()
 			_quake = null
 			_present_quake()
@@ -1117,11 +1121,11 @@ func _wait_object_effect(pc: int, values: Array, fast: bool) -> Dictionary:
 		return _ok(pc, "complete").merged({"page": index, "waited": false, "retired_persistent": true})
 	var serial := _serial
 	_row_waiting = true
-	_skip_row = fast
+	_skip_row = false
 	var interrupted := false
 	while serial == _serial and _pages[index].has("object_quake"):
 		await _stage.get_tree().process_frame
-		if serial == _serial and _skip_row:
+		if serial == _serial and not _paused and (fast or _skip_row):
 			interrupted = _pages[index].erase("object_quake")
 			_layout()
 			break
@@ -1133,13 +1137,15 @@ func _wait_object_effect(pc: int, values: Array, fast: bool) -> Dictionary:
 
 
 func request_input(event: InputEvent) -> bool:
+	if _paused:
+		return false
 	if _eye_variant != null and _eye_variant.request_input(event):
 		return true
 	if _eye != null and _eye.request_input(event):
 		return true
-	if not _paused and _camera.request_input(event):
+	if _camera.request_input(event):
 		return true
-	if _paused or not (_display_waiting or _row_waiting) or event.is_canceled() or event.is_echo() or not event.is_pressed():
+	if not (_display_waiting or _row_waiting) or event.is_canceled() or event.is_echo() or not event.is_pressed():
 		return false
 	var key := event as InputEventKey
 	var mouse := event as InputEventMouseButton
@@ -1151,8 +1157,22 @@ func request_input(event: InputEvent) -> bool:
 	return confirm
 
 
+func clear_input() -> void:
+	# A modal or another window can receive the matching release. Keep
+	# the actual wait and its owner alive for a fresh confirmation.
+	_skip_display = false
+	_skip_row = false
+	_camera.clear_input()
+	if _eye != null:
+		_eye.clear_input()
+	if _eye_variant != null:
+		_eye_variant.clear_input()
+
+
 func set_paused(paused: bool) -> void:
 	_paused = paused
+	if paused:
+		clear_input()
 	if _eye != null:
 		_eye.set_paused(paused)
 	if _eye_variant != null:
@@ -1218,9 +1238,10 @@ func snapshot() -> Dictionary:
 
 
 func restore(value: Dictionary, catalog, source_reference: Dictionary = {}) -> void:
+	if not SavedStage.valid(value):
+		return
 	clear()
-	if value.get("schema") not in [1, 2] or not value.get("pages") is Array or value.pages.size() != 2 \
-			or value.get("front") not in [0, 1] or not value.get("display") is Dictionary:
+	if value.is_empty():
 		return
 	_catalog = catalog
 	if _surface == null:

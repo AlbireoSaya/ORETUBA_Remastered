@@ -13,6 +13,12 @@ import update
 import update_bundle as bundle
 
 
+def confirm_rollback(_title, _message, *, parent):
+    # A recording mock retains parent in a cycle. A later worker can
+    # then finalize the previous Tcl interpreter off the Tk thread.
+    return bool(parent.winfo_exists())
+
+
 class DemoTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -72,7 +78,7 @@ class DemoTest(unittest.TestCase):
             self.wait()
             self.assertEqual(self.ui.current.cget('text'), f'v{number}')
             self.assertEqual(self.ui.status.cget('text'), '安装完成')
-        with patch.object(demo.messagebox, 'askokcancel', return_value=True):
+        with patch.object(demo.messagebox, 'askokcancel', confirm_rollback):
             self.ui.restore.invoke()
         self.wait()
         self.assertEqual(self.ui.current.cget('text'), 'v1')
@@ -90,7 +96,7 @@ class DemoTest(unittest.TestCase):
             self.wait()
             self.assertEqual(self.ui.status.cget('text'), '安装完成')
             self.assertEqual(self.ui.current.cget('text'), 'v1')
-            with patch.object(demo.messagebox, 'askokcancel', return_value=True):
+            with patch.object(demo.messagebox, 'askokcancel', confirm_rollback):
                 self.ui.restore.invoke()
             self.wait()
             self.assertEqual(self.ui.status.cget('text'), '回退完成')
@@ -105,7 +111,7 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(self.ui.highest.cget('text'), 'v1')
         self.assertTrue(self.ui.restore.instate(['!disabled']))
         update.rollback(*self.ui.params)
-        with patch.object(demo.messagebox, 'askokcancel', return_value=True):
+        with patch.object(demo.messagebox, 'askokcancel', confirm_rollback):
             self.ui.restore.invoke()
         self.wait()
         self.assertEqual(self.ui.current.cget('text'), 'v0')
@@ -139,7 +145,7 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(self.ui.current.cget('text'), 'v3')
         self.assertEqual(self.ui.restore.cget('text'), '恢复至 v1')
         self.assertIn('未通过完整性检查', self.ui.details.cget('text'))
-        with patch.object(demo.messagebox, 'askokcancel', return_value=True):
+        with patch.object(demo.messagebox, 'askokcancel', confirm_rollback):
             self.ui.restore.invoke()
         self.wait()
         self.assertEqual(self.ui.current.cget('text'), 'v1')

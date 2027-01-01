@@ -1,6 +1,7 @@
 extends Control
 
 const PLAYER_SCENE := "res://formal/player.tscn"
+const STARTUP_PANELS := [^"Slots/Storage", ^"Settings/Preferences"]
 const Domain := preload("res://formal/progress_domain.gd")
 const WindowSettings := preload("res://window_settings.gd")
 const DataPaths := preload("res://formal/data_paths.gd")
@@ -17,7 +18,9 @@ var _opening := OpeningPlayer.new()
 var _opening_requested := false
 var _player_requested := false
 var _player_consumed := false
+var _visit := 0
 var _staged_player: Node
+var _next_panel := 0
 var _hold_player_for_probe := false
 var _hold_player_for_bg01 := false
 var _bg01_draw_pending := false
@@ -26,9 +29,12 @@ var _opening_mode: String
 var _opening_intent := 0
 var _opening_proof: Dictionary
 var _title_work: RefCounted
+var _master_audio := WindowSettings.MasterVolume.new()
 
 
 func _enter_tree() -> void:
+	preload("res://formal/ui/h12.gd").install_theme()
+	Input.joy_connection_changed.connect(_opening.joy_connection_changed)
 	_opening.request_resources()
 
 
@@ -40,7 +46,9 @@ func _ready() -> void:
 	settings.load(Domain.settings_path())
 	_startup_windowed_size = WindowSettings.apply_startup_window(get_window(), settings)
 	var boot:Node=get_node_or_null("/root/WinglessBoot")
-	var with_actors:bool=settings.get_value("formal_ui","motion_art",true)!=false and settings.get_value("formal_ui","motion_quality","auto")!="off" and settings.get_value("formal_ui","reduce_motion",false)!=true
+	var with_actors := not is_same(settings.get_value("formal_ui", "motion_art", true), false) \
+			and not is_same(settings.get_value("formal_ui", "motion_quality", "auto"), "off") \
+			and not is_same(settings.get_value("formal_ui", "reduce_motion", false), true)
 	var key:="WarmPortrait" if with_actors else "WarmPaper"
 	if boot!=null and not boot.has_node(key) and DisplayServer.get_name()=="Windows" \
 			and (with_actors or (OS.get_processor_count()>=6 and not OS.has_environment("WINGLESS_CAPTURE_MANAGED"))):
@@ -50,9 +58,10 @@ func _ready() -> void:
 		warm.chart_idle=_chart_idle
 		warm.finish_input=_finish_title_input
 		boot.add_child(warm)
-	WindowSettings.apply_master_volume(WindowSettings.read_master_volume(settings) if settings.has_section_key("audio","master_volume") else 80.)
+	_master_audio.configure(settings, get_window(), true)
+	_master_audio.set_level(WindowSettings.read_master_volume(settings, WindowSettings.FORMAL_MASTER_VOLUME))
 	var brightness: Variant = settings.get_value("formal_ui", "brightness", 1.0)
-	if brightness is float or brightness is int:
+	if (brightness is float or brightness is int) and is_finite(float(brightness)):
 		var tint := clampf(brightness, 0.70, 1.20)
 		modulate = Color(tint, tint, tint)
 	_artwork.selected.connect(_select)
@@ -90,12 +99,12 @@ func _check_empty_slots() -> void:
 	_artwork._refresh()
 
 
-func _request_player() -> void:
-	if _player_requested:
-		return
-	_player_requested = true
-	if ResourceLoader.load_threaded_request(PLAYER_SCENE, "PackedScene", false) != OK:
-		_show_load_failure()
+func _request_player() -> bool:
+	if not _player_requested:
+		_player_requested = true
+		if ResourceLoader.load_threaded_request(PLAYER_SCENE, "PackedScene", false) != OK:
+			_show_load_failure()
+	return not _load_failed
 
 
 func _select(index: int) -> void:
@@ -192,12 +201,15 @@ func _input(event: InputEvent) -> void:
 
 
 func _process(_delta: float) -> void:
+	if _load_failed:
+		return
 	if _opening_requested and _opening_mode != Domain.active_mode():
 		_opening.cancel_early()
 		_opening_requested = false
 		_opening_proof = {}
 		_progress.cancel()
-		_request_player()
+		if not _request_player():
+			return
 	var grant := _progress.poll()
 	if _opening_requested and not grant.is_empty():
 		_opening_proof = grant
@@ -208,8 +220,8 @@ func _process(_delta: float) -> void:
 			and not _hold_player_for_probe and not _hold_player_for_bg01:
 		# Queue after the first chance for input, before the title data can
 		# overlap the peak memory of loading the player scene on desktop.
-		if not _player_requested and OS.get_name() in ["Linux", "Windows"]:
-			_request_player()
+		if not _player_requested and OS.get_name() in ["Linux", "Windows"] and not _request_player():
+			return
 		_title_work = _opening.prepare_full_title(get_tree(), DataPaths.root().simplify_path())
 		if _title_work != null:
 			_check_empty_slots()
@@ -224,16 +236,20 @@ func _process(_delta: float) -> void:
 		var opening_probe := _hold_player_for_probe or _hold_player_for_bg01
 		if (not opening_probe and not _opening_requested) or _opening.ready_to_handoff() or (not _product.is_empty() and not _opening_requested):
 			_request_player()
-	if not prepared or not _player_requested or _opening_requested or (_opening.active() and not _opening.ready_to_handoff()):
+	if _load_failed or not prepared or not _player_requested or _opening_requested or (_opening.active() and not _opening.ready_to_handoff()):
 		return
 	if get_window().has_meta(&"wingless_maker") and get_window().get_meta(&"wingless_maker").hold_install():return
-	# A detached instance can be built on the main thread while the story
-	# worker still owns its Session. Keep all title input here until handoff.
-	if _title_work != null and _title_work.busy() and _staged_player == null and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) == ResourceLoader.THREAD_LOAD_LOADED:
+	# Keep input on the title while we build one hidden panel per frame.
+	# The detached player owns them, including on quit. A running opening
+	# takes the direct handoff below without waiting for extra frames.
+	if _title_work != null and _staged_player == null and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) == ResourceLoader.THREAD_LOAD_LOADED:
 		_staged_player = _take_player()
 		if _staged_player == null:
 			_show_load_failure()
-			return
+		return
+	if _staged_player != null and _next_panel < STARTUP_PANELS.size() and not _opening.ready_to_handoff():
+		_staged_player.get_node(STARTUP_PANELS[_next_panel]).prepare_layout()
+		_next_panel += 1
 		return
 	if _title_work != null and _title_work.busy() and not _opening.ready_to_handoff():
 		return
@@ -281,9 +297,11 @@ func _try_opening() -> bool:
 
 func _request_player_after_bg01() -> void:
 	_bg01_draw_pending = true
+	var visit := _visit
 	if RenderingServer.render_loop_enabled and DisplayServer.window_can_draw(get_window().get_window_id()):
 		await RenderingServer.frame_post_draw
-	_request_player()
+	if _can_handoff(visit):
+		_request_player()
 
 
 func _flow_diagnostics() -> bool:
@@ -305,41 +323,82 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_stop_title_sound()
 	if _opening != null:
-		if what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
-			_opening.focus_changed(true)
-		elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
-			_opening.focus_changed(false)
+		if what == NOTIFICATION_WM_WINDOW_FOCUS_IN or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+			var focused := what == NOTIFICATION_WM_WINDOW_FOCUS_IN
+			if is_node_ready() and is_instance_valid(_title) and _title.get_parent() == self:
+				_master_audio.focus_changed(focused)
+			_opening.focus_changed(focused)
+		elif what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused):
+			_opening.clear_input()
 
 
 func _take_player() -> Node:
 	_player_consumed = true
 	var scene := ResourceLoader.load_threaded_get(PLAYER_SCENE) as PackedScene
-	return scene.instantiate() if scene != null else null
+	if scene == null or not scene.can_instantiate():
+		return null
+	var player := scene.instantiate()
+	if player != null and not _can_install(player):
+		player.free()
+		return null
+	return player
+
+
+# A PackedScene can load with an unscripted Control in place of a panel.
+# Reject it before either the staged or direct handoff takes ownership.
+func _can_install(player: Node) -> bool:
+	if not player.has_method(&"accept_title_data") or not player.has_method(&"accept_early_history") \
+			or not player.has_method(&"accept_main_opening") or not player.has_node(^"Title"):
+		return false
+	var settings := player.get_node_or_null(^"Settings")
+	if settings == null or not settings.has_method(&"adopt_startup_window"):
+		return false
+	for path: NodePath in STARTUP_PANELS:
+		var panel := player.get_node_or_null(path)
+		if panel == null or not panel.has_method(&"prepare_layout"):
+			return false
+	return true
 
 
 func _exit_tree() -> void:
+	_visit += 1
+	Input.joy_connection_changed.disconnect(_opening.joy_connection_changed)
+	_stop_title_sound()
+	_release_preparation()
+	if _player_requested and not _player_consumed and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
+		ResourceLoader.load_threaded_get(PLAYER_SCENE)
+
+
+func _release_preparation() -> void:
 	if _staged_player != null:
 		_staged_player.free()
 		_staged_player = null
 	if _title_work != null:
 		_title_work.cancel()
-	_stop_title_sound()
+		_title_work = null
 	_opening.cancel()
 	_progress.stop()
-	if _player_requested and not _player_consumed and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
-		ResourceLoader.load_threaded_get(PLAYER_SCENE)
+
+
+func _can_handoff(visit: int) -> bool:
+	return visit == _visit and not _load_failed and is_inside_tree() and not is_queued_for_deletion()
 
 
 func _install_after_title_frame() -> void:
-	if DisplayServer.window_can_draw(get_window().get_window_id()):
+	var visit := _visit
+	if RenderingServer.render_loop_enabled and DisplayServer.window_can_draw(get_window().get_window_id()):
 		await RenderingServer.frame_post_draw
 	# Keep an in-flight pointer or keyboard click on the same title button.
-	while _has_pressed_button():
+	while _can_handoff(visit) and _has_pressed_button():
 		await get_tree().process_frame
-	_install_player.call_deferred()
+	if _can_handoff(visit):
+		_install_player.call_deferred(visit)
 
 
-func _install_player() -> void:
+func _install_player(visit: int = _visit) -> void:
+	# Leaving the tree releases the staged player and all pending loads.
+	if not _can_handoff(visit):
+		return
 	# Selection may change while the pointer is held across frame_post_draw.
 	if _opening_requested or not _opening.poll_resources():
 		set_process(true)
@@ -396,7 +455,11 @@ func _has_pressed_button() -> bool:
 func _show_load_failure() -> void:
 	_load_failed = true
 	set_process(false)
-	_opening.cancel()
+	_selected = -1
+	_product = ""
+	_opening_requested = false
+	_opening_proof = {}
+	_release_preparation()
 	_title.show()
 	var status: Label = _artwork.get_node("Status")
 	status.show()

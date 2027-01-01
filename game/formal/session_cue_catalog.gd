@@ -15,7 +15,7 @@ const VALIDATORS := ["res://formal/session_cues.gd", "res://formal/session_cue_p
 # The raw-script variant of the catalog, revalidated against
 # configure(use_catalog=false) for all 419 scenes and all three plans.
 # The extra script inputs close the current SessionCues preload graph.
-const A1_RAW_SHA256 := "4d9cd4f7f28855ad5f4e044c5915350a1b849ba859129969cbf965e44e336f6b"
+const A1_RAW_SHA256 := "1362e721b3083ba6b7e4639f81a37270814c569e2f0c0070fbddf8b92e9e2165"
 const A1_EXTRA := [
 	"res://formal/ot_ui_entry_pin.gd",
 	"res://formal/side_ota_chapter_program.gd",

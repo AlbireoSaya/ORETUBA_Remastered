@@ -1,5 +1,6 @@
 extends RefCounted
 const FastRoute:=preload("res://fast/route.gd")
+const ReceiptFields := preload("res://formal/receipt_fields.gd")
 const FastArchive := preload("res://fast/archive.gd")
 const Refusal := preload("res://formal/otr_refusal.gd")
 
@@ -29,6 +30,7 @@ const OTARoute13Choice = preload("res://formal/side_ota_route13_choice.gd")
 const OTACompiled = preload("res://formal/ota_compiled_program.gd")
 const SNAPSHOT_SCHEMA := "wingless-session/1"
 const NP_R10_SHA := ExecutionStore.NP_R10_SHA
+const NP_TITLE_ENTRY := "title._bp/FILE/2670"
 const MAX_INTERNAL_STEPS := 1024
 const OT_HOST_PATH := "res://formal/controls.gd"
 const OT_OPENING_HOST_PATH := "res://formal/controls_ot.gd"
@@ -131,28 +133,64 @@ const OTV_SOURCE_SAVE := "wingless-otv-source-prefix/1"
 
 func _otv_saved_prefix_valid(bookmark: Dictionary) -> bool:
 	var prefix: Variant = bookmark.get("otv_source_prefix")
-	var ref: Dictionary = bookmark.get("reference", {})
-	var ack: Dictionary = bookmark.get("state", {}).get("side", {}).get("OTV", {}).get("ack", {})
-	return prefix is Dictionary and prefix.get("schema") == OTV_SOURCE_SAVE 		and bookmark.get("product_id") == "main" and ref.get("source") == "OTV" 		and prefix.get("scene") == ref.get("scene") and prefix.get("line") == ref.get("step") 		and prefix.get("epoch") == bookmark.get("epoch") and prefix.get("visit_id") == bookmark.get("visit_id") 		and prefix.get("completed") is Array and prefix.completed.size() <= 768 		and ((not bookmark.get("entry_pending", true) and bookmark.get("event", {}).get("kind") == "line") 			or (bookmark.get("entry_pending", false) and prefix.get("entry") == true 				and bookmark.get("event", {}).is_empty() and prefix.completed.is_empty())) 		and ack.get("epoch") == bookmark.get("epoch") and ack.get("target") == "S01_14J2" and ack.get("consumed") == true
-
-func _resume_otv_source_prefix(saved: Dictionary) -> bool:
-	_open_otv_source_route()
-	if not _otv_source_route:
+	var ref: Dictionary = bookmark.reference
+	var side: Variant = bookmark.state.get("side")
+	if not side is Dictionary or not side.get("OTV") is Dictionary:
 		return false
-	var admit := {"source": "OTV", "scene": _reference.scene, "entry": _scene.entry,
+	var ack: Variant = side.OTV.get("ack")
+	if not ack is Dictionary or not is_same(ack.get("epoch"), bookmark.epoch) \
+			or not is_same(ack.get("target"), "S01_14J2") or not is_same(ack.get("consumed"), true):
+		return false
+	if not prefix is Dictionary or not is_same(prefix.get("schema"), OTV_SOURCE_SAVE) \
+			or bookmark.product_id != "main" or not is_same(ref.get("source"), "OTV") \
+			or not is_same(prefix.get("scene"), ref.get("scene")) or not is_same(prefix.get("line"), ref.get("step")) \
+			or not is_same(prefix.get("epoch"), bookmark.epoch) or not is_same(prefix.get("visit_id"), bookmark.visit_id) \
+			or not is_same(prefix.get("entry", false), bookmark.entry_pending) \
+			or not prefix.get("completed") is Array or prefix.completed.size() > 768:
+		return false
+	for id: Variant in prefix.completed:
+		if not id is String or id.is_empty():
+			return false
+	if bookmark.entry_pending:
+		return bookmark.event.is_empty() and bookmark.resume.is_empty() and prefix.completed.is_empty()
+	return bookmark.event.get("kind") == "line" and bookmark.resume.get("origin") == "step"
+
+
+# Keep the current Session, stage and actor visit together until the target
+# has supplied every cue leading to its saved line and all required media.
+func _prepare_otv_restore(bookmark: Dictionary) -> Dictionary:
+	if not _otv_source_loader.is_valid():
+		return {}
+	var binding: Dictionary = _otv_source_loader.call()
+	if binding.is_empty():
+		return {}
+	var doc := _load_target_scene(bookmark.reference, false, false, null, false, true)
+	if doc.is_empty():
+		return {}
+	var admit := {"source": "OTV", "scene": bookmark.reference.scene, "entry": doc.entry,
 		"normal_source_entry": true, "visual_preview_only": true, "allow_actor_count_projection": true,
 		"movie_boundary_preview": true, "fresh_normal_no_jump": true, "chapter_prompt_absent": true,
-		"exact_donor_ack": false, "epoch": _epoch, "visit_id": _visit_id}
-	var doc: Dictionary = _otv_candidate_view.apply(_scene, admit, saved)
-	if doc.is_empty():
-		_otv_source_route = false
-		return false
-	_scene = doc
+		"exact_donor_ack": false, "epoch": bookmark.epoch, "visit_id": bookmark.visit_id}
+	var plan: Dictionary = binding.view.prepare_scene(doc, admit, bookmark.otv_source_prefix)
+	if plan.is_empty():
+		var error: Dictionary = binding.view.last_error
+		if error.get("missing_audio", false):
+			return {"reason": "美咲篇的背景音乐或音效无法读取，请检查游戏资源。"}
+		if not error.get("missing", []).is_empty():
+			return {"reason": "美咲篇的画面素材无法读取，请检查游戏资源。"}
+		return {}
+	return {"binding": binding, "admit": admit, "plan": plan}
+
+
+func _resume_otv_source_prefix(staged: Dictionary, saved: Dictionary) -> void:
+	_bind_otv_source_route(staged.binding)
+	staged.admit.epoch = _epoch
+	_otv_candidate_view.activate(staged.plan, staged.admit, true)
 	if saved.get("entry") == true:
 		_reference["step"] = _scene.get("cue_leading", {}).get(_reference.step, _reference.step)
-	_otv_candidate_visit = admit
+	_otv_candidate_visit = staged.admit
 	_otv_candidate_first_read = false
-	return true
+
 
 func set_otv_source_loader(loader: Callable) -> void:
 	_otv_source_loader = loader
@@ -163,6 +201,9 @@ func _open_otv_source_route() -> void:
 	var binding: Dictionary = _otv_source_loader.call()
 	if binding.is_empty():
 		return
+	_bind_otv_source_route(binding)
+
+func _bind_otv_source_route(binding: Dictionary) -> void:
 	_otv_candidate_view = binding.view
 	_otv_cg_caps = binding.cg_caps
 	_otv_candidate_media_check = binding.bgm_preflight
@@ -848,9 +889,10 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 		confirmed_manual = confirm
 	if _event.get("kind") != "line":
 		return current()
-	if _np_r10 and (_event.get("np_r10_sha256") != NP_R10_SHA or receipt.get("np_page_retired") != true
-			or receipt.get("node") != _reference.get("step") or receipt.get("epoch") != _epoch
-			or receipt.get("visit_id") != _visit_id):
+	if _np_r10 and (_event.get("np_r10_sha256") != NP_R10_SHA or not is_same(receipt.get("np_page_retired"), true)
+			or not ReceiptFields.matches(receipt.get("node"), _reference.get("step"))
+			or not ReceiptFields.matches(receipt.get("epoch"), _epoch)
+			or not ReceiptFields.matches(receipt.get("visit_id"), _visit_id)):
 		return current()
 	if _compiled_chapter_owns(_reference):
 		if not _chapter01.advance_line(_state, _event, receipt):
@@ -860,7 +902,7 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 		return _pump()
 	var ota_page: Dictionary = _event.get("ota_source_line", {})
 	if not ota_page.is_empty():
-		if receipt.get("ota_wait_pc") != ota_page.wait_pc or receipt.get("confirmed") != true:
+		if not ReceiptFields.matches(receipt.get("ota_wait_pc"), ota_page.wait_pc) or not is_same(receipt.get("confirmed"), true):
 			return current()
 		ota_source_committed.emit(_native_cursor.duplicate(true), {"phase": "line_confirmed",
 			"step": _reference["step"], "message": ota_page.message})
@@ -893,7 +935,9 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	_otr_visual_live.note_line(_event, visual_visit)
 	var completed_ref:Dictionary=_event.get("reference",{}).duplicate(true)
 	if not omitted:_cg_source_predecessor={"source":completed_ref.get("source"),"scene":completed_ref.get("scene"),"step":completed_ref.get("step"),"epoch":_epoch,"visit_id":_visit_id}
-	var continuation := _resume.duplicate(true)
+	# This continuation was copied when offered or restored. Consume it
+	# once. Snapshots and host callbacks still get their own copies.
+	var continuation := _resume
 	_event = {}
 	_resume = {}
 	if continuation.get("origin") == "before_line":
@@ -905,6 +949,8 @@ func advance(confirm: Variant = {}, confirmed_manual := false) -> Dictionary:
 	if selected.is_empty():
 		_step_forward()
 	else:
+		if selected.has("ota_read_state"):
+			_state = selected.ota_read_state
 		_apply_plan(selected["plan"], step, "after", selected["owner"])
 		if selected["plan"].get("ota_read_added", false) and not _replay_active():
 			ota_line_read_added.emit()
@@ -959,11 +1005,15 @@ func choose(option_id: String,post_choice_admission:Dictionary={}) -> Dictionary
 func complete(token: String, receipt: Dictionary) -> Dictionary:
 	if _event.get("kind") != "action" or token.is_empty() or token != _event.get("token"):
 		return current()
-	if receipt.has("epoch") and receipt["epoch"] != _epoch:
+	if receipt.has("epoch") and not ReceiptFields.matches(receipt["epoch"], _epoch):
 		return current()
-	if receipt.has("visit_id") and receipt["visit_id"] != _visit_id:
+	if receipt.has("visit_id") and not ReceiptFields.matches(receipt["visit_id"], _visit_id):
 		return current()
-	if receipt.has("operation_id") and receipt["operation_id"] != _event.get("operation_id"):
+	if receipt.has("operation_id") and not ReceiptFields.matches(receipt["operation_id"], _event.get("operation_id")):
+		return current()
+	if receipt.has("ok") and not receipt.ok is bool:
+		return current()
+	if receipt.has("status") and not (receipt.status is String or receipt.status is StringName):
 		return current()
 	if _np_r10:
 		return _complete_np_device(receipt)
@@ -1095,7 +1145,8 @@ func complete(token: String, receipt: Dictionary) -> Dictionary:
 			_stage_mode = {"source":"OT", "scene":_reference.scene, "epoch":_epoch, "visit_id":_visit_id}
 		else:
 			_stage_mode = {}
-	var pending := _resume.duplicate(true)
+	# The receipt was accepted. Transfer the pending step to this call.
+	var pending := _resume
 	var step: Dictionary = pending["step"]
 	var owner := _owner_for(pending.get("owner", ""))
 	_event = {}
@@ -1129,7 +1180,8 @@ func complete(token: String, receipt: Dictionary) -> Dictionary:
 
 func _complete_np_device(receipt: Dictionary) -> Dictionary:
 	var request: Dictionary = _event.get("action", {}).get("np_request", {})
-	if request.is_empty() or receipt.get("np_request") != request or receipt.get("reference_fixture", false) == true:
+	if request.is_empty() or not ReceiptFields.matches(receipt.get("np_request"), request) \
+			or not is_same(receipt.get("reference_fixture", false), false):
 		return current()
 	if receipt.get("ok") != true:
 		return _block(str(receipt.get("reason", receipt.get("status", "明日香篇实际演出未完成。"))))
@@ -1215,6 +1267,40 @@ func load_profile(value: Dictionary) -> void:
 		_state["profile"] = _profile.duplicate(true)
 
 
+func _gallery_media_bank(bank: String) -> Variant:
+	# As in profile(), the live bank replaces the saved one. Neither media
+	# bank participates in the special merges for OT and OTV flags.
+	var live: Variant = _state.get("profile")
+	return live[bank] if live is Dictionary and live.has(bank) else _profile.get(bank)
+
+
+func heard_music(key: String) -> bool:
+	var flags: Variant = _gallery_media_bank("h12_heard_music")
+	return flags is Dictionary and is_same(flags.get(key), true)
+
+
+func record_gallery_media(bank: String, key: String) -> bool:
+	if key.is_empty() or bank not in ["h12_heard_music", "h12_seen_films"] or replay_projection_active():
+		return false
+	var prior: Variant = _gallery_media_bank(bank)
+	if prior is Dictionary and is_same(prior.get(key), true):
+		return false
+	# Copy only the changed bank. Keep prior views intact and never share
+	# a mutable bank between the runtime and saved profile.
+	var marked: Dictionary = prior.duplicate(true) if prior is Dictionary else {}
+	marked[key] = true
+	_profile = _profile.duplicate()
+	_profile[bank] = marked
+	var live: Variant = _state.get("profile")
+	if live is Dictionary:
+		var updated: Dictionary = live.duplicate()
+		updated[bank] = marked.duplicate(true)
+		_state["profile"] = updated
+	elif not _state.is_empty():
+		_state["profile"] = _profile.duplicate(true)
+	return true
+
+
 func note_flow_restored_bookmark(bookmark: Dictionary, history: Object) -> void:
 	if _product != "main" or _replay_active() or _event.get("kind") != "line" 			or _reference.get("source") != "OT" or _reference != bookmark.get("reference") 			or _visit_id != bookmark.get("visit_id"):
 		return
@@ -1254,9 +1340,62 @@ func toggle_ot_chapter_auto() -> bool:
 	return flags["844"] == 1
 
 
+func _can_snapshot() -> bool:
+	return not replay_projection_active() and not _reference.is_empty() \
+		and _event.get("kind") != "action" and _cg_span_pending.is_empty()
+
+
+# An availability query is read-only. Only the return bank and side_ota
+# are consulted. Both use the ordinary top-level replacement rule, never
+# the special gallery flag unions. The actual entry still checks progress.
+func flow_entry_available(entry: Dictionary) -> bool:
+	var progress := _profile
+	if not replay_projection_active() and _state.get("profile") is Dictionary:
+		progress = _profile.merged(_state.profile, true)
+	if entry.get("kind") == "ota_original":
+		return FlowSourceEntry.allowed(entry.id, progress)
+	return entry.get("kind") in ["after_story", "np_asuka"] and FlowProductProgress.allows(entry.page, progress)
+
+
+func guide_gallery_flags(banks: Array[String]) -> Dictionary:
+	# Only flag banks named by the verified CG rows participate. Apply the
+	# same monotonic OT and OTV unions without committing progress on hover.
+	var saved := {}
+	var incoming := {}
+	var live: Variant = _state.get("profile") if not replay_projection_active() else null
+	for bank in banks:
+		if _profile.has(bank):
+			saved[bank] = _profile[bank]
+		if live is Dictionary and live.has(bank):
+			incoming[bank] = live[bank]
+	return _combined_profile(saved, incoming) if live is Dictionary else saved.duplicate(true)
+
+
+func flow_guide_flags(playing: bool) -> Dictionary:
+	var flags: Variant
+	if playing:
+		if not _can_snapshot():
+			return {}
+		flags = _state.get("ot", {}).get("flags", {})
+	else:
+		_sync_profile()
+		flags = _profile.get("ot_flags", {})
+	if not flags is Dictionary:
+		return {}
+	var result := {}
+	for key: String in ["1", "2", "3", "681"]:
+		if not playing or flags.has(key):
+			result[key] = flags.get(key, 0)
+	if playing:
+		for i in range(791, 803):
+			var key := str(i)
+			if flags.get(key) is int:
+				result[key] = flags[key]
+	return result.duplicate(true)
+
+
 func snapshot() -> Dictionary:
-	if _replay_active() or _event.get("kind")=="gallery":return {}
-	if _reference.is_empty() or _event.get("kind") == "action" or not _cg_span_pending.is_empty():
+	if not _can_snapshot():
 		return {}
 	var displayed: Dictionary = _event.get("reference", _reference)
 	var bookmark := {
@@ -1434,9 +1573,15 @@ func validate_snapshot(bookmark: Dictionary) -> bool:
 			or event.get("visit_id") != bookmark["visit_id"] or event.get("epoch") != bookmark["epoch"]):
 		return false
 	if event.get("kind") in ["line","choice"]:
+		# A prior migration rebuilt the root cursor but left the event cursor
+		# empty. Only repair a line whose page AND root match the source wait
+		# below. Never reconcile two different non-empty cursors.
+		var migrated: bool = is_same(ref.get("source"), "OTA") and event.kind == "line" \
+				and event.has("ota_source_line") and is_same(continuation.get("origin"), "step") \
+				and Manuscript.same_source_value(event.get("native_cursor", {}), {})
 		if bookmark.entry_pending or event.get("source") != ref.get("source") or event.get("scene") != ref.get("scene") \
 				or event.get("step") != ref.get("step") or not ref.get("step") is String \
-				or not Manuscript.same_source_value(event.get("native_cursor",{}),bookmark.native_cursor):
+				or (not migrated and not Manuscript.same_source_value(event.get("native_cursor",{}),bookmark.native_cursor)):
 			return false
 	var source_line: bool = continuation.get("origin") == "before_line"
 	var cursor: Variant = continuation.get("anchor") if source_line else ref
@@ -1487,13 +1632,11 @@ func validate_snapshot(bookmark: Dictionary) -> bool:
 				return false
 			if not np_revision.is_empty() and event.get("np_line") != line.get("np_line"):
 				return false
-			if step.has("ota_page") and event.has("ota_source_line"):
-				var saved_page: Variant = event["ota_source_line"]
-				if not saved_page is Dictionary:
+			if step.has("ota_page"):
+				if not _valid_ota_line(bookmark, step.ota_page):
 					return false
-				for key: String in step["ota_page"]:
-					if saved_page.get(key) != step["ota_page"][key]:
-						return false
+			elif event.has("ota_source_line"):
+				return false
 			if legacy_ot and _chapter01.owns(ref) and not _chapter01.valid_line_snapshot(bookmark["state"], ref, event,
 					bookmark["epoch"], bookmark["visit_id"]):
 				return false
@@ -1616,7 +1759,13 @@ func resume_flow_entry(pin: Dictionary, saved_epoch: String) -> Dictionary:
 
 func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false, chapter_restart := "") -> Dictionary:
 	if not validate_snapshot(bookmark):
-		return _event_for("blocked", {"reason": "书签版本或正式位置无法核对。"})
+		return _event_for("blocked", {"reason": "书签版本或正式位置无法核对。", "restore_unchanged": true})
+	var staged_otv := {}
+	if bookmark.has("otv_source_prefix"):
+		staged_otv = _prepare_otv_restore(bookmark)
+		if not staged_otv.has("plan"):
+			return _event_for("blocked", {"restore_unchanged": true,
+				"reason": staged_otv.get("reason", "美咲篇存档的演出顺序与当前剧本不匹配。")})
 	_eye14a_entry = {}
 	if _otr_chapter_donor != null:
 		_otr_chapter_donor.clear()
@@ -1664,7 +1813,8 @@ func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false
 	if inherited_history:_whole_upgrade_live=false
 	var restore_cursor: Dictionary = bookmark["resume"].get("anchor", _reference)
 	_legacy_ot_view = _whole_upgrade_visit.is_empty() and _snapshot_uses_pre_r17(bookmark, restore_cursor)
-	_scene = _load_target_scene(_reference, _whole_view(_whole_upgrade_visit), _legacy_ot_view,null,false,true)
+	_scene = staged_otv.plan.document if not staged_otv.is_empty() else \
+		_load_target_scene(_reference, _whole_view(_whole_upgrade_visit), _legacy_ot_view,null,false,true)
 	_reviewed={}
 	_entry_pending = bookmark["entry_pending"]
 	_state = _rebase(bookmark["state"], old_epoch)
@@ -1697,14 +1847,14 @@ func restore(bookmark: Dictionary, flow_card := false, defer_flow_entry := false
 	# validate_snapshot has re-admitted this exact original wait and its options.
 	# The original menu can still cancel when an older event omitted that bit.
 	if _event.get("kind") == "choice" and not _event.has("ota_choice_cancel") \
-			and _ota_menu_script.owns(_reference, _resume.get("step", {})):
+			and _ota_menu_script.cancellable_wait(_reference, _resume.get("step", {})):
 		_event["ota_choice_cancel"] = true
 	_otr_restored_visual_visit = _otr_visual_live.bookmark_visit(bookmark, _epoch)
 	if bookmark.has("otr_20a_checkpoint_v1"):
 		_otr_visual_live.resume_20a_checkpoint(_rebase(bookmark.otr_20a_checkpoint_v1, old_epoch), _otr_restored_visual_visit)
 	_otr_visual_live.note_06c_bg20c_restore(bookmark,_otr_restored_visual_visit)
-	if bookmark.has("otv_source_prefix") and not _resume_otv_source_prefix(bookmark.otv_source_prefix):
-		return _block("美咲篇书签的原任务前缀无法核对。")
+	if not staged_otv.is_empty():
+		_resume_otv_source_prefix(staged_otv, bookmark.otv_source_prefix)
 	if not chapter_restart.is_empty():
 		if _otr_aya06 == null or not _otr_aya06.note_chapter_restart(chapter_restart, bookmark, _state, _epoch, _visit_id):
 			return _block("亚衣第 160 章的章首入口无法核对。")
@@ -1748,6 +1898,13 @@ func _np_snapshot_choice_valid(bookmark: Dictionary, ref: Dictionary, canonical:
 	var settings := _np_settings.duplicate()
 	# The offered read prompt belongs to its saved visit independently of today's setting.
 	if _np_node(ref["step"]).get("control", {}).get("kind") == "chapter_call":
+		# resolve() can recreate an identical menu, but choose() consumes the
+		# original offer in the saved state. Check it before rebasing the visit.
+		var offer := {"node": ref.step, "epoch": bookmark.epoch, "visit_id": bookmark.visit_id}
+		var profile: Variant = bookmark.state.get("profile")
+		if not ReceiptFields.matches(bookmark.state.side.NP.get("active_read_choice"), offer) \
+				or not profile is Dictionary or not profile.get("np_r10_completed_chapters") is Array:
+			return false
 		settings["ask_read_skip"] = true
 	var ctx := {"graph_sha256": NP_R10_SHA, "epoch": bookmark["epoch"], "visit_id": bookmark["visit_id"],
 		"stack": stack, "frame": stack.back() if not stack.is_empty() else {}, "settings": settings}
@@ -1769,36 +1926,58 @@ func _np_snapshot_choice_valid(bookmark: Dictionary, ref: Dictionary, canonical:
 
 
 func _np_snapshot_frames_valid(bookmark: Dictionary) -> bool:
+	var side: Variant = bookmark.state.get("side")
+	if not side is Dictionary or not side.get("NP") is Dictionary:
+		return false
+	var local: Dictionary = side.NP
+	if not ReceiptFields.matches(local.get("epoch"), bookmark.epoch) \
+			or not ReceiptFields.matches(local.get("np_r10_sha256"), NP_R10_SHA):
+		return false
+	var displayed: bool = bookmark.event.get("kind") in ["line", "choice"]
+	# A gallery child returns to its live gallery callback, never to a
+	# chapter. Normal play must instead connect the title to the current page.
+	if displayed and bookmark.stack.is_empty():
+		return _gallery_np_return.is_valid() and not local.has("work_selection") \
+			and _same_scene(_reference, bookmark.reference)
+	var parent := _np_ref(NP_TITLE_ENTRY)
 	var frame_ids := {}
 	for frame: Variant in bookmark["stack"]:
-		if not frame is Dictionary or frame.get("epoch") != bookmark["epoch"] \
+		if not frame is Dictionary or not ReceiptFields.matches(frame.get("epoch"), bookmark.epoch) \
 				or not frame.get("visit_id") is String or frame["visit_id"].is_empty() \
 				or not frame.get("stack_frame_id") is String or frame["stack_frame_id"].is_empty() \
 				or frame_ids.has(frame["stack_frame_id"]):
 			return false
 		var caller := _np_ref(frame.get("call_node"))
-		if caller.is_empty() or frame.get("caller") != caller:
+		if caller.is_empty() or not ReceiptFields.matches(frame.get("caller"), caller):
+			return false
+		if displayed and (not _same_scene(parent, caller) or not is_same(frame.get("body_retired"), false) \
+				or not is_same(frame.get("skipped", false), false) or frame.get("read_decision", "") not in ["", "no"]):
 			return false
 		var control: Dictionary = _np_node(caller["step"]).get("control", {})
 		var entry := _np_ref(control.get("edges", {}).get("callee"))
 		var resume := _np_ref(control.get("edges", {}).get("resume"))
-		if entry.is_empty() or resume.is_empty() or frame.get("entry") != entry or frame.get("resume") != resume \
-				or frame.get("callee") != entry or frame.get("entry_detour") != _np_ref(control.get("edges", {}).get("date_path")):
+		var detour := _np_ref(control.get("edges", {}).get("date_path"))
+		if entry.is_empty() or resume.is_empty() or not ReceiptFields.matches(frame.get("entry"), entry) \
+				or not ReceiptFields.matches(frame.get("resume"), resume) or not ReceiptFields.matches(frame.get("callee"), entry) \
+				or not ReceiptFields.matches(frame.get("entry_detour"), detour):
 			return false
 		if control.get("kind") == "chapter_call":
-			if frame.get("role") != "chapter" or frame.get("framework_return") != _np_ref(control.get("framework_call", {}).get("return_anchor")) \
+			var framework := _np_ref(control.get("framework_call", {}).get("return_anchor"))
+			if not ReceiptFields.matches(frame.get("role"), "chapter") or not ReceiptFields.matches(frame.get("framework_return"), framework) \
 					or frame.get("np_phase") not in ["body", "framework"]:
 				return false
-			if frame.get("body_retired") != (frame["np_phase"] == "framework"):
+			if not is_same(frame.get("body_retired"), frame["np_phase"] == "framework") or not frame.get("skipped", false) is bool:
 				return false
 			if frame.get("body_retired") == true and frame.get("skipped", false) != true:
 				var retired := _np_ref(frame.get("retired_at"))
 				if retired.get("scene") != entry["scene"] or _np_node(str(frame.get("retired_at", ""))).get("control", {}).get("kind") != "return":
 					return false
-		elif control.get("kind") != "call" or frame.get("role") != "call" or frame.get("np_phase") != "body":
+		elif control.get("kind") != "call" or not ReceiptFields.matches(frame.get("role"), "call") \
+				or not ReceiptFields.matches(frame.get("np_phase"), "body"):
 			return false
 		frame_ids[frame["stack_frame_id"]] = true
-	return true
+		parent = entry
+	return not displayed or _same_scene(parent, bookmark.reference)
 
 
 func _prepare() -> bool:
@@ -2026,9 +2205,20 @@ func _sync_profile() -> void:
 	if _replay_active() or _event.get("kind")=="gallery":return
 	var runtime_profile: Variant = _state.get("profile")
 	if runtime_profile is Dictionary:
-		var previous_profile:=_profile.duplicate(true)
-		_profile = _cg_writes.merge_profile(_profile,runtime_profile)
-		if _otv_cg_caps!=null:_profile=_otv_cg_caps.merge_profile(previous_profile,_profile)
+		_merge_profile(runtime_profile)
+
+
+func _merge_profile(incoming: Dictionary) -> void:
+	_profile = _combined_profile(_profile, incoming)
+
+
+func _combined_profile(previous: Dictionary, incoming: Dictionary) -> Dictionary:
+	# Both mergers return detached progress. Retain the previous profile
+	# for the optional OTV flag check without copying it on every line.
+	var merged := _cg_writes.merge_profile(previous, incoming)
+	if _otv_cg_caps != null:
+		merged = _otv_cg_caps.merge_profile(previous, merged)
+	return merged
 
 
 func _rebase(value: Variant, old_epoch: String) -> Variant:
@@ -2944,6 +3134,28 @@ func _ota_old_native_entry(bookmark: Dictionary, cursor: Dictionary, doc: Dictio
 		and site.get("offset") == pin.site and site.get("opcode") == 18 and site.get("record_sha256") == pin.record_sha
 
 
+func _valid_ota_line(bookmark: Dictionary, page: Dictionary) -> bool:
+	var side: Variant = bookmark.state.get("side")
+	var local: Variant = side.get("OTA") if side is Dictionary else null
+	if bookmark.product_id != "after-story" or not local is Dictionary \
+			or not is_same(local.get("epoch"), bookmark.epoch) or not local.get("flags") is Dictionary:
+		return false
+	var native: Dictionary = bookmark.native_cursor
+	var expected := _ota_cursor(bookmark.reference.scene, page.wait_pc, page.wait_sha256)
+	if bookmark.event.has("ota_source_line"):
+		var saved: Variant = bookmark.event.ota_source_line
+		if not saved is Dictionary:
+			return false
+		for key: String in page:
+			if not Manuscript.same_source_value(saved.get(key), page[key]):
+				return false
+	elif native.is_empty():
+		return true
+	elif not native.has("record_sha256"):
+		expected.erase("record_sha256")
+	return Manuscript.same_source_value(native, expected)
+
+
 func _restore_ota_position() -> void:
 	if _event.get("kind") != "line":
 		if _event.is_empty() and _reference.has("step"):
@@ -2956,16 +3168,23 @@ func _restore_ota_position() -> void:
 	var old_missing_flags: bool = not _event.has("ota_source_line")
 	if old_missing_flags:
 		var flags: Dictionary = _state.get("side", {}).get("OTA", {}).get("flags", {})
-		if _reference["scene"] == "11_1b" or page.literal_pc > 1441:
+		# Offsets are local to one TOB. G207 is written in 11_1a and
+		# inherited by 11_1b, which in turn writes G32.
+		if _reference["scene"] == "11_1b" or (_reference["scene"] == "11_1a" and page.literal_pc > 1441):
 			flags["207"] = 1
 		if _reference["scene"] == "11_1b" and page.literal_pc > 32129:
 			flags["32"] = 1
 	_attach_ota_page(page, _event)
+	_event["native_cursor"] = _native_cursor.duplicate(true)
 	_resume["step"] = step.duplicate(true)
 
 
 func _set_ota_cursor(site: int, raw_sha: String) -> void:
-	_native_cursor = {"source": "OTA", "scene": _reference["scene"], "coordinate": "TOB_FILE",
+	_native_cursor = _ota_cursor(_reference["scene"], site, raw_sha)
+
+
+func _ota_cursor(scene: String, site: int, raw_sha: String) -> Dictionary:
+	return {"source": "OTA", "scene": scene, "coordinate": "TOB_FILE",
 		"site": site, "record_sha256": raw_sha}
 
 
@@ -3096,16 +3315,33 @@ func _complete_14a_scskip(action: Dictionary, receipt: Dictionary) -> Dictionary
 
 var _native_eye_ready: Dictionary = {}
 var _native_eye_g864_first: Dictionary = {}
+var _native_eye_sites: Dictionary[String, PackedFloat64Array] = {}
 
 
 func _note_native_ot_eyecatch_predecessor(action: Dictionary, receipt: Dictionary) -> void:
-	if not _ready or _reference.get("source") != "OT":
+	if not _ready or _reference.get("source") != "OT" or receipt.get("program_id") != action.get("id"):
 		return
-	var recipe: Dictionary = _native_eye_script.recipe_for(DataPaths.root(), _reference.scene)
-	if recipe.is_empty() or receipt.get("program_id") != action.get("id"):
+	var skipped: bool = receipt.get("status") == "ot_stage_approx_guard_skipped"
+	var site: Dictionary = action.get("origin", {}).get("site", {})
+	var pc: Variant = site.get("offset")
+	if site.get("coordinate") != "SOB_CODE" or not (pc is float or pc is int):
 		return
+	if not skipped and (receipt.get("status") != "ot_stage_approx_complete" or site.get("callee") != 105816):
+		return
+	# Only rule out unrelated offsets. Even after a hit, read and
+	# authenticate the current recipe before accepting a predecessor.
+	var scene: String = _reference.scene
+	if _native_eye_sites.has(scene) and float(pc) not in _native_eye_sites[scene]:
+		return
+	var recipe: Dictionary = _native_eye_script.recipe_for(DataPaths.root(), scene)
+	if recipe.is_empty():
+		return
+	if not _native_eye_sites.has(scene):
+		var sites := PackedFloat64Array(_native_eye_script.retained_pair(recipe))
+		sites.append(recipe.before_pc)
+		_native_eye_sites[scene] = sites
 	var current := {"epoch":_epoch,"visit_id":_visit_id,"scene":_reference.scene,"before":recipe.before}
-	if receipt.get("status") == "ot_stage_approx_guard_skipped":
+	if skipped:
 		var offset: int = _native_eye_script.retained_site(recipe, action)
 		if offset < 0 or _state.ot.get("flags", {}).get("864") != 0:
 			return
@@ -3116,10 +3352,7 @@ func _note_native_ot_eyecatch_predecessor(action: Dictionary, receipt: Dictionar
 			_native_eye_g864_first = {}
 			_native_eye_ready = current.merged({"retained_G864_zero":true})
 		return
-	if receipt.get("status") != "ot_stage_approx_complete" or action.get("id") != recipe.before:
-		return
-	var site: Dictionary = action.get("origin", {}).get("site", {})
-	if site.get("coordinate") != "SOB_CODE" or site.get("offset") != recipe.before_pc or site.get("callee") != 105816:
+	if action.get("id") != recipe.before or pc != recipe.before_pc:
 		return
 	if not _native_eye_script.retained_pair(recipe).is_empty():
 		_state.ot["flags"]["864"] = 0
@@ -3128,6 +3361,16 @@ func _note_native_ot_eyecatch_predecessor(action: Dictionary, receipt: Dictionar
 
 func _offer_native_ot_eyecatch(next: Dictionary, inline := false) -> bool:
 	if not _ready or _product != "main" or _legacy_ot_view or not _normal_source_origin_known or _replay_active():
+		return false
+	# A current predecessor is necessary for both dispatch paths. Reject
+	# unrelated cues before opening the file, then verify the recipe as usual.
+	if (_native_eye_ready.get("epoch") != _epoch or _native_eye_ready.get("visit_id") != _visit_id
+			or _native_eye_ready.get("scene") != _reference.get("scene") or not _native_eye_ready.has("before")
+			or (inline and _native_eye_ready.before != next.get("id"))
+			or (not inline and not next.has("approx_chain"))):
+		return false
+	var old: Dictionary = _state.get("ot", {}).get("native_eyecatch_return", {})
+	if old.get("epoch") == _epoch and old.get("visit_id") == _visit_id and old.get("scene") == _reference.scene:
 		return false
 	var recipe: Dictionary = (_native_eye_script.inline_parent_at(DataPaths.root(), _reference.get("scene"), next) if inline
 		else _native_eye_script.parent_at(DataPaths.root(), _reference.get("scene"), next))
@@ -3139,9 +3382,6 @@ func _offer_native_ot_eyecatch(next: Dictionary, inline := false) -> bool:
 		return false
 	var flags: Dictionary = _state.get("ot", {}).get("flags", {})
 	if flags.get("892") != 0 or not flags.get("905") is int or not flags.get("914") is int or not flags.get("915") is int:
-		return false
-	var old: Dictionary = _state.ot.get("native_eyecatch_return", {})
-	if old.get("epoch") == _epoch and old.get("visit_id") == _visit_id and old.get("scene") == recipe.scene:
 		return false
 	if retained and (not flags.get("864") is int or flags["864"] != 0):
 		return false
@@ -3357,6 +3597,38 @@ func _np_plan(method: StringName, step: Dictionary, payload: Variant = null, pen
 		_state.duplicate(true), context, payload)
 
 
+# The built-in OTA line handler reads only its page mask and count. Send it
+# a private copy of those fields and apply the returned changes at commit.
+# Other hosts and nonstandard replies still use the full state contract.
+func _ota_line_plan(host: Object, step: Dictionary) -> Dictionary:
+	var program: Script = host.get_script()
+	if program == null or program.resource_path != SIDE_HOST_PATH:
+		return {}
+	var ota: Object = host.get("ota")
+	if not is_instance_valid(ota) or ota.get_script() != host.AfterStory:
+		return {}
+	var profile: Dictionary = _state.get("profile", {})
+	var page := {}
+	for field: String in ["side_ota_read_slots", "side_ota_read_count"]:
+		if profile.has(field):
+			page[field] = profile[field]
+	var isolated := {"profile": page.duplicate(true)}
+	var plan: Dictionary = host.call("after_line", _control_reference(), step.duplicate(true), isolated, _epoch, _visit_id)
+	if plan.get("kind") != "continue" or not plan.get("ota_read_added") is bool or plan.size() != 3 \
+			or not plan.get("state") is Dictionary or plan.state.size() != 1 or not plan.state.get("profile") is Dictionary:
+		return {}
+	var result := {"owner": host, "plan": {"kind": "continue", "ota_read_added": plan.ota_read_added}}
+	if plan.ota_read_added:
+		var patch: Dictionary = plan.state.profile
+		if patch.size() != 2 or not patch.get("side_ota_read_slots") is Dictionary \
+				or not patch.get("side_ota_read_count") is int:
+			return {}
+		result.ota_read_state = _state.merged({"profile": profile.merged(patch, true)}, true)
+	elif not is_same(plan.state, isolated) or plan.state.profile != page:
+		return {}
+	return result
+
+
 func _host_plan(method: StringName, step: Dictionary, payload: Variant = null) -> Dictionary:
 	if _np_r10 and _reference.get("source") == "NP":
 		if method not in [&"resolve", &"after_line"]:
@@ -3376,6 +3648,10 @@ func _host_plan(method: StringName, step: Dictionary, payload: Variant = null) -
 			continue
 		if _skip_empty_hook(host,method,_reference,step):
 			continue
+		if method == &"after_line" and host == _side_host and OTACompiled.owns(_reference):
+			var read := _ota_line_plan(host, step)
+			if not read.is_empty():
+				return read
 		var args := [_control_reference(), _state.duplicate(true), _epoch, _visit_id]
 		if method != &"enter":
 			args.insert(1, step.duplicate(true))
@@ -3564,7 +3840,7 @@ func _plan_np_jump(plan: Dictionary, step: Dictionary, origin: String, completed
 		_block("明日香篇原位目标未注册。")
 		return
 	if origin == "boot":
-		if target.get("step") != "title._bp/FILE/2670" or plan.has("np_frame"):
+		if target.get("step") != NP_TITLE_ENTRY or plan.has("np_frame"):
 			_block("明日香篇新游戏未从原标题进入。")
 			return
 	elif step.get("id") != _reference.get("step"):
@@ -3715,9 +3991,7 @@ func _commit_profile(plan: Dictionary) -> void:
 	if _replay_active():return
 	_sync_profile()
 	if plan.get("profile") is Dictionary:
-		var previous_profile:=_profile.duplicate(true)
-		_profile = _cg_writes.merge_profile(_profile,plan["profile"])
-		if _otv_cg_caps!=null:_profile=_otv_cg_caps.merge_profile(previous_profile,_profile)
+		_merge_profile(plan["profile"])
 		_state["profile"] = _profile.duplicate(true)
 
 
@@ -3794,7 +4068,8 @@ func _offer_action(action: Dictionary, step: Dictionary, origin: String, owner: 
 	if not raw.has("source_suffix_scope") and not is_ui and (raw.has("actions") or command.begins_with("stage.") or command.begins_with("background.") or command.begins_with("transition.") or command in ["ot.stage_approx","ot.stage_visual","ot.stage_span","ot.stage_cg_shot","ot.stage_cg_wait","ot.chapter01_visual","ot.stage_entry","control.service"]):
 		_clear_suffix()
 	if plan.has("operation_id"):
-		raw["operation_id"] = plan["operation_id"]
+		var operation: Variant = plan["operation_id"]
+		raw["operation_id"] = operation.duplicate(true) if operation is Dictionary or operation is Array else operation
 	raw["epoch"] = _epoch
 	raw["visit_id"] = _visit_id
 	if command in ["audio.se_play", "audio.bgm_play"] and _reference.get("source") == "OTR":
@@ -3881,7 +4156,9 @@ func _offer_action(action: Dictionary, step: Dictionary, origin: String, owner: 
 		var visit := _ot_recall_visit(step)
 		if not visit.is_empty():
 			raw["ot_recall_visit"] = visit
-	_event = _event_for("action", raw)
+	# The action already owns its payload. Only the top-level envelope is
+	# different. current() deep copies both views for the caller.
+	_event = _stamp_event("action", raw.duplicate())
 	_event["token"] = "%s/%d" % [_epoch, _nonce]
 	_event["action"] = raw
 	_resume = {"step": step.duplicate(true), "origin": origin, "owner": _host_name(owner)}
@@ -4681,7 +4958,10 @@ func _source_line_reference(anchor: Dictionary, native: Dictionary) -> Dictionar
 
 
 func _event_for(kind: String, values: Dictionary) -> Dictionary:
-	var result := values.duplicate(true)
+	return _stamp_event(kind, values.duplicate(true))
+
+
+func _stamp_event(kind: String, result: Dictionary) -> Dictionary:
 	result["kind"] = kind
 	result["source"] = _reference.get("source", "")
 	result["scene"] = _reference.get("scene", "")
@@ -4773,6 +5053,11 @@ func historical_06c_completed_front() -> Dictionary:
 	return {"context":context.merged({"source":"OTR","actual_source_owner":true,"actual_source_cursor":true},true),"proof":pinned}
 
 func prepare_guide_route(atlas, guide, hero: String, previous: Dictionary) -> Dictionary:
+	var job := guide_route_request(atlas, guide, hero, previous)
+	return job.run.call(null) if job.ok else job
+
+
+func guide_route_request(atlas, guide, hero: String, previous: Dictionary) -> Dictionary:
 	if atlas == null or guide == null or not atlas._entry_nodes.has(hero) or _replay_active() \
 			or not _prepare_cleared_chapters():
 		return {"ok":false,"message":"当前无法核对攻略入口。"}
@@ -4783,7 +5068,10 @@ func prepare_guide_route(atlas, guide, hero: String, previous: Dictionary) -> Di
 	var ticket: Dictionary = _cleared_chapters.selection(node,_store,current_profile)
 	var runner:=preload("res://fast/shelf.gd").obtain("res://formal/flow_guide_run.gd")
 	if runner==null:return {"ok":false,"message":"当前无法核对攻略入口。"}
-	return runner.new().plan(atlas,guide,hero,current_profile,ticket,previous)
+	var job: Dictionary = runner.new().prepare(atlas, guide, hero, current_profile, ticket, previous)
+	if job.ok:
+		job["profile"] = current_profile
+	return job
 
 # Only a real OT jump/dispatch after the last dialogue can carry this
 # overlay. Inspect the executing view, including any native suppression.
@@ -4815,27 +5103,49 @@ func _outgoing_pulse(edge: Dictionary) -> Array:
 		return []
 	return phases.duplicate()
 
-# For these two calls the pinned hosts reject most steps based solely on the
-# source, scene and id. Allocate the full isolated state only after routing.
+# The pinned hosts reject most steps based solely on the reference and
+# command. Allocate the full isolated state only after routing.
 # All ambiguous input and every actual handler use the original call path.
 const _MENU_LINES:={"s01_12b.sob":"line-534","s01_13b.sob":"line-694"}
 const _CROSSOVER_SCENES:=["s03_23a.sob","s03_23a.tob","s03_24.tob","s03c_01d.sob","s03c_01d2.tob","s03c_04b.sob"]
 
-func _skip_empty_hook(host:Object,method:StringName,ref:Dictionary,step:Dictionary)->bool:
-	if method!=&"before_step" and method!=&"after_line":return false
-	var source:Variant=ref.get("source")
-	if not source is String or source.is_empty():return false
-	var program:Script=host.get_script()
-	if program==null:return false
-	var scene:Variant=ref.get("scene")
-	var id:Variant=step.get("id")
-	if not scene is String or scene.is_empty() or not id is String or id.is_empty():return false
-	if host==_side_host and program.resource_path==SIDE_HOST_PATH:
-		return source in ["OT","OTR","OTV"]
-	if source!="OT" or host!=_ot_host or program.resource_path not in [OT_HOST_PATH,OT_OPENING_HOST_PATH]:
+func _skip_empty_hook(host: Object, method: StringName, ref: Dictionary, step: Dictionary) -> bool:
+	if method != &"before_step" and method != &"after_line" and method != &"resolve":
 		return false
-	if scene in _CROSSOVER_SCENES:return false
-	return _MENU_LINES.get(scene,"")!=id
+	var source: Variant = ref.get("source")
+	var scene: Variant = ref.get("scene")
+	var id: Variant = step.get("id")
+	if not source is String or not scene is String or scene.is_empty() or not id is String or id.is_empty():
+		return false
+	var program: Script = host.get_script()
+	if program == null:
+		return false
+	if method == &"resolve":
+		# The R coda owns specific sprite commands. Keep all crossover
+		# scenes, jumps, named resolvers and custom hosts on the full path.
+		if source != "OT" or scene in _CROSSOVER_SCENES or step.get("kind") != "action" \
+				or ref.get("step") != id or step.has("resolver"):
+			return false
+		var command: Variant = step.get("command")
+		if not command is String or not (command.begins_with("stage.") or command.begins_with("audio.") \
+				or command == "ot.stage_approx" or command == "ot.stage_entry"):
+			return false
+		return (host == _side_host and program.resource_path == SIDE_HOST_PATH) or \
+				(host == _ot_host and program.resource_path in [OT_HOST_PATH, OT_OPENING_HOST_PATH])
+	if host == _side_host and program.resource_path == SIDE_HOST_PATH:
+		if source == "OTA":
+			# Compiled scenes have no legacy pre-step hooks. Keep the
+			# gallery and original route 13 choice, and every read receipt.
+			return method == &"before_step" and OTACompiled.owns(ref) \
+				and scene not in ["gallery", OTARoute13Choice.SCENE]
+		return source in ["OT", "OTR", "OTV", "NP"]
+	if host != _ot_host or program.resource_path not in [OT_HOST_PATH, OT_OPENING_HOST_PATH]:
+		return false
+	if scene in _CROSSOVER_SCENES:
+		return false
+	if source == "OT":
+		return _MENU_LINES.get(scene, "") != id
+	return source in ["OTR", "OTV", "OTA", "NP"]
 
 
 # Own at most one pending reviewed scene, private to this Session.

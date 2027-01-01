@@ -1,13 +1,105 @@
 extends RefCounted
-const FastTables := preload("res://fast/extra.gd")
 ## Exact original OT H0 requests between the reviewed paired source-program intervals.
 
+const Integrity := preload("res://fast/integrity.gd")
 const Pictures := preload("res://formal/ot_picture_calls.gd")
 const Eye14A := preload("res://formal/ot_eyecatch_14a.gd")
 const COMMAND := "ot.native_eyecatch"
 const FILE := "presentation-ot-native-eyecatch-r01.json"
+const FILE_BYTES := 416890
 const SHA := "90801b65687b71b6b0ab9d098d00954359026bc09ea5238ac3bc8996f9da7314"
-const PARENTS := {"s01_03a.sob": true, "s01_05.sob": true, "s01_05a.sob": true, "s01_07a.sob": true, "s01_08a.sob": true, "s01_09a.sob": true, "s01_10a.sob": true, "s01_11a.sob": true, "s01_12a.sob": true, "s01_13a.sob": true, "s01_14a.sob": true, "s01_15a.sob": true, "s02_02a.sob": true, "s02_04a.sob": true, "s02_05a.sob": true, "s02_06a.sob": true, "s02_08a.sob": true, "s02_09a.sob": true, "s02_10.sob": true, "s02_10b.sob": true, "s02_11a.sob": true, "s02_12a.sob": true, "s02_13a.sob": true, "s02_14a.sob": true, "s02_15a.sob": true, "s03_02a.sob": true, "s03_03a.sob": true, "s03_04a1.sob": true, "s03_04a2.sob": true, "s03_05a.sob": true, "s03_07a1.sob": true, "s03_07a2.sob": true, "s03_08a.sob": true, "s03_09a1.sob": true, "s03_09a2.sob": true, "s03_10a.sob": true, "s03_11a.sob": true, "s03_12a.sob": true, "s03_14a.sob": true, "s03_15a.sob": true, "s03_16a.sob": true, "s03_17a.sob": true, "s03_18a.sob": true, "s03_19a.sob": true, "s03_20a.sob": true, "s03_21a.sob": true, "s03_21c.sob": true, "s03c_02a.sob": true, "s03c_03a.sob": true, "s03c_04a.sob": true, "s03c_05a.sob": true, "s04_01a.sob": true, "s04_02a.sob": true, "s04_03a.sob": true, "s04_05a.sob": true, "s04_05b.sob": true, "s04_06l.sob": true, "s04_07a.sob": true, "s04_08a.sob": true, "s04_09a.sob": true, "s04_10a.sob": true, "s04_11a.sob": true, "s04_12a.sob": true, "s04_13a.sob": true, "s04_15a.sob": true, "s04_16a.sob": true, "s04_17a.sob": true, "s04_18a.sob": true, "s04_19a.sob": true, "s04_20a.sob": true, "s04_21a.sob": true, "s04_22a.sob": true, "s04_23a.sob": true, "s04_24a.sob": true, "s04_25a.sob": true, "s04_26a.sob": true, "s04_28a.sob": true, "s01_02c.sob": true, "s01_04a.sob": true, "s01_06a.sob": true, "s02_03a.sob": true, "s02_07a1.sob": true, "s02_07a2.sob": true, "s03_13a.sob": true, "s04_04a.sob": true, "s04_06k.sob": true, "s04_27a.sob": true}
+# UTF-8 byte ranges for the pinned JSON. test_ot_eyecatch.gd checks
+# every range against the decoded document, including numeric types.
+const PARENTS := {
+	"s01_03a.sob": Vector2i(4323, 9036),
+	"s01_05.sob": Vector2i(14328, 18192),
+	"s01_05a.sob": Vector2i(18207, 23702),
+	"s01_07a.sob": Vector2i(28419, 33915),
+	"s01_08a.sob": Vector2i(33930, 39426),
+	"s01_09a.sob": Vector2i(39441, 44946),
+	"s01_10a.sob": Vector2i(44961, 49682),
+	"s01_11a.sob": Vector2i(49697, 54434),
+	"s01_12a.sob": Vector2i(54449, 59185),
+	"s01_13a.sob": Vector2i(59200, 63937),
+	"s01_14a.sob": Vector2i(63952, 68689),
+	"s01_15a.sob": Vector2i(68704, 73427),
+	"s02_02a.sob": Vector2i(73442, 78179),
+	"s02_04a.sob": Vector2i(82928, 87650),
+	"s02_05a.sob": Vector2i(87665, 92388),
+	"s02_06a.sob": Vector2i(92403, 97140),
+	"s02_08a.sob": Vector2i(106605, 111327),
+	"s02_09a.sob": Vector2i(111342, 116078),
+	"s02_10.sob": Vector2i(116092, 119963),
+	"s02_10b.sob": Vector2i(119978, 125498),
+	"s02_11a.sob": Vector2i(125513, 130249),
+	"s02_12a.sob": Vector2i(130264, 135784),
+	"s02_13a.sob": Vector2i(135799, 141317),
+	"s02_14a.sob": Vector2i(141332, 146853),
+	"s02_15a.sob": Vector2i(146868, 151590),
+	"s03_02a.sob": Vector2i(151605, 155923),
+	"s03_03a.sob": Vector2i(155938, 160675),
+	"s03_04a1.sob": Vector2i(160691, 165424),
+	"s03_04a2.sob": Vector2i(165440, 170173),
+	"s03_05a.sob": Vector2i(170188, 174926),
+	"s03_07a1.sob": Vector2i(174942, 179690),
+	"s03_07a2.sob": Vector2i(179706, 184454),
+	"s03_08a.sob": Vector2i(184469, 189190),
+	"s03_09a1.sob": Vector2i(189206, 193941),
+	"s03_09a2.sob": Vector2i(193957, 198692),
+	"s03_10a.sob": Vector2i(198707, 203427),
+	"s03_11a.sob": Vector2i(203442, 208164),
+	"s03_12a.sob": Vector2i(208179, 212901),
+	"s03_14a.sob": Vector2i(217626, 222347),
+	"s03_15a.sob": Vector2i(222362, 227085),
+	"s03_16a.sob": Vector2i(227100, 231836),
+	"s03_17a.sob": Vector2i(231851, 237356),
+	"s03_18a.sob": Vector2i(237371, 242892),
+	"s03_19a.sob": Vector2i(242907, 248429),
+	"s03_20a.sob": Vector2i(248444, 253164),
+	"s03_21a.sob": Vector2i(253179, 257901),
+	"s03_21c.sob": Vector2i(257916, 262638),
+	"s03c_02a.sob": Vector2i(262654, 267387),
+	"s03c_03a.sob": Vector2i(267403, 272138),
+	"s03c_04a.sob": Vector2i(272154, 276904),
+	"s03c_05a.sob": Vector2i(276920, 281654),
+	"s04_01a.sob": Vector2i(281669, 285974),
+	"s04_02a.sob": Vector2i(285989, 290288),
+	"s04_03a.sob": Vector2i(290303, 294611),
+	"s04_05a.sob": Vector2i(298919, 303220),
+	"s04_05b.sob": Vector2i(303235, 307956),
+	"s04_06l.sob": Vector2i(311845, 316150),
+	"s04_07a.sob": Vector2i(316165, 320468),
+	"s04_08a.sob": Vector2i(320483, 325203),
+	"s04_09a.sob": Vector2i(325218, 330737),
+	"s04_10a.sob": Vector2i(330752, 336271),
+	"s04_11a.sob": Vector2i(336286, 341805),
+	"s04_12a.sob": Vector2i(341820, 346542),
+	"s04_13a.sob": Vector2i(346557, 351276),
+	"s04_15a.sob": Vector2i(351291, 356013),
+	"s04_16a.sob": Vector2i(356028, 360750),
+	"s04_17a.sob": Vector2i(360765, 365486),
+	"s04_18a.sob": Vector2i(365501, 370223),
+	"s04_19a.sob": Vector2i(370238, 374976),
+	"s04_20a.sob": Vector2i(374991, 379732),
+	"s04_21a.sob": Vector2i(379747, 384485),
+	"s04_22a.sob": Vector2i(384500, 389239),
+	"s04_23a.sob": Vector2i(389254, 393995),
+	"s04_24a.sob": Vector2i(394010, 398749),
+	"s04_25a.sob": Vector2i(398764, 403498),
+	"s04_26a.sob": Vector2i(403513, 408235),
+	"s04_28a.sob": Vector2i(412961, 416845),
+	"s01_02c.sob": Vector2i(25, 4308),
+	"s01_04a.sob": Vector2i(9051, 14314),
+	"s01_06a.sob": Vector2i(23717, 28404),
+	"s02_03a.sob": Vector2i(78194, 82913),
+	"s02_07a1.sob": Vector2i(97156, 101865),
+	"s02_07a2.sob": Vector2i(101881, 106590),
+	"s03_13a.sob": Vector2i(212916, 217611),
+	"s04_04a.sob": Vector2i(294626, 298904),
+	"s04_06k.sob": Vector2i(307971, 311830),
+	"s04_27a.sob": Vector2i(408250, 412946),
+}
+static var _verified_packet := PackedByteArray()
 
 
 static func inline_dispatch(recipe: Dictionary) -> bool:
@@ -46,13 +138,23 @@ static func recipe_for(root: String, scene: String) -> Dictionary:
 		return Eye14A.recipe_for(root)
 	if not PARENTS.has(scene):
 		return {}
-	var path := root.path_join(FILE)
-	if not FileAccess.file_exists(path) or FastTables.Data.Integrity.file(path) != SHA:
+	var file := FileAccess.open(root.path_join(FILE), FileAccess.READ)
+	if not file or file.get_length() != FILE_BYTES:
 		return {}
-	var doc: Variant = FastTables.document(path)
-	if not doc is Dictionary or doc.get("schema") != "wingless-ot-native-eyecatch/1":
+	var packet := file.get_buffer(FILE_BYTES)
+	if packet.size() != FILE_BYTES or file.get_length() != FILE_BYTES:
 		return {}
-	return doc.get("scenes", {}).get(scene, {})
+	file.close()
+	# Compare the whole live file, then parse only the requested object
+	# from those exact bytes. Workers do not access the shared packet.
+	if not Thread.is_main_thread() or packet != _verified_packet:
+		if Integrity.digest(packet) != SHA:
+			return {}
+		if Thread.is_main_thread():
+			_verified_packet = packet
+	var span: Vector2i = PARENTS[scene]
+	var recipe: Variant = JSON.parse_string(packet.slice(span.x, span.y).get_string_from_utf8())
+	return recipe if recipe is Dictionary and recipe.get("scene") == scene else {}
 
 
 static func inline_parent_at(root: String, scene: String, before: Dictionary) -> Dictionary:

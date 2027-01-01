@@ -13,7 +13,7 @@ const INK := H.INK
 const RED := Color("#a64532")
 const MUTED := H.MUTED
 var hub
-var _mode := 0
+var _hide_dialogue := false
 var _previous:Image
 var _previous_name:=""
 var _previous_domain:=""
@@ -22,7 +22,8 @@ var _story_canvas:=false
 var _last_button:Button
 var _showing_last:=false
 var _toggle:Button
-var _frames: Array[Image] = []
+var _with_dialogue: Image
+var _without_dialogue: Image
 var _pictures_directory: Callable = func() -> String:
 	if OS.has_feature("ios"):
 		return OS.get_user_data_dir().path_join("Screenshots")
@@ -36,7 +37,9 @@ var _large_sample: TextureRect
 var _dimensions: Label
 var _status: Label
 var _attempt := 0
-var _original: Dictionary = {}
+var _story_host: Control
+var _masked_story: Control
+var _original_alpha := 1.0
 var _export_button: Button
 
 
@@ -49,17 +52,17 @@ func _ready() -> void:
 	hide()
 
 
-func _mask(node: Control) -> void:
-	if not _original.has(node):
-		_original[node] = node.modulate
-	node.modulate.a = 0
+func _exit_tree() -> void:
+	_stop_story_capture()
 
 
-func _restore() -> void:
-	for node: Control in _original:
-		if is_instance_valid(node):
-			node.modulate = _original[node]
-	_original.clear()
+func _stop_story_capture() -> void:
+	if RenderingServer.frame_post_draw.is_connected(_capture_frame):
+		RenderingServer.frame_post_draw.disconnect(_capture_frame)
+	if is_instance_valid(_masked_story):
+		_masked_story.modulate.a = _original_alpha
+	_masked_story = null
+	_story_host = null
 
 
 func _story_has_margins() -> bool:
@@ -67,35 +70,44 @@ func _story_has_margins() -> bool:
 	return canvas != null and canvas.visible and get_window().content_scale_aspect != Window.CONTENT_SCALE_ASPECT_IGNORE
 
 
-func present_story(frame: Image, host: Control) -> void:
-	# Capture the paused live stage in three real renders. Modulation avoids
-	# changing the visibility signals used by the original presentation.
-	_attempt += 1
-	var ticket := _attempt
-	_frames = [frame]
-	_story_canvas = _story_has_margins()
-	for child in host._story.get_children():
-		if child is Control and child != host._dialogue:
-			_mask(child)
-	for child in host._dialogue.get_children():
-		if child is BaseButton or child == host._ui.actions:
-			_mask(child)
-	for pass_index in 2:
-		if pass_index == 1:
-			_mask(host._story)
-		await RenderingServer.frame_post_draw
-		if ticket != _attempt or host._overlay != self:
-			_restore()
+func present_story(host: Control) -> void:
+	# Own both readbacks in one cancellable connection. Closing and reopening
+	# before the next draw must never resume the previous capture.
+	close()
+	_story_host = host
+	RenderingServer.frame_post_draw.connect(_capture_frame)
+
+
+func _capture_frame() -> void:
+	var host := _story_host
+	if not is_instance_valid(host) or host._overlay != self:
+		close()
+		return
+	var frame := get_viewport().get_texture().get_image()
+	if _with_dialogue == null:
+		if frame == null or frame.is_empty():
+			host._close_overlay()
+			host._ui.storage_feedback("未能取得当前画面，请重试。")
 			return
-		var current := get_viewport().get_texture().get_image()
-		_frames.append(current if current != null and not current.is_empty() else null)
-	_restore()
+		_with_dialogue = frame
+		_story_canvas = _story_has_margins()
+		# Modulate only the story root. The preview offers just two versions,
+		# and visibility signals must not change the paused presentation.
+		_masked_story = host._story
+		_original_alpha = _masked_story.modulate.a
+		_masked_story.modulate.a = 0
+		return
+	if frame != null and not frame.is_empty():
+		_without_dialogue = frame
+	_stop_story_capture()
 	_present_frames()
+	_sheet.get_node("Close").grab_focus()
 
 
 func present(frame: Image) -> void:
+	close()
 	_story_canvas=false
-	_frames = [frame]
+	_with_dialogue = frame
 	_present_frames()
 
 
@@ -103,9 +115,8 @@ func _present_frames() -> void:
 	if _sheet == null:
 		_build_sheet()
 		_build_enlarged()
-	_mode=0
+	_hide_dialogue = false
 	_showing_last=false
-	_toggle.disabled=_frames.size()<3 or _frames[2]==null
 	if _previous_domain!=_domain():_previous=null
 	_last_button.visible=_previous!=null
 	_refresh()
@@ -117,8 +128,9 @@ func _present_frames() -> void:
 
 func close() -> void:
 	_attempt += 1
-	_restore()
-	_frames.clear()
+	_stop_story_capture()
+	_with_dialogue = null
+	_without_dialogue = null
 	if _sheet != null:
 		_export_button.disabled = false
 		_enlarged.hide()
@@ -177,8 +189,8 @@ func _toggle_last()->void:
 	_refresh()
 
 func _toggle_dialogue()->void:
-	if _frames.size()<3 or _frames[2]==null:return
-	_mode=0 if _mode==2 else 2
+	if _without_dialogue == null:return
+	_hide_dialogue = not _hide_dialogue
 	_showing_last=false
 	_refresh()
 
@@ -189,10 +201,10 @@ static func preview_region(extent:Vector2i) -> Rect2i:
 	return Rect2i((extent-inner)/2,inner)
 
 func _refresh() -> void:
-	_frame=_previous if _showing_last else _frames[_mode]
+	_frame = _previous if _showing_last else (_without_dialogue if _hide_dialogue else _with_dialogue)
 	if _frame==null:return
-	_toggle.text="显示对白" if _mode==2 else "隐藏对白"
-	_toggle.disabled=_showing_last or _frames.size()<3 or _frames[2]==null
+	_toggle.text="显示对白" if _hide_dialogue else "隐藏对白"
+	_toggle.disabled = _showing_last or _without_dialogue == null
 	_last_button.text="当前截图" if _showing_last else "上次截图"
 	var texture:Texture2D=ImageTexture.create_from_image(_frame)
 	var crop:=_previous_canvas if _showing_last else _story_canvas

@@ -3,6 +3,9 @@ const PortraitHooks := preload("res://motion/actors/hooks.gd")
 const StoryEvents := preload("res://motion/events/hooks.gd")
 
 const MediaAccess := preload("res://formal/np_r10_media_access.gd")
+const Graph := preload("res://formal/np_r10_graph.gd")
+const SavedStage := preload("res://formal/np_saved_stage.gd")
+const Fields := preload("res://formal/receipt_fields.gd")
 const FaceRegistry := preload("res://formal/np_r10_face_registry.gd")
 const NpWave := preload("res://formal/np_wave_background.gd")
 const CANVAS := Vector2(1280, 720)
@@ -49,10 +52,12 @@ var _source_meta: Dictionary = {}
 var _wave: Dictionary = {}
 var _scroll: Dictionary = {}
 var _sprite_motion: Dictionary = {}
+var _shake_waits := {}
 var _quake_state: Dictionary = {}
 var _credits: Dictionary = {}
 var _accepted_driver_cancel: Dictionary = {}
 var _last_request: Dictionary = {}
+var _restored := false
 var _waiter: Dictionary = {}
 var _held: Dictionary = {}
 var _ctrl_held: Dictionary = {}
@@ -720,12 +725,10 @@ func _draw_scene(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 				current.erase(keys)
 			PortraitHooks.publish_rows(self,current,_portrait_before,"np",null,null,true)
 		PortraitHooks.mirror_rows(self,_portrait_old,current)
-	var complete := await _dissolve_retired(duration, mask)
-	_clear_captured()
-	if not complete:
+	if not await _dissolve_retired(duration, mask):
 		return _reject(ticket, "np_graphic_transition_cancelled")
-	if has_eye:
-		await _eye_out(eye_exit_time)
+	if has_eye and not await _eye_out(eye_exit_time):
+		return _reject(ticket, "np_graphic_transition_cancelled")
 	return _pass(ticket, "accepted", {"scene_capture_released": true, "background_use_id": row.get("use_id"),
 		"wipe_use_id": wipe.get("use_id")})
 
@@ -773,6 +776,15 @@ func _clear_captured() -> void:
 
 
 func _dissolve_retired(duration: float, mask: Texture2D) -> bool:
+	# reset() already released the cancelled scene. A new scene can own the
+	# same CanvasGroup by the time the old animation resumes.
+	if not await _animate_retired(duration, mask):
+		return false
+	_clear_captured()
+	return true
+
+
+func _animate_retired(duration: float, mask: Texture2D) -> bool:
 	if mask == null:
 		return await _animate(duration, func(p: float) -> void:
 			if p >= 0.5 and not _scene_changed and not _scene_pairs.is_empty():
@@ -915,7 +927,7 @@ func _valid_actor_batch(job: Variant, actors: Dictionary) -> bool:
 			return false
 	var slot := str(int(values[0]))
 	var owner: Dictionary = actors.get(slot, {}).get("row", {})
-	return values[-1] == 1 and owner.has("use_id") and job.get("use_id") == owner.use_id
+	return values[-1] == 1 and owner.has("use_id") and Fields.matches(job.get("use_id"), owner.use_id)
 
 
 func _actor_leg(key: String, values: Array, fade: bool) -> Dictionary:
@@ -1037,7 +1049,7 @@ func _actor_call(ticket: Dictionary, rule: String, operands: Array, rows: Array[
 				if motion.get("sustained", false):
 					if ticket.node != "a05_b0/CODE/2516":
 						return _reject(ticket, "np_actor_shake_stop_unbound")
-					if not await _release_shake(motion, operands[1], args) \
+					if not await _release_shake(motion, operands[1], args, key) \
 							or not is_same(_sprite_motion.get(key), motion):
 						return _reject(ticket, "np_actor_shake_stop_cancelled")
 				_sprite_motion.erase(key)
@@ -1091,10 +1103,24 @@ func _draw_eye(ticket: Dictionary, operands: Array, rows: Array[Dictionary], arg
 	if operands.size() != 4:
 		return _reject(ticket, "np_eyecatch_operands_unbound")
 	var row := _role(rows, "eye")
-	var texture := _media.canvas_texture(row, Vector2i(CANVAS))
-	if texture == null or texture.get_height() % 2 != 0:
+	if not _bind_eye(row):
 		return _reject(ticket, "np_eyecatch_picture_unreadable")
 	show()
+	_eye_state = {"row": row, "amount": 0.0, "owner": ticket.node}
+	var duration := _stage_transition_ms(float(operands[1]))
+	var result := await _wait_input(ticket, duration, "eye_close", args, int(operands[2]) != 0, _eye_amount)
+	result["eye_closed"] = result.get("ok", false)
+	return result
+
+
+func _bind_eye(row: Dictionary) -> bool:
+	# The logical canvas stays at 1280 x 720. Split the selected rendition
+	# in physical pixels, including when it is restored from a bookmark.
+	if row.get("role") != "eye":
+		return false
+	var texture := _media.canvas_texture(row, Vector2i(CANVAS))
+	if texture == null or texture.get_height() % 2 != 0:
+		return false
 	var strip_height := texture.get_height() / 2.0
 	for half: int in 2:
 		var strip := AtlasTexture.new()
@@ -1105,11 +1131,7 @@ func _draw_eye(ticket: Dictionary, operands: Array, rows: Array[Dictionary], arg
 		image.texture = strip
 		image.size = Vector2(1280, 360)
 		image.show()
-	_eye_state = {"row": row, "amount": 0.0, "owner": ticket.node}
-	var duration := _stage_transition_ms(float(operands[1]))
-	var result := await _wait_input(ticket, duration, "eye_close", args, int(operands[2]) != 0, _eye_amount)
-	result["eye_closed"] = result.get("ok", false)
-	return result
+	return true
 
 
 func _eye_amount(amount: float) -> void:
@@ -1120,12 +1142,14 @@ func _eye_amount(amount: float) -> void:
 	_eye_bottom.position.y = 720.0 - 360.0 * amount
 
 
-func _eye_out(duration_ms: float) -> void:
+func _eye_out(duration_ms: float) -> bool:
 	var start := float(_eye_state.get("amount", 1.0))
-	if await _animate(duration_ms, func(p: float) -> void: _eye_amount(lerpf(start, 0.0, p))):
-		_eye_top.texture = null
-		_eye_bottom.texture = null
-		_eye_state = {}
+	if not await _animate(duration_ms, func(p: float) -> void: _eye_amount(lerpf(start, 0.0, p))):
+		return false
+	_eye_top.texture = null
+	_eye_bottom.texture = null
+	_eye_state = {}
+	return true
 
 
 # The two indefinite NP tasks advance at 250 Hz. The first leg starts at
@@ -1147,14 +1171,25 @@ static func _shake_sample(motion: Dictionary, peak: int, rebound: bool) -> int:
 	return offset
 
 
-func _release_shake(motion: Dictionary, duration: float, args: Dictionary) -> bool:
+func _release_shake(motion: Dictionary, duration: float, args: Dictionary, slot := "") -> bool:
 	var timing := _motion_timing(args, int(_effective_time(duration, args)))
 	var steps := floori(float(timing.duration_ms) / SHAKE_TICK_MS)
 	if steps <= 0:
 		return true
 	motion.release_tick = floori(float(motion.elapsed_ms) / SHAKE_TICK_MS)
 	motion.release_length = steps
-	return await _elapsed(steps * SHAKE_TICK_MS)
+	_shake_waits[slot] = motion
+	var complete := await _elapsed(steps * SHAKE_TICK_MS)
+	if is_same(_shake_waits.get(slot), motion):
+		_shake_waits.erase(slot)
+	return complete
+
+
+func _restored_release_finished(motion: Dictionary, slot := "") -> bool:
+	# A live stop retires its own job and returns a receipt. A bookmark
+	# keeps the release envelope but has no such coroutine after reset.
+	return motion.has("release_tick") and not is_same(_shake_waits.get(slot), motion) \
+		and floori(float(motion.elapsed_ms) / SHAKE_TICK_MS) - motion.release_tick >= motion.release_length
 
 
 func _set_quake_offset(offset: Vector2) -> void:
@@ -1215,7 +1250,7 @@ func source_input(event: InputEvent) -> bool:
 	if event is InputEventKey:
 		gesture = "key:%d:%s" % [event.device, event.physical_keycode if event.physical_keycode else event.keycode]
 		if event.keycode == KEY_CTRL or event.physical_keycode == KEY_CTRL:
-			if event.is_pressed() and not event.is_echo() and not _last_request.is_empty():
+			if event.is_pressed() and not event.is_echo() and not _last_request.is_empty() and _has_front_input():
 				_ctrl_held[gesture] = {"intent": "ctrl_held", "gesture": gesture}
 			elif not event.is_pressed():
 				_ctrl_held.erase(gesture)
@@ -1242,7 +1277,7 @@ func source_input(event: InputEvent) -> bool:
 	if not owned and not _held.has(gesture):
 		return false
 	if event.is_pressed():
-		if owned and not event.is_echo() and not _held.has(gesture):
+		if owned and not event.is_echo() and not _held.has(gesture) and _has_front_input():
 			_held[gesture] = {"request": _waiter.ticket.request, "intent": intent,
 				"fresh": Engine.get_process_frames() > int(_waiter.frame)}
 		return true
@@ -1315,13 +1350,14 @@ func _wait_input(ticket: Dictionary, duration: float, mode: String, args: Dictio
 		"gate_input": accepted.get("intent", "") in ["ctrl_held", "motion_confirm"]})
 
 
-func _roll_has_front_input() -> bool:
-	return not _paused and not _muted and (DisplayServer.get_name() == "headless" or get_window().has_focus())
+func _has_front_input() -> bool:
+	return not _paused and not _muted and is_inside_tree() and not get_tree().paused \
+		and (DisplayServer.get_name() == "headless" or get_window().has_focus())
 
 
 func _roll_can_accept_keyboard() -> bool:
 	# The current NP task owns the input scope after its first active update.
-	return _waiter.get("roll_gate", false) and _waiter.accepted.is_empty() and _roll_has_front_input() \
+	return _waiter.get("roll_gate", false) and _waiter.accepted.is_empty() and _has_front_input() \
 		and Engine.get_process_frames() > int(_waiter.frame)
 
 
@@ -1334,8 +1370,15 @@ func _accept_roll_ctrl_if_active() -> void:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
-		_ctrl_held.clear()
+	if what in [NOTIFICATION_WM_WINDOW_FOCUS_OUT, NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED] \
+			or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused):
+		_clear_held_input()
+
+
+func _clear_held_input() -> void:
+	# Preserve the script wait. A release after returning must have a new press.
+	_ctrl_held.clear()
+	_held.clear()
 
 
 func _ending_motion_timing(args: Dictionary) -> Dictionary:
@@ -1350,7 +1393,7 @@ func _motion_timing(args: Dictionary, duration: int) -> Dictionary:
 	var word32: int = int(source.get("endroll_input_word32", 1))
 	var mode_switch: int = int(source.get("endroll_modeswitch_c228", 0))
 	var instant_override: int = int(source.get("endroll_override_600", 0))
-	var fast_held := _roll_has_front_input() and not _ctrl_held.is_empty()
+	var fast_held := _has_front_input() and not _ctrl_held.is_empty()
 	var immediate := input_allowed and ((mode_switch == 0 and word32 == 0) or instant_override != 0 or fast_held)
 	return {"duration_ms": 0 if immediate else duration, "input_allowed": input_allowed,
 		"instant_by_held_ctrl": immediate and fast_held}
@@ -1490,7 +1533,6 @@ func _credit_picture(ticket: Dictionary, row: Dictionary, duration: float) -> Di
 	_set_picture(_background_image, row, texture)
 	_background = {"row": row, "point": [0, 0], "color": 0}
 	var finished := await _dissolve_retired(duration, null)
-	_clear_captured()
 	return _pass(ticket, "accepted", {"asset_use_id": row.use_id}) if finished else _reject(ticket, "np_credits_background_superseded")
 
 
@@ -1501,7 +1543,6 @@ func _credit_to_black(ticket: Dictionary, duration: float) -> Dictionary:
 	_background = {}
 	_root_layer.color = Color.BLACK
 	var finished := await _dissolve_retired(duration, null)
-	_clear_captured()
 	return _pass(ticket, "accepted") if finished else _reject(ticket, "np_credits_transition_superseded")
 
 
@@ -1558,7 +1599,9 @@ func _advance_shakes(step: float) -> void:
 		var motion: Dictionary = _sprite_motion[key]
 		motion.elapsed_ms += step
 		var point := _point(motion.origin)
-		if motion.get("sustained", false):
+		if _restored_release_finished(motion, key):
+			_sprite_motion.erase(key)
+		elif motion.get("sustained", false):
 			point += VisualOptions.offset(Vector2(0, _shake_sample(motion, 22, true)))
 		elif float(motion.elapsed_ms) >= float(motion.duration_ms):
 			_sprite_motion.erase(key)
@@ -1568,7 +1611,9 @@ func _advance_shakes(step: float) -> void:
 	if not _quake_state.is_empty():
 		_quake_state.elapsed_ms += step
 		var point := Vector2.ZERO
-		if _quake_state.get("sustained", false):
+		if _restored_release_finished(_quake_state):
+			_quake_state = {}
+		elif _quake_state.get("sustained", false):
 			point.x = _shake_sample(_quake_state, -14, false)
 		elif float(_quake_state.elapsed_ms) >= float(_quake_state.duration_ms):
 			_quake_state = {}
@@ -1579,7 +1624,9 @@ func _advance_shakes(step: float) -> void:
 
 
 func snapshot() -> Dictionary:
-	if _last_request.is_empty() and not visible:
+	# A chapter may queue its first portrait before it shows the scene.
+	# Restore drops the request token, but that hidden stage still owns data.
+	if not _restored and _last_request.is_empty() and not visible:
 		return {}
 	var saved := {"schema": SNAPSHOT_SCHEMA, "graph_sha256": MediaAccess.GRAPH_SHA, "visible": visible,
 		"background": _background.duplicate(true), "actors": _actors.duplicate(true), "pending": _pending.duplicate(true),
@@ -1596,27 +1643,26 @@ func snapshot() -> Dictionary:
 	return saved
 
 
-func validate_snapshot(value: Dictionary) -> bool:
-	if value.get("schema") != SNAPSHOT_SCHEMA or value.get("graph_sha256") != MediaAccess.GRAPH_SHA \
-			or not value.get("visible") is bool:
+func validate_snapshot(value: Dictionary, require_playback := false) -> bool:
+	if not Fields.matches(value.get("schema"), SNAPSHOT_SCHEMA) or not Fields.matches(value.get("graph_sha256"), MediaAccess.GRAPH_SHA) \
+			or not SavedStage.valid(value):
 		return false
-	for name: String in ["background", "actors", "pending", "film", "wave", "eye", "scroll", "sprite_motion", "quake", "face_state", "meta", "font", "audio"]:
-		if not value.get(name) is Dictionary:
-			return false
-	if not _snapshot_binding_valid(value.background.get("row", {})) or not _snapshot_binding_valid(value.eye.get("row", {})):
+	var background: Dictionary = value.background.get("row", {})
+	if not background.is_empty() and not _snapshot_binding_valid(background, ["draw_bg", "scene_main", "scroll_scene_main", "ending_scene"]):
+		return false
+	if not value.eye.is_empty() and not _snapshot_binding_valid(value.eye.row, ["eye"]):
 		return false
 	for layer: Dictionary in [value.actors, value.pending]:
-		for slot: String in layer:
-			var item: Variant = layer[slot]
-			if not slot.is_valid_int() or not item is Dictionary or not _snapshot_binding_valid(item.get("row", {}), true):
+		for actor: Dictionary in layer.values():
+			if not _snapshot_binding_valid(actor.row, ["bustshot"]):
 				return false
 	if value.has("queued_actor") and not _valid_actor_batch(value.queued_actor, value.actors):
 		return false
-	if value.has("paired_pose_version") and (value.paired_pose_version != 1 \
+	if value.has("paired_pose_version") and (not Fields.matches(value.paired_pose_version, 1) \
 			or value.actors.get("3", {}).get("row", {}).get("use_id") != 717322):
 		return false
-	if not value.wave.is_empty() and (value.wave.get("producer_use_id") != value.background.get("row", {}).get("use_id") \
-			or value.wave.get("speed") != 1 or not value.wave.get("origin", "") in ["a01_a0/CODE/448", "a06_c0/CODE/532"]):
+	if not value.wave.is_empty() and (background.is_empty() or not Fields.matches(value.wave.get("producer_use_id"), background.use_id) \
+			or not Fields.matches(value.wave.get("speed"), 1) or value.wave.get("origin") not in ["a01_a0/CODE/448", "a06_c0/CODE/532"]):
 		return false
 	var face: Dictionary = value.face_state
 	if _media.protected_face_snapshot(face):
@@ -1632,20 +1678,31 @@ func validate_snapshot(value: Dictionary) -> bool:
 				or face.get("asset_key", material.get("asset_key")) != material.get("asset_key") \
 				or (request.role == "synchronized_face_crop" and material.use_id != request.use_id):
 			return false
-	return value.audio.is_empty() or (_audio != null and _audio.validate_snapshot(value.audio))
-
-
-func _snapshot_binding_valid(row: Variant, allow_retired_portrait := false) -> bool:
-	if not row is Dictionary:
-		return false
-	if row.is_empty():
+	if value.audio.is_empty():
 		return true
-	if allow_retired_portrait:
+	if _audio == null:
+		return false
+	return _audio.can_restore(value.audio) if require_playback and not _muted else _audio.validate_snapshot(value.audio)
+
+
+func _snapshot_binding_valid(row: Dictionary, roles: Array) -> bool:
+	if not _number(row.get("use_id")) or row.get("role") not in roles \
+			or row.get("selection_status") not in ["selected_original", "selected_hd"]:
+		return false
+	var expected := _media.material(int(row.use_id))
+	if expected.is_empty():
+		return false
+	for field: String in ["role", "kind", "scene", "asset_key", "node", "site"]:
+		if not Fields.matches(row.get(field), expected.get(field)):
+			return false
+	if row.role == "bustshot":
 		return not _saved_actor_material(row).is_empty()
-	var expected := _media.material(int(row.get("use_id", -1)))
-	return (not expected.is_empty() and row.get("scene") == expected.get("scene")
-		and row.get("asset_key") == expected.get("asset_key") and row.get("canonical_id") == expected.get("canonical_id")
-		and row.get("geometry") == expected.get("geometry") and row.get("parts") == expected.get("parts"))
+	return _same_image(row, expected)
+
+
+func _same_image(row: Dictionary, expected: Dictionary) -> bool:
+	return Fields.matches(row.get("canonical_id"), expected.get("canonical_id")) \
+		and Fields.matches(row.get("geometry"), expected.get("geometry")) and Fields.matches(row.get("parts"), expected.get("parts"))
 
 
 func _saved_actor_material(row: Dictionary) -> Dictionary:
@@ -1653,16 +1710,14 @@ func _saved_actor_material(row: Dictionary) -> Dictionary:
 	var expected := _media.material(use_id)
 	if expected.is_empty() or row.get("scene") != expected.get("scene") or row.get("asset_key") != expected.get("asset_key"):
 		return {}
-	if row.get("canonical_id") == expected.get("canonical_id") and row.get("geometry") == expected.get("geometry") \
-			and row.get("parts") == expected.get("parts"):
+	if _same_image(row, expected):
 		return row
 	var retired: Dictionary = _media.retired_portrait_rows.get(str(use_id), {})
 	var prior: Dictionary = retired.get("previous", {})
 	if prior.is_empty() or expected.get("role") != "bustshot" or row.get("site") != expected.get("site") \
 			or expected.get("canonical_id") != retired.get("current_canonical_id") \
 			or row.get("scene") != prior.get("scene") or row.get("asset_key") != prior.get("asset_key") \
-			or row.get("canonical_id") != prior.get("canonical_id") or row.get("geometry") != prior.get("geometry") \
-			or row.get("parts") != prior.get("parts"):
+			or not _same_image(row, prior):
 		return {}
 	return expected
 
@@ -1726,7 +1781,7 @@ func _recover_legacy_draw(actors: Dictionary) -> void:
 func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	if value.is_empty():
 		return true
-	if not validate_snapshot(value):
+	if not validate_snapshot(value, true):
 		return false
 	reset()
 	_background = value.background.duplicate(true)
@@ -1779,27 +1834,22 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	_label_style = value.font.duplicate(true)
 	if not value.eye.is_empty():
 		var row: Dictionary = value.eye.get("row", {})
-		var texture := _media.texture(row)
-		if texture == null or texture.get_size() != CANVAS:
+		if not _bind_eye(row):
 			reset()
 			return false
-		for half: int in 2:
-			var strip := AtlasTexture.new()
-			strip.atlas = texture
-			strip.region = Rect2(0, 360.0 * half, 1280, 360)
-			var image := _eye_top if half == 0 else _eye_bottom
-			image.texture = strip
-			image.size = Vector2(1280, 360)
-			image.show()
 		_eye_state = value.eye.duplicate(true)
 		_eye_amount(float(_eye_state.get("amount", 0.0)))
-	if not value.audio.is_empty():
+	# Muted chapter previews own only the saved picture. validate_snapshot
+	# already checked the lane descriptors. A missing sound bank must not
+	# erase a valid miniature, and a preview must never start a saved voice.
+	if not _muted and not value.audio.is_empty():
 		if _audio == null or not _audio.restore(value.audio, before_audio):
 			reset()
 			return false
 	elif before_audio.is_valid():
 		before_audio.call()
 	visible = bool(value.visible)
+	_restored = true
 	return true
 
 
@@ -1844,6 +1894,10 @@ func _restore_displayed_face() -> bool:
 		if not current_owner.is_empty() and current_owner.alias == alias and current_owner.branch == owner.branch \
 				and saved_identity == expected_identity and _approved_face_hd(material, request, current_owner, asset[1], selection):
 			restored = _show_face(request, material, current_owner, true, selection)
+		elif saved.highres and saved_identity == expected_identity and saved.status == "displayed_highres":
+			var previous := _retained_face_owner(request, owner, selection.gate_policy)
+			if not previous.is_empty() and _approved_face_hd(material, request, previous, asset[1], selection):
+				restored = _show_face(request, material, previous, true, selection)
 	if not restored and not ((highres and _show_face(request, material, owner, true)) \
 			or _show_face(request, material, owner, false, {}, saved)):
 		return false
@@ -1852,13 +1906,69 @@ func _restore_displayed_face() -> bool:
 	return true
 
 
+func _retained_face_owner(request: Dictionary, owner: Dictionary, policy: Dictionary) -> Dictionary:
+	# Print keeps its crop until the next page. Some scripts release its
+	# binding or replace the actor first. Prove both operations from the
+	# original scene without putting the old owner back into the live stage.
+	var recipe: Dictionary = policy.get("original_gate_conditions", {}).get("original_recipe", {})
+	var explicit: bool = owner.branch == "explicit_binding"
+	var code: Variant = recipe.get("binding_CODE" if explicit else "draw_CODE")
+	if not _number(code) or owner.branch not in ["explicit_binding", "ordinary_slot_fallback"]:
+		return {}
+	var graph := Graph.new()
+	if not graph.configure():
+		return {}
+	var page := graph.step_record(request.node)
+	var line: Dictionary = page.get("np_line", {})
+	if line.get("face_policy") != "query_original_name_and_active_binding_or_slot" \
+			or FaceRegistry.SPEAKER_SHA.get(line.get("original_speaker")) != owner.speaker_sha \
+			or not _media.face_rows(request.node, line).has(request):
+		return {}
+	var source := graph.node("%s/CODE/%d" % [String(request.node).get_slice("/", 0), int(code)])
+	var args: Array = source.get("semantics", {}).get("source_push_order", [])
+	if args.size() < 2 or _face_alias(args[1]) != owner.alias:
+		return {}
+	var link: String = source.next
+	while link != request.node:
+		var step := graph.node(link)
+		if step.get("operation") not in ["np.call._PlayVoice", "np.call._ShakeBS", "np.call._PlaySE", "np.call._Font"] \
+				or int(String(step.next).get_slice("/", 2)) <= int(link.get_slice("/", 2)):
+			return {}
+		link = step.next
+	var change := graph.node(page.np_node.next)
+	if change.get("semantics", {}).get("rule") in ["font", "stop_bustshot_shake"]:
+		change = graph.node(change.next)
+	var operation: Dictionary = change.get("semantics", {})
+	var values: Array = operation.get("source_push_order", [])
+	if explicit:
+		if source.semantics.rule != "face_bind" or args[0].sha256 != owner.speaker_sha \
+				or operation.get("rule") != "face_bind" or values[0].sha256 != owner.speaker_sha \
+				or not _face_alias(values[1]).is_empty() or _source_meta.get("face_bindings", {}).has(owner.speaker_sha):
+			return {}
+		return owner.merged({"node": source.node})
+	if source.semantics.rule != "draw_bustshot" or args.size() != 19 or args[-1] != 0 \
+			or operation.get("rule") not in ["draw_bustshot", "fade_bustshot"] or values[0] != args[0] or values[-1] != 0:
+		return {}
+	var slot := str(int(args[0]))
+	if operation.rule == "fade_bustshot":
+		if _actors.has(slot):
+			return {}
+	elif _actors.get(slot, {}).get("row", {}).get("use_id") not in operation.asset_uses:
+		return {}
+	return owner.merged({"node": source.node, "slot": int(args[0]), "deferred": false})
+
+
 func reset() -> void:
 	_generation += 1
 	_waiter = {}
 	_last_request = {}
+	_restored = false
+	_clear_held_input()
 	_clock_ms = 0.0
 	if _audio != null:
 		_audio.reset()
+	_sprite_motion.clear()
+	_shake_waits.clear()
 	if _canvas == null:
 		return
 	_clear_actors()
@@ -1877,7 +1987,6 @@ func reset() -> void:
 	_quake_state = {}
 	_credits = {}
 	_accepted_driver_cancel = {}
-	_ctrl_held.clear()
 	_event_background()
 	_background_image.texture = null
 	_background_image.material = null
@@ -1897,8 +2006,7 @@ func reset() -> void:
 func set_paused(paused: bool) -> void:
 	_paused = paused
 	if paused:
-		_ctrl_held.clear()
-		_held.clear()
+		_clear_held_input()
 	if _audio != null:
 		_audio.set_paused(paused)
 	if _credit_player != null:

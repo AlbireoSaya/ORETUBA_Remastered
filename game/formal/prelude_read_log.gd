@@ -2,6 +2,7 @@ extends RefCounted
 
 const Domain := preload("res://formal/progress_domain.gd")
 const Rows := preload("res://formal/navigation_row_archive.gd")
+const LineIndex := preload("res://formal/navigation_line_index.gd")
 const Storage := preload("res://formal/player_storage.gd")
 const InternalRead := preload("res://formal/prelude_internal_read.gd")
 const KEY := "prelude-read-log"
@@ -13,7 +14,7 @@ var _rows := Rows.new()
 var _ids: Dictionary = {}
 var _first_by_node: Dictionary = {}
 var _internal_lines: Dictionary = {}
-var _nodes: Dictionary = {}
+var _lines := LineIndex.new()
 var _dirty := false
 
 
@@ -26,7 +27,19 @@ func size() -> int:
 
 
 func has_node(id: String) -> bool:
-	return _nodes.has(id)
+	return _lines.last_index(id) >= 0 and InternalRead.label(id).is_empty()
+
+
+func latest(candidates: Dictionary) -> String:
+	return _lines.latest(candidates)
+
+
+func line_positions(node: String, step: String) -> PackedInt32Array:
+	return _lines.positions(node, step)
+
+
+func favorite_positions(marks: Dictionary) -> Variant:
+	return _lines.favorite_positions(marks)
 
 
 func has_node_checkpoint(id: String) -> bool:
@@ -50,17 +63,16 @@ func note(reference: Dictionary, view: Dictionary, expected_source_sha: String) 
 	elif var_to_bytes(checkpoint).size() > MAX_CHECKPOINT_BYTES:
 		checkpoint = {}
 	var row := {"id": id, "node_id": node, "step": step,
-		"speaker": view.get("speaker", ""), "text": view.text, "checkpoint": checkpoint}
+		"speaker": view.get("speaker", ""), "text": view.text, "checkpoint": checkpoint.duplicate(true)}
 	if internal:
 		row["internal_source"] = source.duplicate(false)
 	var index := _rows.size()
 	if not _rows.append(row):
 		return false
 	_ids[id] = index
+	_lines.add(row, index)
 	if internal:
 		_internal_lines[identity] = true
-	else:
-		_nodes[node] = true
 	if not checkpoint.is_empty() and not _first_by_node.has(node):
 		_first_by_node[node] = index
 	_dirty = true
@@ -73,6 +85,17 @@ func entry(index: int) -> Dictionary:
 		return {}
 	return {"id": row.id, "node_id": row.node_id, "step": row.step, "speaker": row.speaker, "text": row.text,
 		"can_jump": not row.checkpoint.is_empty()}
+
+
+func contains(id: String) -> bool:
+	return _ids.has(id)
+
+
+func line_reference(id: String) -> Dictionary:
+	var row := _rows.row(_ids.get(id, -1))
+	if row.get("id") != id:
+		return {}
+	return {"source": "Prelude", "scene": row.node_id.trim_prefix("Prelude:"), "step": row.step}
 
 
 func line_checkpoint(id: String, expected_source_sha: String, for_voice := false) -> Dictionary:
@@ -92,7 +115,7 @@ func _checkpoint(row: Dictionary, node: String, expected_source_sha: String, for
 	if row.get("node_id") != node or not _matches(saved, node, row.get("step", ""), expected_source_sha):
 		return {}
 	if for_voice:
-		return {"reference": saved.reference, "identity": saved.identity, "audio": saved.get("audio", {})}
+		return {"reference": saved.reference, "identity": saved.identity, "audio": saved.get("audio", {})}.duplicate(true)
 	return saved.duplicate(true)
 
 
@@ -120,13 +143,17 @@ func load_records(picture_sources: Dictionary) -> bool:
 	var saved := Storage.read(KEY, _mode)
 	if saved.is_empty():
 		return not Storage.has_revision(KEY, _mode)
+	return _restore_records(saved, picture_sources)
+
+
+func _restore_records(saved: Dictionary, picture_sources: Dictionary) -> bool:
 	if saved.get("schema") != SCHEMA:
 		return false
 	var archive: RefCounted = Rows.open(saved.get("rows"))
 	if archive == null:
 		return false
 	var ids := {}
-	var nodes := {}
+	var lines := LineIndex.new()
 	var first := {}
 	var internal_lines := {}
 	var rejected := []
@@ -138,8 +165,8 @@ func load_records(picture_sources: Dictionary) -> bool:
 		var has_fields: bool = (node is String and id is String and not ids.has(id)
 			and row.get("step") is String and row.get("speaker") is String and row.get("text") is String
 			and not row.text.is_empty() and row.get("checkpoint") is Dictionary)
-		var address: Variant = JSON.parse_string(id) if has_fields else null
-		if not address is Array or address.size() != 4 or address[2] != node or address[3] != row.step \
+		var address := LineIndex.identity(id) if has_fields else []
+		if address.is_empty() or address[2] != node or address[3] != row.step \
 				or not address[0] is String or address[0].is_empty() or not address[1] is String or address[1].is_empty():
 			if not internal:
 				return false
@@ -152,13 +179,13 @@ func load_records(picture_sources: Dictionary) -> bool:
 				rejected.append(i)
 				continue
 			internal_lines[identity] = true
-			ids[id] = i
-			continue
-		if not picture_sources.has(node):
+		elif not picture_sources.has(node):
 			return false
+		# Count only admitted rows, including when older internal rows are
+		# dropped and the archive is compacted below.
+		lines.add(row, ids.size())
 		ids[id] = i
-		nodes[node] = true
-		if not first.has(node) and _matches(row.checkpoint, node, row.step, picture_sources[node]):
+		if not internal and not first.has(node) and _matches(row.checkpoint, node, row.step, picture_sources[node]):
 			first[node] = i
 	if not rejected.is_empty():
 		var usable := Rows.new()
@@ -179,7 +206,7 @@ func load_records(picture_sources: Dictionary) -> bool:
 	_rows = archive
 	_ids = ids
 	_internal_lines = internal_lines
-	_nodes = nodes
+	_lines = lines
 	_first_by_node = first
 	_dirty = false
 	return true

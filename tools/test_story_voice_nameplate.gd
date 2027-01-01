@@ -44,9 +44,6 @@ func _initialize() -> void:
 	for speaker: String in ["", "\u3000", "旁白"]:
 		if Text.visible_text("OT", literal, speaker, "OT:" + SCENE, "line-16") != literal:
 			failures += 1
-	reader.reading_note._question.free()
-	reader.reading_note._measure.free()
-	reader.reading_note.free()
 	controls._caption.free()
 	controls.free()
 	label.free()

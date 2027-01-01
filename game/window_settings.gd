@@ -4,6 +4,7 @@ signal persistence_failed
 
 const Domain := preload("res://formal/progress_domain.gd")
 const SETTINGS_PATH := Domain.PERSONAL_SETTINGS
+const FORMAL_MASTER_VOLUME := 80.0
 const DEFAULT_SIZE := Vector2i(1280, 960)
 const PREFERRED_SIZE := Vector2i(1440, 1080)
 const MINIMUM_SIZE := Vector2i(640, 480)
@@ -20,6 +21,43 @@ const PRESET_SIZES: Array[Vector2i] = [
 ]
 
 @export var use_progress_domain := false
+
+# The title can lose focus long before the player and its sliders exist.
+# Apply the same mute policy when either scene initializes, when focus
+# changes, and when the volume is edited or reloaded in the background.
+class MasterVolume:
+	var focused := true
+	var mute_unfocused := false
+	var _owns_mute := false
+
+	func configure(settings: ConfigFile, window: Window, formal: bool) -> void:
+		focused = DisplayServer.get_name() == "headless" or window.has_focus()
+		mute_unfocused = formal and not is_same(settings.get_value("formal_ui", "mute_unfocused", true), false)
+
+	func _quiet() -> bool:
+		return mute_unfocused and not focused and not Engine.has_meta(&"wingless_movie_recording")
+
+	func set_level(percent: float) -> void:
+		var quiet := _quiet()
+		_owns_mute = quiet and percent > 0
+		var bus := AudioServer.get_bus_index("Master")
+		AudioServer.set_bus_volume_db(bus, linear_to_db(maxf(percent / 100.0, 0.0001)))
+		AudioServer.set_bus_mute(bus, quiet or percent <= 0)
+
+	func focus_changed(active: bool) -> bool:
+		focused = active
+		var quiet := _quiet()
+		var bus := AudioServer.get_bus_index("Master")
+		if quiet and not AudioServer.is_bus_mute(bus):
+			_owns_mute = true
+			AudioServer.set_bus_mute(bus, true)
+		elif not quiet and _owns_mute:
+			_owns_mute = false
+			AudioServer.set_bus_mute(bus, false)
+		return quiet
+
+
+var master_audio := MasterVolume.new()
 
 @onready var _window: Window = get_window()
 @onready var _mode_option: OptionButton = $Card/WindowMode
@@ -236,10 +274,15 @@ func _settings_file() -> String:
 	return Domain.settings_path() if use_progress_domain else SETTINGS_PATH
 
 
+func _default_volume() -> float:
+	return FORMAL_MASTER_VOLUME if use_progress_domain else 100.0
+
+
 func _load_settings() -> void:
 	var settings := ConfigFile.new()
 	settings.load(_settings_file())
-	_volume.set_value_no_signal(read_master_volume(settings))
+	master_audio.configure(settings, _window, use_progress_domain)
+	_volume.set_value_no_signal(read_master_volume(settings, _default_volume()))
 	_apply_volume(_volume.value)
 	if _startup_windowed_size == Vector2i.ZERO:
 		_windowed_size = apply_startup_window(_window, settings)
@@ -247,18 +290,22 @@ func _load_settings() -> void:
 		_windowed_size = _startup_windowed_size
 
 
-static func read_master_volume(settings: ConfigFile) -> float:
-	return roundf(clampf(float(settings.get_value("audio", "master_volume", 100)), 0.0, 100.0))
+static func read_master_volume(settings: ConfigFile, fallback := 100.0) -> float:
+	var saved: Variant = settings.get_value("audio", "master_volume", fallback)
+	# Older hand-edited files may store a percentage as a numeric string.
+	if saved is String and saved.is_valid_float():
+		saved = saved.to_float()
+	if not (saved is int or saved is float) or not is_finite(float(saved)):
+		return fallback
+	return roundf(clampf(float(saved), 0.0, 100.0))
 
 
 static func apply_master_volume(value: float) -> void:
-	var bus := AudioServer.get_bus_index("Master")
-	AudioServer.set_bus_volume_db(bus, linear_to_db(maxf(value / 100.0, 0.0001)))
-	AudioServer.set_bus_mute(bus, value <= 0)
+	MasterVolume.new().set_level(value)
 
 
 func _apply_volume(value: float) -> void:
-	apply_master_volume(value)
+	master_audio.set_level(value)
 	$Card/VolumePercent.text = "%d%%" % roundi(value)
 
 
@@ -278,14 +325,15 @@ func _save_settings(explicit_display_change := false) -> void:
 	if result != OK and result != ERR_FILE_NOT_FOUND:
 		persistence_failed.emit()
 		return
-	var same_volume: bool = settings.get_value("audio", "master_volume", 100) == roundi(_volume.value)
+	var saved: Variant = settings.get_value("audio", "master_volume", _default_volume())
+	var same_volume: bool = (saved is int or saved is float) and saved == roundi(_volume.value)
 	if not settings.has_section("display"):
 		# Closing without adjusting a setting must not preempt legacy progress import.
 		if not explicit_display_change and same_volume:
 			return
-	elif same_volume and settings.get_value("display", "borderless", false) == _window.borderless \
-			and settings.get_value("display", "fullscreen", false) == fullscreen \
-			and settings.get_value("display", "windowed_size", DEFAULT_SIZE) == _windowed_size:
+	elif same_volume and is_same(settings.get_value("display", "borderless", false), _window.borderless) \
+			and is_same(settings.get_value("display", "fullscreen", false), fullscreen) \
+			and is_same(settings.get_value("display", "windowed_size", DEFAULT_SIZE), _windowed_size):
 		return
 	settings.set_value("audio", "master_volume", roundi(_volume.value))
 	settings.set_value("display", "fullscreen", fullscreen)

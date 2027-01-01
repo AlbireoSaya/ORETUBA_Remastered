@@ -1,4 +1,4 @@
-extends RefCounted
+extends "res://formal/flow_guide_path.gd"
 ## Evaluate the original main-story choice and guard instructions against a
 ## private state. The chapter bank supplies the first displayed frame only.
 const Paths := preload("res://formal/data_paths.gd")
@@ -6,17 +6,37 @@ const Controls := preload("res://formal/controls.gd")
 const Navigation := preload("res://formal/vendor/flow_navigation.gd")
 const Execution := preload("res://formal/vendor/execution_store.gd")
 const Joint := "OT:s04_05i.sob"
-const R_MENU := "OTR:s03c_01d.tob@host-otr.ai_choice_01d"
 
-# enter, resolve, choose and _jump read the same immutable scene several times.
-# Keep one scene, never the entire execution tree or another player's state.
+# The source and the destination alternate during branch validation.
+# Keep just this pair of validated scenes for one manifest and one plan.
 class BranchStore extends Execution:
 	var last := {}
+	var prior := {}
+
+	func open_manifest(path: String, text_root: String) -> bool:
+		last = {}
+		prior = {}
+		return super(path, text_root)
+
+	func _position(steps: Array, step_id: String) -> int:
+		# Only this private store can assume unmodified, unique step IDs.
+		# Most lookups check a scene entrance or its final jump.
+		if not steps.is_empty() and is_same(steps, last.get("steps")):
+			if steps[-1].id == step_id:
+				return steps.size() - 1
+			if steps[0].id == step_id:
+				return 0
+		return super(steps, step_id)
+
 	func load_scene(source: String, scene: String, revision := "") -> Dictionary:
 		if not revision.is_empty():
 			return super.load_scene(source,scene,revision)
+		last_error = ""
 		if last.get("source") != source or last.get("scene") != scene:
-			last = super.load_scene(source,scene)
+			var reuse: bool = prior.get("source") == source and prior.get("scene") == scene
+			var loaded := prior if reuse else super.load_scene(source, scene)
+			prior = last
+			last = loaded
 		return last
 
 var _store := BranchStore.new()
@@ -29,6 +49,13 @@ var _epoch := ""
 var _clock := 0
 
 func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, previous: Dictionary) -> Dictionary:
+	var job := prepare(atlas, guide, hero, profile, ticket, previous)
+	return job.run.call(null) if job.ok else job
+
+
+# Resolve the graph on its owner thread. Only the selected path, initial
+# state and the chapter ticket travel to the private script interpreter.
+func prepare(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, previous: Dictionary) -> Dictionary:
 	if atlas == null or guide == null or not atlas._entry_nodes.has(hero):
 		return _fail("无法核对个人线入口。")
 	var goal: String = atlas._entry_nodes[hero]
@@ -36,25 +63,43 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	if ticket.get("id") != goal or ticket.get("kind") != "bookmark" or not ticket.get("available",false) \
 			or runtime.get("product_id") != "main" or _node(runtime.get("reference",{})) != goal:
 		return _fail("无法读取该路线的正式章首。")
-	if not _store.open_manifest(Paths.manifest_path(),Paths.text_root()) or not _flow.load_catalog(Paths.flow_dir()) \
-			or not _control.configure(_store,_flow,Paths.flow_dir()).get("ok",false):
-		return _fail("正式剧本或分支表无法核对。")
-	_epoch = runtime.epoch
-	_flow.begin_epoch(_epoch)
-	var initial := _control.initial_state(profile)
+	# Every simulated entry makes its own state. Keep OT, OTR and R24's
+	# actual inputs, without copying unrelated read lists at every step.
+	# The resulting chapter still starts from the original verified ticket.
+	var branch_profile := {}
+	for key in ["ot_flags", "otr_flags", "ot_mode", "opening_settings", "credits_presentation",
+			preload("res://formal/flow_product_progress.gd").BANK]:
+		if profile.has(key):
+			branch_profile[key] = profile[key]
+	var initial := _control.initial_state(branch_profile)
 	var root: int = guide._root(initial.ot.flags)
 	var model = atlas._reachability
-	if model == null or root < 0 or model._states != guide._states:
+	if root < 0 or not guide.matches_model(model):
 		return _fail("当前进度与攻略资料不一致。")
 	var path := _solve(model,guide,root,hero,goal,previous)
 	if path.is_empty():
 		return _fail("小鸠线须先满足本篇三线的开放条件。" if hero=="kobato" else "当前进度下无法进入目标路线。")
+	# A method Callable alone doesn't keep its RefCounted target alive.
+	return {"ok": true, "runner": self, "run": _evaluate.bind(hero, goal, ticket.duplicate(true), initial, path)}
+
+
+func _evaluate(stop: Semaphore, hero: String, goal: String, ticket: Dictionary, initial: Dictionary, path: Array) -> Dictionary:
+	if stop != null and stop.try_wait():
+		return _fail("已取消。")
+	if not _store.open_manifest(Paths.manifest_path(),Paths.text_root()) or not _flow.load_catalog(Paths.flow_dir()) \
+			or not _control.configure(_store,_flow,Paths.flow_dir()).get("ok",false):
+		return _fail("正式剧本或分支表无法核对。")
+	var runtime: Dictionary = ticket.bookmark.runtime
+	_epoch = runtime.epoch
+	_flow.begin_epoch(_epoch)
 	_source = runtime.state
 	_clock = 0
 	_accepted.clear()
 	_choices.clear()
 	var state := initial.duplicate(true)
 	for edge: Dictionary in path:
+		if stop != null and stop.try_wait():
+			return _fail("已取消。")
 		_clock += 1
 		var check := _advance(edge,state)
 		if check.get("kind") != "jump" or _node(check.get("target",{})) != edge.to:
@@ -65,48 +110,9 @@ func plan(atlas, guide, hero: String, profile: Dictionary, ticket: Dictionary, p
 	var clean := _bind_entry(runtime,state,initial)
 	if clean.is_empty():
 		return _fail("无法核对目标路线的章节状态。")
-	var prepared := ticket.duplicate(true)
-	prepared.bookmark.runtime.state = clean
-	return {"ok":true,"hero":hero,"id":goal,"row":prepared,"choices":_choices.duplicate(),
+	ticket.bookmark.runtime.state = clean
+	return {"ok":true,"hero":hero,"id":goal,"row":ticket,"choices":_choices.duplicate(),
 		"proofs":_accepted.duplicate(true),"steps":path.size()}
-
-# First cover the most compatible menus in a winning prefix. Break ties
-# by keeping existing choices, then by the shortest transition count. The
-# next state index always decreases and the graph has no cycles.
-static func _solve(graph, guide, root: int, hero: String, goal: String, previous: Dictionary) -> Array:
-	var cost := {}
-	var paths := {}
-	var bit: int = 1 << graph._routes.find(hero)
-	for i in range(root+1):
-		if (guide._endings[i] & bit) == 0:
-			continue
-		var record: Array = graph._states[i]
-		var node: String = graph._chapters[int(record[0])]
-		if node == goal:
-			cost[i] = 0
-			continue
-		for arc: Array in record[2]:
-			var j := int(arc[0])
-			if not cost.has(j):
-				continue
-			var menu: String = graph.menus[int(arc[1])] if arc[1] >= 0 else ""
-			if menu == R_MENU and hero != "ai":
-				continue
-			var row := "row-%d" % int(arc[2]) if arc[1] >= 0 else ""
-			var score: int = cost[j]+1
-			if not menu.is_empty():
-				score -= (graph.menus.size()+1)*graph._states.size()
-			if not menu.is_empty() and previous.has(menu) and previous[menu] != row:
-				score += graph._states.size()
-			if cost.has(i) and cost[i] <= score:
-				continue
-			cost[i] = score
-			paths[i] = {"from":node,"to":graph._chapters[int(graph._states[j][0])],"next":j,"menu":menu,"row":row}
-	var path: Array = []
-	while paths.has(root):
-		path.append(paths[root])
-		root = paths[root].next
-	return path
 
 func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:
 	var scene := str(edge.from).trim_prefix("OT:")
@@ -143,6 +149,8 @@ func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:
 			state.otr[key] = _source.otr[key]
 	if scene == "s04_06j1.sob" and _control._is_r_active(state,_epoch):
 		var capture := _store.step_at(module,"r-aya-capture-06j1-104")
+		if capture.is_empty():
+			return {}
 		var head := _control.resolve(ref,capture,state,_epoch,visit)
 		if head.get("kind") != "continue":
 			return head
@@ -150,6 +158,8 @@ func _advance(edge: Dictionary, state: Dictionary) -> Dictionary:
 	var result := _control.resolve(ref,tail,state,_epoch,visit)
 	if result.get("kind") == "jump" and result.target.scene == "s03c_04c.tob" and state.otr.has("active_04c"):
 		var r_scene := _store.load_scene("OTR",result.target.scene)
+		if r_scene.is_empty():
+			return {}
 		var bridge := _store.step_at(r_scene,r_scene.entry)
 		if bridge.get("resolver") != "otr.ai_04c_canonical_body" or bridge.args.native_entry_at != state.otr.active_04c.offset:
 			return {}
@@ -182,7 +192,11 @@ func _aya_menu(edge: Dictionary, state: Dictionary, ref: Dictionary, tail: Dicti
 		return {}
 	var r: Dictionary = _source.otr
 	var scene := _store.load_scene("OTR","s03c_01d.tob")
+	if scene.is_empty():
+		return {}
 	var step := _store.step_at(scene,"host-otr.ai_choice_01d")
+	if step.is_empty():
+		return {}
 	var at := {"source":"OTR","scene":scene.scene,"step":step.id}
 	var input := state.duplicate(true)
 	for key: String in ["owner","handoff","common_choices"]:
@@ -193,6 +207,8 @@ func _aya_menu(edge: Dictionary, state: Dictionary, ref: Dictionary, tail: Dicti
 	if submit.get("kind") != "jump" or submit.state.otr.r_01d != r.r_01d or submit.target.scene != "s03c_01d1.tob":
 		return {}
 	var donor := _store.load_scene("OTR",submit.target.scene)
+	if donor.is_empty():
+		return {}
 	var end: Dictionary = donor.steps[-1]
 	return _control._r_rejoin({"source":"OTR","scene":donor.scene},end,submit.state)
 
@@ -233,24 +249,3 @@ static func _node(ref: Dictionary) -> String:
 
 static func _fail(reason: String, evidence := []) -> Dictionary:
 	return {"ok":false,"message":reason,"evidence":evidence}
-
-
-
-
-# The guide and the atlas are bound to the same source table. A preview
-# cannot enter the story. Run the expensive command interpreter only for
-# a player-confirmed start, then require an exact match with this path.
-static func project_choices(atlas,guide,hero:String,flags:Dictionary,previous:Dictionary)->Dictionary:
-	var failure:={"ok":false,"message":"这条路线在当前进度下不可用。"}
-	var root:int=guide._root(flags)
-	var model=atlas._reachability
-	var goal:String=atlas._entry_nodes.get(hero,"")
-	if root<0 or model==null or goal.is_empty() or model._states!=guide._states:return failure
-	var path:=_solve(model,guide,root,hero,goal,previous)
-	if path.is_empty() or path[-1].to!=goal:return failure
-	var choices:={}
-	for edge:Dictionary in path:
-		if edge.menu=="":continue
-		if choices.has(edge.menu):return failure
-		choices[edge.menu]=edge.row
-	return {"ok":true,"hero":hero,"id":goal,"choices":choices,"steps":path.size()}

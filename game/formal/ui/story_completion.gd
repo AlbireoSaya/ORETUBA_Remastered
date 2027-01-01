@@ -21,7 +21,8 @@ var _terminal:=""
 var _route_page:=""
 var _heading:=""
 var _ota_return:={}
-var _last_music:=""
+var _music_path := ""
+var _music_id := ""
 var _started:=""
 var _stamp:=""
 var _return_menu:Dictionary={}
@@ -60,28 +61,49 @@ func observe_action(state:Dictionary,action:Dictionary) -> void:
 
 
 
+static func _viewed_film(state: Dictionary, reply: Dictionary) -> String:
+	if not is_same(reply.get("state"), "ended") or not is_same(reply.get("did_start"), true) \
+			or not is_same(reply.get("released"), true):
+		return ""
+	# Match the request that supplied Presentation._identity. A released
+	# decoder alone cannot establish which film the player just saw.
+	var action: Dictionary = state.get("action", state)
+	var media: Variant
+	match action.get("command"):
+		"video.play", "movie.play", "movie.start":
+			media = action.get("media")
+		"control.service":
+			media = action.get("args", {}).get("adapter_media")
+	if not media is Dictionary or not media.get("asset_key") is String \
+			or not is_same(media.asset_key, reply.get("asset_key")) \
+			or not is_same(media.get("use_id"), reply.get("use_id")):
+		return ""
+	return media.asset_key
+
+
 func observe_receipt(state:Dictionary,reply:Dictionary) -> void:
-	if not _host._playing or _host._replay_projection_active():return
+	if not _host._playing or not is_same(reply.get("ok"), true):return
 	var music:String=_host._presentation._audio_paths.get("bgm","")
-	var check_music:bool=not music.is_empty() and music!=_last_music and _host._presentation._audio.has("bgm") \
+	# Only the filename is stable across a profile load. Consult the
+	# current progress even when the same recording is still playing.
+	if music != _music_path:
+		_music_path = music
+		_music_id = music.get_file().get_basename()
+	var check_music:bool=not _music_id.is_empty() and not _host._session.heard_music(_music_id) \
+			and _host._presentation._audio.has("bgm") \
 			and _host._presentation._audio.bgm.playing
-	var asset:=str(reply.get("asset_key",""))
-	var viewed:bool=reply.get("state")=="ended" and reply.get("did_start")==true and reply.get("released")==true and not asset.is_empty()
+	var asset := _viewed_film(state, reply) if reply.has("asset_key") else ""
+	var viewed := not asset.is_empty()
 	if not viewed and not check_music:return
-	if Storage.active_mode()!="personal":return
-	var progress:Dictionary=_host._session.profile()
+	if _host._replay_projection_active() or Storage.active_mode()!="personal":return
 	var changed:=false
 	if check_music:
-		_last_music=music
-		changed=L.mark(progress,L.HEARD,music.get_file().get_basename())
+		changed = _host._session.record_gallery_media(L.HEARD, _music_id)
 	if viewed:
-		for key:String in L.data().get("films",{}):
-			var row:=L.film(key)
-			if row.key!=asset:continue
-			if key in L.PEOPLE and L.match_cue(_host._reference(state),reply)!=key:continue
-			changed=L.mark(progress,L.SEEN,key) or changed
+		var key := L.film_for_receipt(_host._reference(state), reply)
+		if not key.is_empty():
+			changed = _host._session.record_gallery_media(L.SEEN, key) or changed
 	if changed:
-		_host._session.load_profile(progress)
 		_host._profile_dirty=true
 
 func _end_reading() -> void:

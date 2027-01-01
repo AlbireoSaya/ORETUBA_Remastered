@@ -23,7 +23,6 @@ var _auto_choice := ""
 var _failed_auto := ""
 var _auto_retry_ms := 0
 var _pending := {}
-var _mute_owner := false
 var _suppressed := {}
 var _was_focused := true
 var _saved_counter := 0
@@ -56,6 +55,7 @@ const Output = preload("res://system/visual_options.gd")
 func bind_player(interface) -> void:
 	ui = interface
 	host = ui.host
+	_was_focused = host._settings.master_audio.focused
 	motion = Motion.new()
 	add_child(motion)
 	motion.host = host
@@ -119,9 +119,7 @@ func resume_storage_settings() -> void:
 	host._open_slots(page.mode)
 	if host._overlay == host._slots:
 		_capture = page.capture
-		ui.storage._switch_bank(page.bank)
-		ui.storage._selected = clampi(page.index,0,ui.storage._limit()-1)
-		ui.storage._render_page()
+		ui.storage._switch_bank(page.bank, page.index)
 		ui.storage.focus_selected_row()
 
 func _restore_position() -> void:
@@ -157,6 +155,8 @@ func _show_pointer() -> void:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 func _exit_tree() -> void:
+	# A frame callback from this player must never choose a slot after exit.
+	_pending.clear()
 	_resume_draws()
 	_show_pointer()
 
@@ -170,12 +170,13 @@ func _resume_draws(_event: InputEvent = null) -> void:
 		OS.low_processor_usage_mode = false
 
 
-# Only the static seven-button title can let Godot skip unchanged frames.
+# The static title and its settled flow chart can skip unchanged frames.
 # Keep ticking at the configured rate. Loading rings use shader TIME, and
 # captures, transitions and title paintings require actual draw callbacks.
 func _title_draws(now: int) -> void:
 	if host._playing or not host._title_data_initialized or not host._available \
-			or host._overlay != null or host._confirm.visible or host._progress_modes.busy \
+			or (host._overlay != null and (host._overlay != host._navigation or not host._navigation.can_idle_flow())) \
+			or host._confirm.visible or host._progress_modes.busy \
 			or not ui.artwork.is_visible_in_tree() or not host._motion_bridge._title_id.is_empty() \
 			or host._quick_load_owner != 0 or ui.pending_quick_load != null \
 			or host.has_node("SystemSheet") or get_window().has_meta(&"wingless_maker") \
@@ -330,15 +331,15 @@ func prepare_domain_audio() -> void:
 	write_settings({})
 
 func _ensure_master_key(value: float) -> void:
-	# Both display adapters compare a missing volume to the old 100% default.
-	# Their slider handler runs first. Only fill the missing record, preserving
+	# Older display adapters compare a missing volume to the 100% default.
+	# The slider handler runs first. Only fill the missing record, preserving
 	# live window geometry and any other changes already written by the adapter.
 	_sync_retry_domain()
 	_retry_default_volume = false
 	var percent := roundi(value)
 	if percent!=100 and not _retry_values.has("audio"): return
 	var cfg := ConfigFile.new()
-	if cfg.load(_retry_domain)==OK and cfg.has_section_key("audio","master_volume") and cfg.get_value("audio","master_volume")==percent:
+	if cfg.load(_retry_domain) == OK and is_same(cfg.get_value("audio", "master_volume", -1), percent):
 		if _retry_values.has("audio"):
 			_retry_values.audio.erase("master_volume")
 			if _retry_values.audio.is_empty(): _retry_values.erase("audio")
@@ -404,7 +405,9 @@ func _retry_settings(domain: String) -> void:
 		return
 	if _retry_window:
 		_retry_window = false
-		host._settings._save_settings()
+		# A manual retry must also save a first display change when the
+		# existing master volume already matches the slider.
+		host._settings._save_settings(true)
 	if _retry_default_volume or not _retry_values.is_empty(): write_settings({})
 	if _retry_values.is_empty() and not _retry_window and not _retry_default_volume:
 		ui._show_feedback("设置已保存",false,["设置已保存","当前偏好已更新","check"])
@@ -417,7 +420,9 @@ func _refresh_window_controls() -> void:
 func _on_setting(key: String,_value: Variant) -> void:
 	if key=="window_mode":
 		_refresh_window_controls.call_deferred()
-	if key in ["vsync","frame_cap","mute_unfocused","aspect","movie_fit","screen_shake","master_volume"]:
+	if key in ["mute_unfocused", "master_volume"]:
+		_update_mute()
+	elif key in ["vsync","frame_cap","aspect","movie_fit","screen_shake"]:
 		_apply_display()
 
 
@@ -438,10 +443,9 @@ func _notification(what: int) -> void:
 		NOTIFICATION_DISABLED, NOTIFICATION_PAUSED, NOTIFICATION_APPLICATION_PAUSED, \
 				NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_WM_WINDOW_FOCUS_IN, NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 			_resume_draws()
-	if what == NOTIFICATION_DISABLED:
-		# A modal can pause input processing until after the physical release.
-		for source in _skip_holds.keys():
-			_retire_skip(source,false)
+	if what == NOTIFICATION_DISABLED or what == NOTIFICATION_PAUSED or what == NOTIFICATION_APPLICATION_PAUSED:
+		# A modal or app pause can keep us from seeing the physical release.
+		cancel_held_input()
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		_skip_holds.clear()
 		_suppressed.clear()
@@ -455,14 +459,9 @@ func _notification(what: int) -> void:
 func _update_mute() -> void:
 	if ui == null or ui.values.is_empty():
 		return
-	var mute: bool = ui.values.mute_unfocused and not _was_focused and not Engine.has_meta(&"wingless_movie_recording")
-	var bus := AudioServer.get_bus_index("Master")
-	if mute and not AudioServer.is_bus_mute(bus):
-		_mute_owner = true
-		AudioServer.set_bus_mute(bus,true)
-	elif not mute and _mute_owner:
-		AudioServer.set_bus_mute(bus,float(ui.values.master_volume)<=0)
-		_mute_owner = false
+	var master = host._settings.master_audio
+	master.mute_unfocused = ui.values.mute_unfocused
+	var mute: bool = master.focus_changed(_was_focused)
 	if mute and is_instance_valid(ui.preferences):
 		ui.preferences._audition.stop()
 	FX.sync_mix()
@@ -480,15 +479,8 @@ static func _bank_key(bank: int,i: int) -> String:
 	return Store.QUICK_KEY if i == 0 else "quick-%02d" % (i+1)
 
 
-static func _stamp(record: Dictionary) -> int:
-	if record.get("saved_msec") is int:
-		return record.saved_msec
-	if record.get("time") is String and record.time.length() >= 19:
-		return Time.get_unix_time_from_datetime_string(record.time)*1000 - Time.get_time_zone_from_system().bias*60000
-	return FileAccess.get_modified_time(record.path)*1000
-
-
 const TitleProgress = preload("res://formal/title_opening_progress.gd")
+const Ranking = preload("res://fast/ranking.gd")
 
 func _pick(banks: Array,write: bool,all_quick := false) -> String:
 	var view:=Store.DirectoryView.new()
@@ -496,41 +488,29 @@ func _pick(banks: Array,write: bool,all_quick := false) -> String:
 	var keys:Variant=null if write else TitleProgress.ranking_keys("",roster)
 	if keys==null:roster.clear()
 	var pending:=PackedStringArray()
-	var selected := ""
-	var best := 0
-	var ranked: Array[Dictionary] = []
 	for bank: int in banks:
 		var count := 120 if bank == 0 else (12 if all_quick else quick_capacity()) if bank == 1 else 6
 		for i in count:
 			var key := _bank_key(bank,i)
-			if not write:
-				if keys != null and not keys.has(key.to_lower()):
-					continue
-				pending.append(key)
+			if keys != null and not keys.has(key.to_lower()):
 				continue
-			var entry := Store.view_record(view,key,"",false)
-			if entry.is_empty():
-				if write and not Store.view_exists(view,key) and not Store.slot_marks(key).get("protected",false):
-					return key
-				continue
-			if write and (entry.get("protected",false) or entry.get("damaged_peer",false)):
-				continue
-			var stamp := _stamp(entry)
-			if selected.is_empty() or (stamp < best if write else stamp > best):
-				best = stamp
-				selected = key
-	# Verify the top contenders only. A damaged newest generation may lose
-	# its position to another slot once its readable backup is considered.
-	if not pending.is_empty():
-		ranked=preload("res://fast/ranking.gd").new().ranked(pending,roster)
-	ranked.sort_custom(func(a: Dictionary,b: Dictionary) -> bool: return a.cap>b.cap)
-	for item in ranked:
-		if not selected.is_empty() and item.cap<=best:
-			break
-		var actual := Store.metadata(item.key,"",false)
-		if not actual.is_empty() and (selected.is_empty() or _stamp(actual)>best):
-			selected = item.key
-			best = _stamp(actual)
+			# A free cell always wins. Avoid decoding every preceding save
+			# just to fill the next empty slot in a rotating bank.
+			if write and not Store.view_exists(view, key) and not Store.slot_marks(key).get("protected", false):
+				return key
+			pending.append(key)
+	if not write:
+		return Ranking.new().latest(pending, roster)
+	var selected := ""
+	var best := 0
+	for key in pending:
+		var entry := Store.view_record(view, key, "", false)
+		if entry.is_empty() or entry.get("protected", false) or entry.get("damaged_peer", false):
+			continue
+		var stamp := Ranking._stamp(entry)
+		if selected.is_empty() or stamp < best:
+			selected = key
+			best = stamp
 	return selected
 
 
@@ -589,9 +569,7 @@ func load_latest() -> void:
 	if host._overlay == host._slots:
 		var bank := 2 if key.begins_with("auto-") else 1 if key.begins_with("quick") else 0
 		var index := maxi(0,key.get_slice("-",1).to_int()-1)
-		ui.storage._switch_bank(bank)
-		ui.storage._selected = clampi(index,0,ui.storage._limit()-1)
-		ui.storage._render_page()
+		ui.storage._switch_bank(bank, index)
 		ui.storage.focus_selected_row()
 		host._select_slot(key,true)
 
@@ -623,13 +601,18 @@ static func thumbnail_region(extent: Vector2i, framed: bool) -> Rect2i:
 	var inner := Vector2i(roundi(h*4./3.),roundi(h))
 	return Rect2i((extent-inner)/2,inner)
 
+func _can_draw_slot() -> bool:
+	return is_inside_tree() and RenderingServer.render_loop_enabled \
+			and DisplayServer.window_can_draw(get_window().get_window_id())
+
+
 func capture_slot() -> void:
 	# A confirmed quick save already captured the scene before its modal.
 	# The last drawn frame here would still contain the prompt.
 	if _quick_approved:
 		return
 	_capture = PackedByteArray()
-	if not host._playing or not ui.values.thumbnail or DisplayServer.get_name() == "headless":
+	if not host._playing or not ui.values.thumbnail or not _can_draw_slot():
 		return
 	# Render once without swapping buffers when a receipt or quick menu
 	# covers the story. Preserve the live UI's focus, timer and animation.
@@ -673,8 +656,6 @@ func enrich(key: String,summary: Dictionary) -> void:
 		var chapter: String = host._navigation._history.chapter_title(host._node_id(ref))
 		if not chapter.is_empty():
 			summary["chapter_title"] = chapter.left(110)
-	if key.begins_with("auto-"):
-		capture_slot()
 	if ui.values.thumbnail and not _capture.is_empty():
 		summary["thumbnail"] = _capture
 
@@ -705,15 +686,26 @@ func _auto_state(state: Dictionary) -> void:
 		_autosave(_pending)
 
 
+func _owns_autosave(ticket: Dictionary) -> bool:
+	return not ticket.is_empty() and is_same(ticket, _pending) and is_inside_tree() and not is_queued_for_deletion() \
+			and is_instance_valid(host) and not host.is_queued_for_deletion() \
+			and is_instance_valid(ui) and not ui.is_queued_for_deletion()
+
+
 func _autosave(ticket: Dictionary) -> void:
-	if DisplayServer.get_name() != "headless":
+	# A minimized window or a suspended renderer may never submit a frame.
+	# Save progress without a thumbnail instead of waiting for an old image.
+	var wait_for_draw := _can_draw_slot()
+	if wait_for_draw:
 		await RenderingServer.frame_post_draw
+		if not _owns_autosave(ticket):
+			return
 		# Never request a clean redraw from inside another draw.
 		if _capturing or ui.feedback.is_visible_in_tree() or ui.sidebar.is_visible_in_tree():
 			await get_tree().process_frame
 	else:
 		await get_tree().process_frame
-	if ticket.is_empty() or not is_same(ticket,_pending) or not is_same(ticket.state,host._state) or ticket.mode != Store.active_mode():
+	if not _owns_autosave(ticket) or not is_same(ticket.state,host._state) or ticket.mode != Store.active_mode():
 		return
 	if not ui.can_save() or not host._slot_access_allowed("save") or host._restoring or host._prelude_restore_pending:
 		return
@@ -732,6 +724,10 @@ func _autosave(ticket: Dictionary) -> void:
 	host._storage_busy = true
 	var label:={"scene":ticket.scene,"choice":ticket.choice}
 	var complete:=_autosave_result.bind(label,event_id,again,key)
+	if wait_for_draw:
+		capture_slot()
+	else:
+		_capture = PackedByteArray()
 	var result:Dictionary=host._write_slot(key,host._bookmark(),{},complete)
 	host._storage_busy = false
 	if result.status!="posting":complete.call(result)
@@ -888,7 +884,9 @@ func consume(event: InputEvent) -> bool:
 		return false
 	if host._cinema_owns_input() or not host._opening_handoff.is_empty() or host._completion.visible:
 		return false
-	if event is InputEventKey and event.keycode == KEY_F1 and event.pressed and not event.echo:
+	if (event is InputEventKey or event is InputEventJoypadButton) and not Bindings.shortcut_event(event):
+		return false
+	if event is InputEventKey and event.keycode == KEY_F1 and event.pressed and not event.echo and not event.is_canceled():
 		if host._overlay != host._navigation or not host._navigation.has_confirmation():
 			help_page()
 		return true
@@ -897,7 +895,7 @@ func consume(event: InputEvent) -> bool:
 		var device_name := "keyboard" if event is InputEventKey else "gamepad"
 		var value: int = event.keycode if event is InputEventKey else event.button_index
 		var command: int = ui.values.bindings[device_name].find(value)
-		if command in [10,11] and not (event is InputEventKey and (event.alt_pressed or event.meta_pressed or event.ctrl_pressed)):
+		if command in [10,11]:
 			if event.is_pressed() and not event.is_echo() and not event.is_canceled():
 				_quick_from_grid("save" if command==10 else "load")
 			return true
@@ -912,7 +910,7 @@ func consume(event: InputEvent) -> bool:
 	var device := "keyboard" if keyboard else "gamepad"
 	var bindings: Array = ui.values.bindings[device]
 	var index := bindings.find(code)
-	if index == 17 and event.is_pressed() and not event.is_echo():
+	if index == 17 and event.is_pressed() and not event.is_echo() and not event.is_canceled():
 		host._settings._select_mode(0 if host._settings._is_fullscreen() else 1)
 		return true
 	if not host._playing or host._state.get("kind") not in ["line","choice"] or not host._chapter_skip_menu.is_empty():
@@ -920,8 +918,6 @@ func consume(event: InputEvent) -> bool:
 	if index==0 and host._state.kind=="choice" and ui.reader.pending_choice():
 		# The reader owns the complete gesture until its last prompt page.
 		# Forward releases as well so no event can select the revealed choice.
-		return false
-	if keyboard and (event.alt_pressed or event.meta_pressed or (event.ctrl_pressed and code != KEY_CTRL)):
 		return false
 	if keyboard and host._state.has("np_r10_sha256") and code in [KEY_F7,KEY_F8]:
 		return false
@@ -988,6 +984,20 @@ func _forward_skip(source: InputEvent) -> void:
 	host._input(key)
 	_redirect = false
 
+func cancel_held_input() -> void:
+	_suppressed.clear()
+	for source: Vector3i in _skip_holds.keys():
+		_retire_skip(source, false)
+
+
+func release_joypad(device: int) -> void:
+	# Disconnects may arrive without a matching button-up. Negative button
+	# IDs distinguish controllers from remapped keys on the same device.
+	for id: Vector3i in _skip_holds.keys():
+		if id.x == device and id.y < 0:
+			_retire_skip(id, false)
+
+
 func _release_skip(event: InputEvent) -> bool:
 	if _redirect or _skip_holds.is_empty() or (event.is_pressed() and not event.is_canceled()):
 		return false
@@ -1008,6 +1018,7 @@ func _retire_skip(id: Vector3i, dispatch: bool) -> void:
 	# Early-returning owners may have consumed Ctrl before modifier cleanup.
 	# Only retire this synthetic device, never a physical modifier.
 	var side := Vector2i(key.device,key.location)
+	host._held_gestures.erase(host._physical_gesture(key))
 	host._force_skip_keys.erase(side)
 	host._np_fast_input.erase(side)
 	host._chapter_modifier_keys.erase("%d:%d"%[key.device,key.location])

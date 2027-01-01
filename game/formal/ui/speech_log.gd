@@ -4,17 +4,19 @@ extends "res://dialogue/speech_log.gd"
 signal jump_requested(id: String)
 signal voice_requested(id: String, speaker: String)
 const SpeakerDisplay := preload("res://formal/speaker_display.gd")
+const FavoriteCandidates := preload("res://formal/favorite_candidates.gd")
 const WINDOW := 32
 const STEP := 16
 const BACKGROUND_ROWS_PER_FRAME := 4
 var first := 0
 var total := 0
 var read_row: Callable
+var _brief_row: Callable
 var older: Button
 var newer: Button
 var notice: Label
 var _has_voice: Callable
-var _voice := AudioStreamPlayer.new()
+@onready var _voice := AudioStreamPlayer.new()
 var _window: Dictionary = {}
 
 var search: LineEdit
@@ -22,7 +24,12 @@ var people: OptionButton
 var all_tab: Button
 var favorites_tab: Button
 var _favorites_only := false
+var _find_favorites: Callable
+var _prelude_prefix := 0
+var _candidates: Variant
+var _pending_favorites: FavoriteCandidates
 var _person := ""
+var _query := ""
 var _full_count := 0
 var _matched := PackedInt32Array()
 var _scanning := false
@@ -101,6 +108,7 @@ func _ready() -> void:
 		if not is_visible_in_tree():
 			stop_voice()
 			_filter_timer.stop()
+			_pending_favorites = null
 			set_process(false))
 	set_process(false)
 
@@ -108,9 +116,9 @@ func _ready() -> void:
 func _button(id: String,caption: String,bounds: Rect2,action: Callable,kind := "normal") -> Button:
 	var button := Button.new()
 	button.name = id
-	button.text = caption
 	add_child(button)
 	H.button(button,kind,22)
+	button.text = caption
 	H.rect(button,bounds.position.x,bounds.position.y,bounds.size.x,bounds.size.y)
 	button.pressed.connect(action)
 	button.mouse_entered.connect(hover_requested.emit)
@@ -122,21 +130,29 @@ func _turn(delta: int) -> void:
 	_fill_window(clampi(first + delta,0,maxi(0,total-WINDOW)),delta<0)
 
 
-func open_history(count: int,provider: Callable,has_voice := Callable()) -> void:
+func open_history(count: int, provider: Callable, has_voice := Callable(), find_favorites := Callable(),
+		brief := Callable()) -> void:
 	if hub != null:
 		set_meta("wheel_scale",hub.wheel_scale())
 	var album:bool=hub!=null and hub.ui._history_from_gallery
 	_full_count = count
 	read_row = provider
+	_brief_row = brief
+	_find_favorites = find_favorites
+	_prelude_prefix = 0
 	if album:
 		# The two archives have independent row indices and age gates. Merge
 		# providers only for the title's read-only gallery, never live playback.
 		var nav=hub.host._navigation
 		var earlier:int=nav._history.prelude_log_size()
 		if earlier>0:
+			_prelude_prefix = earlier
 			_full_count+=earlier
 			read_row=func(i:int)->Dictionary:
 				return nav._age_log_row(i,true) if i<earlier else provider.call(i-earlier)
+			if brief.is_valid():
+				_brief_row = func(i: int) -> Dictionary:
+					return nav._age_log_row(i, true, true) if i < earlier else brief.call(i - earlier)
 	_has_voice = has_voice
 	_names.clear()
 	_name_scan = _full_count-1
@@ -170,18 +186,23 @@ func _start_filter() -> void:
 	_stop_scroll()
 	_drop_window()
 	_matched.clear()
-	_scanning = _favorites_only or not _person.is_empty() or not search.text.strip_edges().is_empty()
-	_scan_index = _full_count - 1
+	_query = search.text.strip_edges()
+	_scanning = _favorites_only or not _person.is_empty() or not _query.is_empty()
+	_candidates = null
+	_pending_favorites = null
+	if _favorites_only and hub != null and _find_favorites.is_valid():
+		var marks: Dictionary = hub.ui.favorites
+		if FavoriteCandidates.needs_batches(marks):
+			_pending_favorites = FavoriteCandidates.new(marks, _find_favorites.bind(_prelude_prefix))
+		else:
+			_candidates = _find_favorites.call(marks, _prelude_prefix)
+	_scan_index = (_full_count if _candidates == null else _candidates.size()) - 1
 	total = 0 if _scanning else _full_count
 	notice.text = "正在查找…" if _scanning else "%d 句" % total
 	_empty.text = "" if _scanning or total > 0 else "还没有已读台词。"
 	_empty.get_node("EmptyArchive").visible=not _empty.text.is_empty()
 	_fill_window(maxi(0,total-WINDOW))
 	set_process(true)
-
-
-func _filtered() -> bool:
-	return _favorites_only or not _person.is_empty() or not search.text.strip_edges().is_empty()
 
 
 func _speaker(entry: Dictionary) -> String:
@@ -196,13 +217,26 @@ func _is_favorite(entry: Dictionary) -> bool:
 func _scan_rows() -> void:
 	# Query only through the age-filtered provider. Avoid loading the complete archive
 	# or building its UI in one frame, including when searching older saves.
+	if not _filter_timer.is_stopped():
+		return
+	# Only text searches and rendered rows need dialogue formatting and
+	# chapter titles. Both providers verify the current age mode and script.
+	var provider := _brief_row if _brief_row.is_valid() and (not _scanning or _query.is_empty()) else read_row
 	var deadline := Time.get_ticks_usec()+3500
-	var query := search.text.strip_edges()
+	if _pending_favorites != null:
+		if not _pending_favorites.advance(deadline):
+			return
+		_candidates = _pending_favorites.rows
+		_pending_favorites = null
+		if _candidates != null:
+			_scan_index = _candidates.size() - 1
 	while Time.get_ticks_usec() < deadline and (_scanning or _name_scan >= 0):
 		var index := _scan_index if _scanning else _name_scan
 		if index < 0:
 			break
-		var entry: Dictionary = read_row.call(index)
+		if _scanning and _candidates != null:
+			index = _candidates[index]
+		var entry: Dictionary = provider.call(index)
 		var who := _speaker(entry)
 		if not _names.has(who) and entry.has("id"):
 			_names[who] = true
@@ -210,7 +244,10 @@ func _scan_rows() -> void:
 		if _name_scan == index:
 			_name_scan -= 1
 		if _scanning:
-			if (not _favorites_only or _is_favorite(entry)) and (_person.is_empty() or who == _person) and (query.is_empty() or who.findn(query) >= 0 or str(entry.get("title","")).findn(query)>=0 or str(entry.get("text","")).findn(query) >= 0):
+			if entry.has("id") and (not _favorites_only or _is_favorite(entry)) \
+					and (_person.is_empty() or who == _person) \
+					and (_query.is_empty() or who.findn(_query) >= 0 or str(entry.get("title","")).findn(_query) >= 0 \
+						or str(entry.get("text","")).findn(_query) >= 0):
 				_matched.append(index)
 			_scan_index -= 1
 	if _scanning and _scan_index < 0:
@@ -218,7 +255,7 @@ func _scan_rows() -> void:
 		_matched.reverse()
 		total = _matched.size()
 		notice.text = "%d 条台词" % total if total else ""
-		_empty.text = ("还没有收藏的台词。" if _favorites_only and query.is_empty() and _person.is_empty() else "没有符合条件的台词。") if total == 0 else ""
+		_empty.text = ("还没有收藏的台词。" if _favorites_only and _query.is_empty() and _person.is_empty() else "没有符合条件的台词。") if total == 0 else ""
 		_empty.get_node("EmptyArchive").visible=total==0
 		_fill_window(maxi(0,total-WINDOW))
 
@@ -315,30 +352,9 @@ func _populate_row(entry: Dictionary, row: Control) -> void:
 		H.button(star,"flat",20)
 		H.rect(star,1052,(row.size.y-46)/2,46,46)
 		star.set_meta("ui_tone","silent")
-		var refresh := func() -> void:
-			var on := _is_favorite(entry)
-			star.icon = H.icon("heart_filled" if on else "heart",23)
-			star.add_theme_color_override("icon_normal_color",Color("#bc694a") if on else H.INK)
-			star.tooltip_text = "取消收藏" if on else "收藏台词"
-			star.accessibility_name = star.tooltip_text
-		refresh.call()
-		star.focus_entered.connect(show_row.bind(row),CONNECT_DEFERRED)
-		var update := func() -> void:
-			if not is_instance_valid(star):
-				return
-			hub.ui.actions.set_selection(hub.ui.favorites.has(hub.ui._favorite_key()),hub.ui.mode)
-			refresh.call()
-			if _favorites_only and not _is_favorite(entry):
-				_start_filter()
-		star.pressed.connect(func() -> void:
-			if not hub.ui._progress_favorites.toggle(favorite_key):
-				hub.ui.favorite_failure(favorite_key,update)
-				return
-			if _is_favorite(entry):
-				hub.ui._show_feedback("已加入收藏",false,["已加入收藏","请在台词日志中查看","heart"])
-			else:
-				hub.ui.storage_feedback("已取消收藏")
-			update.call())
+		_set_favorite_icon(star, _is_favorite(entry))
+		star.focus_entered.connect(_focus_row.bind(star, row), CONNECT_DEFERRED)
+		star.pressed.connect(_toggle_favorite.bind(favorite_key))
 	var id: Variant = entry.get("id")
 	var has_id: bool = id is String and not id.is_empty()
 	var jump = row.get_node("Jump")
@@ -366,6 +382,41 @@ func _populate_row(entry: Dictionary, row: Control) -> void:
 			_key_target(missing,explain,row)
 		else:
 			icon.mouse_filter=MOUSE_FILTER_PASS
+
+func _set_favorite_icon(star: Button, on: bool) -> void:
+	star.icon = H.icon("heart_filled" if on else "heart", 23)
+	star.add_theme_color_override("icon_normal_color", Color("#bc694a") if on else H.INK)
+	star.tooltip_text = "取消收藏" if on else "收藏台词"
+	star.accessibility_name = star.tooltip_text
+
+
+func _toggle_favorite(key: String) -> void:
+	if not hub.ui._progress_favorites.toggle(key):
+		hub.ui.favorite_failure(key, _favorite_changed.bind(key))
+		return
+	if hub.ui.favorites.has(key):
+		hub.ui._show_feedback("已加入收藏",false,["已加入收藏","请在台词日志中查看","heart"])
+	else:
+		hub.ui.storage_feedback("已取消收藏")
+	_favorite_changed(key)
+
+
+func _favorite_changed(key: String) -> void:
+	hub.ui.actions.set_selection(hub.ui.favorites.has(hub.ui._favorite_key()), hub.ui.mode)
+	if not is_visible_in_tree():
+		return
+	var on: bool = hub.ui.favorites.has(key)
+	if _favorites_only and not on:
+		_start_filter()
+		return
+	# A single script line may have several visits, even within one
+	# window. Resolve buttons again in case the write was retried later.
+	for item: Dictionary in _window.values():
+		if item.entry.get("favorite_key") == key:
+			var star := item.row.get_node_or_null("Favorite") as Button
+			if star != null:
+				_set_favorite_icon(star, on)
+
 
 func _voice_issue(detail:String) -> void:
 	if not is_visible_in_tree():return
@@ -405,7 +456,7 @@ func _add_voice_target(row: Control, id: String, speaker: String) -> void:
 
 func play_voice(stream: AudioStream, volume_db: float) -> void:
 	stop_voice()
-	if stream == null:
+	if stream == null or _voice == null:
 		return
 	# An audition has its own player and copy of the stream's loop settings.
 	var clip := stream.duplicate() as AudioStream
@@ -421,8 +472,9 @@ func stop_voice() -> void:
 	if is_instance_valid(_playing_label):
 		_playing_label.add_theme_color_override("default_color",H.INK)
 	_playing_label = null
-	_voice.stop()
-	_voice.stream = null
+	if _voice != null:
+		_voice.stop()
+		_voice.stream = null
 
 func _key_target(target: Control, select: Callable, row: Control = null) -> void:
 	target.focus_mode = FOCUS_ALL
@@ -438,7 +490,10 @@ func _key_target(target: Control, select: Callable, row: Control = null) -> void
 func _focus_row(target: Control, row: Control) -> void:
 	# The viewport can give focus before forwarding the left press to the target.
 	# After that dispatch, an armed target must stay put until the mouse releases.
-	if not is_instance_valid(target) or not target.is_visible_in_tree() or not target.has_focus() or target._armed:
+	if not is_instance_valid(target) or not target.is_visible_in_tree() or not target.has_focus():
+		return
+	var pressed: bool = target.button_pressed if target is BaseButton else target._armed
+	if pressed:
 		return
 	show_row(row)
 

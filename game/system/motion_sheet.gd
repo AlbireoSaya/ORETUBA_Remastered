@@ -34,12 +34,11 @@ func _build(page) -> void:
 			UI.rule(self,Vector2(0,y),Vector2(640,y))
 		for j in 2:
 			var text: String = ["系统","羽毛"][j] if i == 0 else ["关闭","开启"][j]
-			var option := UI.make_button(text,"check")
+			var option := UI.make_button(text,"check",self)
 			option.name = key+str(j)
 			option.accessibility_name = ROWS[i][0]+" "+text
 			option.toggle_mode = true
 			option.add_theme_font_size_override("font_size",20)
-			add_child(option)
 			H.rect(option,396+121*j,y+18,121,40)
 			option.pressed.connect(_set_choice.bind(key,j))
 	_sync()

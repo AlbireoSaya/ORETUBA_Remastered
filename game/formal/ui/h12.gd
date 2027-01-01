@@ -9,15 +9,20 @@ const DEEP := Color("#125788")
 const MUTED := Color("#507a9d")
 const RULE := Color("#86abc872")
 static var _faces := {}
+static var _family_available := {}
 static var _icons := {}
 static var reduced := false
 static var contrast := false
 
-# The title and the player load the same resource. Install once, before either
-# scene is ready, so engine-created tooltip windows and nested menus inherit it.
+# The title and player use the same resource. Apply runtime styles on entry,
+# never while a worker is loading the theme or a build is exporting it.
 const GAME_THEME := preload("res://formal/ui/game_theme.tres")
+static var _theme_installed := false
 
-static func _static_init() -> void:
+static func install_theme() -> Theme:
+	if _theme_installed:
+		return GAME_THEME
+	_theme_installed = true
 	var tip := box(PAPER,Color("#86bbd8"),1,4,5)
 	tip.border_width_left = 4
 	tip.content_margin_left = 15
@@ -65,6 +70,7 @@ static func _static_init() -> void:
 			GAME_THEME.set_icon(name,"PopupMenu",svg(art,18,18,"0 0 24 24"))
 			GAME_THEME.set_icon(name+"_disabled","PopupMenu",svg('<g opacity=".45">%s</g>' % art,18,18,"0 0 24 24"))
 	_default_controls()
+	return GAME_THEME
 
 static func _default_controls() -> void:
 	var idle := box(PAPER,Color("#91a9b9"),1,3,2)
@@ -126,12 +132,32 @@ static func roman(italic:bool = true) -> Font:
 		_faces[key] = face
 	return _faces[key]
 
+# The panel themes have slightly different fallback orders. Reuse the
+# theme font only when both lists resolve to the same installed family.
+static func _first_family(names: PackedStringArray) -> String:
+	for family in names:
+		if not _family_available.has(family):
+			_family_available[family] = not OS.get_system_font_path(family).is_empty()
+		if _family_available[family]:
+			return family
+	return ""
+
+
+static func system_face(names: PackedStringArray) -> Font:
+	var body := GAME_THEME.default_font as SystemFont
+	var first := _first_family(names)
+	if body and not first.is_empty() and _first_family(body.font_names) == first:
+		return body
+	var face := SystemFont.new()
+	face.font_names = names
+	return face
+
+
 static func sans() -> Font:
 	if not _faces.has("sans"):
-		var face := SystemFont.new()
-		face.font_names = PackedStringArray(["Microsoft YaHei","Microsoft YaHei UI","Noto Sans SC","Noto Sans CJK SC","DengXian","SimHei"])
-		_faces.sans = face
+		_faces.sans = system_face(PackedStringArray(["Microsoft YaHei","Microsoft YaHei UI","Noto Sans SC","Noto Sans CJK SC","DengXian","SimHei"]))
 	return _faces.sans
+
 
 static func face_for(family: String) -> Font:
 	match family:
@@ -334,6 +360,7 @@ static func sheet(node:ColorRect, variant:int, base:Color, border:float, band:fl
 	return mat
 
 static func paper(parent:Control,rules:bool = true) -> Control:
+	install_theme()
 	# Preferences and Storage keep a local default face/size, which Godot
 	# resolves ahead of the ancestor's explicit TooltipLabel font settings.
 	if parent.theme and parent.theme != GAME_THEME:
@@ -388,10 +415,10 @@ static func heading(parent:Control, cn:String,en:String,on_help:Callable=Callabl
 		var b := Button.new()
 		row.add_child(b)
 		b.name = "Back" if back else "Help"
-		b.text = "返回" if back else ""
 		b.tooltip_text = "返回" if back else "本页帮助"
 		b.accessibility_name = b.tooltip_text
 		button(b,"flat",20)
+		b.text = "返回" if back else ""
 		b.icon = icon("back" if back else "help",26)
 		rect(b,1073 if back else (998 if on_back.is_valid() else 1138),26,109 if back else 44,48)
 		b.pressed.connect(callback)

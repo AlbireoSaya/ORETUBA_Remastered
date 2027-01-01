@@ -23,6 +23,7 @@ var _button: Button
 var _button_styles: Array[StyleBox] = []
 var _fade: Tween
 var _pressed := 0
+var _press_device := 0
 var _live := false
 var _paused := false
 var _ready_for_input := false
@@ -72,18 +73,25 @@ func run(host, location: Dictionary, action: Dictionary) -> Dictionary:
 	show()
 	_fade = create_tween()
 	_fade.tween_property(_canvas, "modulate:a", 1.0, FADE_SECONDS)
-	_fade.tween_callback(func() -> void: _ready_for_input = true)
+	_fade.tween_callback(_finish_fade)
 	if _paused:
 		_fade.pause()
 	var answer: Dictionary = await resolved
 	return identity.merged(answer).merged({"source": "OTA", "scene": at.scene, "site": at.site})
 
 
+func _finish_fade() -> void:
+	# A finished Tween may still be valid until the next frame. A pause
+	# during that frame must not try to play the completed fade again.
+	_fade = null
+	_ready_for_input = true
+
+
 func request_input(event: InputEvent) -> bool:
 	if not _live:
 		return false
 	if event is InputEventKey and event.keycode == KEY_ESCAPE:
-		if _ready_for_input and not _paused and event.is_pressed() and not event.is_echo():
+		if _ready_for_input and not _paused and event.is_pressed() and not event.is_echo() and not event.is_canceled():
 			_finish(0, "bucket5")
 		return true
 	if event is InputEventMouseMotion:
@@ -95,7 +103,10 @@ func request_input(event: InputEvent) -> bool:
 	if _paused or not _ready_for_input:
 		return true
 	var index: int = event.button_index
+	if _pressed != 0 and event.device != _press_device:
+		return true
 	if event.pressed:
+		_press_device = event.device
 		_pressed = index if index == MOUSE_BUTTON_RIGHT or _inside(event.position) else 0
 		_button_frame(2 if _pressed == MOUSE_BUTTON_LEFT else 0)
 		return true
@@ -104,19 +115,24 @@ func request_input(event: InputEvent) -> bool:
 	if held and not event.is_canceled():
 		if index == MOUSE_BUTTON_RIGHT:
 			_finish(0, "story_selector1")
-		elif _inside(event.position):
+			return true
+		if _inside(event.position):
 			_finish(1, "button_1")
-	if _live:
-		_button_frame(1 if _inside(event.position) else 0)
+			return true
+	_button_frame(1 if _inside(event.position) else 0)
 	return true
+
+
+func clear_input() -> void:
+	_pressed = 0
+	if _live:
+		_button_frame(0)
 
 
 func set_paused(paused: bool) -> void:
 	_paused = paused
 	if paused:
-		_pressed = 0
-		if _live:
-			_button_frame(0)
+		clear_input()
 	if _fade != null and _fade.is_running() and paused:
 		_fade.pause()
 	elif _fade != null and _fade.is_valid() and not paused:

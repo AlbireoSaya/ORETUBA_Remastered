@@ -21,16 +21,21 @@ static var _identity: Dictionary = {}
 static var _manifest_path := ""
 
 
+static func _clear_index() -> void:
+	_scenes = {}
+	_identity = {}
+	_manifest_path = ""
+
+
 static func read_index(directory: String) -> Dictionary:
 	var path := directory.path_join(ROOT).path_join("manifest.json")
 	var author := Author.configure(directory, path)
 	if not author.ok:
+		_clear_index()
 		return author
 	if _manifest_path == path and FastArchive.get_sha256(path) == INDEX_SHA:
 		return {"ok": true, "scenes": _scenes}
-	_scenes = {}
-	_identity = {}
-	_manifest_path = ""
+	_clear_index()
 	if not FastArchive.file_exists(path):
 		return {"ok": true, "scenes": {}}
 	if FastArchive.get_sha256(path) != INDEX_SHA:
@@ -48,10 +53,12 @@ static func read_index(directory: String) -> Dictionary:
 				or file.get_file() != file.trim_prefix("scenes/") or not file.ends_with(".json"):
 			return {"ok": false, "error": "OTA 累计场表存在无效的原场条目。"}
 		entries[scene] = {"file": file, "sha256": row.sha256, "pack_root": path.get_base_dir()}
+		entries[scene].make_read_only()
 	if entries.size() != 172:
 		return {"ok": false, "error": "OTA 累计场表缺少正文场。"}
 	if entries.get("sr", {}).get("sha256") != STAFF_SCENE_SHA:
 		return {"ok": false, "error": "OTA 鉴赏职员表的原场身份不符。"}
+	entries.make_read_only()
 	_scenes = entries
 	_manifest_path = path
 	return {"ok": true, "scenes": entries}
@@ -62,7 +69,7 @@ static func active() -> bool:
 
 
 static func owns(ref: Dictionary) -> bool:
-	return ref.get("source") == "OTA" and _scenes.has(ref.get("scene"))
+	return is_same(ref.get("source"), "OTA") and ref.get("scene") is String and _scenes.has(ref.scene)
 
 
 static func resource_canonical(resource: Dictionary) -> String:
@@ -75,9 +82,12 @@ static func resource_canonical(resource: Dictionary) -> String:
 	return exact if not exact.is_empty() else legacy
 
 
-static func attach(scene: Dictionary, old_entry: String) -> Dictionary:
+static func attach(scene: Dictionary, old_entry: String, selected: Dictionary) -> Dictionary:
 	var name: String = scene.scene
-	var revision: String = _scenes[name].sha256
+	# A store opened before a failed reload cannot register its old scenes
+	# against a later index, even if it has the same path and fingerprints.
+	if not is_same(_scenes.get(name), selected):
+		return {}
 	var admitted := {}
 	var formats := BodyFormat.annotations(scene)
 	for step: Dictionary in scene.steps:
@@ -88,22 +98,23 @@ static func attach(scene: Dictionary, old_entry: String) -> Dictionary:
 			admitted[step.id] = {"origin": origin.duplicate(true), "command": _runtime_command(step, formats.records)}
 	_identity[name] = admitted
 	var content := scene.duplicate(false)
-	content["ota_compiled_r01"] = revision
+	content["ota_compiled_r01"] = selected.sha256
 	content["ota_legacy_entry"] = old_entry
 	content["ota_format"] = formats
 	return content
 
 
 static func admits(ref: Dictionary, action: Dictionary) -> bool:
-	if not owns(ref) or ref.get("step") != action.get("id"):
+	if not owns(ref) or not ref.get("step") is String or not is_same(ref.step, action.get("id")):
 		return false
 	var registered: Dictionary = _identity.get(ref.scene, {}).get(ref.step, {})
-	return not registered.is_empty() and action.get("native_dispatched") == true \
-		and action.get("origin") == registered.origin and action.get("command") == registered.command
+	return not registered.is_empty() and is_same(action.get("native_dispatched"), true) \
+		and action.get("origin") is Dictionary and action.origin == registered.origin \
+		and is_same(action.get("command"), registered.command)
 
 
 static func admits_site(ref: Dictionary, command: String, pc: int) -> bool:
-	if not owns(ref) or ref.get("step") != "ota:%s:%d" % [ref.scene, pc]:
+	if not owns(ref) or not is_same(ref.get("step"), "ota:%s:%d" % [ref.scene, pc]):
 		return false
 	var registered: Dictionary = _identity.get(ref.scene, {}).get(ref.step, {})
 	return registered.get("command") == command and registered.get("origin", {}).get("site", {}).get("offset") == pc

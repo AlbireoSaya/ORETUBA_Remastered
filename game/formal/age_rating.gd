@@ -23,8 +23,11 @@ var _mirror_entry := false
 
 
 static func saved_preference() -> bool:
+	if not FileAccess.file_exists(SETTINGS):
+		return false
+	# A damaged existing preference must not silently disable a restriction.
 	var config := ConfigFile.new()
-	return config.load(SETTINGS) == OK and config.get_value("content","all_ages",false) == true
+	return config.load(SETTINGS) != OK or not is_same(config.get_value("content", "all_ages", true), false)
 
 
 static func card_texture() -> Texture2D:
@@ -323,9 +326,20 @@ func prelude_bookmark_locked(mark: Dictionary) -> bool:
 		return true
 	var identity: Variant = mark.get("identity")
 	if not identity is Dictionary:
-		return false
+		return true
 	var id := str(identity.get("chapter_row",""))
 	if _prelude_chapter_ids.has(id):
 		return true
-	var scene := str(identity.get("source_scene",identity.get("scene","")))
-	return not scene.is_empty() and chapter_locked("Prelude:"+scene)
+	# Older checkpoints can carry the scene in the identity. The current
+	# writer saves it with the exact step in the separate reference.
+	for field in ["source_scene", "scene"]:
+		var scene := str(identity.get(field, ""))
+		if not scene.is_empty() and chapter_locked("Prelude:" + scene):
+			return true
+	var ref: Variant = mark.get("reference", {})
+	if not ref is Dictionary:
+		return true
+	if ref.get("source") == "Prelude" and (_chapter_ids.has(_reference_scene(ref))
+			or not protected_interval(ref).is_empty()):
+		return true
+	return presentation_locked(mark)

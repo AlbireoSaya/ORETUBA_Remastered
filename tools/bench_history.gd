@@ -11,12 +11,41 @@ const DIGESTS := {1:"4ad08b7cda49a8eacaa7e2b5dec7237f44af1b9d34ae16bdf70b069a4c4
 
 
 func _initialize() -> void:
+	if "--export-blocks" in OS.get_cmdline_user_args():
+		for count in [511, 2048, 16399, 65568, 131201]:
+			if not _export_blocks(count):
+				printerr("Incorrect initial export at ", count, " parts")
+				quit(1)
+				return
+		quit(0)
+		return
 	var repetitions := 8 if "--repeat-single-block" in OS.get_cmdline_user_args() else 1
 	for trial in repetitions:
 		if not _run(1):
 			quit(1)
 			return
 	quit(0 if _run(12) and _check_reuse() else 1)
+
+
+func _export_blocks(count: int) -> bool:
+	var pool := Parts.new()
+	for i in count:
+		if pool.intern({"id": i, "v": true}) != i:
+			return false
+	var start := Time.get_ticks_usec()
+	var saved: Variant = pool.export_blocks()
+	var elapsed := Time.get_ticks_usec() - start
+	if not saved is Dictionary or saved.count != count or pool.records.size() != count % Parts.RECORDS_PER_BLOCK \
+			or pool.export_blocks() != saved:
+		return false
+	var reader := Parts.PackedBlockSet.new()
+	if not reader.open(saved):
+		return false
+	for i in count:
+		if reader.record(i) != [{"id": i, "v": true}, []]:
+			return false
+	print("EXPORT ", JSON.stringify({"entries": count, "blocks": saved.blocks.size(), "ms": elapsed / 1000.0}))
+	return pool.intern({"id": count - 1, "v": true}) == count - 1 and pool.intern({"id": count, "v": true}) == count
 
 
 func _check_reuse() -> bool:

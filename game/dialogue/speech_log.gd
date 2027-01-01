@@ -177,10 +177,11 @@ func _populate_row(entry: Dictionary, row: Control) -> void:
 		row.set_meta("warm",false)
 		row.queue_redraw())
 	var who := str(entry.get("speaker",""))
-	var speaker := H.label(row,"旁白" if who.is_empty() else who,Rect2(91,15,907,34),NAME_SIZE,Color("#15628d"),"hui",HORIZONTAL_ALIGNMENT_LEFT,2)
+	var speaker := H.label(row,"",Rect2(91,15,907,34),NAME_SIZE,Color("#15628d"),"hui",HORIZONTAL_ALIGNMENT_LEFT,2)
 	speaker.name="Speaker"
 	speaker.clip_text=true
 	speaker.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS
+	speaker.text="旁白" if who.is_empty() else who
 	var quote := _quote_label(row)
 	H.rect(quote,91,LINE_TOP,TEXT_WIDTH,height-LINE_TOP-20.)
 	Pages.set_story_text(quote,entry.text)

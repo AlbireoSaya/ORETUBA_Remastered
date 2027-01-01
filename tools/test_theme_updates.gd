@@ -3,6 +3,7 @@ extends SceneTree
 ## reports the old notification count for a comparison run.
 const H = preload("res://formal/ui/h12.gd")
 const UI = preload("res://system/system_ui.gd")
+const Paper := preload("res://formal/ui/ending/paper.gd")
 const STATES := ["normal", "disabled", "hover", "pressed", "hover_pressed", "focus"]
 
 var _changes := 0
@@ -72,6 +73,20 @@ func _run() -> void:
 	slider.value = 43
 	_watch(slider, UI.style_slider.bind(slider), "slider")
 	_check(slider.get_theme_icon("grabber") == slider.rest_thumb, "slider normal")
+	var gallery := Paper.control(canvas, "Gallery", Rect2(276, 280, 225, 48), func(): pass, "heart")
+	var movie := Paper.tab(canvas, "影片", Rect2(276, 346, 155, 46), func(): pass, true)
+	var music := Paper.tab(canvas, "音乐", Rect2(445, 346, 155, 46), func(): pass, false)
+	var blank := Paper.action(canvas, "", Rect2(276, 408, 62, 48), func(): pass, "flat", "heart")
+	var locked := Paper.action(canvas, "未解锁", Rect2(364, 408, 210, 48), Callable(), "flat", "heart")
+	_watch(gallery, Paper.color_button.bind(gallery, H.DEEP, H.RED), "gallery/colors")
+	_watch(gallery, Paper.rail.bind(gallery, true, true), "gallery/rail")
+	for state: String in STATES:
+		var expected: Color = H.RED if state in ["hover", "pressed", "hover_pressed"] else H.DEEP
+		if state == "disabled":
+			expected.a *= .45
+		var suffix := "" if state == "normal" else "_" + state
+		_check(gallery.get_theme_color("font" + suffix + "_color").is_equal_approx(expected), "gallery text " + state)
+		_check(gallery.get_theme_color("icon_" + state + "_color").is_equal_approx(expected), "gallery icon " + state)
 	for text in [Label.new(), RichTextLabel.new()]:
 		canvas.add_child(text)
 		var rich := text is RichTextLabel
@@ -83,6 +98,12 @@ func _run() -> void:
 		_check(text.get_theme_font_size(role + "_size") == 22, role + " size")
 	for frame in 4:
 		await process_frame
+	_check(movie.text == "影片" and music.text == "音乐" and movie.size == Vector2(155, 46)
+			and music.size == movie.size and movie.get_theme_font("font") == H.tracked(H.hui(), 2),
+			"gallery labels and final font")
+	_check(locked.disabled and locked.text == "未解锁" and gallery.text == "Gallery"
+			and locked.icon_alignment == HORIZONTAL_ALIGNMENT_LEFT and gallery.icon_alignment == HORIZONTAL_ALIGNMENT_LEFT
+			and blank.icon_alignment == HORIZONTAL_ALIGNMENT_CENTER, "gallery captions and icons")
 	if DisplayServer.get_name() != "headless":
 		await RenderingServer.frame_post_draw
 		var image := root.get_texture().get_image()

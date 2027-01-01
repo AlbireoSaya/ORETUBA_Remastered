@@ -9,12 +9,40 @@ var folder:String
 var chunks:Array
 var total:int
 
+
+# Godot logs errors for invalid dates and returns an epoch value that
+# can become negative after converting local time. Negative caps are
+# reserved for missing slots. Only pass complete local dates to Time.
+static func _local_time_valid(value: String) -> bool:
+	if value.length() < 19 or value[4] != "-" or value[7] != "-" or value[10] not in ["T", " "] \
+			or value[13] != ":" or value[16] != ":":
+		return false
+	for i in 19:
+		if i in [4, 7, 10, 13, 16]:
+			continue
+		var digit := value.unicode_at(i)
+		if digit < 48 or digit > 57:
+			return false
+	var year := value.left(4).to_int()
+	var month := value.substr(5, 2).to_int()
+	var day := value.substr(8, 2).to_int()
+	if year < 1970 or month < 1 or month > 12 or day < 1:
+		return false
+	var leap := year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+	var days := 29 if leap else 28
+	return day <= [0, 31, days, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month] \
+		and value.substr(11, 2).to_int() < 24 and value.substr(14, 2).to_int() < 60 and value.substr(17, 2).to_int() < 60
+
+
 static func _stamp(record: Dictionary) -> int:
-	if record.get("saved_msec") is int:
+	if record.get("saved_msec") is int and record.saved_msec >= 0:
 		return record.saved_msec
-	if record.get("time") is String and record.time.length() >= 19:
-		return Time.get_unix_time_from_datetime_string(record.time)*1000 - Time.get_time_zone_from_system().bias*60000
-	return FileAccess.get_modified_time(record.path)*1000
+	if record.get("time") is String and _local_time_valid(record.time):
+		var utc := Time.get_unix_time_from_datetime_string(record.time.left(19)) * 1000
+		var stamp: int = utc - Time.get_time_zone_from_system().bias * 60000
+		if stamp >= 0:
+			return stamp
+	return FileAccess.get_modified_time(record.path) * 1000
 
 
 static func _cap(view:Store.DirectoryView,root:String,key:String,bits:int)->int:
@@ -82,5 +110,30 @@ func ranked(keys:PackedStringArray,roster:Dictionary,threads:=-1)->Array[Diction
 			cap=column[i/total]
 		else:
 			cap=_cap(fallback,folder,key,0)
-		if cap>=0:result.append({"key":key,"cap":cap})
+		if cap>=0:result.append({"key":key,"cap":cap,"order":i})
 	return result
+
+
+func latest(keys: PackedStringArray, roster: Dictionary) -> String:
+	var candidates := ranked(keys, roster)
+	# Godot's sort is unstable. Even unrelated, older files could change
+	# which slot won a tie between saves from the same second.
+	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return a.order < b.order if a.cap == b.cap else a.cap > b.cap)
+	var selected := ""
+	var best := 0
+	var order := keys.size()
+	for item in candidates:
+		# A rejected generation can fall back to an older timestamp. A
+		# later candidate with that cap can still win on natural order.
+		if not selected.is_empty() and (item.cap < best or (item.cap == best and item.order >= order)):
+			break
+		var actual := Store.metadata(item.key, "", false)
+		if actual.is_empty():
+			continue
+		var stamp := _stamp(actual)
+		if selected.is_empty() or stamp > best or (stamp == best and item.order < order):
+			selected = item.key
+			best = stamp
+			order = item.order
+	return selected

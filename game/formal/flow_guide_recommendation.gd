@@ -4,9 +4,15 @@ extends RefCounted
 const CONTEXT := "flow-guide-context-r01.json"
 const SCHEMA := "wingless-flow-guide-context/1"
 const HEX := "0123456789abcdef"
+const Ledger := preload("res://fast/ledger.gd")
+const Integrity := preload("res://fast/integrity.gd")
 
+var _atlas_hash := ""
+var _context_hash := ""
 var _menus: Array = []
 var _routes: Array = []
+var _chapters: Array = []
+var _roots: Array = []
 var _states: Array = []
 var _scores: Array = []
 var _root_by_flags := {}
@@ -19,20 +25,39 @@ var _last_result := {}
 
 
 func configure_path(atlas_path: String) -> bool:
+	_atlas_hash = ""
+	_context_hash = ""
+	if not FileAccess.file_exists(atlas_path):
+		return false
 	var atlas := FileAccess.get_file_as_bytes(atlas_path)
 	var context_path := atlas_path.get_base_dir().path_join(CONTEXT)
 	if atlas.is_empty() or not FileAccess.file_exists(context_path):
 		return false
-	var original: Variant = preload("res://fast/ledger.gd").from_bytes(atlas_path,atlas)
-	var context: Variant = preload("res://fast/ledger.gd").document(context_path)
-	var hash := HashingContext.new()
-	hash.start(HashingContext.HASH_SHA256)
-	hash.update(atlas)
-	return (original is Dictionary and context is Dictionary and context.get("atlas_sha256") == hash.finish().hex_encode()
-		and configure(original.get("main_reachability", {}), context))
+	var source := FileAccess.get_file_as_bytes(context_path)
+	if source.is_empty():
+		return false
+	var original: Variant = Ledger.from_bytes(atlas_path, atlas)
+	var context: Variant = Ledger.from_bytes(context_path, source)
+	var digest := Integrity.digest(atlas)
+	if not (original is Dictionary and original.get("main_reachability") is Dictionary
+			and context is Dictionary and not digest.is_empty() and context.get("atlas_sha256") == digest
+			and configure(original.main_reachability, context)):
+		return false
+	_atlas_hash = digest
+	_context_hash = Integrity.digest(source)
+	return true
+
+
+# A prepared graph can only be adopted for the files actually parsed.
+func inputs_match(atlas_path: String) -> bool:
+	return not _atlas_hash.is_empty() and not _context_hash.is_empty() \
+		and Integrity.file(atlas_path) == _atlas_hash \
+		and Integrity.file(atlas_path.get_base_dir().path_join(CONTEXT)) == _context_hash
 
 
 func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
+	_atlas_hash = ""
+	_context_hash = ""
 	if (context.get("schema") != SCHEMA or not graph.get("chapters") is Array or not graph.get("states") is Array
 			or not graph.get("menus") is Array or not graph.get("routes") is Array or graph.routes.size() != 7
 			or not graph.get("roots") is Array or not context.get("root_states") is Dictionary
@@ -43,6 +68,11 @@ func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
 	if (not graph.chapters.all(func(name: Variant) -> bool: return name is String and not name.is_empty())
 			or not graph.menus.all(func(name: Variant) -> bool: return name is String and not name.is_empty())):
 		return false
+	# The context and atlas may agree on an invalid index. Both the live
+	# recommendation and the route preview index packed arrays by root.
+	for root: Variant in graph.roots:
+		if not _integer_in(root, 0, graph.states.size() - 1):
+			return false
 	for profile: Variant in context.root_states:
 		if not profile is String or profile.length() != 4 or not graph.roots.has(context.root_states[profile]):
 			return false
@@ -105,6 +135,8 @@ func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
 			by_state[state] = int(mask)
 		masks[name] = by_state
 	_chapter_states = chapters
+	_chapters = graph.chapters
+	_roots = graph.roots
 	_menus = graph.menus
 	_routes = graph.routes
 	_states = graph.states
@@ -116,6 +148,13 @@ func configure(graph: Dictionary, context: Dictionary = {}) -> bool:
 	_last_key.clear()
 	_last_result.clear()
 	return true
+
+
+# The guide and atlas open separately. Equal numeric arcs are not enough
+# if menu, chapter or route indices refer to different names.
+func matches_model(model) -> bool:
+	return model != null and model._routes == _routes and model.menus == _menus \
+		and model._chapters == _chapters and model._roots == _roots and model._states == _states
 
 
 func recommend(hero: String, decisions: Dictionary, current_node := "", opening_flags: Dictionary = {},

@@ -4,6 +4,27 @@ extends Node
 const TAG := "j1-frame60-bgm70-1440-r03"
 const NOTE := "formal/ui/h12_reading_note.gd"
 const AGE := "formal/age_intermission.gd"
+# Preserve the historical inputs. Recheck the loaded hooks and silent bus
+# routing before updating the integrated sources and their overlay digest.
+const SCRIPTS := {
+	"formal/presentation.gd": {
+		"original_sha256": "95b0f1fa0d70f7a9e85993a0f46cc237efaea16bd791363e4d3eb990881f1ca1",
+		"patched_sha256": "534bee2e80bb0213cd8d8dd3f554027a2a67a86c4b07a70cd5bc459ef29c1c3e"
+	},
+	"formal/age_intermission.gd": {
+		"original_sha256": "cd12966cae60dfa03e07e5f33d0228a3db69e42b6d2b5b7aec5ee47fbc49154e",
+		"patched_sha256": "78662151c28abeaa8ce0cc62256de900a9ca471a5669b8cacf6650c92580c77d"
+	},
+	"formal/ui/h12_reading_note.gd": {
+		"original_sha256": "8d8d4c7b5b598c7272c24ed54c89a8bfc83e557e12f6f6434a74d9744d2f42a3",
+		"patched_sha256": "4727f6af0d5edd0fcb2e33059b34fcd8cc0191fab443e572889526e1f3e3f9b6"
+	},
+	"formal/np_r10_audio.gd": {
+		"original_sha256": "b7069b33d84841351c3dc2bff989464e284ed56b50bd1ea5b50f17d58112cf7b",
+		"patched_sha256": "d5b51e6d8d3edfcb9fc332791e99d3ac75a695465ea9f73b86fe0035066f334f"
+	}
+}
+const OVERLAY_SHA256 := "edf363490e8dbb41b941a95d3938638e5790087d18d0fd4c63d6326587314290"
 var out := ""
 var manifest: Dictionary
 var actor: Variant
@@ -24,7 +45,7 @@ func _enter_tree() -> void:
 	if not out.is_absolute_path() or OS.get_user_data_dir().replace("\\","/").simplify_path() != out.path_join("roaming/Wingless/Candidate-20261212-RC02"):
 		_fail("wrong private profile")
 		return
-	manifest = {"id":TAG,"fps":60,"scripts":{"formal/presentation.gd":{"original_sha256":"95b0f1fa0d70f7a9e85993a0f46cc237efaea16bd791363e4d3eb990881f1ca1","patched_sha256":"c4db1c948d78856976b358645b4ff9b8984790710bc4216daaf17f41068b930c"},"formal/age_intermission.gd":{"original_sha256":"cd12966cae60dfa03e07e5f33d0228a3db69e42b6d2b5b7aec5ee47fbc49154e","patched_sha256":"78662151c28abeaa8ce0cc62256de900a9ca471a5669b8cacf6650c92580c77d"},"formal/ui/h12_reading_note.gd":{"original_sha256":"8d8d4c7b5b598c7272c24ed54c89a8bfc83e557e12f6f6434a74d9744d2f42a3","patched_sha256":"51107f204bac8eb1c497e64527274d038b574d3815fb113e14650dc543346184"},"formal/np_r10_audio.gd":{"original_sha256":"b7069b33d84841351c3dc2bff989464e284ed56b50bd1ea5b50f17d58112cf7b","patched_sha256":"db7b43e1103f15fe061287bb56c7efdb9940a68eb123b457069b56c39bec20d6"}},"overlay_sha256":"0aab18b883654291d0112de94eb6e74b37fa9e646d379bea435af2cc68a844b9"}
+	manifest = {"id": TAG, "fps": 60, "scripts": SCRIPTS, "overlay_sha256": OVERLAY_SHA256}
 	if not Engine.has_meta(&"wingless_movie_recording") or Engine.get_write_movie_path().is_empty():
 		_fail("recording mode required")
 		return

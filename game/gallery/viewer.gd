@@ -8,6 +8,7 @@ const Motion := preload("res://motion/bridge.gd")
 const EventHooks := preload("res://motion/events/hooks.gd")
 signal favorite_requested(key:String)
 const H=preload("res://formal/ui/h12.gd")
+const Bindings := preload("res://system/bindings.gd")
 const D=preload("res://formal/ui/ending/paper.gd")
 var _port:Control
 var _picture:TextureRect
@@ -111,6 +112,11 @@ func _release_drag() -> void:
 	_drag=false
 	_moved=false
 	if is_instance_valid(_port):_port.mouse_default_cursor_shape=CURSOR_DRAG if _can_move else CURSOR_ARROW
+
+func _notification(what: int) -> void:
+	if _drag and (what == NOTIFICATION_PAUSED or what == NOTIFICATION_APPLICATION_PAUSED \
+			or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree())):
+		_release_drag()
 
 func _detach() -> void:
 	_event_revision+=1
@@ -486,7 +492,17 @@ func _back() -> void:
 
 func handle_input(event:InputEvent) -> bool:
 	if _retired or not visible:return false
+	if event.is_canceled():
+		if _drag and event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+			_release_drag()
+			return true
+		return false
+	if event is InputEventKey and not Bindings.shortcut_event(event):
+		return false
 	if event is InputEventMouseMotion and _drag:
+		if (event.button_mask & MOUSE_BUTTON_MASK_LEFT) == 0:
+			_release_drag()
+			return false
 		# The event belongs to this viewport, even when the OS pointer has
 		# already moved on. Apply the same canvas transform as Button picking.
 		var cursor:Vector2=get_global_transform_with_canvas().affine_inverse()*event.position

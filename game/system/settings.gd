@@ -5,6 +5,7 @@ signal closed
 signal hover_requested
 signal down_requested
 signal setting_changed(key: String,value: Variant)
+signal range_committed(key: String, value: Variant)
 signal departure_confirmed(action: String)
 const UI = preload("res://system/system_ui.gd")
 const H = preload("res://formal/ui/h12.gd")
@@ -116,9 +117,14 @@ var _prior_volumes := {}
 var _search: LineEdit
 var _found: Panel
 var _targets := []
+var _search_terms: Array[String] = []
 var _pages: Array[Control] = []
 var _tabs: Array[Button] = []
 var _sync: Array[Callable] = []
+var _range_updates: Dictionary[String, Array] = {}
+var _drag_key := ""
+var _drag_start: Variant
+var _drag_meter: HSlider
 var _active := -1
 var _values := {}
 var _audition_kind := ""
@@ -145,23 +151,36 @@ func _init() -> void:
 		_values.merge(group.duplicate(true))
 
 func _ready() -> void:
-	$Street.hide()
-	H.paper(self)
-	_build_frame()
+	get_window().close_requested.connect(finish_drag)
+	get_window().focus_exited.connect(finish_drag)
+	prepare_layout()
 	_build_page(0)
 	_build_departure()
 	_activate(0)
-	_warm_pages()
+	get_tree().process_frame.connect(_warm_pages, CONNECT_ONE_SHOT)
+
+# Only the frame can be prepared off-tree. Pages measure the live theme's
+# fonts and the departure prompt relies on the final button minimum sizes.
+func prepare_layout() -> void:
+	if not _tabs.is_empty():
+		return
+	if theme and not theme.default_font:
+		theme.default_font = H.system_face(PackedStringArray(["Microsoft YaHei", "Microsoft YaHei UI", "Noto Sans CJK SC", "SimHei"]))
+	$Street.hide()
+	H.paper(self)
+	_build_frame()
 
 # Construct hidden controls one page per frame. Opening the panel early
 # completes the same ordered list, including search targets, exactly once.
+# A bound callback is skipped if an earlier frame listener frees the panel.
 func _warm_pages() -> void:
-	while _pages.size() < TABS.size():
-		await get_tree().process_frame
-		if not is_inside_tree() or _pages.size() == TABS.size():
-			return
-		_build_page(_pages.size())
-	_refresh()
+	if not is_inside_tree() or _pages.size() >= TABS.size():
+		return
+	_build_page(_pages.size())
+	if _pages.size() < TABS.size():
+		get_tree().process_frame.connect(_warm_pages, CONNECT_ONE_SHOT)
+	else:
+		_refresh()
 
 func _ensure_pages() -> void:
 	while _pages.size() < TABS.size():
@@ -177,6 +196,9 @@ func open_settings(initial_tab: String = "画面") -> void:
 func settings_snapshot() -> Dictionary:
 	return _values.duplicate(true)
 
+func is_audio_setting(key: String) -> bool:
+	return _groups[3].has(key) or _groups[4].has(key)
+
 func apply_settings(values: Dictionary) -> void:
 	for key: String in _values.keys():
 		if not values.has(key):
@@ -188,23 +210,32 @@ func apply_settings(values: Dictionary) -> void:
 			_values[key] = incoming if incoming is String and incoming in TitleEndings.IDS else "auto"
 		elif key == "motion_quality":
 			_values[key] = incoming if incoming is String and incoming in OPTIONS.motion_quality else "auto"
-		elif existing is bool and incoming is bool:
-			_values[key] = incoming
-		elif key == "bindings" and Bindings.valid(incoming):
-			_values[key] = incoming.duplicate(true)
+		elif existing is bool:
+			if incoming is bool:
+				_values[key] = incoming
+		elif key == "bindings":
+			if Bindings.valid(incoming):
+				_values[key] = incoming.duplicate(true)
 		elif OPTIONS.has(key):
 			if incoming in OPTIONS[key]:
 				_values[key] = incoming
-		elif (incoming is float or incoming is int) and is_finite(float(incoming)):
+		elif (existing is float or existing is int) and (incoming is float or incoming is int) and is_finite(float(incoming)):
 			var range_spec: Array = LIMITS.get(key,[0,100,1,"%"])
 			var multiplier := 100.0 if range_spec[3] == "%" else 1.0
-			var n := clampf(_shown(key,float(incoming)),range_spec[0],range_spec[1])/multiplier
+			# Clamp in stored units. A round trip through the opacity slider
+			# made the default 0.41 differ from itself on the next reset.
+			var lower: float = range_spec[0] / multiplier
+			var upper: float = range_spec[1] / multiplier
+			if key == "dialogue_transparency":
+				_values[key] = clampf(float(incoming), 1.0 - upper, 1.0 - lower)
+				continue
+			var n := clampf(float(incoming), lower, upper)
 			if existing is int:
 				_values[key] = roundi(n)
 			else:
-				_values[key] = 1.0-n if key=="dialogue_transparency" else n
+				_values[key] = n
 	# Upgrading a legacy domain must preserve a deliberately disabled reading aid.
-	if values.has("note_mode"):
+	if values.get("note_mode") in OPTIONS.note_mode:
 		_values.dialogue_notes = _values.note_mode != "关闭"
 	elif values.has("dialogue_notes") and not _values.dialogue_notes:
 		_values.note_mode = "关闭"
@@ -259,7 +290,9 @@ func _input(event: InputEvent) -> void:
 		_search.select_all()
 	elif _search.has_focus():
 		if event.keycode == KEY_DOWN and _found.visible:
-			_found.get_child(0).grab_focus()
+			var first := _found.get_child(0) as Button
+			if not first.disabled:
+				first.grab_focus()
 		else:
 			return
 	elif event.keycode == KEY_T and _active in [0,1,2]:
@@ -287,7 +320,10 @@ func _build_frame() -> void:
 	H.rect(_search,593,27,328,47)
 	_search.text_changed.connect(_search_for)
 	_search.text_submitted.connect(func(_query: String) -> void:
-		if _found.visible: _found.get_child(0).pressed.emit())
+		if _found.visible:
+			var first := _found.get_child(0) as Button
+			if not first.disabled:
+				first.pressed.emit())
 	_found = Panel.new()
 	add_child(_found)
 	_found.z_index = 15
@@ -358,30 +394,50 @@ const SEARCH_TERMS := {
 	"跳过转场演出":"允许按住修饰键快速交接演出","语音不中断":"继续播放语音",
 	"操作音效":"按钮 点击 确认 返回 界面音效","悬停提示音":"悬停 移入 掠过 音效","背景音乐":"BGM 音量","快进范围":"跳过 未读 skip","章节标题时长":"章名 章节名","窗口尺寸":"分辨率 窗口大小 1440 1080","显示模式":"全屏 窗口化","阅读字体":"字型 黑体 宋体 楷体","对白背景色":"底色 颜色","底部工具栏":"底栏 菜单 按钮","对话注释":"气泡 便签","文字描边":"黑边","单页停留时间":"秒 时长","多页翻页间隔":"翻页 时间","悬停唤回章名":"章节名 章节提示","显示方式":"气泡 便签 图标","气泡不透明度":"透明度 背景","对白背景不透明度":"背景 透明度","右键操作":"菜单","白色描边":"描边 白边","动效与指针":"光标 动画","减少动态效果":"动画","阅读进度":"通关 存档","界面音量":"提示音 试听","语音音量":"配音 试听 音量","内容分级":"全年龄 R18"}
 func _search_for(words: String) -> void:
-	for child in _found.get_children():
-		_found.remove_child(child)
-		child.queue_free()
-	var query := words.strip_edges()
+	var query := words.strip_edges().to_lower()
 	var count := 0
 	if not query.is_empty():
-		for item: Array in _targets:
+		# Pages append their targets in order. Index each label once and
+		# keep a live button only while the same target remains a hit.
+		for id in _targets.size():
+			var item: Array = _targets[id]
 			var i: int = item[0]
-			var corpus := "%s %s %s %s" % [TABS[i],ENGLISH[i],item[1],SEARCH_TERMS.get(item[1],"")]
-			if not query.to_lower() in corpus.to_lower():
+			if id == _search_terms.size():
+				var terms := "%s %s %s %s" % [TABS[i],ENGLISH[i],item[1],SEARCH_TERMS.get(item[1],"")]
+				_search_terms.append(terms.to_lower())
+			if not query in _search_terms[id]:
 				continue
-			var jump := _button(_found,TABS[i]+"　·　"+item[1],Rect2(7,7+44*count,355,41),"back")
-			jump.alignment = HORIZONTAL_ALIGNMENT_LEFT
-			jump.pressed.connect(_found_target.bind(i,item[2]))
+			var key := "Result%d" % id
+			var jump := _found.get_node_or_null(key) as Button
+			if jump == null:
+				jump = _button(_found,TABS[i]+"　·　"+item[1],Rect2(7,7+44*count,355,41),"back")
+				jump.name = key
+				jump.alignment = HORIZONTAL_ALIGNMENT_LEFT
+				jump.pressed.connect(_found_target.bind(jump,i,item[2]))
+			if jump.get_index() != count:
+				_found.move_child(jump, count)
+			jump.position.y = 7 + 44 * count
 			count += 1
 			if count >= 13: break
 	if count == 0 and not query.is_empty():
-		var empty := _button(_found,"未找到相符的设置",Rect2(7,7,355,41),"back")
-		empty.disabled = true
+		var empty := _found.get_node_or_null("Empty") as Button
+		if empty == null:
+			empty = _button(_found,"未找到相符的设置",Rect2(7,7,355,41),"back")
+			empty.name = "Empty"
+			empty.disabled = true
+			empty.focus_mode = FOCUS_NONE
+			_found.move_child(empty, 0)
 		count = 1
+	while _found.get_child_count() > count:
+		var child := _found.get_child(-1)
+		_found.remove_child(child)
+		child.queue_free()
 	H.rect(_found,592,78,369,14+44*count)
 	_found.visible = count>0
 
-func _found_target(index: int, target: Control) -> void:
+func _found_target(button: Button, index: int, target: Control) -> void:
+	if not button.is_visible_in_tree() or button.get_parent() != _found or not can_process():
+		return
 	_end_search()
 	_activate(index)
 	if target != null and target.is_visible_in_tree():
@@ -566,11 +622,13 @@ func _row_control(row: Control,index: int,caption: String,key: String) -> Contro
 		var x := limit-width
 		var primary: Button
 		for i in options.size():
-			var b := _button(row,str(titles[i]),Rect2(x,y,sizes[i],38),"check")
+			# Size each segment with the same font used for its width above.
+			var b := _button(row,"",Rect2(x,y,sizes[i],38),"check")
 			b.name = "Option%d"%i
 			b.accessibility_name = caption+"　"+str(titles[i])
 			b.toggle_mode = true
 			H.font(b,px,INK,"sans")
+			b.text = str(titles[i])
 			b.pressed.connect(_change.bind(key,options[i]))
 			_sync.append(func() -> void:
 				b.set_pressed_no_signal(_current(key)==options[i])
@@ -777,6 +835,59 @@ func _shown(key: String, value: float) -> float:
 	if key=="dialogue_transparency": return (1.0-value)*100
 	return value*100 if LIMITS.get(key,[0,100,1,"%"])[3]=="%" else value
 
+# Show each step immediately. A finished drag is one edit, including when
+# the slider loses the pointer before Godot sends drag_ended.
+func bind_range_drag(meter: HSlider, key: String) -> void:
+	meter.drag_started.connect(_start_drag.bind(key, meter))
+	meter.drag_ended.connect(func(_changed: bool):
+		if meter == _drag_meter: finish_drag())
+	meter.visibility_changed.connect(func():
+		if meter == _drag_meter and not meter.is_visible_in_tree(): finish_drag())
+	meter.gui_input.connect(_range_input.bind(meter))
+
+func _range_input(event: InputEvent, meter: HSlider) -> void:
+	# Mouse capture may outlast a focus change or a closed modal. Do not
+	# let an old motion become a new, immediately persisted edit.
+	if event is InputEventMouseMotion:
+		if meter == _drag_meter and (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+			return
+	elif not (event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.is_canceled()):
+		return
+	if meter == _drag_meter:
+		finish_drag()
+	meter.accept_event()
+
+func _start_drag(key: String, meter: HSlider) -> void:
+	finish_drag()
+	_drag_key = key
+	_drag_meter = meter
+	_drag_start = _values[key]
+
+func dragging(key: String) -> bool:
+	return key == _drag_key
+
+func finish_drag() -> void:
+	if _drag_key.is_empty():
+		return
+	var key := _drag_key
+	_drag_key = ""
+	if is_instance_valid(_drag_meter) and _drag_meter is UI.SystemSlider \
+			and _drag_meter.get_theme_icon("grabber") == _drag_meter.held_thumb:
+		_drag_meter._show_rest()
+	_drag_meter = null
+	if _values[key] != _drag_start:
+		range_committed.emit(key, _values[key])
+
+func _notification(what: int) -> void:
+	if _drag_key.is_empty():
+		return
+	match what:
+		NOTIFICATION_WM_WINDOW_FOCUS_OUT, NOTIFICATION_WM_CLOSE_REQUEST, NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_PAUSED, NOTIFICATION_EXIT_TREE:
+			finish_drag()
+		NOTIFICATION_VISIBILITY_CHANGED:
+			if not is_visible_in_tree():
+				finish_drag()
+
 func _apply_range(key: String, number: float) -> void:
 	var spec: Array = LIMITS.get(key,[0,100,1,"%"])
 	number = clampf(snappedf(number,spec[2]),spec[0],spec[1])
@@ -789,13 +900,23 @@ func _apply_range(key: String, number: float) -> void:
 	else:
 		_change(key,number)
 
+# Page opens and profile loads still refresh everything. A live slider only
+# needs its numeric display and the sound controls that depend on its value.
+func _watch_range(keys: Array, update: Callable) -> void:
+	_sync.append(update)
+	for key: String in keys:
+		if not _range_updates.has(key):
+			_range_updates[key] = []
+		_range_updates[key].append(update)
+
 func _range_row(parent: Control,key: String,caption: String,left: float,right: float,y: float) -> Control:
 	var spec: Array = LIMITS.get(key,[0,100,1,"%"])
 	var meter := _slider(parent,Rect2(left,y+3,right-left-76,32),Vector3(spec[0],spec[1],spec[2]))
 	meter.name = "Slider"
 	meter.accessibility_name = caption
 	meter.gui_input.connect(func(event: InputEvent) -> void:
-		if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and event.double_click and event.pressed:
+		if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and event.double_click \
+				and event.pressed and not event.is_canceled():
 			for options: Dictionary in _groups:
 				if options.has(key):
 					_change(key,options[key])
@@ -806,8 +927,9 @@ func _range_row(parent: Control,key: String,caption: String,left: float,right: f
 	value.accessibility_name = "精确调整"+caption
 	H.font(value,15,INK,"sans")
 	value.pressed.connect(_exact.bind(key,caption))
+	bind_range_drag(meter, key)
 	meter.value_changed.connect(func(n: float) -> void: _apply_range(key,n))
-	_sync.append(func() -> void:
+	_watch_range([key], func() -> void:
 		var n := snappedf(_shown(key,_values[key]),spec[2])
 		meter.set_value_no_signal(n)
 		value.text = str(n).trim_suffix(".0")+spec[3])
@@ -895,7 +1017,10 @@ func _sound_tools(parent: Control,key: String,speaker: String,x: float,y: float)
 	play.icon = H.icon("start",16)
 	play.tooltip_text = "用提示音试听此声道" if speaker=="其他角色" or (speaker.is_empty() and key not in ["voice_volume","ui_volume"]) else "试听"
 	play.pressed.connect(_audition_for.bind(key,speaker))
-	_sync.append(func() -> void:
+	var dependencies := [key]
+	if key != "master_volume": dependencies.append("master_volume")
+	if not speaker.is_empty(): dependencies.append_array(["voice_volume", muted_key])
+	_watch_range(dependencies, func() -> void:
 		var quiet: bool = _values[key] <= 0.0 if speaker.is_empty() else _values[muted_key]
 		mute.tooltip_text = "恢复音量" if quiet else "静音"
 		mute.icon = H.icon("mute" if quiet else "sound",17)
@@ -946,7 +1071,7 @@ func _update_audition_gain() -> float:
 	_audition.volume_linear = gain
 	return gain
 
-func _change(key: String,value: Variant) -> void:
+func _change(key: String,value: Variant, refresh := true) -> void:
 	if key == "motion_quality" and (not value is String or value not in OPTIONS.motion_quality):
 		return
 	if key == "motion_title" and (not value is String or not _title_choices().has(value)):
@@ -969,7 +1094,13 @@ func _change(key: String,value: Variant) -> void:
 	if not mirror.is_empty() and _values[mirror]!=alternate:
 		_values[mirror] = alternate
 		setting_changed.emit(mirror,alternate)
-	_refresh()
+	if refresh:
+		if _range_updates.has(key):
+			for update: Callable in _range_updates[key]:
+				update.call()
+			_refresh_preview()
+		else:
+			_refresh()
 	if previous != value:
 		setting_changed.emit(key,value)
 
@@ -993,11 +1124,15 @@ func _refresh() -> void:
 	_heading_extra.visible = _values.show_tips
 	set_meta("reduce_motion",_values.reduce_motion)
 	if _active==REMAKE_TAB and is_visible_in_tree():_refresh_remake()
+	_refresh_preview()
+
+func _refresh_preview() -> void:
 	if _active==1: _preview.refresh()
 	elif _active==9: _notes.refresh()
 	if _audition.playing and _update_audition_gain()<=0: _audition.stop()
 
 func _stop_activity() -> void:
+	finish_drag()
 	_audition.stop()
 	FX.stop_audition()
 	if _preview!=null: _preview.stop()
@@ -1013,7 +1148,8 @@ func _reset(all: bool) -> void:
 	for i in _groups.size():
 		if all or _active == i:
 			for k: String in _groups[i]:
-				_change(k,_groups[i][k])
+				if _values[k] != _groups[i][k]:
+					_change(k, _groups[i][k], false)
 	if hub != null:
 		for i in GROUPS.size():
 			if not all and _active != i: continue
@@ -1151,17 +1287,17 @@ func _bind_input(index: int) -> void:
 	panel.on_event = func(event: InputEvent) -> bool:
 		if not (event is InputEventKey or event is InputEventJoypadButton):
 			return false
-		if not event.is_pressed() or event.is_echo() or event.is_canceled():
+		if not event.is_pressed() or event.is_echo() or event.is_canceled() or not Bindings.shortcut_event(event):
 			return true
 		var code := -1
 		if event is InputEventKey and event.keycode == KEY_BACKSPACE:
 			code = -1
 		elif _device == "keyboard" and event is InputEventKey:
-			if event.keycode in [KEY_F1,KEY_ESCAPE,KEY_ALT,KEY_META,KEY_NONE] or event.alt_pressed or event.meta_pressed or (event.ctrl_pressed and event.keycode!=KEY_CTRL):
+			if not Bindings.assignable(_device, event.keycode):
 				return true
 			code = event.keycode
 		elif _device == "gamepad" and event is InputEventJoypadButton:
-			if event.button_index >= Bindings.PAD_NAMES.size() or event.button_index == JOY_BUTTON_B:
+			if not Bindings.assignable(_device, event.button_index):
 				return true
 			code = event.button_index
 		else:
@@ -1208,10 +1344,9 @@ func _label(parent: Control, caption: String, rect: Rect2, font_size: int, ink: 
 
 
 func _button(parent: Control, caption: String, rect: Rect2, variant: String) -> Button:
-	var item := UI.make_button(caption, variant)
+	var item := UI.make_button(caption, variant, parent)
 	item.position = rect.position
 	item.size = rect.size
-	parent.add_child(item)
 	UI.wire_feedback(item, hover_requested.emit, down_requested.emit)
 	return item
 

@@ -7,6 +7,7 @@ const LegacyNavigation := preload("res://formal/navigation_legacy_payload.gd")
 const Custody := preload("res://formal/save_history_custody.gd")
 const Rows := preload("res://formal/navigation_row_archive.gd")
 const Parts := preload("res://formal/navigation_parts.gd")
+const Thumbnails := preload("res://fast/thumbnails.gd")
 
 # Alternate revisions so an interrupted write always leaves the previous readable save.
 const QUICK_KEY := "quick"
@@ -30,8 +31,21 @@ const SLOT_CACHE_MAX_SOURCE := 192 * 1024 * 1024
 static var _legacy_slot_cache: Dictionary = {}
 static var _legacy_profile_cache: Dictionary = {}
 
-const VERIFIED_REVISION_LIMIT := 16
+# A scan can visit all 12 quick slots, 6 auto slots and a page of
+# manual slots in succession. Keep their validation results together.
+const VERIFIED_REVISION_LIMIT := 32
+const VERIFIED_WIRE_LIMIT := 2 * 1024 * 1024
+const VERIFIED_WIRE_BUDGET := 16 * 1024 * 1024
+# A staged write proves the exact bytes, not that the serialized payload
+# will be admitted by the reader (notably during legacy conversion).
+class Revision:
+	var wire := PackedByteArray()
+	var parsed := false
+	var preview_position := PackedStringArray()
+
+
 static var _verified_revisions: Dictionary = {}
+static var _verified_wire_bytes := 0
 # Keep the last rejected payload per path until the path has a different
 # rejection. Unrelated readable slots cannot evict this write protection.
 static var _rejected_revisions: Dictionary = {}
@@ -204,7 +218,7 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 	var family := _slot_family(key,root,view)
 	for archived: bool in [false,true]:
 		for candidate: Dictionary in family[archived]:
-			if is_player_slot(key) and not _can_read_revision(candidate):
+			if is_player_slot(key) and not _can_read_revision(candidate, true):
 				rejected = true
 				continue
 			result = candidate
@@ -217,11 +231,13 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 	if result.is_empty():
 		return {}
 	if is_player_slot(key):
-		for key_name: String in ["time","speaker","product","line","chapter_title"]:
+		for key_name: String in ["time","speaker","product","line","chapter_title","title"]:
 			if result.has(key_name) and not result[key_name] is String:
 				result.erase(key_name)
 		# Derived UI state never comes from a serialized object.
+		result.erase("damaged")
 		result.erase("texture")
+		result.erase("preview_hidden")
 		var marks := _view_marks(key, root,view.find(root))
 		result["starred"] = result.get("starred") == true
 		result["memo"] = str(result.get("memo","")).left(48)
@@ -229,12 +245,13 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 			result["starred"] = marks.get("starred") == true
 			result["memo"] = str(marks.get("memo", "")).left(48)
 		result["protected"] = marks.get("protected") == true
-		var jpeg: Variant = result.get("thumbnail")
-		if with_texture and jpeg is PackedByteArray and not jpeg.is_empty():
-			var image := Image.new()
-			if image.load_jpg_from_buffer(jpeg) == OK:
-				result["texture"] = ImageTexture.create_from_image(image)
+		if with_texture:
+			attach_thumbnail(result)
 	return result
+
+
+static func attach_thumbnail(record: Dictionary) -> void:
+	Thumbnails.attach([record])
 
 
 static func read(key: String, mode := "") -> Dictionary:
@@ -512,7 +529,7 @@ static func _read_candidate(candidate: Dictionary, root: String, custody: Dictio
 	if plan.get(CORRUPT_HISTORY) == true or not _valid_history_container(payload, true, plan):
 		_remember_rejected(candidate)
 		return {}
-	_remember_readable(candidate)
+	_cache_revision(candidate, compressed, true, _slot_position(payload))
 	if prepare:
 		if plan.has("admitted_prefix") and plan.get("rows") is Rows:
 			var blocks: Array = plan.rows.legacy_block_hints()
@@ -564,13 +581,68 @@ static func _readability_key(candidate: Dictionary) -> String:
 	return "%s:%d:%d:%s" % [candidate.path, candidate.format, candidate.decoded_bytes, candidate.hash.hex_encode()]
 
 
-static func _remember_readable(candidate: Dictionary) -> void:
+# The header can be replaced without changing the verified payload. Retain
+# only the three strings used by the age check, independent of the reader's
+# mutable bookmark. A position that cannot fit in a header cannot match.
+static func _preview_position(reference: Variant) -> PackedStringArray:
+	if not reference is Dictionary:
+		return PackedStringArray()
+	var result := PackedStringArray()
+	var remaining := MAX_METADATA_BYTES
+	for field: String in ["source", "scene", "step"]:
+		var value: Variant = reference.get(field)
+		if not value is String or value.is_empty() or value.length() > remaining:
+			return PackedStringArray()
+		result.append(value)
+		remaining -= value.length()
+	return result
+
+
+static func _slot_position(payload: Dictionary) -> PackedStringArray:
+	var bookmark: Variant = payload.get("bookmark")
+	if payload.get("schema") != Custody.SLOT or not bookmark is Dictionary or not bookmark.get("runtime") is Dictionary:
+		return PackedStringArray()
+	return _preview_position(bookmark.runtime.get("reference"))
+
+
+# Call under _verified_revisions_mutex.
+static func _forget_readable(key: String) -> void:
+	if _verified_revisions.has(key):
+		_verified_wire_bytes -= _verified_revisions[key].wire.size()
+		_verified_revisions.erase(key)
+
+
+# Retain small, private buffers authenticated in full. Losing the
+# bytes forces a fresh hash, even if the parser result is still known.
+static func _cache_revision(candidate: Dictionary, wire: PackedByteArray, parsed: bool,
+		position := PackedStringArray()) -> void:
 	var key := _readability_key(candidate)
+	if wire.size() > VERIFIED_WIRE_LIMIT:
+		if not parsed:
+			return
+		wire = PackedByteArray()
 	_verified_revisions_mutex.lock()
-	if not _verified_revisions.has(key):
+	if _verified_revisions.has(key):
+		if parsed:
+			_verified_revisions[key].parsed = true
+			_verified_revisions[key].preview_position = position
+	else:
 		if _verified_revisions.size() == VERIFIED_REVISION_LIMIT:
-			_verified_revisions.erase(_verified_revisions.keys()[0])
-		_verified_revisions[key] = true
+			_forget_readable(_verified_revisions.keys()[0])
+		# Drop the oldest buffers first. A bank larger than the byte
+		# budget must not force every subsequent scan to parse it again.
+		if wire.size() > VERIFIED_WIRE_BUDGET - _verified_wire_bytes:
+			for old: Revision in _verified_revisions.values():
+				_verified_wire_bytes -= old.wire.size()
+				old.wire = PackedByteArray()
+				if wire.size() <= VERIFIED_WIRE_BUDGET - _verified_wire_bytes:
+					break
+		var entry := Revision.new()
+		entry.wire = wire
+		entry.parsed = parsed
+		entry.preview_position = position
+		_verified_revisions[key] = entry
+		_verified_wire_bytes += wire.size()
 	_verified_revisions_mutex.unlock()
 
 
@@ -578,7 +650,7 @@ static func _remember_rejected(candidate: Dictionary) -> void:
 	var key := _readability_key(candidate)
 	_verified_revisions_mutex.lock()
 	_rejected_revisions[candidate.path] = key
-	_verified_revisions.erase(key)
+	_forget_readable(key)
 	_verified_revisions_mutex.unlock()
 
 
@@ -590,29 +662,42 @@ static func _is_rejected_revision(candidate: Dictionary) -> bool:
 	return rejected
 
 
-static func _is_verified_revision(candidate: Dictionary) -> bool:
+static func _can_read_revision(candidate: Dictionary, check_preview := false) -> bool:
+	# Reopen and compare the current header, length and every byte even
+	# for hot rotation targets. Timestamps never prove readability.
+	var compressed := _read_payload_bytes(candidate, {})
+	if compressed.is_empty():
+		return false
 	var key := _readability_key(candidate)
 	_verified_revisions_mutex.lock()
-	var verified := _verified_revisions.has(key)
+	var rejected: bool = _rejected_revisions.get(candidate.path) == key
+	var entry: Revision = _verified_revisions.get(key)
+	var verified := entry.wire if entry != null else PackedByteArray()
+	var parsed := entry != null and entry.parsed
+	var position := entry.preview_position if parsed else PackedStringArray()
 	_verified_revisions_mutex.unlock()
-	return verified
-
-
-static func _can_read_revision(candidate: Dictionary) -> bool:
-	var compressed := _verified_payload(candidate)
-	if compressed.is_empty() or _is_rejected_revision(candidate):
+	if rejected:
 		return false
-	if _is_verified_revision(candidate):
-		return true
-	var binary := _decoded_payload(candidate, compressed)
-	compressed = PackedByteArray()
-	if binary.is_empty():
+	if not verified.is_empty():
+		if compressed != verified:
+			return false
+	elif _digest(compressed) != candidate.hash:
 		return false
-	var payload := _parse_payload(binary)
-	if payload.is_empty() or not _valid_history_container(payload, true):
-		_remember_rejected(candidate)
-		return false
-	_remember_readable(candidate)
+	if not parsed:
+		var binary := _decoded_payload(candidate, compressed)
+		if compressed.size() > VERIFIED_WIRE_LIMIT:
+			compressed = PackedByteArray()
+		if binary.is_empty():
+			return false
+		var payload := _parse_payload(binary)
+		if payload.is_empty() or not _valid_history_container(payload, true):
+			_remember_rejected(candidate)
+			return false
+		position = _slot_position(payload)
+		_cache_revision(candidate, compressed, true, position)
+	if check_preview and candidate.get("age_preview_safe") == true:
+		candidate["age_preview_safe"] = not position.is_empty() \
+			and position == _preview_position(candidate.get("source_reference"))
 	return true
 
 
@@ -787,7 +872,7 @@ static func _write_revision(key: String, payload: Dictionary, summary: Dictionar
 	file.flush()
 	var succeeded := file.get_error() == OK
 	file.close()
-	var staged := _verify_staged_file(temporary, renew and destination != migration.generation.path) if succeeded else {}
+	var staged := _verify_staged_file(temporary, encoded, binary, renew and destination != migration.generation.path) if succeeded else {}
 	if staged.is_empty():
 		DirAccess.remove_absolute(temporary)
 		return false
@@ -797,6 +882,9 @@ static func _write_revision(key: String, payload: Dictionary, summary: Dictionar
 	if DirAccess.rename_absolute(temporary, destination) != OK:
 		DirAccess.remove_absolute(temporary)
 		return false
+	if is_player_slot(key):
+		staged.header.path = destination
+		_cache_revision(staged.header, binary, false)
 	if not staged.digest.is_empty():
 		var committed := _generation(PROFILE_KEY, staged.header, false)
 		committed.path = destination
@@ -804,16 +892,23 @@ static func _write_revision(key: String, payload: Dictionary, summary: Dictionar
 	return true
 
 
-static func _verify_staged_file(path: String, capture_digest: bool) -> Dictionary:
-	var opened := {}
-	var file := FileAccess.open(path, FileAccess.READ) if capture_digest else null
-	if file != null:
-		opened.file = file
+static func _verify_staged_file(path: String, encoded: PackedByteArray, binary: PackedByteArray,
+		capture_digest: bool) -> Dictionary:
+	# A self-consistent file could still contain the wrong sequence,
+	# marks or payload. Compare against exactly what this writer hashed
+	# and sent to disk, using a single reader through to the last byte.
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return {}
+	var opened := {"file": file}
 	var header := _read_metadata(path, file, opened)
-	var readable := not header.is_empty() and not _verified_payload(header, opened).is_empty()
-	if file != null:
-		file.close()
-	return {"header": header, "digest": opened.get("digest", "")} if readable else {}
+	if header.is_empty() or header.format != FORMAT or header.payload_bytes != binary.size() \
+			or opened.prefix.slice(HEADER_BYTES) != encoded:
+		return {}
+	var actual := _read_payload_bytes(header, opened) if capture_digest else file.get_buffer(binary.size())
+	if actual != binary or file.get_length() != opened.length:
+		return {}
+	return {"header": header, "digest": opened.get("digest", "")}
 
 
 static func _renew_migrated_receipt(migration: Dictionary, generation: Dictionary, staged_digest: String,

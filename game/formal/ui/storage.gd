@@ -9,6 +9,7 @@ var _progress_resume_pending := false
 var _progress_resume_focus_anchor: Control
 var _record_provider := Callable()
 var _paging_blocked := Callable()
+var _page_start := -1
 
 
 func bind_numbered_slots(record_provider: Callable, paging_blocked: Callable) -> void:
@@ -42,6 +43,7 @@ func progress_resume_pending() -> bool:
 
 func close() -> void:
 	set_progress_resume_state(false, false, false)
+	_page_start = -1
 	super()
 
 
@@ -68,10 +70,16 @@ func _blocked() -> bool:
 	return super() or _progress_resume_pending or (_paging_blocked.is_valid() and _paging_blocked.call())
 
 
-func _render_page() -> void:
+func _render_page(refresh_latest := true) -> void:
 	if _record_provider.is_valid():
 		_scan=Store.DirectoryView.new()
 		var first := _page_index() * SLOTS_PER_PAGE
+		# The provider re-reads every visible slot, including on return.
+		# Release both the JPEG bytes and textures from the preceding page.
+		if _page_start >= 0 and _page_start != first:
+			for index in range(_page_start, _page_start + SLOTS_PER_PAGE):
+				_slots[index] = {}
+		_page_start = first
 		for index in range(first, first + SLOTS_PER_PAGE):
 			if index >= _limit():
 				_slots[index] = {}
@@ -87,7 +95,8 @@ func _render_page() -> void:
 			if _slots[index].is_empty() and Store.view_exists(_scan,key_at(index)):
 				_slots[index] = {"damaged":true,"title":"存档无法读取","line":"请保留此槽及标记文件，从完整备份恢复。"}
 		_scan=null
-	super()
+		Store.Thumbnails.attach(_slots.slice(first, first + SLOTS_PER_PAGE))
+	super(refresh_latest)
 
 func _change_page(offset: int) -> void:
 	if not _progress_resume_pending and (not _paging_blocked.is_valid() or not _paging_blocked.call()):

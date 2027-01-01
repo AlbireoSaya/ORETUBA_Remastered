@@ -54,11 +54,12 @@ func wait(stage, pc: int, values: Array, fast: bool) -> Dictionary:
 	var serial: int = stage._serial
 	_waiting = true
 	_can_interrupt = values[1] == 1
-	_interrupted = _can_interrupt and fast
+	_interrupted = false
+	var skip := _can_interrupt and fast
 	var stopped := false
 	while serial == stage._serial and stage._pages[index].has("pan"):
 		await stage._stage.get_tree().process_frame
-		if serial == stage._serial and _interrupted and stage._pages[index].has("pan"):
+		if serial == stage._serial and not stage._paused and (skip or _interrupted) and stage._pages[index].has("pan"):
 			if not stage._trail.interrupt(stage, index) and not stage._numeric.detach(stage, index):
 				stage._pages[index].erase("pan")
 			stopped = true
@@ -119,10 +120,14 @@ func request_input(event: InputEvent) -> bool:
 	return confirm
 
 
+func clear_input() -> void:
+	_interrupted = false
+
+
 func clear() -> void:
 	_waiting = false
 	_can_interrupt = false
-	_interrupted = false
+	clear_input()
 
 
 static func trajectory(control: String, origin: Vector2, dimensions: Vector2) -> Array[Vector2]:

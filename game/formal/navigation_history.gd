@@ -14,6 +14,7 @@ const Layout = preload("res://formal/navigation_layout.gd")
 const PartPool = preload("res://formal/navigation_parts.gd")
 const PreludeLog := preload("res://formal/prelude_read_log.gd")
 const Rows := preload("res://formal/navigation_row_archive.gd")
+const LineIndex := preload("res://formal/navigation_line_index.gd")
 const ScriptTextFormat := preload("res://formal/script_text_format.gd")
 const SCHEMA := "formal-navigation-history/4"
 const PREVIOUS_SCHEMA := "formal-navigation-history/3"
@@ -61,6 +62,7 @@ var _observed_pairs: Dictionary = {}
 var _row_archive := Rows.new()
 var _rows: Dictionary = {}
 var _order: Array[String] = []
+var _line_index := LineIndex.new()
 var _recent_read_chapters := {}
 var _frames: Dictionary = {}
 var _frame_candidates: Dictionary = {}
@@ -192,15 +194,17 @@ func note_line(event_epoch: String, item: Dictionary, bookmark: Dictionary) -> b
 	if not _matching_bookmark(bookmark, node_id) or not _matching_line(runtime, step, body):
 		return false
 	var chapter: String = _chapter_directory.location(node_id, runtime).get("node_id", node_id) if _chapter_directory != null else node_id
-	_note_latest_read(chapter)
 	var row_id := JSON.stringify([epoch, visit_id, node_id, step])
 	if _rows.has(row_id):
+		_note_latest_read(chapter)
 		return true
 	var packed := _pack_bookmark(bookmark)
-	_record_line(row_id, {"id": row_id, "node_id": node_id, "step": step,
+	if not _record_line(row_id, {"id": row_id, "node_id": node_id, "step": step,
 		"segment": JSON.stringify([epoch, visit_id]), "speaker": speaker,
-		"text": body, "bookmark": packed})
-	if _chapter_directory != null and _rows.has(row_id) and _members.has(node_id) and not _visits.has(node_id):
+		"text": body, "bookmark": packed}):
+		return false
+	_note_latest_read(chapter)
+	if _chapter_directory != null and _members.has(node_id) and not _visits.has(node_id):
 		# A source engine may publish its first stable checkpoint at the
 		# first fully displayed line. Preserve the actual visit snapshot.
 		_record_visit(node_id, {"title": _chapter_directory.title(node_id, runtime), "bookmark": packed})
@@ -496,16 +500,21 @@ func prelude_log_size() -> int:
 	return _prelude_log.size()
 
 
-func prelude_log_entry(index: int, with_title := true) -> Dictionary:
+func prelude_log_entry(index: int, with_title := true, locked := Callable(), brief := false) -> Dictionary:
 	var row: Dictionary = _prelude_log.entry(index)
 	if row.is_empty():
 		return row
 	var scene: String = row.node_id.trim_prefix("Prelude:")
-	var display := ScriptTextFormat.history_line({"source": "Prelude", "scene": scene, "step": row.step}, row)
+	var ref := {"source": "Prelude", "scene": scene, "step": row.step}
+	if locked.is_valid() and locked.call(ref):
+		return {"age_locked": true}
+	var display := ScriptTextFormat.history_line(ref, row, brief)
 	if display.is_empty():
 		return {}
-	row.merge(display, true)
 	row["favorite_key"] = JSON.stringify(["prelude-intake", "Prelude", scene, row.step])
+	if brief:
+		return {"id": row.id, "speaker": display.speaker, "favorite_key": row.favorite_key}
+	row.merge(display, true)
 	if with_title and _chapter_directory != null:
 		var title := InternalRead.label(row.node_id)
 		row["title"] = _chapter_directory.title(row.node_id) if title.is_empty() else title
@@ -519,10 +528,10 @@ func prelude_stored_node(id: String) -> Dictionary:
 
 
 func prelude_stored_line(id: String, for_voice := false) -> Dictionary:
-	var identity: Variant = JSON.parse_string(id)
-	if _chapter_directory == null or not identity is Array or identity.size() != 4:
+	var ref := _prelude_log.line_reference(id)
+	if _chapter_directory == null or ref.is_empty():
 		return {}
-	return _prelude_log.line_checkpoint(id, _chapter_directory.picture_sources.get(identity[2], ""), for_voice)
+	return _prelude_log.line_checkpoint(id, _chapter_directory.picture_sources.get(scene_id(ref), ""), for_voice)
 
 
 func prelude_entry_for_row(row: int) -> Dictionary:
@@ -555,6 +564,29 @@ func history_size() -> int:
 	return _order.size()
 
 
+func was_line_read(ref: Dictionary) -> bool:
+	var node := scene_id(ref)
+	var step: Variant = ref.get("step")
+	if node.is_empty() or not step is String or step.is_empty():
+		return false
+	if ref.source == "Prelude":
+		# Prelude records also need a matching manuscript row. Check only
+		# visits to this line, including older visits with valid text.
+		for index: int in _prelude_log.line_positions(node, step):
+			if not prelude_log_entry(index, false).is_empty():
+				return true
+		return false
+	return _line_index.has_step(node, step)
+
+
+func np_page_index(event_epoch: String, id: String) -> int:
+	return _line_index.np_page_index(event_epoch, id)
+
+
+func favorite_positions(marks: Dictionary, prelude: bool) -> Variant:
+	return _prelude_log.favorite_positions(marks) if prelude else _line_index.favorite_positions(marks)
+
+
 func _note_latest_read(node: String) -> void:
 	if node.is_empty():
 		return
@@ -563,51 +595,78 @@ func _note_latest_read(node: String) -> void:
 
 
 func latest_read_chapter(candidates: Dictionary) -> String:
+	if candidates.is_empty():
+		return ""
 	var recent := _recent_read_chapters.keys()
 	recent.reverse()
 	for node: String in recent:
 		if candidates.has(node) and (_frames.has(node) or _prelude_lines.has(node) or _prelude_log.has_node(node)):
 			return node
-	# The original archives each retain their own insertion order. Prelude and
-	# the formal line archive have no common clock in old progress.
-	for index in range(_order.size() - 1, -1, -1):
-		var row: Variant = JSON.parse_string(_order[index])
-		if row is Array and row.size() == 4 and candidates.has(row[2]) and _frames.has(row[2]):
-			return row[2]
-	for index in range(_prelude_log.size() - 1, -1, -1):
-		var node: String = _prelude_log.entry(index).get("node_id", "")
-		if candidates.has(node):
-			return node
-	return ""
+	# Old progress has no common clock. Keep formal rows ahead of Prelude
+	# without parsing every line ID or decompressing the Prelude archive.
+	var chapter := _line_index.latest(candidates)
+	return _prelude_log.latest(candidates) if chapter.is_empty() else chapter
 
 
-func log_entry(index: int, with_title := true) -> Dictionary:
+func log_entry(index: int, with_title := true, locked := Callable(), brief := false) -> Dictionary:
 	if index < 0 or index >= _order.size():
 		return {}
 	var row: Dictionary = _row_archive.row(index)
+	if row.get("id") != _order[index]:
+		return {}
 	var node_id: String = row["node_id"]
 	var saved: Dictionary = row.bookmark.runtime
 	var ref: Dictionary = saved.reference
-	var display := ScriptTextFormat.history_line(ref, row)
+	# Older archives can contain opaque or stale IDs. Check the validated
+	# bookmark before asking the manuscript for any text, speaker or title.
+	if locked.is_valid() and locked.call(ref):
+		return {"age_locked": true}
+	var display := ScriptTextFormat.history_line(ref, row, brief)
 	if display.is_empty():
 		return {}
 	display["id"] = row.id
 	display["favorite_key"] = JSON.stringify([row.bookmark.get("product", saved.get("product_id", "")), ref.source, ref.scene, row.step])
-	if not with_title:
+	if brief or not with_title:
 		return display
 	var title: String = _visits.get(node_id, {}).get("title", node_id)
 	if _chapter_directory != null:
 		var runtime: Dictionary = {}
 		if _chapter_directory.ordinary_children.has(node_id):
-			runtime = _live_bookmark(row["bookmark"]).get("runtime", {})
+			runtime = _title_runtime(saved)
 		title = _chapter_directory.title(node_id, runtime)
 	display["node_id"] = node_id
 	display["title"] = ScriptTextFormat.revised_ot_title(title)
 	return display
 
 
+# Ordinary OTA children use the active call frame, reference, epoch
+# and visit to identify a parent. The full jump bookmark may contain
+# unrelated profile banks and presentation data for every line.
+func _title_runtime(saved: Dictionary) -> Dictionary:
+	var state: Variant = saved.get("state")
+	if not state is int:
+		return saved
+	var side: Variant = _parts.live_field(state, "side")
+	return {"state": {"side": side}, "reference": saved.reference,
+		"epoch": saved.get("epoch"), "visit_id": saved.get("visit_id")}
+
+
 func log_row_id(index: int) -> String:
 	return _order[index] if index >= 0 and index < _order.size() else ""
+
+
+func has_prelude_line(id: String) -> bool:
+	return _prelude_log.contains(id)
+
+
+func log_reference(id: String, prelude: bool) -> Dictionary:
+	if prelude:
+		return _prelude_log.line_reference(id)
+	var row := _row_archive.row(_rows.get(id, -1))
+	if row.get("id") != id:
+		return {}
+	var ref: Dictionary = row.bookmark.runtime.reference
+	return {"source": ref.source, "scene": ref.scene, "step": ref.step}
 
 
 func preview_frames(node_id: String) -> Array:
@@ -617,7 +676,7 @@ func preview_frames(node_id: String) -> Array:
 	if not _visits.has(node_id):
 		return []
 	var saved: Array = _frames.get(node_id, {}).get("frames", [])
-	return saved.duplicate()
+	return saved.duplicate(true)
 
 
 func prepare_preview_frame(saved: Dictionary) -> Dictionary:
@@ -677,9 +736,11 @@ func read_confirmed_line_bookmark(row_id: String, for_voice := false) -> Diction
 	return _verify_line_bookmark(row_id, row, _live_bookmark(row["bookmark"]))
 
 
-func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary, copy := true) -> Dictionary:
-	var identity: Variant = JSON.parse_string(row_id)
-	if not identity is Array or identity.size() != 4 or row.get("id") != row_id \
+func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary, include_line := true) -> Dictionary:
+	if bookmark.is_empty():
+		return {}
+	var identity := LineIndex.identity(row_id)
+	if identity.is_empty() or row.get("id") != row_id \
 			or row.get("node_id") != identity[2] or row.get("step") != identity[3]:
 		return {}
 	if not _matching_bookmark(bookmark, row["node_id"]):
@@ -688,11 +749,12 @@ func _verify_line_bookmark(row_id: String, row: Dictionary, bookmark: Dictionary
 	if runtime.get("epoch") != identity[0] or runtime.get("visit_id") != identity[1] \
 			or not _matching_line(runtime, row["step"], row["text"]):
 		return {}
-	if not copy:
-		return bookmark
+	# The narrow voice view also borrows references and expanded parts.
+	# No consumer may change a later jump or the archive's identity.
 	bookmark = bookmark.duplicate(true)
-	bookmark["line"] = {"text": row["text"], "speaker": row["speaker"],
-		"node_id": row["node_id"], "step": row["step"]}
+	if include_line:
+		bookmark["line"] = {"text": row["text"], "speaker": row["speaker"],
+			"node_id": row["node_id"], "step": row["step"]}
 	return bookmark
 
 
@@ -909,6 +971,7 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 	var requested_row := {}
 	var stage_row_index := adopt_blocks and _rows.is_empty() and _frames.is_empty() and _frame_candidates.is_empty()
 	var archived_order: Array[String] = []
+	var archived_lines := LineIndex.new()
 	var archived_frames := {}
 	var archived_candidates := {}
 	var row_ends: PackedInt32Array = rows.sealed_block_ends() if certify_prefix else PackedInt32Array()
@@ -934,12 +997,14 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 			if stage_row_index:
 				stage_row_index = false
 				archived_order.clear()
+				archived_lines = null
 				archived_frames.clear()
 				archived_candidates.clear()
 		else:
 			first_row_by_id[id] = index
 			if stage_row_index:
 				archived_order.append(id)
+				archived_lines.add(row, index)
 				_record_preview(archived_frames, archived_candidates, id, row)
 	rows.finish_verification()
 	if part_reader != null:
@@ -963,13 +1028,23 @@ func prepare_history(saved: Dictionary, wanted_line_id := "", remember_verified_
 			checkpoint = _unpack_bookmark(requested_row["bookmark"], values)
 		prepared_line = _verify_line_bookmark(wanted_line_id, requested_row, checkpoint)
 
+	# A prepared plan can be committed later, after its input has changed.
+	# Packed readers already own their bytes. Legacy parts are ordinary arrays.
+	if not certify_prefix:
+		visits = visits.duplicate(true)
+		transitions = transitions.duplicate()
+		pairs = pairs.duplicate(true)
+	if part_reader == null:
+		parts = parts.duplicate(true)
+		if not compact:
+			values = parts
 	var plan := {"unique_rows": unique_rows, "visits": visits, "transitions": transitions, "pairs": pairs, "rows": rows,
 		"compact": compact, "parts": parts, "values": [] if compact else values, "joined": joined,
 		"adopt_blocks": adopt_blocks, "block_index": block_index, "prepared_line_bookmark": prepared_line,
 		"aya_01e_seen": aya_seen, RECENT_READ_KEY: recent.duplicate()}
 	if stage_row_index:
 		plan.row_index = {"archive": rows, "by_id": first_row_by_id, "order": archived_order,
-			"frames": archived_frames, "candidates": archived_candidates}
+			"lines": archived_lines, "frames": archived_frames, "candidates": archived_candidates}
 		if certify_prefix:
 			plan.admitted_prefix = {"rows": rows.sealed_blocks(), "row_part_limits": row_part_limits,
 				"parts": part_reader.blocks.duplicate(true), "visits": visit_proof}
@@ -1053,6 +1128,7 @@ func commit_prepared_history(plan: Dictionary) -> void:
 			and not plan.has("verified_row_repair")):
 		_rows = row_index.by_id
 		_order = row_index.order
+		_line_index = row_index.lines
 		_frames = row_index.frames
 		_frame_candidates = row_index.candidates
 		if adopt_parts and plan.has("admitted_prefix"):
@@ -1102,15 +1178,17 @@ func _record_visit(node_id: String, visit: Dictionary) -> bool:
 	return true
 
 
-func _record_line(row_id: String, row: Dictionary, index := -1) -> void:
+func _record_line(row_id: String, row: Dictionary, index := -1) -> bool:
 	if index == -1:
 		index = _row_archive.size()
 		if not _row_archive.append(row):
 			push_error("Cannot retain the read line in the navigation archive")
-			return
+			return false
 	_rows[row_id] = index
 	_order.append(row_id)
+	_line_index.add(row, index)
 	_record_preview(_frames, _frame_candidates, row_id, row)
+	return true
 
 
 static func _record_preview(best_frames: Dictionary, candidates: Dictionary, row_id: String, row: Dictionary) -> void:
@@ -1120,8 +1198,8 @@ static func _record_preview(best_frames: Dictionary, candidates: Dictionary, row
 		return
 	var segment: String = row.get("segment", "")
 	if segment.is_empty():
-		var legacy_key: Variant = JSON.parse_string(row_id)
-		if legacy_key is Array and legacy_key.size() == 4:
+		var legacy_key := LineIndex.identity(row_id)
+		if not legacy_key.is_empty():
 			segment = JSON.stringify(legacy_key.slice(0, 2))
 	var candidate: Dictionary = candidates.get(node_id, {})
 	if candidate.is_empty() or candidate["segment"] != segment:
@@ -1245,7 +1323,9 @@ func _pack_bookmark(bookmark: Dictionary) -> Dictionary:
 			presentation[field] = _parts.intern_field("presentation."+field,value)
 	packed["runtime"] = runtime
 	packed["presentation"] = presentation
-	return packed
+	# Large fields are now interned IDs. Own the remaining small fields
+	# (especially reference and native_cursor) before the caller reuses them.
+	return packed.duplicate(true)
 
 
 func _import_bookmark(bookmark: Dictionary, values: Array, compact: bool,

@@ -10,6 +10,8 @@ var _alternate_masks := {}
 var _cache := {}
 var _mask_choices := PackedInt32Array()
 var _masks := PackedInt32Array()
+var _linear := PackedInt32Array()
+var _origins: Array[Dictionary] = []
 
 
 func configure(data: Variant, known_chapters: Dictionary, routes: Array) -> bool:
@@ -51,6 +53,20 @@ func configure(data: Variant, known_chapters: Dictionary, routes: Array) -> bool
 	_states = data.states
 	_roots = data.roots
 	_alternate_masks = masks
+	# A state with one unconditional edge and no ending has exactly its
+	# successor's reachable endings. Keep chapter boundaries for projections.
+	_linear.resize(_states.size())
+	_linear.fill(-1)
+	for index: int in _states.size():
+		var state: Array = _states[index]
+		var edges: Array = state[2]
+		if state[1] == 0 and edges.size() == 1 and edges[0][1] == -1:
+			_linear[index] = int(edges[0][0])
+	_origins.clear()
+	for chapter: String in _chapters:
+		var origin := {chapter: true}
+		origin.make_read_only()
+		_origins.append(origin)
 	_cache.clear()
 	_mask_choices.clear()
 	_masks.clear()
@@ -86,7 +102,8 @@ func project(page: String, members: Dictionary, decisions: Dictionary) -> Dictio
 		if arrivals[index] == null:
 			continue
 		var state: Array = _states[index]
-		var name: String = _chapters[int(state[0])]
+		var chapter := int(state[0])
+		var name: String = _chapters[chapter]
 		var origins: Dictionary = arrivals[index]
 		arrivals[index] = null
 		if members.has(name):
@@ -94,11 +111,19 @@ func project(page: String, members: Dictionary, decisions: Dictionary) -> Dictio
 			for previous: String in origins:
 				if previous != name:
 					projection.pairs.get_or_add(previous, {})[name] = true
-			origins = {name: true}
+			origins = _origins[chapter]
 		elif not keeps_route and not origins.is_empty():
 			for previous: String in origins:
 				var departures: Dictionary = projection.departures.get_or_add(previous, {})
 				departures[name] = int(departures.get(name, 0)) | masks[index]
+			continue
+		var next := _linear[index]
+		if next >= 0:
+			# An admitted linear state always admits its successor.
+			if arrivals[next] == null:
+				arrivals[next] = origins
+			elif not origins.is_empty():
+				arrivals[next] = arrivals[next].merged(origins)
 			continue
 		for edge: Array in state[2]:
 			var destination := int(edge[0])
@@ -127,6 +152,10 @@ func _terminal_masks(selected: PackedInt32Array) -> PackedInt32Array:
 	var masks := PackedInt32Array()
 	masks.resize(_states.size())
 	for index: int in _states.size():
+		var next := _linear[index]
+		if next >= 0:
+			masks[index] = masks[next]
+			continue
 		var state: Array = _states[index]
 		var mask := int(state[1])
 		if state[2].is_empty():

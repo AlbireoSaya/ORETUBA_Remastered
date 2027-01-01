@@ -8,12 +8,16 @@ const EventMap=preload("res://motion/events.gd")
 const Sheet=preload("res://system/sheet.gd")
 const H=preload("res://formal/ui/h12.gd")
 const D=preload("res://formal/ui/ending/paper.gd")
+const FilmCovers := preload("res://gallery/film_covers.gd")
 const L=preload("res://formal/ui/ending/library.gd")
 const Photo=preload("res://formal/ui/ending/photo.gd")
 const Film=preload("res://formal/ui/ending/film.gd")
 const Viewer=preload("res://gallery/viewer.gd")
+const Bindings := preload("res://system/bindings.gd")
 const Voice=preload("res://formal/ui/log_voice.gd")
 const Audio=preload("res://gallery/listen.gd")
+const FavoriteCandidates := preload("res://formal/favorite_candidates.gd")
+const VOICE_SCAN_USEC := 7500
 const TABS={"cg":"CG 鉴赏","recall":"场景回想","music":"音乐","movies":"影片","voice":"语音收藏","shelf":"结局鉴赏"}
 const FILTERS={"all":"全部","dynamic":"动态","background":"背景","cutin":"切入图","other":"共通与其他"}
 const PAGE_SIZE=9
@@ -61,6 +65,11 @@ var _voice_entries:=[]
 var _voices_ready:=false
 var _resume_history:=false
 var _scan:=0
+const COVER_UPLOAD_USEC := 4000
+var _cover_slots := {}
+var _cover_job: FilmCovers
+var _cover_jobs: Dictionary[bool, FilmCovers] = {}
+var _film_art := {}
 var _recall_return:=false
 var _settings:Dictionary={}
 
@@ -79,6 +88,7 @@ func bind_player(host) -> void:
 	_host=host
 
 func configure_access(profile:Dictionary,mode:String,seen:Callable) -> void:
+	_film_art.clear()
 	_albums.clear()
 	_saved_list.clear()
 	_progress=profile
@@ -132,6 +142,7 @@ func return_to_recall() -> void:_recall_return=true
 
 func close() -> void:
 	_scan+=1
+	_retire_covers()
 	hide()
 	_stop_view()
 	_albums.clear()
@@ -175,6 +186,8 @@ func handle_input(event:InputEvent) -> bool:
 	if is_instance_valid(_viewer):return _viewer.handle_input(event)
 	if is_instance_valid(_movie):return _movie.handle_input(event)
 	if is_instance_valid(_photo):return _photo.handle_input(event)
+	if event.is_canceled() or (event is InputEventKey and not Bindings.shortcut_event(event)):
+		return false
 	if event.is_pressed() and not event.is_echo():
 		if event.is_action_pressed("ui_cancel") or event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_RIGHT:
 			cancel()
@@ -183,7 +196,7 @@ func handle_input(event:InputEvent) -> bool:
 			if _tab in ["cg","recall","movies"]:
 				_step_page(1 if event.button_index==MOUSE_BUTTON_WHEEL_DOWN else -1)
 				return true
-		if event is InputEventKey and _tab in ["cg","recall"] and not event.alt_pressed and not event.meta_pressed:
+		if event is InputEventKey and _tab in ["cg","recall"]:
 			match event.keycode:
 				KEY_HOME:_step_page(-_items.size())
 				KEY_END:_step_page(_items.size())
@@ -219,6 +232,7 @@ func _help() -> void:
 	else:_notice("方向键选择，回车确认，Esc 返回。")
 
 func _refresh() -> void:
+	_retire_covers(_tab == "movies")
 	if _tab not in ["cg","recall"]:_cache.clear()
 	D.clear(_content)
 	_content.show()
@@ -247,6 +261,8 @@ func _refresh() -> void:
 		"music","voice":_listen()
 	if not _page_focus.is_empty():
 		var target:=_content.get_node_or_null(NodePath(_page_focus)) as Button
+		if is_instance_valid(target) and target.disabled and _page_focus in ["PagePrev","PageNext"]:
+			target=_content.get_node_or_null("PageNext" if _page_focus=="PagePrev" else "PagePrev") as Button
 		if is_instance_valid(target) and not target.disabled:_restore_focus=target
 		_page_focus=""
 	_page_slot=-1
@@ -283,7 +299,7 @@ func _toggle(key:String) -> void:
 	_saved_list.clear()
 	if _tab=="voice":
 		_voice_entries=_voice_entries.filter(func(row:Dictionary):return row.id!=key)
-	if _tab in ["music","voice"]:_sound.update_favorites()
+	if _tab in ["music","voice"]:_sound.update_favorites(_restore_focus)
 	elif _viewer==null:
 		_view().picked=key
 		_refresh()
@@ -337,9 +353,11 @@ func _step_page(delta:int) -> void:
 	var view:=_view()
 	var target:=clampi(int(view.page)+delta,0,maxi(0,ceili(_items.size()/float(7 if _tab=="movies" else PAGE_SIZE))-1))
 	if target!=view.page:
-		if _tab in ["cg","recall"]:
+		if _tab in ["cg","recall","movies"]:
 			var focused:=get_viewport().gui_get_focus_owner()
-			if is_instance_valid(focused):
+			# A second wheel event can arrive before the deferred focus.
+			if focused==null and is_instance_valid(_restore_focus):focused=_restore_focus
+			if is_instance_valid(focused) and _content.is_ancestor_of(focused):
 				if focused.has_meta("slot"):_page_slot=int(focused.get_meta("slot"))
 				elif str(focused.name) in ["PagePrev","PageNext","PageJump"]:_page_focus=str(focused.name)
 		view.page=target
@@ -551,12 +569,14 @@ func _quick(name_key:String,caption:String,x:float,width:float,fn:Callable,glyph
 	button.set_meta("ui_tone","page")
 	button.tooltip_text=hint
 	button.accessibility_name=caption+("，已选中" if on else "")
+	button.begin_bulk_theme_override()
 	button.add_theme_constant_override("h_separation",7)
 	_outline(button,8)
 	for state:String in ["normal","hover","pressed","hover_pressed"]:
 		var active:=state!="normal"
 		var fill:=Color(tone,.15 if active else .09) if on or active else Color.TRANSPARENT
 		button.add_theme_stylebox_override(state,H.box(fill,Color(tone,.32) if on else Color.TRANSPARENT,1,6))
+	button.end_bulk_theme_override()
 	return button
 
 func _footer(view:Dictionary) -> void:
@@ -692,14 +712,22 @@ func _album() -> void:
 		if view.get("picked","")==item.id:
 			_restore_focus=tile
 			D.box(tile,Rect2(10,205,28,2),H.RED,Color.TRANSPARENT,0,1)
-	if _page_slot>=0 and not focus_candidates.is_empty():
-		_restore_focus=focus_candidates[0]
-		for card:Button in focus_candidates:
-			if absi(int(card.get_meta("slot"))-_page_slot)<absi(int(_restore_focus.get_meta("slot"))-_page_slot):_restore_focus=card
+	_restore_page_card(focus_candidates)
 	_cache=next_cache
+
+func _restore_page_card(candidates:Array) -> void:
+	if _page_slot<0:return
+	if candidates.is_empty():
+		_page_focus="PageNext"
+		return
+	_restore_focus=candidates[0]
+	for card:Button in candidates:
+		if absi(int(card.get_meta("slot"))-_page_slot)<absi(int(_restore_focus.get_meta("slot"))-_page_slot):
+			_restore_focus=card
 
 func _tile(bounds:Rect2,fn:Callable) -> Button:
 	var tile:=D.control(_content,"",bounds,fn)
+	tile.begin_bulk_theme_override()
 	_outline(tile,12)
 	tile.pivot_offset=bounds.size*.5
 	for state:String in ["normal","hover","pressed","hover_pressed","disabled"]:
@@ -707,6 +735,7 @@ func _tile(bounds:Rect2,fn:Callable) -> Button:
 		var style:=H.box(Color.WHITE,H.RED if hot else Color("#bad1e296"),2 if hot else 1,10,5)
 		style.shadow_color=Color("#18456717")
 		tile.add_theme_stylebox_override(state,style)
+	tile.end_bulk_theme_override()
 	if fn.is_valid():
 		tile.mouse_entered.connect(_lift.bind(tile,bounds.position.y,true))
 		tile.mouse_exited.connect(_lift.bind(tile,bounds.position.y,false))
@@ -726,9 +755,13 @@ func _lift(tile:Button,base:float,hot:bool) -> void:
 func _crop(tile:Control,tex:Texture2D,bounds:Rect2,zoom:=false,anchor:=.36) -> void:
 	if tex==null:return
 	var crop:=D.layer(tile,"Crop",bounds)
+	_fill_crop(crop, tex, zoom, anchor)
+
+
+func _fill_crop(crop: Control, tex: Texture2D, zoom := false, anchor := .36) -> void:
 	crop.clip_contents=true
-	var size:=tex.get_size()*maxf(bounds.size.x/tex.get_width(),bounds.size.y/tex.get_height())
-	var image:=H.pic(crop,tex,Rect2((bounds.size-size)*Vector2(.5,anchor),size))
+	var size:=tex.get_size()*maxf(crop.size.x/tex.get_width(),crop.size.y/tex.get_height())
+	var image:=H.pic(crop,tex,Rect2((crop.size-size)*Vector2(.5,anchor),size))
 	image.texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	image.pivot_offset=size*.5
 	if zoom:image.name="Image"
@@ -831,6 +864,7 @@ func _volume(key:String) -> void:
 	slider.max_value=100.
 	slider.value=roundf(float(_host._ui.values.get(key,1.))*100.)
 	D.slider(slider)
+	_host._ui.preferences.bind_range_drag(slider, key)
 	var value:=D.title(sheet.card,"%d%%"%int(slider.value),Rect2(565,124,105,50),23,H.INK,"sans")
 	slider.value_changed.connect(func(v:float):
 		_host._ui.preferences._change(key,v/100.)
@@ -884,21 +918,33 @@ func _films() -> void:
 	var view:=_view()
 	_hint("film","选择片尾曲播放。日和子使用 PSV 版片尾。" if view.page==0 else "通关相应剧情后解锁影片。")
 	D.control(_content,"影片音量",Rect2(1095,894,136,44),_volume.bind("movie_volume"),"sound",18)
-	var covers:={"op1":"ef10","op2":"bg13b","op03":"bg41","ota":"bg47","op00":"bg41","np":"bg13b"}
-	for slot in 7:
-		var index:int=view.page*7+slot
-		if index>=_items.size():break
-		var key:String=_items[index]
-		var row:=L.film(key)
-		var unlocked:=L.feature_allowed(key,_progress,_domain)
+	var films: Dictionary = L.data().get("films", {})
+	var keys := _items.slice(view.page * 7, (view.page + 1) * 7)
+	var allowed := {}
+	var needed: Array[String] = []
+	for key: String in keys:
+		allowed[key] = films.has(key) and L.feature_allowed(key, _progress, _domain)
+		if allowed[key]:
+			needed.append(key)
+		else:
+			_film_art.erase(key)
+	if needed.is_empty():
+		_film_art.clear()
+	_start_covers(needed)
+	var focus_candidates: Array[Button] = []
+	for slot in keys.size():
+		var key: String = keys[slot]
+		var row: Dictionary = films.get(key, {})
+		var unlocked: bool = allowed[key]
 		var card:=_tile(Rect2(49+(slot%3)*400,182+226.67*floori(slot/3.0),382,209),_play_movie.bind(key,false) if unlocked else Callable())
 		card.name="Movie_"+key
 		if not unlocked:
+			card.focus_mode=FOCUS_NONE
 			_sealed(card,Rect2(1,1,380,207))
 			continue
-		var art:=D.cover(covers[key]) if key in covers else L.photo(key)
-		if art!=null:_crop(card,art,Rect2(1,1,380,207))
-		else:D.title(card,"封面暂不可用",Rect2(10,10,362,159),21,H.MUTED)
+		card.set_meta("slot",slot)
+		focus_candidates.append(card)
+		_cover_slots[key] = D.layer(card, "Crop", Rect2(1,1,380,207))
 		D.gradient(card,Rect2(1,116,380,92),Color("#091d3800"),Color("#091d38e6"))
 		H.pic(card,H.icon("start",23),Rect2(22,166,23,23))
 		var label:String=L.NAMES[key]+"　ED" if key in L.PEOPLE else str(row.get("title","影片资料暂不可用"))
@@ -906,6 +952,126 @@ func _films() -> void:
 		card.tooltip_text=label+"　"+Film._clock(float(row.get("seconds",0.)))
 		D.title(card,label,Rect2(58,155,315,44),22,Color.WHITE,"hui",HORIZONTAL_ALIGNMENT_LEFT)
 		if view.get("picked","")==key:_restore_focus=card
+	_restore_page_card(focus_candidates)
+	_watch_covers()
+
+
+func _retire_covers(keep_art := false) -> void:
+	if not keep_art:
+		_film_art.clear()
+	if _cover_job != null:
+		_cover_job.cancel()
+	_cover_job = null
+	_cover_slots.clear()
+	if is_inside_tree() and get_viewport().size_changed.is_connected(_upgrade_covers):
+		get_viewport().size_changed.disconnect(_upgrade_covers)
+
+
+func _small_covers() -> bool:
+	# A 380 × 207 crop never needs the top level of a 1600 × 1200
+	# picture up to 2× display scale. Keep full resolution above that.
+	var scale := (get_viewport().get_final_transform() * get_global_transform()).get_scale().abs()
+	return scale.x <= 2.0 and scale.y <= 2.0
+
+
+func _upgrade_covers() -> void:
+	if _small_covers():
+		return
+	_retire_covers()
+	# Keep the active controls, focus and existing art until replacements
+	# are ready. A playing film may currently be hiding the page.
+	for key: String in ORDER:
+		var crop := _content.get_node_or_null("Movie_" + key + "/Crop")
+		if is_instance_valid(crop):
+			_cover_slots[key] = crop
+	_resume_covers()
+
+
+func _start_covers(keys: Array[String]) -> void:
+	if keys.is_empty() or _cover_job != null:
+		return
+	# The packaged opening art and the external ending JPEGs have disjoint
+	# resources. Start either without waiting for the other page to drain.
+	var endings := keys[0] in L.PEOPLE
+	if _cover_jobs.has(endings):
+		return
+	var small := endings and _small_covers()
+	if small:
+		get_viewport().size_changed.connect(_upgrade_covers)
+	_cover_job = FilmCovers.new(keys, small)
+	_cover_jobs[endings] = _cover_job
+
+
+func _watch_covers() -> void:
+	if _cover_job == null:
+		return
+	if _cover_job.deferred():
+		if not get_tree().process_frame.is_connected(_collect_covers):
+			get_tree().process_frame.connect(_collect_covers)
+	else:
+		_collect_covers()
+
+
+func _collect_covers() -> void:
+	for endings: bool in _cover_jobs.keys():
+		var job := _cover_jobs[endings]
+		if job == _cover_job:
+			_publish_covers(job)
+			if not job.finished():
+				continue
+			_cover_job = null
+		else:
+			if job.waiting():
+				continue
+			job.join()
+		_cover_jobs.erase(endings)
+	if _cover_jobs.is_empty() and get_tree().process_frame.is_connected(_collect_covers):
+		get_tree().process_frame.disconnect(_collect_covers)
+	if _cover_job == null:
+		_resume_covers()
+
+
+func _publish_covers(job: FilmCovers) -> void:
+	var textures := job.collect(COVER_UPLOAD_USEC if job.deferred() else 0)
+	for key: String in textures:
+		var crop: Control = _cover_slots[key]
+		if textures[key] != null and is_instance_valid(crop) and L.feature_allowed(key, _progress, _domain):
+			# Keep only compact cards or packaged art during a page flip.
+			# Reuse still goes through the loader's content checks.
+			if key in L.FEATURES or job.small:
+				_film_art[key] = textures[key]
+			D.clear(crop)
+			_fill_crop(crop, textures[key])
+			_cover_slots.erase(key)
+	if not job.finished():
+		return
+	var page: Array = ORDER if _view().page == 0 else L.FEATURES
+	for key: String in _film_art.keys():
+		if key not in page or _cover_slots.has(key):
+			_film_art.erase(key)
+	for crop: Control in _cover_slots.values():
+		if is_instance_valid(crop):
+			D.clear(crop)
+			D.title(crop, "封面暂不可用", Rect2(9,9,362,159), 21, H.MUTED)
+	_cover_slots.clear()
+
+
+func _resume_covers() -> void:
+	if not _cover_slots.is_empty():
+		# Keep only the newest page request for each source.
+		var keys: Array[String] = []
+		keys.assign(_cover_slots.keys())
+		_start_covers(keys)
+		_watch_covers()
+
+
+func _exit_tree() -> void:
+	_retire_covers()
+	if get_tree().process_frame.is_connected(_collect_covers):
+		get_tree().process_frame.disconnect(_collect_covers)
+	for job: FilmCovers in _cover_jobs.values():
+		job.join()
+	_cover_jobs.clear()
 
 func _switch_mode() -> void:
 	if not is_instance_valid(_host):return
@@ -936,10 +1102,14 @@ func _play_movie(key:String,with_photo:bool) -> void:
 	else:_resume()
 
 func _listen() -> void:
+	var from_history := _resume_history
+	_resume_history = false
 	if _tab=="voice" and not _voices_ready:
 		_status.text="正在读取收藏语音…"
-		_build_voice_list()
-		return
+		# Finish this tab in place. Rebuilding the whole page would also
+		# steal focus from anyone who moved it during a long scan.
+		if not await _build_voice_list():
+			return
 	var list:Array=[]
 	if _tab=="music":
 		var added:={}
@@ -963,52 +1133,79 @@ func _listen() -> void:
 	else:
 		_hint("quill","这里只显示带有语音的收藏。")
 		var history:=D.control(_content,"查看收藏台词",Rect2(1052,894,179,44),_favorite_history,"mail",18)
-		if _resume_history:
+		history.name = "FavoriteHistory"
+		var current := get_viewport().gui_get_focus_owner()
+		if from_history and (current == null or current == _restore_focus or not _content.is_ancestor_of(current)):
 			_restore_focus=history
-			_resume_history=false
+			D.start_focus(history)
 
 func _favorite_history() -> void:
 	if is_instance_valid(_host):
-		_sound.stop()
 		_host._ui.show_favorite_history()
-		if not visible:visibility_changed.connect(_history_returned,CONNECT_ONE_SHOT)
+		# The host can refuse navigation while a profile switch is busy.
+		if not visible:
+			_sound.stop()
+			visibility_changed.connect(_history_returned,CONNECT_ONE_SHOT)
 
 func _history_returned() -> void:
 	if _tab!="voice" or not visible:return
-	_resume_history=true
 	_voices_ready=false
 	_voice_entries=[]
-	_refresh.call_deferred()
+	_scan += 1
+	_reopen_history.call_deferred(_scan)
 
-func _build_voice_list() -> void:
+
+func _reopen_history(epoch: int) -> void:
+	if epoch != _scan or _tab != "voice" or not visible:
+		return
+	_resume_history = true
+	_refresh()
+
+func _build_voice_list() -> bool:
 	_scan+=1
 	var epoch:=_scan
 	var results:=[]
 	var keys:={}
 	if is_instance_valid(_host) and not _host._ui.favorites.is_empty():
 		var nav=_host._navigation
+		var deadline := Time.get_ticks_usec() + VOICE_SCAN_USEC
 		for prelude:bool in [false,true]:
-			var length:int=nav._history.prelude_log_size() if prelude else nav.history_size()
-			var budget:=Time.get_ticks_msec()
-			for i in range(length-1,-1,-1):
-				if Time.get_ticks_msec()-budget>7:
+			var marks: Dictionary = _host._ui.favorites
+			var positions: Variant
+			if FavoriteCandidates.needs_batches(marks):
+				var query := FavoriteCandidates.new(marks, nav._history.favorite_positions.bind(prelude))
+				while not query.advance(deadline):
 					await get_tree().process_frame
-					if _scan!=epoch or _tab!="voice" or not visible:return
-					budget=Time.get_ticks_msec()
+					if _scan!=epoch or _tab!="voice" or not visible:return false
+					deadline = Time.get_ticks_usec() + VOICE_SCAN_USEC
+				positions = query.rows
+			else:
+				positions = nav._history.favorite_positions(marks, prelude)
+			var length:int=nav._history.prelude_log_size() if prelude else nav.history_size()
+			if positions!=null:length=positions.size()
+			for cursor in range(length-1,-1,-1):
+				var i:int=positions[cursor] if positions!=null else cursor
+				if Time.get_ticks_usec() >= deadline:
+					await get_tree().process_frame
+					if _scan!=epoch or _tab!="voice" or not visible:return false
+					deadline = Time.get_ticks_usec() + VOICE_SCAN_USEC
 				var row:Dictionary=nav._age_log_row(i,prelude)
 				var key:=str(row.get("favorite_key",""))
 				if key.is_empty() or not _favorite(key) or keys.has(key) or not row.has("id"):continue
 				var item:Dictionary={"id":key,"row_id":row.id,"speaker":row.get("speaker",""),"text":row.get("text",""),"prelude":prelude}
 				if _resolve_voice(item).is_empty():continue
+				# Charge line breaking to the same frame budget as the scan.
+				# This is private display data, discarded on history changes.
+				item["voice_height"] = Audio.voice_height(item)
 				results.append(item)
 				keys[key]=true
 	_voice_entries=results
 	_voices_ready=true
-	if visible and _tab=="voice":_refresh()
+	return true
 
 func _resolve_voice(row:Dictionary) -> Dictionary:
 	var nav=_host._navigation
-	if nav._age_log_blocked(row.row_id):return {}
+	if nav._age_log_blocked(row.row_id,row.prelude):return {}
 	if row.prelude:
 		return Voice.from_prelude(nav._history.prelude_stored_line(row.row_id,true),nav._log_prelude_player())
 	return _voice_lookup.read_bookmark(nav._history.read_confirmed_line_bookmark(row.row_id,true),nav._log_voice_np_graph)

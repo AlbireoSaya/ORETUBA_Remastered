@@ -9,6 +9,30 @@ static func defaults() -> Dictionary:
 	return {"keyboard":KEYS.duplicate(), "gamepad":PAD.duplicate()}
 
 
+static func assignable(device: String, code: int) -> bool:
+	if device == "gamepad":
+		return code >= 0 and code < PAD_NAMES.size() and code != JOY_BUTTON_B
+	if device != "keyboard" or code in [KEY_ESCAPE, KEY_F1, KEY_BACKSPACE, KEY_ALT, KEY_META]:
+		return false
+	# OS.get_keycode_string treats unrecognized values as Unicode. Reject
+	# invalid scalars, modifier masks and gaps in Godot 4.7's special keys.
+	if code < KEY_SPECIAL:
+		return code >= KEY_SPACE and code <= 0x10ffff and not (code >= 0x7f and code <= 0x9f) \
+				and not (code >= 0xd800 and code <= 0xdfff)
+	return (code >= KEY_ESCAPE and code <= KEY_F35) or code in [KEY_MENU, KEY_HYPER, KEY_HELP] \
+			or (code >= KEY_BACK and code <= KEY_VOLUMEUP) or (code >= KEY_MEDIAPLAY and code <= KEY_JIS_KANA) \
+			or (code >= KEY_KP_MULTIPLY and code <= KEY_KP_9)
+
+
+static func shortcut_event(event: InputEvent) -> bool:
+	if event is InputEventKey:
+		# Ctrl itself can be bound. It must not activate other shortcuts.
+		return event.keycode != KEY_NONE and not event.alt_pressed and not event.meta_pressed \
+				and (not event.ctrl_pressed or event.keycode == KEY_CTRL)
+	# -1 in a saved mapping means unbound. Never look it up as a button.
+	return event is InputEventJoypadButton and event.button_index >= 0
+
+
 static func valid(values: Variant) -> bool:
 	if not values is Dictionary:
 		return false
@@ -17,11 +41,7 @@ static func valid(values: Variant) -> bool:
 		if not codes is Array or codes.size() != TITLES.size():
 			return false
 		for code: Variant in codes:
-			if not code is int or code < -1 or (code != -1 and codes.count(code) != 1):
-				return false
-			if device == "gamepad" and (code >= PAD_NAMES.size() or code == JOY_BUTTON_B):
-				return false
-			if device == "keyboard" and code in [0,KEY_ESCAPE,KEY_F1,KEY_BACKSPACE]:
+			if not code is int or (code != -1 and (not assignable(device, code) or codes.count(code) != 1)):
 				return false
 	return true
 

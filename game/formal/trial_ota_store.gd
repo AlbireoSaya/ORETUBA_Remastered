@@ -30,9 +30,18 @@ const ENTRIES := {
 var _legacy_entries := {}
 
 func open_manifest(path: String, text_root: String) -> bool:
+	_legacy_entries.clear()
 	if not super.open_manifest(path, text_root):
 		return false
+	if _install_overlay():
+		return true
+	# An error after a partial overlay invalidates both revisions.
+	_clear_manifest()
 	_legacy_entries.clear()
+	return false
+
+
+func _install_overlay() -> bool:
 	var index := Compiled.read_index(Data.root())
 	if not index.ok:
 		return _fail(index.error)
@@ -63,6 +72,9 @@ func load_scene(source: String, scene: String, revision := "") -> Dictionary:
 		return doc
 	var base: Dictionary = _legacy_entries[scene]
 	var old := _read_object(_pack_root.path_join(base.file), base.sha256)
-	if old.is_empty():
+	if not old.get("entry") is String or old.entry.is_empty():
 		return _fail_object("OTA 累计场旧入口无法核对：" + scene)
-	return Compiled.attach(doc, String(old.entry))
+	var content := Compiled.attach(doc, old.entry, selected)
+	if content.is_empty():
+		return _fail_object("OTA 累计场索引已失效，请重新加载：" + scene)
+	return content

@@ -207,6 +207,7 @@ var _action_token: Variant = null
 var _confirmation_task: Callable
 var _overlay: Control
 var _prior_focus: Control
+var _covered_title_layer := 0
 var _slot_mode := ""
 var _storage_busy := false
 var _restored_slot_row := {}
@@ -344,6 +345,25 @@ func accept_title_data(work: RefCounted) -> void:
 		_stage_title_history()
 
 
+func _enter_tree() -> void:
+	H12.install_theme()
+	Input.joy_connection_changed.connect(_joy_connection_changed)
+
+
+func _joy_connection_changed(device: int, connected: bool) -> void:
+	if connected:
+		return
+	CinemaGesture.clear_joypad(_held_gestures, device)
+	CinemaGesture.clear_joypad(_cinema_gestures, device)
+	CinemaGesture.clear_joypad(_np_device_gestures, device)
+	CinemaGesture.clear_joypad(_age_gestures, device)
+	if is_instance_valid(_ui):
+		CinemaGesture.clear_joypad(_ui.quick_held, device)
+		_ui.reader.cancel_prompt_press(device)
+		if is_instance_valid(_ui.system_hub):
+			_ui.system_hub.release_joypad(device)
+
+
 func _ready() -> void:
 	H12Canvas.install(self)
 	if _session == null:
@@ -369,7 +389,7 @@ func _ready() -> void:
 	_dialogue.visibility_changed.connect(_sync_np_message_visibility)
 	_navigation.closed.connect(_navigation_closed)
 	_navigation.bind_flow_guide_context(_flow_guide_flags)
-	_navigation.bind_flow_guide_gallery(func() -> Dictionary: return _session.profile(), Storage.active_mode, _gallery_visited)
+	_navigation.bind_flow_guide_gallery(_flow_gallery_progress, Storage.active_mode, _gallery_visited)
 	_navigation.restore_requested.connect(_restore_navigation)
 	_navigation.entry_requested.connect(_launch_flow_entry)
 	_navigation.prelude_rewind_requested.connect(_restore_prelude_flow)
@@ -423,7 +443,7 @@ var _all_ages := false
 var _age_screen: AgeIntermission
 var _age_image: Texture2D
 var _age_carry: Dictionary = {}
-var _age_resume_blocked := false
+var _restore_note := ""
 var _age_chapter_input := false
 var _age_skip_allowed := true
 var _age_auto_delay := -1.0
@@ -585,11 +605,11 @@ func _cancel_age_advance() -> void:
 		_age_auto_delay = -1.0
 	_ui.local_read_mode = ""
 	_ui.elapsed = 0.0
-	_clear_age_modifiers()
+	_clear_reading_modifiers()
 	_age_screen.cancel_advance()
 
 
-func _clear_age_modifiers() -> void:
+func _clear_reading_modifiers() -> void:
 	_force_skip_keys.clear()
 	_np_fast_input.clear()
 	_chapter_modifier_keys.clear()
@@ -633,7 +653,8 @@ func age_slot_metadata(record: Dictionary) -> Dictionary:
 	if not _all_ages or record.is_empty():
 		return record
 	var reference: Variant = record.get("source_reference")
-	if reference is Dictionary and not age_reference_locked(reference) and record.get("age_preview_safe") == true \
+	if record.get("age_preview_safe") == true and reference is Dictionary and reference.get("source") in AgeRating.SOURCES \
+			and not age_reference_locked(reference) \
 			and (reference.get("source") not in ["OTA","NP"] or record.get("age_native_checked") == true) \
 			and not AgeRating.Bath.preview_restricted(reference):
 		return record
@@ -642,6 +663,9 @@ func age_slot_metadata(record: Dictionary) -> Dictionary:
 	safe["preview_hidden"] = true
 	safe.erase("thumbnail")
 	safe.erase("speaker")
+	safe.erase("chapter_title")
+	safe.erase("title")
+	safe.erase("memo")
 	safe["line"] = "全年龄模式下隐藏旧档预览。"
 	return safe
 
@@ -666,6 +690,7 @@ func _configure_session(data_root: String) -> void:
 
 
 func _exit_tree() -> void:
+	Input.joy_connection_changed.disconnect(_joy_connection_changed)
 	Storage.Domain.finish_autosave(true,false)
 	_progress_modes.shutdown()
 	if _title_preparation != null:
@@ -910,6 +935,9 @@ func progress_mode_state() -> Dictionary:
 func request_progress_mode(mode: String) -> Dictionary:
 	if _gallery_recall.active():
 		return progress_mode_state()
+	# Finish the edit while the original settings file is still selected.
+	if _ui != null and is_instance_valid(_ui.preferences):
+		_ui.preferences.finish_drag()
 	return _progress_modes.request(self, mode)
 
 
@@ -1020,10 +1048,11 @@ func _restore_cleared_chapter(row: Dictionary, from_flow: bool) -> Dictionary:
 		var origin:Variant=bookmark.runtime.get("reference")
 		if origin is Dictionary and origin.get("source") in ["OTV","OTR","NP"]:
 			planned=pictures.start_scene_index(origin)
+	_restore_note = ""
 	var accepted:=_valid_bookmark(bookmark) and _restore_bookmark(bookmark, true, Callable(), {}, {}, true, false, chapter_restart, true)
 	if planned!=null:pictures.finish_scene_index(planned)
 	if not accepted:
-		return {"ok":false, "message":"章节入口载入失败。"}
+		return {"ok":false, "message":_restore_note if not _restore_note.is_empty() else "章节入口载入失败。"}
 	_flow_route_page = row.page
 	if _overlay != null and not from_flow:
 		_close_overlay()
@@ -1305,6 +1334,10 @@ func _open_title_flow(page := "") -> void:
 	_overlay = _navigation
 	FX.cue("paper")
 	_ui.feedback.hide()
+	# FlowBackground covers the viewport. Keep title visibility, focus and
+	# brightness state intact while omitting its artwork from the draw list.
+	_covered_title_layer = _title.visibility_layer
+	_title.visibility_layer = 0
 	_navigation.open_flow(page)
 
 
@@ -1313,9 +1346,7 @@ func _flow_entry_available(entry: Dictionary) -> bool:
 		return false
 	if entry["kind"] == "prelude":
 		return _prelude_entry_ready and _prelude_entry_gate.entry(entry["row"]).get("scene") == entry["scene"]
-	if entry["kind"] == "ota_original":
-		return FlowSourceEntry.allowed(entry["id"], _session.profile())
-	return entry["kind"] in ["after_story", "np_asuka"] and FlowProgress.allows(entry["page"], _session.profile())
+	return _session.flow_entry_available(entry)
 
 
 func _launch_flow_entry(entry_id: String) -> void:
@@ -1356,8 +1387,12 @@ func _restore_prelude_flow(mark: Dictionary, replay_voice: bool) -> void:
 		_navigation.finish_restore(restored)
 
 
+func _prelude_checkpoint_locked(mark: Dictionary) -> bool:
+	return _all_ages and _age_rating.prelude_bookmark_locked(mark)
+
+
 func _restore_prelude_checkpoint(mark: Dictionary, replay_voice: bool, navigation: bool) -> bool:
-	if _all_ages and _age_rating.prelude_bookmark_locked(mark):
+	if _prelude_checkpoint_locked(mark):
 		return false
 	var identity: Variant = mark.get("identity")
 	if not identity is Dictionary or not identity.get("chapter_row") is int:
@@ -2150,8 +2185,11 @@ func _play_action(state: Dictionary) -> void:
 
 
 func _action_completed(token: Variant, receipt: Dictionary) -> void:
-	if not _playing or token != _action_token:
+	if not _playing or not token is String or not is_same(token, _action_token):
 		return
+	# A return may close a replay before the next state is published.
+	var in_replay := _replay_projection_active()
+	var finished := _state
 	var np_action: bool = _state.has("np_r10_sha256")
 	var next_state: Dictionary = {}
 	if np_action:
@@ -2163,8 +2201,10 @@ func _action_completed(token: Variant, receipt: Dictionary) -> void:
 	_ota_audio_wait_confirmed = false
 	if token == _cinema_token:
 		_cinema_token = null
-	_completion.observe_receipt(_state,receipt)
 	presentation_completed.emit(receipt.duplicate(true))
+	# A signal handler can leave the story or load a different session.
+	if not _playing or not is_same(_state, finished) or _state.get("token") != token:
+		return
 	if _opening_only and _reference(_state).get("step") == MAIN_OPENING_SERVICE_STEP and receipt.get("ok", true):
 		var prepared: bool = await _presentation.finish_main_opening(_presentation_root)
 		if not _playing or _state.get("token") != token:
@@ -2184,6 +2224,8 @@ func _action_completed(token: Variant, receipt: Dictionary) -> void:
 		stopped.reason = "演出回执与当前剧情位置不一致。"
 		_present(stopped)
 		return
+	if not in_replay and next_state.get("kind") != "blocked":
+		_completion.observe_receipt(finished, receipt)
 	_present(next_state)
 
 
@@ -2277,7 +2319,16 @@ func _begin_chapter_dialogue_fade(token: Variant, action: Dictionary) -> void:
 	var immediate: bool = args.get("immediate", false) == true
 	_chapter_fade = {"token": token, "action": action, "elapsed": 0.0, "terminal": false}
 	if immediate:
-		_commit_chapter_dialogue_fade.call_deferred()
+		_finish_immediate_dialogue_fade.call_deferred(_chapter_fade)
+
+
+func _finish_immediate_dialogue_fade(request: Dictionary) -> void:
+	# Another visit may already be fading the same window by the time the
+	# deferred callback runs. Only the request that scheduled it can finish.
+	if is_same(request, _chapter_fade):
+		_commit_chapter_dialogue_fade()
+	elif is_same(request, _ota_message_fade):
+		_retire_ota_message_fade("fast_entry", "")
 
 
 func _tick_chapter_dialogue_fade(delta: float) -> void:
@@ -2310,7 +2361,7 @@ func _begin_ota_message_fade(token: Variant, action: Dictionary) -> void:
 		return
 	_ota_message_fade = {"token": token, "action": action, "elapsed": 0.0}
 	if _force_skip_advanced and not _force_skip_keys.is_empty():
-		_retire_ota_message_fade.call_deferred("fast_entry", "")
+		_finish_immediate_dialogue_fade.call_deferred(_ota_message_fade)
 
 
 func _begin_ota_voiced_prompt(token: Variant, action: Dictionary) -> void:
@@ -2367,21 +2418,11 @@ func _navigation_context(state: Dictionary) -> Dictionary:
 
 
 func _flow_guide_flags() -> Dictionary:
-	var result := {}
-	if not _playing:
-		var completed: Dictionary = _session.profile().get("ot_flags", {})
-		for key: String in ["1", "2", "3", "681"]:
-			result[key] = completed.get(key, 0)
-		return result
-	var runtime: Dictionary = _session.snapshot()
-	var flags: Dictionary = runtime.get("state", {}).get("ot", {}).get("flags", {})
-	for key: String in ["1", "2", "3", "681"]:
-		if flags.has(key):
-			result[key] = flags[key]
-	for key: String in ["791", "792", "793", "794", "795", "796", "797", "798", "799", "800", "801", "802"]:
-		if flags.get(key) is int:
-			result[key] = flags[key]
-	return result
+	return _session.flow_guide_flags(_playing)
+
+
+func _flow_gallery_progress() -> Dictionary:
+	return _session.guide_gallery_flags(_navigation._guide_cg.gate_banks)
 
 
 func _reference(state: Dictionary) -> Dictionary:
@@ -2562,7 +2603,7 @@ func _mirror_saved_voice(value: Dictionary, saved: Dictionary, restored: Diction
 
 func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history := Callable(), slot_progress: Dictionary = {},
 		prepared_line: Dictionary = {}, flow_card := false, from_slot := false, chapter_restart := "", chapter_bank := false) -> bool:
-	_age_resume_blocked = false
+	_restore_note = ""
 	var saved_ref: Dictionary = bookmark.get("runtime",{}).get("reference",{})
 	var protected_save := age_reference_locked(saved_ref)
 	var age_restore_stage: Dictionary = {}
@@ -2578,7 +2619,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 		var native_without_return: bool = not native.is_empty() and saved_ref.get("source") not in ["NP","OTA"] 			and interval.get("native_resume",{}).is_empty()
 		var mirror := _age_rating.mirror_opening(saved_ref)
 		if (not from_slot and not (mirror and chapter_bank)) or interval.get("resume",{}).is_empty() or native_without_return:
-			_age_resume_blocked = true
+			_restore_note = AgeRating.SAVE_NOTE
 			return false
 		if mirror:
 			var music := _age_music(bookmark.presentation)
@@ -2588,7 +2629,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 		bookmark = bookmark.merged({"presentation":{"stage":{},"sounds":{},"voice":""}},true)
 		prepared_line = {}
 	if _all_ages and _age_rating.presentation_locked(bookmark.get("presentation",{})):
-		_age_resume_blocked = true
+		_restore_note = AgeRating.SAVE_NOTE
 		return false
 	if not _ensure_full_presentation():
 		return false
@@ -2659,7 +2700,11 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 	if restored.is_empty() or restored.get("kind") == "blocked":
 		if not slot_progress.is_empty():
 			_session.load_profile(prior_progress)
-		if not previous.is_empty():
+		if restored.get("restore_unchanged", false):
+			# The displayed stage and its actors still hold the original
+			# visit. Reopening the old line would invalidate their next cue.
+			_restore_note = restored.reason
+		elif not previous.is_empty():
 			_state = _session.restore(previous)
 			_navigation.resume_guide_prefix(guide_prefix, previous, _state)
 			_navigation.reached_choices.resume(prior_choice_cursor, str(_state.get("epoch", "")), _state)
@@ -2856,7 +2901,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 	if not _gallery_recall.active():
 		_navigation.reached_choices.resume(bookmark.get(ChoiceWalk.CURSOR), str(restored.get("epoch", "")), restored)
 	if _age_screen.visible or restored.get("kind") == "age_intermission":
-		_clear_age_modifiers()
+		_clear_reading_modifiers()
 		_age_screen.retire()
 		_chapter_line = {}
 	if protected_save:
@@ -3077,6 +3122,9 @@ func _open_navigation(flow: bool) -> void:
 
 
 func _navigation_closed() -> void:
+	if _covered_title_layer != 0:
+		_title.visibility_layer = _covered_title_layer
+		_covered_title_layer = 0
 	if _overlay == _navigation:
 		_finish_overlay()
 
@@ -3099,6 +3147,7 @@ func _open_overlay(overlay: Control) -> void:
 
 
 func _remember_focus() -> void:
+	_ui.reader.cancel_prompt_press()
 	_ui.feedback.hide()
 	_ui.feedback_timer.stop()
 	_reading_click = ""
@@ -3224,6 +3273,8 @@ func _quick_load(quick_key: String) -> Dictionary:
 		var identity: Variant = payload.get("identity")
 		if not identity is Dictionary or not identity.get("chapter_row") is int:
 			return {"status": "failed", "message": "无法恢复前奏诗快速存档。"}
+		if _prelude_checkpoint_locked(payload):
+			return {"status": "denied", "message": AgeRating.SAVE_NOTE}
 		if _prelude_active() and _prelude_opening.current_chapter_row() == identity.chapter_row:
 			_motion_bridge.retire("restore")
 			if not _prelude_opening.restore_read_checkpoint(payload, false):
@@ -3234,10 +3285,7 @@ func _quick_load(quick_key: String) -> Dictionary:
 			_quick_load_owner = _quick_request_id
 			_motion_bridge.quick_started()
 			_quick_cancel_requested = false
-			_reading_click = ""
-			_force_skip_keys.clear()
-			_chapter_modifier_keys.clear()
-			_held_gestures.clear()
+			_handoff_quick_input()
 			if _playing:
 				_set_story_paused(true)
 			_finish_quick_prelude_load.call_deferred(_quick_request_id, payload, _state, read.get("backup_recovered")==true, notice)
@@ -3245,6 +3293,24 @@ func _quick_load(quick_key: String) -> Dictionary:
 	elif not _restore_slot(quick_key, read):
 		return {"status": "failed", "message": _slot_note.text}
 	return {"status": "loaded", "message": notice if not notice.is_empty() else "已读取快速存档。"}
+
+
+func _handoff_quick_input() -> void:
+	# Pending loads consume key-up before the old story can see it. Retire
+	# synthetic skip keys first, then carry physical presses through the
+	# modal so neither echoes nor releases reach the restored scene.
+	_ui.system_hub.cancel_held_input()
+	for held: Dictionary in [_held_gestures, _np_device_gestures, _cinema_gestures, _age_gestures]:
+		for gesture: String in held:
+			_ui.quick_held[gesture] = true
+		held.clear()
+	_clear_reading_modifiers()
+	_reference_audio_context.clear_input()
+	_reference_effect_context.clear_input()
+	_toolbar_input.clear_pointers()
+	_ui.reader.cancel_prompt_press()
+	_reading_click = ""
+	_right_click_context = -1
 
 
 func cancel_quick_storage(request_id: int) -> bool:
@@ -3357,7 +3423,7 @@ func _write_slot(key:String,checkpoint:Dictionary,expected:Dictionary={},complet
 			and _restored_slot_row.get("reference") == runtime.reference:
 		checkpoint = checkpoint.merged({"slot_line_origin":_restored_slot_row.duplicate(true)}, true)
 	var payload := {"schema": SAVE_SCHEMA, "bookmark": checkpoint,
-		"history": _navigation.export_history(true), "progress": _session.profile()}
+		"history": _navigation._history_for_write(), "progress": _session.profile()}
 	var summary := {"time": Time.get_datetime_string_from_system(false, true), "product": _current_product,
 		"line": _ui.reader.pages.full().left(180) if _state.get("kind") == "line" else str(_state.get("prompt", "请选择")).left(180)}
 	summary["source_reference"] = runtime.reference
@@ -3444,7 +3510,7 @@ func _restore_slot(key: String, read: Dictionary) -> bool:
 		var row_id: String = _slot_line_id(payload.bookmark)
 		var row := _navigation._history.read_confirmed_line_bookmark(row_id) if not row_id.is_empty() else {}
 		if not _restore_bookmark(payload.bookmark, false, Callable(), {}, row, false, true):
-			_slot_note.text = AgeRating.SAVE_NOTE if _age_resume_blocked else "无法恢复这个存档的剧情位置。"
+			_slot_note.text = _restore_note if not _restore_note.is_empty() else "无法恢复这个存档的剧情位置。"
 			return false
 		_close_overlay()
 		_flush_profile()
@@ -3484,9 +3550,10 @@ func _apply_loaded_slot(payload: Dictionary) -> bool:
 		history = carry.history
 	var runtime: Dictionary = bookmark.runtime
 	var np_slot: bool = runtime.has("np_r10_sha256") and runtime.reference.get("source") == "NP"
+	_restore_note = ""
 	if history.is_empty() or not _restore_bookmark(bookmark, false,
 			_commit_loaded_history.bind(history, np_slot), payload.progress, history.get("prepared_line_bookmark", {}), false, true):
-		_slot_note.text = AgeRating.SAVE_NOTE if _age_resume_blocked else "无法恢复这个存档的剧情位置。"
+		_slot_note.text = _restore_note if not _restore_note.is_empty() else "无法恢复这个存档的剧情位置。"
 		return false
 	_close_overlay()
 	if not np_slot:
@@ -3552,7 +3619,7 @@ func _flush_profile() -> bool:
 	if not _profile_dirty:
 		return log_saved and flow_saved
 	_last_profile_write = int(Time.get_unix_time_from_system())
-	var profile := {"schema": PROFILE_SCHEMA, "history": _navigation.export_history(true),
+	var profile := {"schema": PROFILE_SCHEMA, "history": _navigation._history_for_write(),
 		"progress": _session.profile()}
 	if Storage.write(PROFILE_KEY, profile, {}, _navigation._history.progress_mode):
 		_profile_dirty = false
@@ -3587,8 +3654,12 @@ func _load_settings() -> void:
 	_reference_audio_settings = OpeningSettings.reference_audio(settings, loaded)
 	var explicit_modifier:Variant=null
 	if loaded:
-		_continue_voice = bool(settings.get_value("reading", "continue_voice", true))
-		if settings.get_value("reading","credits_presentation",CREDITS_SUBTITLED) == CREDITS_ORIGINAL:
+		var voice: Variant = settings.get_value("reading", "continue_voice", true)
+		if voice is bool:
+			_continue_voice = voice
+		elif voice is int and voice in [0, 1]:
+			_continue_voice = voice == 1
+		if is_same(settings.get_value("reading", "credits_presentation", CREDITS_SUBTITLED), CREDITS_ORIGINAL):
 			_credits_mode = CREDITS_ORIGINAL
 		OpeningSettings.load_playback(settings, _ot_playback)
 		var attached: Variant = settings.get_value("ota_playback", "show_attached_effects", true)
@@ -3657,6 +3728,7 @@ func _ask(prompt: String, task: Callable) -> void:
 		task.call()
 		return
 	_confirmation_task = task
+	_ui.reader.cancel_prompt_press()
 	_ui.feedback.hide()
 	_confirm.dialog_text = prompt
 	_confirm.popup_centered()
@@ -3848,7 +3920,7 @@ func _focus_base() -> void:
 			_focus_first(_products)
 	elif _choice.visible:
 		_focus_first(_choice_rows)
-	elif _state.get("kind") == "line" and _dialogue.is_visible_in_tree():
+	elif _state.get("kind") in ["line", "choice"] and _dialogue.is_visible_in_tree():
 		_focus_dialogue()
 	elif _return.is_visible_in_tree():
 		_return.grab_focus()
@@ -4018,6 +4090,7 @@ func _set_story_paused(paused: bool) -> void:
 		_prelude_opening.set_paused(paused)
 	if paused:
 		_np_fast_input.clear()
+		_clear_ota_input()
 	_presentation.set_paused(paused)
 	_np_legacy_visual.set_paused(paused)
 	if _dialogue_fade != null and _dialogue_fade.is_valid():
@@ -4204,6 +4277,7 @@ func _physical_gesture(event: InputEvent) -> String:
 
 
 func _input(event: InputEvent) -> void:
+	var released_prompt := _ui.reader.take_prompt_release(event)
 	if get_window().has_meta(&"wingless_maker"):
 		if get_window().get_meta(&"wingless_maker").take(event):return
 	# A new modal can own key-up. Retire only the matching held input.
@@ -4228,7 +4302,7 @@ func _input(event: InputEvent) -> void:
 		# Leave the event for the GUI Button, before any source click or page
 		# handler can accept it as a story advance.
 		return
-	if _ui.system_hub.consume(event) or _ui.reader.toggle_page(event):
+	if _ui.system_hub.consume(event) or _ui.reader.toggle_page(event, released_prompt):
 		get_viewport().set_input_as_handled()
 		return
 	if _consume_age_input(event):
@@ -4404,6 +4478,11 @@ func _input(event: InputEvent) -> void:
 func _observe_reference_input(event: InputEvent) -> void:
 	_reference_effect_context.observe(event)
 	_reference_audio_context.observe(event)
+
+
+func _clear_ota_input() -> void:
+	_ota_choice_cancel_press.clear()
+	_ota_audio_wait_confirmed = false
 
 
 func _poll_ota_audio_wait(owner: String, token: Variant) -> Dictionary:
@@ -4723,21 +4802,35 @@ func _consume_np_device_input(event: InputEvent) -> bool:
 
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST and is_instance_valid(_navigation) and _navigation._map_worker != null:
+		_navigation.cancel_confirmation()
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and _quick_load_owner != 0:
 		_quick_cancel_requested = true
 		_finish_quick_input(false)
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_IN:
 		_reference_audio_context.focus_gained()
 		_reference_effect_context.focus_gained()
-	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+	var pausing := what == NOTIFICATION_APPLICATION_PAUSED or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused)
+	if pausing or what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+		_clear_ota_input()
+		if is_instance_valid(_presentation):
+			_presentation.clear_ota_input()
+		if is_instance_valid(_ui):
+			_ui.reader.cancel_prompt_press()
 		for gesture: String in _age_gestures:
 			# A press after refocus is fresh even if its earlier release was lost.
 			_age_gestures[gesture] = false
 		if _age_screen != null and _age_screen.visible:
 			_age_screen.focus_lost()
 		_toolbar_input.clear_pointers()
-		_reference_audio_context.focus_lost()
-		_reference_effect_context.focus_lost()
+		# A scene pause can swallow every release without changing window
+		# focus. Do not require a focus-in notification to enable input again.
+		if pausing:
+			_reference_audio_context.clear_input()
+			_reference_effect_context.clear_input()
+		else:
+			_reference_audio_context.focus_lost()
+			_reference_effect_context.focus_lost()
 		_np_fast_input.clear()
 		_held_gestures.clear()
 		_reading_click = ""
@@ -4795,7 +4888,7 @@ func _run_prelude_movie_request(request: Dictionary) -> Dictionary:
 	_toolbar.visible = _story_toolbar_available()
 	receipt["cinema_released_by_same_operation"] = true
 	if PreludeMoviePlay._accepted_decoder_status(receipt,request)=="natural":
-		_completion.observe_receipt(_state,receipt)
+		_completion.observe_receipt(request,receipt)
 	return receipt
 
 
@@ -4828,6 +4921,7 @@ func _prelude_begin_options(entry: Dictionary) -> Dictionary:
 		"chapter_picker": _navigation.uses_chapter_directory() or "--prelude-six-chapter-candidate" in OS.get_cmdline_user_args()}
 	allowed["effects_enabled"] = _ota_effects_enabled
 	allowed["visual_reading_fast"] = Callable(self, "_prelude_visual_reading_fast")
+	allowed["checkpoint_locked"] = _prelude_checkpoint_locked
 	allowed["prelude_movie_run"] = Callable(self, "_run_prelude_movie_request")
 	if not entry.is_empty():
 		allowed["chapter_picker"] = true
@@ -4871,38 +4965,68 @@ var _applying_route := false
 # Preparing the route is a read-only transaction on original branch data.
 # The projection persists row identifiers only. No simulation ticket is trusted
 # for play until the user selects this exact start and confirms in Navigation.
-func _plan_for_map(hero: String, entering: bool) -> Dictionary:
+func _map_denial(hero: String) -> String:
 	if _applying_route or _storage_busy or _restoring or _progress_modes.busy or _quick_load_owner != 0 or _ui.pending_quick_load != null \
-			or _overlay!=_navigation or _replay_projection_active() or _gallery_recall.active() or not _available or not _title_data_initialized \
+			or _overlay != _navigation or _replay_projection_active() or _gallery_recall.active() or not _available or not _title_data_initialized \
 			or not _navigation.can_apply_guide(hero) or not _navigation._flow_screen.is_open():
-		return {"ok":false,"message":_navigation.guide_unavailable()}
-	var node: String=_navigation._route_atlas._entry_nodes[hero]
-	if age_chapter_locked(node):return {"ok":false,"message":AgeRating.NOTE}
-	if not entering:
-		if not _navigation._flow_can_locate():return {"ok":false,"message":"请先关闭当前窗口。"}
-		return preload("res://formal/flow_guide_run.gd").project_choices(_navigation._route_atlas,_navigation._guide,hero,_flow_guide_flags(),_navigation.actual_route_rows())
-	if not _navigation._restoring or not _navigation.has_confirmation() or _navigation._pending_map!=node or not _navigation.mapped_entry(node):
-		return {"ok":false,"message":"请从流程图确认个人线起点。"}
-	var previous:Dictionary=_navigation.guide_state.mapped
-	var plan:=_session.prepare_guide_route(_navigation._route_atlas,_navigation._guide,hero,previous)
-	if not plan.get("ok",false):return plan
-	if plan.get("id")!=node or plan.get("hero")!=hero or not _navigation.validate_route_choices(plan.proofs) \
-			or not _valid_bookmark(plan.row.bookmark) or plan.choices!=previous:
-		return {"ok":false,"message":"选项与正式章首不一致，请重新设置攻略。"}
-	return plan
+		return _navigation.guide_unavailable()
+	if age_chapter_locked(_navigation._route_atlas._entry_nodes[hero]):
+		return AgeRating.NOTE
+	return ""
+
 
 func apply_guide_route(hero: String) -> Dictionary:
-	var plan:=_plan_for_map(hero,false)
-	if not plan.get("ok",false):return plan
-	return _navigation.map_plan(plan)
+	var reason := _map_denial(hero)
+	if not reason.is_empty():
+		return {"ok": false, "message": reason}
+	if not _navigation._flow_can_locate():
+		return {"ok": false, "message": "请先关闭当前窗口。"}
+	var plan := preload("res://formal/flow_guide_path.gd").project_choices(_navigation._route_atlas,
+		_navigation._guide, hero, _flow_guide_flags(), _navigation.actual_route_rows())
+	return _navigation.map_plan(plan) if plan.ok else plan
 
-func start_mapped_route(hero: String,node: String) -> Dictionary:
-	if not _navigation.mapped_entry(node) or _navigation._flow_screen.active_page_id()!=hero or _navigation._pending_map!=node:
-		return {"ok":false,"message":"当前章节与攻略起点不符。"}
-	if _playing and (_current_product!="main" or _state.get("kind") not in ["line","choice"] or _ui.reader.pending_choice()):
-		return {"ok":false,"message":"请先读完当前页，或回到标题后再进入。"}
-	var plan:=_plan_for_map(hero,true)
-	if not plan.get("ok",false):return plan
+
+func _mapped_start_denial(hero: String, node: String) -> String:
+	if not _navigation.mapped_entry(node) or _navigation._flow_screen.active_page_id() != hero or _navigation._pending_map != node:
+		return "当前章节与攻略起点不符。"
+	if _playing and (_current_product != "main" or _state.get("kind") not in ["line", "choice"] or _ui.reader.pending_choice()):
+		return "请先读完当前页，或回到标题后再进入。"
+	if not _navigation._restoring or not _navigation.has_confirmation() or _navigation._map_worker != null:
+		return "请从流程图确认个人线起点。"
+	return _map_denial(hero)
+
+
+func start_mapped_route(hero: String, node: String) -> Dictionary:
+	var reason := _mapped_start_denial(hero, node)
+	if not reason.is_empty():
+		return {"ok": false, "message": reason}
+	var previous: Dictionary = _navigation.guide_state.mapped.duplicate()
+	var epoch := _progress_epoch
+	var session := _session
+	var playing := _playing
+	var position := _state
+	var job := session.guide_route_request(_navigation._route_atlas, _navigation._guide, hero, previous)
+	if not job.ok:
+		return job
+	var finish := func(plan: Dictionary) -> Dictionary:
+		if not plan.get("ok", false):
+			return plan
+		if epoch != _progress_epoch or session != _session or playing != _playing or not is_same(position, _state) \
+				or previous != _navigation.guide_state.mapped or session.profile() != job.profile:
+			return {"ok": false, "message": "当前进度已更改，请重新确认攻略起点。"}
+		return _enter_mapped_route(hero, node, previous, plan)
+	return _navigation.check_mapped_route(job.run, finish)
+
+
+func _enter_mapped_route(hero: String, node: String, previous: Dictionary, plan: Dictionary) -> Dictionary:
+	# An outstanding calculation owns no rights. Re-read every permission
+	# before touching the presentation, storage or the live session.
+	var reason := _mapped_start_denial(hero, node)
+	if not reason.is_empty():
+		return {"ok": false, "message": reason}
+	if plan.get("id") != node or plan.get("hero") != hero or not _navigation.validate_route_choices(plan.proofs) \
+			or not _valid_bookmark(plan.row.bookmark) or plan.choices != previous:
+		return {"ok": false, "message": "选项与正式章首不一致，请重新设置攻略。"}
 	if not _ensure_full_presentation():
 		return {"ok":false,"message":PRESENTATION_LOAD_ERROR}
 	if _playing and not _flush_profile():

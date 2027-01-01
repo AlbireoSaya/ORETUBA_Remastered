@@ -4,6 +4,8 @@ const Edge=preload("res://fast/last_frame.gd")
 signal decision(retry: bool)
 const D=preload("res://formal/ui/ending/paper.gd")
 const H=preload("res://formal/ui/h12.gd")
+const Bindings := preload("res://system/bindings.gd")
+const SeekSlider := preload("res://gallery/seek_slider.gd")
 const Library=preload("res://formal/ui/ending/library.gd")
 const Movie=preload("res://formal/presentation_movie.gd")
 var with_photo:=false
@@ -13,7 +15,7 @@ var _decoder
 var _bar:Control
 var _play_button:Button
 var _mute_button:Button
-var _progress:HSlider
+var _progress: SeekSlider
 var _time:Label
 var _wait:Label
 var _muted:=false
@@ -73,7 +75,6 @@ func _run(key:String, options:Dictionary, args:Dictionary, external, story:bool)
 		_failed=false
 		_paused=false
 		_leaving=false
-		_seeking=false
 		# No transport, timed label, focus target or pointer hot zone, even
 		# before the first frame or during a paused or retried story film.
 		if not _story_ending:_controls()
@@ -131,14 +132,15 @@ func _run(key:String, options:Dictionary, args:Dictionary, external, story:bool)
 	return {"ok":false,"status":"superseded"}
 
 var _duration:Label
-var _seeking:=false
+var _last_second := -1
 
 func _controls() -> void:
+	_last_second = -1
 	_bar=D.layer(self,"MovieControls",Rect2(0,831,1280,129))
 	D.gradient(_bar,Rect2(0,0,1280,129),Color("#00000000"),Color("#000000bb"))
 	_play_button=D.tool(_bar,Rect2(38,67,44,44),_pause,"pause","暂停",Color.WHITE,22,Color("#cceaff"))
 	_time=D.title(_bar,"00:00",Rect2(92,67,67,44),17,Color.WHITE,"sans")
-	_progress=HSlider.new()
+	_progress=SeekSlider.new()
 	_bar.add_child(_progress)
 	H.rect(_progress,169,73,930,32)
 	_progress.max_value=maxf(_seconds,.1)
@@ -146,12 +148,7 @@ func _controls() -> void:
 	_progress.editable=_own_player
 	_progress.focus_mode=Control.FOCUS_ALL if _own_player else Control.FOCUS_NONE
 	D.slider(_progress,true)
-	_progress.drag_started.connect(func():_seeking=true)
-	_progress.drag_ended.connect(func(changed:bool):
-		_seeking=false
-		if changed:_seek_movie(_progress.value))
-	_progress.value_changed.connect(func(value:float):
-		if not _seeking:_seek_movie(value))
+	_progress.seek_requested.connect(_seek_movie)
 	_duration=D.title(_bar,_clock(_seconds),Rect2(1110,67,72,44),17,Color.WHITE,"sans")
 	_mute_button=D.tool(_bar,Rect2(1195,67,44,44),_mute,"mute" if _muted else "sound","静音",Color.WHITE,22,Color("#cceaff"))
 	_top=D.layer(self,"FilmActions",Rect2(965 if _own_player else 1090,25,288 if _own_player else 163,59),true)
@@ -195,11 +192,14 @@ func _process(_delta:float) -> void:
 	var now:=Time.get_ticks_msec()
 	_wait.visible=not _decoder._started and now-_started>=550
 	var focus:=get_viewport().gui_get_focus_owner()
-	_bar.visible=_paused or _seeking or now-_shown<2100 or (_bar.get_global_rect().has_point(get_global_mouse_position()) and _bar.visible) or (focus!=null and _bar.is_ancestor_of(focus) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and focus==_progress)
+	_bar.visible=_paused or _progress.dragging or now-_shown<2100 or (_bar.get_global_rect().has_point(get_global_mouse_position()) and _bar.visible) or (focus!=null and _bar.is_ancestor_of(focus) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and focus==_progress)
 	_top.visible=_bar.visible or _top.get_global_rect().has_point(get_global_mouse_position()) or (focus!=null and _top.is_ancestor_of(focus))
 	var pos:float=_decoder._video.stream_position
-	_time.text=_clock(_progress.value if _seeking else pos)
-	if not _seeking:_progress.set_value_no_signal(pos)
+	var second := int(_progress.value if _progress.dragging else pos)
+	if _last_second != second:
+		_last_second = second
+		_time.text = _clock(second)
+	if not _progress.dragging:_progress.set_value_no_signal(pos)
 
 static func _clock(seconds:float) -> String:
 	return "%02d:%02d"%[floori(seconds/60.0),int(seconds)%60]
@@ -246,6 +246,8 @@ func _decide(retry:bool) -> void:
 
 func handle_input(event:InputEvent) -> bool:
 	if _leaving:return true
+	if event.is_canceled() or (event is InputEventKey and not Bindings.shortcut_event(event)):
+		return _story_ending
 	if _failed:
 		if _story_ending:
 			if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_RIGHT:
@@ -266,7 +268,10 @@ func handle_input(event:InputEvent) -> bool:
 		return false
 	if not event.is_pressed() or event.is_echo():return false
 	if event is InputEventMouseButton:
-		if (_bar.visible and _bar.get_global_rect().has_point(get_global_mouse_position())) or (_top.visible and _top.get_global_rect().has_point(get_global_mouse_position())):return false
+		# Route the actual click, even if the pointer has moved since then.
+		var point: Vector2 = get_global_transform_with_canvas().affine_inverse() * event.position
+		if (_bar.visible and _bar.get_rect().has_point(point)) or (_top.visible and _top.get_rect().has_point(point)):
+			return false
 		if event.button_index==MOUSE_BUTTON_RIGHT:
 			if _own_player:_back_to_list()
 			else:_skip()

@@ -26,7 +26,7 @@ const VALIDATORS := [
 # The same R01 directory and all 383 independently verified scene payloads
 # were reproduced by a full configure(use_catalog=false) on this raw script
 # closure. Keep checking its dependencies on every supported platform.
-const A1_RAW_SHA256 := "c5f5eaa277cf118ea4d5699c552d217e6e2a4a3820c630b1f77b71388806383d"
+const A1_RAW_SHA256 := "981143cc00c4ca2c5138d510890dff6670a63e998b184dcd815c9ea33c78ad40"
 const A1_EXTRA := ["ot_opening_background_decode.gd", "presentation_native_sha256.gd",
 	"res://fast/actions.gd",
 	"res://fast/archive.gd",

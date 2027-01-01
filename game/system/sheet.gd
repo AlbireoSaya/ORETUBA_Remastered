@@ -35,10 +35,12 @@ static func issue(page: Control,caption: String,detail: String,hint: String,icon
 	tile.rotation_degrees = -5
 	tile.add_theme_stylebox_override("panel",H.box(Color("#eff4f3"),H.RULE,1,0,4))
 	H.pic(tile,H.icon(icon,52),Rect2(25,25,52,52),H.RED)
-	var first := H.label(sheet.card,detail,Rect2(175,114,490,64),23,H.INK)
+	var first := H.label(sheet.card,"",Rect2(175,114,490,64),23,H.INK)
 	first.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	var second := H.label(sheet.card,hint,Rect2(175,182,490,77),18,H.MUTED,"sans")
+	first.text = detail
+	var second := H.label(sheet.card,"",Rect2(175,182,490,77),18,H.MUTED,"sans")
 	second.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	second.text = hint
 	return sheet
 
 
@@ -80,8 +82,9 @@ func mount(page: Control, caption: String, detail: String, action: String, task:
 	title.name = "Caption"
 	var tail := 94.0 + title.get_combined_minimum_size().x
 	if tail < 517.0:
-		var en := H.label(card,english,Rect2(tail,27,598-tail,57),19,H.RED,"roman")
+		var en := H.label(card,"",Rect2(tail,27,598-tail,57),19,H.RED,"roman")
 		en.clip_text = true
+		en.text = english
 	var close := button("",Rect2(626,26,52,52),dismiss,"flat")
 	close.name = "Close"
 	close.icon = H.icon("close",26)

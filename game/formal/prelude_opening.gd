@@ -134,6 +134,7 @@ var _flow_record_checkpoints := false
 var _flow_frame_needed := Callable()
 var _actual_effects_enabled := true
 var _visual_reading_fast := Callable()
+var _checkpoint_locked := Callable()
 var _visit_number := 0
 
 
@@ -239,6 +240,7 @@ func begin(source_root: String, data_root: String, opening_root: String, canvas:
 	_interlude_host.configure(allowed.get("prelude_movie_run"))
 	var visual_provider: Variant = allowed.get("visual_reading_fast")
 	_visual_reading_fast = visual_provider if visual_provider is Callable else Callable()
+	_checkpoint_locked = allowed.get("checkpoint_locked", Callable())
 	if _product_chapters and not _six_gate.bind(_chapter_root):
 		_hold("main.sob", 2360, "前奏诗六章入口的原名字表校验失败。")
 		return
@@ -1114,18 +1116,37 @@ func _show_chapter_picker(generation: int) -> void:
 	_record("product_picker_offered", "main.sob", 2360, {"read_counts": _read_counts(), "source_flags": completed_source_progress()})
 
 
-func _pick_product_prologue(picker: Control, generation: int) -> void:
-	if (not _active or _paused or generation != _generation or not _product_chapters
-			or _product_row >= 0 or _service_panel != picker or _frames.size() != 1):
-		return
-	_product_chapters = false
-	var root: Dictionary = _frames.back()
-	_record("product_prologue_input", "main.sob", 2360, {"source_G63": _flags["63"]})
+func _can_choose_chapter(picker: Control, generation: int) -> bool:
+	return (_active and not _paused and generation == _generation and _product_chapters
+			and _product_row < 0 and is_instance_valid(picker) and _service_panel == picker
+			and picker.is_inside_tree() and not picker.is_queued_for_deletion()
+			and _frames.size() == 1 and _frames[0].get("visit_id") == _visit)
+
+
+func _dismiss_chapter_picker(picker: Control, generation: int) -> bool:
+	var frame := _frames[0]
+	var visit := _visit
 	picker.queue_free()
 	await picker.tree_exited
-	if not _same_main_frame(root, generation):
-		return
+	if _service_panel != picker:
+		return false
 	_service_panel = null
+	# Another input may pause the game while the panel is being removed.
+	# Only the same visit can finish the pending selection after resume.
+	while (is_inside_tree() and _service_panel == null and _product_chapters and _product_row < 0
+			and _frames.size() == 1 and is_same(_frames[0], frame)
+			and _visit == visit and _same_main_frame(frame, generation)):
+		if not _paused:
+			return true
+		await get_tree().process_frame
+	return false
+
+
+func _pick_product_prologue(picker: Control, generation: int) -> void:
+	if not _can_choose_chapter(picker, generation) or not await _dismiss_chapter_picker(picker, generation):
+		return
+	_product_chapters = false
+	_record("product_prologue_input", "main.sob", 2360, {"source_G63": _flags["63"]})
 	await _run_original_opening(generation)
 
 
@@ -1137,7 +1158,7 @@ func _read_counts() -> Dictionary:
 
 
 func _pick_product_chapter(row: int, resume: bool, picker: Control, generation: int) -> void:
-	if generation != _generation or not _product_chapters or _product_row >= 0 or _service_panel != picker:
+	if not _can_choose_chapter(picker, generation):
 		return
 	var item := _six_gate.entry(row)
 	if item.is_empty():
@@ -1146,15 +1167,12 @@ func _pick_product_chapter(row: int, resume: bool, picker: Control, generation: 
 	if resume and (_checkpoint_item(checkpoint, row).is_empty()):
 		_record("product_checkpoint_rejected", "main.sob", 2360, {"row": row, "reason": "identity"})
 		return
+	if not await _dismiss_chapter_picker(picker, generation):
+		return
 	_product_row = row
 	_record("product_input", "main.sob", 2360, {"row": row, "target_scene": item.scene,
 		"cold_restore": resume, "read_count_before_dispatch": _product_read.get(str(row), {}).size(),
 		"selection_uses_original_title_words": false, "source_G181": _flags.get("181")})
-	picker.queue_free()
-	await picker.tree_exited
-	if generation != _generation or not _active:
-		return
-	_service_panel = null
 	await _enter_selected_chapter({"chapter": item.scene, "chapter_row": row}, generation, checkpoint)
 
 
@@ -1210,6 +1228,10 @@ static func preflight_read_checkpoint(data_root: String, checkpoint: Dictionary,
 
 func _checkpoint_item(checkpoint: Dictionary, row: int) -> Dictionary:
 	if not SixGate.is_checkpoint(checkpoint) or not checkpoint.get("reference") is Dictionary or not checkpoint.get("identity") is Dictionary:
+		return {}
+	# Picker resumes and live rewinds also reach this point. Consult the
+	# player's current setting before rebuilding any scene or audio.
+	if not _checkpoint_locked.is_null() and (not _checkpoint_locked.is_valid() or _checkpoint_locked.call(checkpoint)):
 		return {}
 	if not checkpoint.reference.get("scene") is String or not checkpoint.reference.get("step") is String:
 		return {}

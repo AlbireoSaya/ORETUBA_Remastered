@@ -28,7 +28,14 @@ var _px:=20
 var _line_height:=31.
 var _width:=308.
 var _fade:=true
+var _glass_alpha := -1.0
+var _page_style: Array = []
+var _page_size := Vector2.ZERO
 var _focus_window:Window
+
+func _init() -> void:
+	add_child(_question)
+	add_child(_measure)
 
 func attach(story:Control) -> void:
 	name="ReadingNote"
@@ -39,7 +46,6 @@ func attach(story:Control) -> void:
 	_focus_window=get_window()
 	if story.has_node("Choice"):story.move_child(self,story.get_node("Choice").get_index())
 	set_process(false)
-	add_child(_question)
 	_question.name="Bubble"
 	_question.focus_mode=FOCUS_NONE
 	_question.mouse_filter=MOUSE_FILTER_STOP
@@ -50,7 +56,6 @@ func attach(story:Control) -> void:
 		_held_ticket=_ticket
 		_pressed_note=_body)
 	_question.pressed.connect(_detail)
-	add_child(_measure)
 	_measure.hide()
 	_body_face.base_font=H.sans()
 	_body_face.variation_embolden=.625
@@ -82,11 +87,16 @@ func configure(prefs:Dictionary) -> void:
 	_fade=prefs.get("note_fade",true) and not prefs.get("reduce_motion",false)
 	_width=(346.+maxf(0.,int(prefs.get("note_size",23))-23.)*16.)*K
 	_line_height=ceilf(_px*1.5)
-	for key in ["normal","hover","focus","pressed","hover_pressed","disabled"]:
-		var glass:=H.box(Color("#d6ebfa",_alpha()),Color("#ecf9ffe0"),1,21,7)
+	if _glass_alpha != _alpha():
+		_glass_alpha = _alpha()
+		var glass:=H.box(Color("#d6ebfa",_glass_alpha),Color("#ecf9ffe0"),1,21,7)
 		glass.corner_detail=12
 		glass.shadow_color=Color("#14324a25")
-		_question.add_theme_stylebox_override(key,glass)
+		_question.begin_bulk_theme_override()
+		for key in ["normal","hover","focus","pressed","hover_pressed","disabled"]:
+			_question.add_theme_stylebox_override(key,glass)
+		_question.end_bulk_theme_override()
+		queue_redraw()
 	if active:
 		present(_body,should_repeat)
 		_elapsed=before
@@ -139,8 +149,6 @@ func _layout_pages() -> void:
 		label.size.y=ceilf(maxf(_line_height*mini(2,count),label.get_content_height()))
 		height=maxf(height,label.size.y)
 	var n:=ranges.size()
-	_step=maxf(.25,float(_prefs.get("note_interval",5.5)))
-	_duration=n*_step if n>1 else maxf(.25,float(_prefs.get("note_duration",9.5)))
 	_folio.visible=n>1 and _prefs.get("note_pages",true)
 	if _folio.visible:
 		for i in n:
@@ -148,12 +156,9 @@ func _layout_pages() -> void:
 			if label.get_line_count()>=2 and label.get_line_width(label.get_line_count()-1)>_width-58.:
 				height+=22.
 				break
-	size=Vector2(_width+48.*K,height+37.*K)
-	position=Vector2(1280.-60.*K-size.x,960.-324.*K-size.y)
-	H.rect(_folio,size.x-86.,size.y-40.,65.,22.)
+	_page_size=Vector2(_width+48.*K,height+37.*K)
 	_folio.set_meta("total",n)
 	_current=-1
-	queue_redraw()
 
 func present(note:String,force:bool=false) -> void:
 	_ticket+=1
@@ -162,8 +167,20 @@ func present(note:String,force:bool=false) -> void:
 	if note.is_empty() or not _prefs.get("dialogue_notes",true) or _prefs.get("note_mode","")=="关闭" or (not force and _prefs.get("note_mode","")=="仅图标"):
 		retire()
 		return
-	_body=note
-	_layout_pages()
+	# Replaying the same note resets the timer and input ticket, but only
+	# text, font metrics and the space for the folio affect the page breaks.
+	var style := [_px, _edge, _width, _prefs.get("note_pages", true)]
+	if _body != note or _page_style != style:
+		_body = note
+		_page_style = style
+		_layout_pages()
+	size = _page_size
+	position=Vector2(1280.-60.*K-size.x,960.-324.*K-size.y)
+	H.rect(_folio,size.x-86.,size.y-40.,65.,22.)
+	queue_redraw()
+	var n := int(_folio.get_meta("total"))
+	_step=maxf(.25,float(_prefs.get("note_interval",5.5)))
+	_duration=n*_step if n>1 else maxf(.25,float(_prefs.get("note_duration",9.5)))
 	_elapsed=0.
 	shown_at=floori(float(Engine.get_process_frames()) * 1000.0 / 60.0) if Engine.has_meta(&"wingless_movie_recording") else Time.get_ticks_msec()
 	set_process(true)

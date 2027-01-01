@@ -22,8 +22,10 @@ const SPEAKERS := {
 
 const H := preload("res://formal/ui/h12.gd")
 const Sheet := preload("res://system/sheet.gd")
+const Hub := preload("res://system/hub.gd")
+const Notice := preload("res://formal/ui/h12_notice.gd")
 var reader := preload("res://formal/ui/h12_reader.gd").new()
-var system_hub = preload("res://system/hub.gd").new()
+var system_hub: Hub
 var host
 var artwork
 var preferences
@@ -37,7 +39,7 @@ var gallery:Control:
 	get:
 		if _album==null:_create_album()
 		return _album
-var capture := Capture.new()
+var capture: Capture
 var local_read_mode := ""
 var mode: String:
 	get:
@@ -62,17 +64,16 @@ var quick_sidebar_open := false
 var quick_paused_state: Dictionary = {}
 var quick_held: Dictionary = {}
 var note: Label
-var feedback := preload("res://formal/ui/h12_notice.gd").new()
-var feedback_timer := Timer.new()
+var feedback: Notice
+var feedback_timer: Timer
 var pictures := preload("res://formal/ui/h12_new_picture.gd").new()
 
 func queue_gallery_notice(flag:int) -> void:
 	pictures.queue(host,flag)
 
-var capturing := false
-
 func configure(player: Control) -> void:
 	host = player
+	system_hub = Hub.new()
 	artwork = host.get_node("Title/Artwork")
 	preferences = host.get_node("Settings/Preferences")
 	storage = host.get_node("Slots/Storage")
@@ -85,6 +86,7 @@ func configure(player: Control) -> void:
 			AudioServer.add_bus()
 			AudioServer.set_bus_name(AudioServer.bus_count - 1, bus)
 	FX.install(self,host)
+	capture = Capture.new()
 	capture.name = "Capture"
 	host.add_child(capture)
 	artwork.selected.connect(_title_action)
@@ -117,10 +119,12 @@ func configure(player: Control) -> void:
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	storage.add_child(note)
 	host._slot_note = note
+	feedback = Notice.new()
 	feedback.name = "StorageFeedback"
 	feedback.z_index = 40
 	host.add_child(feedback)
 	feedback.hide()
+	feedback_timer = Timer.new()
 	feedback_timer.one_shot = true
 	add_child(feedback_timer)
 	feedback_timer.timeout.connect(feedback.retire)
@@ -133,6 +137,7 @@ func configure(player: Control) -> void:
 			sidebar._rows[index].tooltip_text = "快速档功能暂不可用"
 	preferences.closed.connect(host._close_overlay)
 	preferences.setting_changed.connect(_setting_changed)
+	preferences.range_committed.connect(_commit_setting)
 	preferences.departure_confirmed.connect(_departure)
 	preferences.bind_progress_modes(host)
 	_default_preferences = preferences.settings_snapshot().merged({"wheel_up_log": true, "wheel_down_advance": true}, true)
@@ -192,14 +197,14 @@ var _history_from_gallery:=false
 var _gallery_focus:Control
 
 var _slot_scan: Thread
+var _slot_poll: Callable
 var _slot_epoch := 0
 var _slot_domain := ""
 
 func _exit_tree() -> void:
 	_slot_epoch += 1
 	if _slot_scan != null:
-		_slot_scan.wait_to_finish()
-		_slot_scan = null
+		_finish_slot_scan()
 
 func sync_continue() -> void:
 	if not is_instance_valid(artwork) or not host._title.is_visible_in_tree() or system_hub.host==null:
@@ -216,26 +221,37 @@ func sync_continue() -> void:
 		_slot_domain = current_mode
 		artwork._refresh()
 	if _slot_scan != null: return
+	if not host._available:
+		_set_continue(false)
+		return
 	# Check payloads on a private reader. A new mode/refresh invalidates the
 	# result in flight. Actual Continue still re-ranks current saves on demand.
-	while host._available and host._title.is_visible_in_tree():
-		var epoch := _slot_epoch
-		var mode := Storage.active_mode()
-		var task: Callable = preload("res://system/hub.gd").has_continue.bind(mode)
-		_slot_scan = Thread.new()
-		var enabled: bool
-		if _slot_scan.start(task) == OK:
-			while _slot_scan != null and _slot_scan.is_alive():
-				await get_tree().process_frame
-			if _slot_scan == null: return
-			enabled = _slot_scan.wait_to_finish()
-		else:
-			enabled = task.call()
+	var task: Callable = preload("res://system/hub.gd").has_continue.bind(current_mode)
+	_slot_scan = Thread.new()
+	if _slot_scan.start(task) != OK:
 		_slot_scan = null
-		if epoch != _slot_epoch or mode != Storage.active_mode(): continue
-		_set_continue(enabled and host._available)
+		_set_continue(task.call() and host._available)
 		return
-	_set_continue(false)
+	_slot_poll = _poll_continue.bind(_slot_epoch, current_mode)
+	get_tree().process_frame.connect(_slot_poll)
+
+func _poll_continue(epoch: int, mode: String) -> void:
+	if _slot_scan == null or _slot_scan.is_alive():
+		return
+	var enabled := _finish_slot_scan()
+	if epoch != _slot_epoch or mode != Storage.active_mode():
+		sync_continue()
+		return
+	_set_continue(enabled and host._available)
+
+func _finish_slot_scan() -> bool:
+	# An earlier frame listener can destroy the title during this same
+	# signal. Disconnect the owner before joining the reader on exit.
+	get_tree().process_frame.disconnect(_slot_poll)
+	_slot_poll = Callable()
+	var enabled: bool = _slot_scan.wait_to_finish()
+	_slot_scan = null
+	return enabled
 
 func _set_continue(enabled:bool) -> void:
 	artwork.set_loading(1,false)
@@ -375,12 +391,18 @@ func _resume_progress() -> void:
 	_refresh_progress_resume()
 
 func _record(index: int) -> Dictionary:
-	var record := Storage.view_record(storage._scan,storage.key_at(index)) if storage._scan!=null else Storage.metadata(storage.key_at(index))
-	if not record.is_empty():
-		var product: String = record.get("product", "")
-		record["title"] = host._product_labels.get(product, product)
-		record = ScriptTextFormat.slot_metadata(record)
-	return host.age_slot_metadata(record)
+	var view: Storage.DirectoryView = storage._scan if storage._scan != null else Storage.DirectoryView.new()
+	var record := Storage.view_record(view, storage.key_at(index), "", false)
+	# Check the current mode on every display, before touching the JPEG or
+	# looking up dialogue in the manuscript.
+	record = host.age_slot_metadata(record)
+	if record.is_empty() or record.get("preview_hidden") == true:
+		return record
+	# The grid decodes all permitted thumbnails together after the page
+	# has passed the same checks as its text.
+	var product: String = record.get("product", "")
+	record["title"] = host._product_labels.get(product, product)
+	return ScriptTextFormat.slot_metadata(record)
 
 func can_save() -> bool:
 	return (host._playing and host._state.get("kind") in ["line", "choice"]
@@ -421,7 +443,6 @@ func close_panel(panel: Control) -> void:
 		gallery.close()
 	elif panel == capture:
 		capture.close()
-	capturing = false
 
 func cancel_panel() -> void:
 	if is_gallery(host._overlay):
@@ -464,14 +485,23 @@ func _setting_changed(key: String, value: Variant) -> void:
 	if preferences.progress_mode_switching():
 		preferences.apply_settings(values)
 		return
+	if preferences.dragging(key):
+		if key == "master_volume":
+			host._settings._apply_volume(float(value) * 100.0)
+	else:
+		_commit_setting(key, value)
+	values = preferences.settings_snapshot()
+	_apply_preferences(key)
+
+func _commit_setting(key: String, value: Variant) -> void:
+	if preferences.progress_mode_switching():
+		return
 	if key == "master_volume":
 		host.get_node("Settings/Card/MasterVolume").value = float(value) * 100.0
 	elif key == "window_mode":
 		host._settings._select_mode({"窗口":0,"全屏":1,"无边框":2}[value])
 	else:
 		_write_setting(key, value)
-	values = preferences.settings_snapshot()
-	_apply_preferences()
 
 func _write_setting(key:String,value:Variant) -> void:
 	if key in NOTE_TIMERS:
@@ -496,19 +526,22 @@ func _load_preferences(path: String) -> void:
 	_sync_window_settings()
 	_apply_preferences()
 
-func _apply_preferences() -> void:
+func _apply_preferences(changed := "") -> void:
+	if changed.is_empty() or preferences.is_audio_setting(changed):
+		_set_gain(UI_BUS,values.ui_volume)
+		_set_gain("FormalMovie",values.get("movie_volume",1.))
+		_set_gain("FormalMusic",values.get("music_volume",1.))
+		_set_gain("FormalEffect",values.get("se_volume",1.))
+		_voice_gain()
+		FX.sync_mix()
+		if not changed.is_empty():
+			return
 	var brightness: float = values.brightness
 	var tint := Color(brightness, brightness, brightness)
 	host._presentation.modulate = tint
 	host._story.modulate = tint
 	host._title.modulate = tint
-	_set_gain(UI_BUS,values.ui_volume)
-	_set_gain("FormalMovie",values.get("movie_volume",1.))
-	_set_gain("FormalMusic",values.get("music_volume",1.))
-	_set_gain("FormalEffect",values.get("se_volume",1.))
-	_voice_gain()
 	reader.apply()
-	FX.sync_mix()
 
 func _set_gain(bus: String, gain: float) -> void:
 	var index := AudioServer.get_bus_index(bus)
@@ -716,12 +749,6 @@ func _request_quick(mode_name: String) -> void:
 			_pending_quick_key = result.get("key","")
 			quick_prior_focus = origin
 			quick_sidebar_open = sidebar._target_open
-			quick_held.merge(host._held_gestures)
-			host._force_skip_keys.clear()
-			host._chapter_modifier_keys.clear()
-			host._reading_click = ""
-			host._right_click_context = -1
-			host._set_story_paused(true)
 			feedback.focus_mode = Control.FOCUS_ALL
 			_show_feedback("正在恢复快速档……", true)
 			if _story_has_input() and get_viewport().gui_get_focus_owner() == origin:
@@ -840,27 +867,15 @@ func _show_feedback(message:String,persistent:bool,card:PackedStringArray=[]) ->
 		feedback_timer.start(2.3 if not card.is_empty() else (2.05 if message.length()<=12 else 3.0))
 
 func _take_capture() -> void:
-	if DisplayServer.get_name() == "headless" or capturing:
+	if DisplayServer.get_name() == "headless" or host._overlay != null:
 		return
 	host._remember_focus()
 	host._overlay = capture
 	host._set_story_paused(true)
-	capturing = true
 	sidebar.hide()
 	feedback.hide()
 	feedback_timer.stop()
-	await RenderingServer.frame_post_draw
-	if host._overlay != capture or not capturing:
-		return
-	var frame := get_viewport().get_texture().get_image()
-	if frame == null or frame.is_empty():
-		host._close_overlay()
-		storage_feedback("未能取得当前画面，请重试。")
-		return
-	await capture.present_story(frame,host)
-	if host._overlay!=capture or not capturing:
-		return
-	capture.get_node("Sheet/Close").grab_focus()
+	capture.present_story(host)
 
 func sidebar_owns_focus() -> bool:
 	if sidebar == null or not sidebar.is_visible_in_tree():

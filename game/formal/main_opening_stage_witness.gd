@@ -19,8 +19,10 @@ const DATA_ROOT_ARGUMENT := "--formal-data-root="
 const DATA_DIRECTORY := "formal_data"
 # Each identity is SHA-256 of newline-joined entries, without a final newline.
 # Data entries use the sha256sum format with a root-relative path.
-const SOURCE_VALIDATORS_SHA256 := "08bc0652b9a7c825241d7d9701088389f941981fd23d60064c2e9e819d8ae9fe"
-const EDITOR_VALIDATORS_SHA256 := "87b3325c4aa5c208f480d79115515a47486b31746dba76b3f91d2d7c92c10588"
+# Requalified after the OTR 20a resume and profile merge changes. The seven
+# configure paths read the same 199 inputs and produce the original data.
+const SOURCE_VALIDATORS_SHA256 := "228ef68f96a067e7e986ea41d6a5b8ea2c846fd9ca96d20c86f8a006e589935e"
+const EDITOR_VALIDATORS_SHA256 := "d088314814520932608a11c2b67c7f03970588419b34ff27e71b821f4ac15612"
 const EXPORTED_VALIDATORS_SHA256 := "0ad7a84d7eeaffc787255462b44ea9056cd905165391cff67138f2c25669739f"
 const TABLES_SHA256 := "373974d6595a4aa78ec78ed07f10c8d264813f2853152bdd47890eb1c01f995d"
 const SCENES_AND_DONORS_SHA256 := "b08f8947c91c44022daefeb6fb1481d56d8f4f4ed6e090f90fc64349cf494895"

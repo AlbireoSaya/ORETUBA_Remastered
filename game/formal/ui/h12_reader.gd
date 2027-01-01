@@ -3,6 +3,7 @@ const H := preload("res://formal/ui/h12.gd")
 const Notes := preload("res://formal/ui/h12_notes.gd")
 const Bindings := preload("res://system/bindings.gd")
 const Pages := preload("res://dialogue/h12_pages.gd")
+const ReadingNote := preload("res://formal/ui/h12_reading_note.gd")
 var host
 var ui
 var pages := Pages.new()
@@ -10,15 +11,11 @@ var paper:ShaderMaterial
 var seen := false
 var wait_last := false
 var _prompt_press := ""
-var _seen_ids := {}
-var _seen_count := 0
-var _seen_owner := ""
-var _seen_stamp := ""
 var _chapter_title := ""
 var _last_node := ""
 var _last_recall := false
 var boku := false
-var reading_note := preload("res://formal/ui/h12_reading_note.gd").new()
+var reading_note: ReadingNote
 var _note_identity := ""
 var _note_scene := ""
 var _note_boku := false
@@ -27,6 +24,7 @@ var _note_pointers := {}
 func attach(interface) -> void:
 	ui = interface
 	host = ui.host
+	reading_note = ReadingNote.new()
 	reading_note.attach(host._story)
 	reading_note.detail_requested.connect(_open_note_detail)
 	var window:Control = host._dialogue
@@ -85,9 +83,9 @@ func apply() -> void:
 	ui.actions.configure(v)
 	ui.actions.set_selection(ui.favorites.has(ui._favorite_key()),ui.mode)
 	ui.sidebar.edge_menu = v.get("edge_menu",true)
+	var keys: Array = v.bindings.keyboard if v.has("bindings") else Bindings.KEYS
 	for i in 8:
 		var bind: int = [6,12,13,7,8,9,10,11][i]
-		var keys: Array = v.get("bindings",Bindings.defaults()).keyboard
 		ui.sidebar._rows[i].get_node("Shortcut").text = Bindings.describe("keyboard",keys[bind])
 	if host._state.get("kind") in ["line","choice"]:
 		_refresh_note(host._state,host._reference(host._state))
@@ -133,27 +131,8 @@ func prepare_line(state:Dictionary,chapter:Dictionary) -> void:
 		host._chapter_modifier_keys.clear()
 		ui.stop_fast_reading()
 
-func _history_id(history,index:int,prelude:bool)->String:
-	if prelude:return str(history.prelude_log_entry(index,false).get("id",""))
-	return history.log_row_id(index)
-
 func _already_logged(state:Dictionary) -> bool:
-	var history = host._navigation._history
-	var ref:Dictionary = host._reference(state)
-	var prelude:bool=ref.get("source")=="Prelude"
-	var total:int = history.prelude_log_size() if prelude else history.history_size()
-	var domain := str(history.progress_mode)+("/prelude" if prelude else "/story")
-	if _seen_owner!=domain or total<_seen_count or (_seen_count>0 and _history_id(history,_seen_count-1,prelude)!=_seen_stamp):
-		_seen_ids.clear()
-		_seen_count = 0
-	_seen_owner = domain
-	while _seen_count < total:
-		_seen_stamp = _history_id(history,_seen_count,prelude)
-		var parts:Variant = JSON.parse_string(_seen_stamp)
-		if parts is Array and parts.size()>=4:
-			_seen_ids[JSON.stringify([parts[2],parts[3]])] = true
-		_seen_count += 1
-	return _seen_ids.has(JSON.stringify([host._node_id(ref),ref.get("step","")]))
+	return host._navigation._history.was_line_read(host._reference(state))
 
 func can_skip() -> bool:
 	return not ui.values.get("skip_read_only",false) or seen
@@ -215,9 +194,22 @@ func start_prompt(_saved_pending:bool) -> void:
 	_prompt_press = ""
 	wait_last = pages.more()
 
+func cancel_prompt_press(device := -1) -> void:
+	if device == -1 or _prompt_press.begins_with("joy-%d-" % device):
+		_prompt_press = ""
+
+# Retire a matching press before a dialog or shortcut can consume its
+# release. Only the prompt that still owns the event may turn the page.
+func take_prompt_release(event: InputEvent) -> bool:
+	if _prompt_press.is_empty() or event.is_echo() or host._physical_gesture(event) != _prompt_press:
+		return false
+	_prompt_press = ""
+	return not event.is_pressed() and not event.is_canceled()
+
 func advance_page() -> bool:
 	if not pages.turn_readable():
 		return false
+	_prompt_press = ""
 	wait_last = host._state.get("kind")=="choice" and pages.more()
 	ui.elapsed = 0.
 	host._revealed = 0.
@@ -327,7 +319,7 @@ func _refresh_note(state:Dictionary,ref:Dictionary) -> String:
 	ui.actions.set_note(note)
 	return note
 
-func toggle_page(event:InputEvent) -> bool:
+func toggle_page(event: InputEvent, released_prompt: bool) -> bool:
 	if not host._playing or host._overlay!=null or host._confirm.visible or ui.sidebar._target_open or host._state.get("kind")!="choice" or not pending_choice():
 		return false
 	var key:=event.is_action("ui_accept")
@@ -336,11 +328,8 @@ func toggle_page(event:InputEvent) -> bool:
 		return false
 	if event is InputEventKey or event is InputEventJoypadButton:
 		var bindings:Dictionary=ui.values.bindings
-		var mapped:bool
-		if event is InputEventKey:
-			mapped=event.keycode==bindings.keyboard[0] and not (event.alt_pressed or event.meta_pressed or (event.ctrl_pressed and event.keycode!=KEY_CTRL))
-		else:
-			mapped=event.button_index==bindings.gamepad[0]
+		var mapped: bool = Bindings.shortcut_event(event) and (event.keycode == bindings.keyboard[0] \
+				if event is InputEventKey else event.button_index == bindings.gamepad[0])
 		# A removed accept binding must not fall through to the source or GUI.
 		if not mapped:return key
 		key=true
@@ -357,10 +346,8 @@ func toggle_page(event:InputEvent) -> bool:
 	elif event.is_pressed() and not event.is_canceled():
 		if not event.is_echo():_prompt_press=button
 	else:
-		var fresh:bool = not button.is_empty() and _prompt_press==button and not event.is_canceled()
-		_prompt_press=""
 		host._held_gestures.erase(button)
-		if fresh:advance_page()
+		if released_prompt:advance_page()
 	return true
 
 

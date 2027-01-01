@@ -32,10 +32,15 @@ static func configure(directory: String, manifest_path: String) -> Dictionary:
 		return _fail("作者 OTA r02 补表、校验回执或累计场表缺失。")
 	if FileAccess.get_sha256(leaf) != LEAF_SHA or FileAccess.get_sha256(manifest_path) != BASE_MANIFEST_SHA:
 		return _fail("作者 OTA r02 补表指纹或累计 r01 场表指纹不符。")
-	var receipt: Variant = JSON.parse_string(FileAccess.get_file_as_string(receipt_path))
-	if not receipt is Dictionary or receipt.get("schema", RECEIPT_SCHEMA) != RECEIPT_SCHEMA \
-			or receipt.get("base_zip_sha256") != SOURCE_ZIP_SHA or receipt.get("author_zip_sha256") != AUTHOR_ZIP_SHA \
-			or receipt.get("base_manifest_sha256") != BASE_MANIFEST_SHA or receipt.get("leaf_sha256") != LEAF_SHA:
+	var parser := JSON.new()
+	if parser.parse(FileAccess.get_file_as_string(receipt_path)) != OK:
+		return _fail("作者 OTA r02 校验回执格式错误。")
+	var receipt: Variant = parser.data
+	if not receipt is Dictionary or not is_same(receipt.get("schema", RECEIPT_SCHEMA), RECEIPT_SCHEMA) \
+			or not is_same(receipt.get("base_zip_sha256"), SOURCE_ZIP_SHA) \
+			or not is_same(receipt.get("author_zip_sha256"), AUTHOR_ZIP_SHA) \
+			or not is_same(receipt.get("base_manifest_sha256"), BASE_MANIFEST_SHA) \
+			or not is_same(receipt.get("leaf_sha256"), LEAF_SHA):
 		return _fail("作者 OTA r02 校验回执的归档和基线身份不符。")
 	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(leaf))
 	if not data is Dictionary or data.get("schema") != "ota-semantic-addendum/1" \

@@ -1,6 +1,6 @@
 """Reconstruct the final Godot PCK without a previous PCK or installation."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, subprocess
+import argparse, hashlib, json, os, re, shutil, subprocess, tempfile
 from pack import payload as source_bytes, PIN, check, sha, encode, read
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,8 +11,29 @@ def manifest(name):
 def compile_edits(engine, edits, members):
     stage = ROOT / 'private' / 'edited'
     stage.mkdir(parents=True,exist_ok=True)
+    if os.name == 'nt' or not (GAME / 'fast/raster.gdextension').is_file():
+        return _compile_project(GAME, stage, engine, edits, members)
+
+    # Godot automatically registers the Windows-only DLL during import. A
+    # subsequent Linux editor run then fails before it can check any scenes.
+    # Keep the editor's extension list and the actual PCK inputs untouched.
+    def omit(directory, entries):
+        directory = Path(directory)
+        if directory == GAME / '.godot':
+            return set(entries) - {'imported'}
+        if directory == GAME / 'fast':
+            return {'raster.gdextension'}
+        return set()
+
+    with tempfile.TemporaryDirectory(prefix='scenes-', dir=stage) as temp:
+        project = Path(temp) / 'game'
+        shutil.copytree(GAME, project, ignore=omit)
+        _compile_project(project, stage, engine, edits, members)
+
+
+def _compile_project(project, stage, engine, edits, members):
     env = dict(os.environ, APPDATA=str(stage), LOCALAPPDATA=str(stage), TMP=str(stage), TEMP=str(stage))
-    common = [engine, '--headless', '--audio-driver','Dummy','--path',GAME]
+    common = [engine, '--headless', '--audio-driver','Dummy','--path',project]
     for name, args in [('import',['--import']),('compile',['--script', ROOT/'tools/scenes.gd','--',
                              ROOT/'assets/editable.json',stage])]:
         log = stage/(name+'.log')
@@ -23,8 +44,8 @@ def compile_edits(engine, edits, members):
         if logical.endswith(('.tscn','.tres','.godot')):
             file = stage / target
         else:
-            text = (GAME / (logical+'.import')).read_text('utf8')
-            file = GAME / check(re.search(r'path="res://([^"]+)"',text)[1])
+            text = (project / (logical+'.import')).read_text('utf8')
+            file = project / check(re.search(r'path="res://([^"]+)"',text)[1])
         members[target] = file.read_bytes()
 
 def runtime_check(path, result):
@@ -66,13 +87,14 @@ def assemble(cli):
         changed.append(key)
     if changed and not cli.modified:
         raise ValueError('Edits detected. Use --modified: '+repr(changed[:10]))
+    engine = cli.godot or os.environ.get('GODOT')
     if edits or cli.compile_check:
-        if not cli.godot:
-            raise ValueError('Specify --godot for scene, configuration or import changes')
-        compile_edits(cli.godot, edits, members)
+        if not engine:
+            raise ValueError('Specify --godot or set GODOT for scene, configuration or import changes')
+        compile_edits(engine, edits, members)
     if optimize:
         import script_tokens
-        members = script_tokens.optimize(members, cli.godot or 'godot')
+        members = script_tokens.optimize(members, engine or 'godot')
     result = encode(members)
     if read(result) != members:
         raise ValueError('PCK round trip failed')

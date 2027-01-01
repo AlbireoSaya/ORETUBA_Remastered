@@ -3,6 +3,7 @@ extends RefCounted
 signal native_audio_event(event: Dictionary)
 
 const GRAPH_SHA := "528a2c9de65cad52d4759383f6c04df24a701bb93b9a2f6a0268e65776ff3733"
+const Fields := preload("res://formal/receipt_fields.gd")
 const SNAPSHOT_SCHEMA := "np-r10-audio-state/1"
 const PAIR_LANES := [0, 1, 4]
 const SHORT_LANES := [16, 17, 18]
@@ -473,7 +474,7 @@ func snapshot() -> Dictionary:
 
 
 func validate_snapshot(saved: Dictionary) -> bool:
-	if saved.get("schema") != SNAPSHOT_SCHEMA or saved.get("graph_sha256") != GRAPH_SHA \
+	if not Fields.matches(saved.get("schema"), SNAPSHOT_SCHEMA) or not Fields.matches(saved.get("graph_sha256"), GRAPH_SHA) \
 			or not saved.get("lanes") is Dictionary or not saved.get("prepared") is Dictionary or not saved.get("paused") is bool:
 		return false
 	var last_voice: Variant = saved.get("last_voice")
@@ -483,10 +484,10 @@ func validate_snapshot(saved: Dictionary) -> bool:
 		if not key is String or not saved["lanes"][key] is Dictionary:
 			return false
 		var slot: Dictionary = saved["lanes"][key]
-		var stage := String(slot.get("stage", ""))
 		var lane := String(key).to_int()
 		if str(lane) != key or not _valid_slot(slot):
 			return false
+		var stage: String = slot.stage
 		if stage in PAIR_STAGES and not (lane in PAIR_LANES and slot["rows"].size() == 2):
 			return false
 		if stage in PAIR_STAGES and slot.get("source_row_valid", false) and (not _pair_names(slot.get("pair_names"))
@@ -501,10 +502,13 @@ func validate_snapshot(saved: Dictionary) -> bool:
 		if not key is String or key not in ["0", "1", "4"] or not saved["prepared"][key] is Dictionary:
 			return false
 		var pending: Dictionary = saved["prepared"][key]
-		if not _valid_request(pending.get("request", {})) or int(pending.get("lane", -1)) != key.to_int() \
+		if not _valid_request(pending.get("request", {})) or not Fields.matches(pending.get("lane"), key.to_int()) \
 				or not _valid_rows(pending.get("rows", []), pending["request"]) or pending["rows"].size() != 2 \
 				or not _nonnegative(pending.get("gain")) or not _nonnegative(pending.get("fade_in_ms")) \
-				or not pending.get("durations") is Array or pending["durations"].size() != 2:
+				or not pending.get("durations") is Array or pending["durations"].size() != 2 \
+				or not _nonnegative(pending.durations[0]) or not _nonnegative(pending.durations[1]) \
+				or not pending.get("shared_loop", false) is bool \
+				or (pending.has("pair_names") and not _pair_names(pending.pair_names)):
 			return false
 		var reused: Variant = pending.get("reused_owner", {})
 		if not reused is Dictionary or (not reused.is_empty() and not _valid_request(reused)):
@@ -513,6 +517,9 @@ func validate_snapshot(saved: Dictionary) -> bool:
 
 
 func _valid_slot(slot: Dictionary) -> bool:
+	for flag: String in ["shared_loop", "source_row_valid", "waiting_repeat", "voice_wait_preference"]:
+		if not slot.get(flag, false) is bool:
+			return false
 	if not _valid_request(slot.get("request", {})) or not _valid_rows(slot.get("rows", []), slot["request"]) \
 			or slot.get("stage") not in ["intro", "loop", "short", "voice"] \
 			or not _nonnegative(slot.get("position_s")) or not _nonnegative(slot.get("gain")) \
@@ -529,7 +536,9 @@ func _valid_slot(slot: Dictionary) -> bool:
 		return false
 	if slot["stage"] in ["intro", "voice"] and index != 0:
 		return false
-	if slot.get("waiting_repeat", false) and not (slot["stage"] == "short" and index == 0 \
+	# _tick promotes a pending repeat to row 1 even before the first clip
+	# signals its end. A lone row must never arm this timer.
+	if (slot.get("waiting_repeat", false) or slot.repeat_left_ms >= 0.0) and not (slot["stage"] == "short" and index == 0 \
 			and slot["rows"].size() == 2 and float(slot["repeat_left_ms"]) >= 0.0):
 		return false
 	return _valid_envelope(slot["envelope"]) and _valid_envelope(slot.get("mute_envelope", {}))
@@ -545,7 +554,7 @@ func _pair_names(names: Variant) -> bool:
 	return names is Array and names.size() == 2 and names[0] is String and names[1] is String
 
 
-func restore(saved: Dictionary, before_audio := Callable()) -> bool:
+func can_restore(saved: Dictionary) -> bool:
 	if _owner == null or _owner.get_ref() == null or not validate_snapshot(saved):
 		return false
 	for lane: Dictionary in saved["lanes"].values():
@@ -558,6 +567,12 @@ func restore(saved: Dictionary, before_audio := Callable()) -> bool:
 		for row: Dictionary in pending["rows"]:
 			if _stream(row) == null:
 				return false
+	return true
+
+
+func restore(saved: Dictionary, before_audio := Callable()) -> bool:
+	if not can_restore(saved):
+		return false
 	reset()
 	_paused = saved["paused"]
 	for key: String in saved["lanes"]:
@@ -618,7 +633,7 @@ func _owns(location: Dictionary, request: Dictionary, args: Dictionary) -> bool:
 
 
 func _valid_request(request: Variant) -> bool:
-	if not request is Dictionary or request.size() != 6 or request.get("graph_sha256") != GRAPH_SHA:
+	if not request is Dictionary or request.size() != 6 or not Fields.matches(request.get("graph_sha256"), GRAPH_SHA):
 		return false
 	for key: String in REQUEST_KEYS:
 		if not request.get(key) is String or (key != "frame_id" and request[key].is_empty()):
@@ -659,16 +674,25 @@ func _valid_rows(rows: Variant, request: Dictionary) -> bool:
 	for row: Variant in rows:
 		if not row is Dictionary or not _valid_row(row, request, true):
 			return false
+		var parts: Variant = row.get("parts")
+		if not row.get("asset_key") is String or not parts is Array or parts.size() != 1 or not parts[0] is Dictionary:
+			return false
+		var digest: Variant = parts[0].get("byte_sha256", parts[0].get("sha256"))
+		var path: Variant = parts[0].get("relative_path", parts[0].get("path"))
+		if not digest is String or digest.length() != 64 or not digest.is_valid_hex_number(false) \
+				or not path is String or path != "objects/%s/%s.ogg" % [digest.left(2), digest]:
+			return false
 	return true
 
 
 func _valid_row(row: Dictionary, request: Dictionary, present: bool) -> bool:
 	var pieces := String(request["node"]).split("/")
-	if pieces.size() != 3 or row.get("source", "NP") != "NP" or row.get("kind") != "audio" or int(row.get("use_id", -1)) < 0 \
-			or String(row.get("scene", "")).get_slice(":", 2) != pieces[0] \
-			or int(row.get("site", {}).get(pieces[1], -1)) != pieces[2].to_int():
+	if pieces.size() != 3 or not pieces[2].is_valid_int() or not Fields.matches(row.get("source", "NP"), "NP") \
+			or not Fields.matches(row.get("kind"), "audio") or not _nonnegative(row.get("use_id")) or int(row.use_id) != row.use_id \
+			or not row.get("scene") is String or row.scene.get_slice(":", 2) != pieces[0] or not row.get("site") is Dictionary \
+			or not Fields.matches(row.site.get(pieces[1]), pieces[2].to_int()):
 		return false
-	return row.get("selection_status") == "selected_original" if present else row.get("selection_status") == "missing"
+	return Fields.matches(row.get("selection_status"), "selected_original" if present else "missing")
 
 
 func _ids(rows: Array) -> Array:

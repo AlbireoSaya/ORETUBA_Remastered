@@ -423,6 +423,7 @@ func _commit_trial(id: String, option: Dictionary) -> void:
 var _preferences_back:=Callable()
 
 func guide(return_id := "", preferences_back:=Callable()) -> void:
+	book.nav.prepare_flow_guide()
 	_preferences_back=preferences_back
 	_auto = screen.has_map()
 	_origin = return_id

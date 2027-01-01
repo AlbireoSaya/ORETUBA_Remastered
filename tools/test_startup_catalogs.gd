@@ -38,7 +38,11 @@ func _check_program(folder: String) -> bool:
 	var cached := Program.new()
 	var parsed := Program.new()
 	var start := Time.get_ticks_usec()
-	if not cached.configure(folder) or cached._scene_catalog == null:
+	if not cached.configure(folder):
+		printerr("Visual program could not be configured in ", folder)
+		return false
+	if cached._scene_catalog == null:
+		printerr("Visual catalog fell back to a full parse. Check its data and test_startup_sources.py")
 		return false
 	var middle := Time.get_ticks_usec()
 	if not parsed.configure(folder, {}, Program.FILE, false):
@@ -62,7 +66,11 @@ func _check_cues(folder: String) -> bool:
 	var cached := Cue.new()
 	var parsed := Cue.new()
 	var start := Time.get_ticks_usec()
-	if not cached.configure(folder, manifest) or cached._catalog == null:
+	if not cached.configure(folder, manifest):
+		printerr("Scene cues could not be configured in ", folder)
+		return false
+	if cached._catalog == null:
+		printerr("Cue catalog fell back to a full parse. Check its data and test_startup_sources.py")
 		return false
 	var middle := Time.get_ticks_usec()
 	if not parsed.configure(folder, manifest, false):
@@ -113,9 +121,16 @@ func _check_prepared(folder: String) -> bool:
 	var cached := Data.new()
 	var parsed := Data.new()
 	var start := Time.get_ticks_usec()
-	if not Data.StageInputs.matches(folder) or not Data.OptionalInputs.matches(folder) \
-			or not Data.StageSnapshot.restore(cached, folder) or not Data.OptionalSnapshot.restore(cached, folder):
-		printerr("Snapshot identity mismatch")
+	if not Data.StageInputs.matches(folder):
+		printerr("Stage snapshot mismatch: data/runtime=", Data.StageInputs._data_matches(folder),
+			", validator scripts=", Data.StageInputs._validators_match(OS.get_name() == "Windows"))
+		return false
+	if not Data.OptionalInputs.matches(folder):
+		printerr("Optional snapshot mismatch: data=", Data.OptionalInputs._input_digest(folder) == Data.OptionalInputs.INPUTS_SHA256,
+			", validator scripts=", Data.OptionalInputs._code_matches(OS.get_name() == "Windows"))
+		return false
+	if not Data.StageSnapshot.restore(cached, folder) or not Data.OptionalSnapshot.restore(cached, folder):
+		printerr("Cannot restore matching stage or optional snapshot")
 		return false
 	var middle := Time.get_ticks_usec()
 	if not parsed.configure_optional(folder) or not parsed.configure_stages(folder):

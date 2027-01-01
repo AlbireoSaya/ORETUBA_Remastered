@@ -1,5 +1,6 @@
 extends RefCounted
 const FastArt := preload("res://fast/art.gd")
+const Integrity := preload("res://fast/integrity.gd")
 ## Proven branch art is independent from a recommendation. The caller checks option availability.
 
 const Catalog := preload("res://formal/gallery_catalog.gd")
@@ -130,20 +131,30 @@ const PROVEN_CG := {
 
 var _catalog := Catalog.new()
 var _rows: Dictionary = {}
+var gate_banks: Array[String] = []
 var _images: Dictionary = {}
 var _root := ""
+
+
+static func _tables_match(data_root: String, atlas_path: String) -> bool:
+	return (not data_root.is_empty() and not atlas_path.is_empty()
+			and _matches(atlas_path, ATLAS_SHA)
+			and _matches(data_root.path_join(WRITE_TABLE), WRITE_TABLE_SHA)
+			and _matches(data_root.path_join(CUE_TABLE), CUE_TABLE_SHA)
+			and _matches(data_root.path_join(SPAN_CUE_TABLE), SPAN_CUE_TABLE_SHA)
+			and _matches(data_root.path_join(SPAN_TABLE), SPAN_TABLE_SHA))
+
+
+func inputs_match(data_root: String, atlas_path: String) -> bool:
+	return data_root == _root and _tables_match(data_root, atlas_path) \
+		and Integrity.file(data_root.path_join(Catalog.FILE)) == Catalog.SHA
 
 
 func configure(data_root: String, atlas_path: String) -> bool:
 	_rows.clear()
 	_images.clear()
-	if (data_root.is_empty() or atlas_path.is_empty()
-			or not _matches(atlas_path, ATLAS_SHA)
-			or not _matches(data_root.path_join(WRITE_TABLE), WRITE_TABLE_SHA)
-			or not _matches(data_root.path_join(CUE_TABLE), CUE_TABLE_SHA)
-			or not _matches(data_root.path_join(SPAN_CUE_TABLE), SPAN_CUE_TABLE_SHA)
-			or not _matches(data_root.path_join(SPAN_TABLE), SPAN_TABLE_SHA)
-			or not _catalog.configure(data_root)):
+	gate_banks.clear()
+	if not _tables_match(data_root, atlas_path) or not _catalog.configure(data_root):
 		return false
 	var expected := {}
 	for options: Dictionary in PROVEN_CG.values():
@@ -156,9 +167,22 @@ func configure(data_root: String, atlas_path: String) -> bool:
 			found[row.id] = row
 	if found.size() != expected.size():
 		return false
+	for row: Dictionary in found.values():
+		for gate: Array in row.gates:
+			if gate[0] not in gate_banks:
+				gate_banks.append(gate[0])
 	_rows = found
 	_root = data_root
 	return true
+
+
+func needs_flags(menu_id: String, row_id: String, mode: String) -> bool:
+	if mode != Domain.PERSONAL or _rows.is_empty():
+		return false
+	for image_id: String in PROVEN_CG.get(menu_id, {}).get(row_id, []):
+		if not _rows[image_id].gates.is_empty():
+			return true
+	return false
 
 
 # The title gallery in cleared mode already grants every entry. A choice

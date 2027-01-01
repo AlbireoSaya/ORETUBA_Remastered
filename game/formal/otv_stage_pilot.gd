@@ -96,6 +96,7 @@ func run(location:Dictionary,row:Dictionary)->Dictionary:
    var elapsed:=0.0
    while elapsed<0.5 and generation==_epoch:
     await get_tree().process_frame
+    if generation!=_epoch or not is_inside_tree():return _fail("otv_stage_transition_cancelled")
     if not _paused:elapsed+=get_process_delta_time()
     _set_cross(clampf(elapsed/0.5,0.0,1.0))
    if generation!=_epoch:return _fail("otv_stage_transition_cancelled")

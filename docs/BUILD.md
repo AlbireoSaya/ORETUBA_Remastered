@@ -21,6 +21,10 @@ Godot 应显示 `4.7.2.stable.official.ed1daf0bf`。导入工具按[输入清单
 
 ## 2　生成并检查 Wingless.pck
 
+工程包含场景改动，打包和复核脚本都需要 Godot 编译场景。命令行的 `--godot` 优先于环境变量 `GODOT`。如需核对多个平台的优化脚本，`tools/test_script_tokens.py` 也会将同一引擎传给对照包的构建步骤。
+
+在非 Windows 主机上，构建工具会将场景复制到临时工程，复用已导入的素材，跳过仅供 Windows 使用的光栅扩展。原工程的编辑器缓存和发布包的扩展清单保持不变。
+
 首次构建和复现当前预览版都要保留 `--modified --optimize-scripts`。下例将输出写入新目录。重复构建时换一个空目录，工具拒绝覆盖已有 PCK。
 
 ```powershell

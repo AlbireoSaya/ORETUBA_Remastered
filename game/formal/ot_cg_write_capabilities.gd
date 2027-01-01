@@ -306,8 +306,9 @@ func merge_profile(current:Dictionary,incoming:Dictionary)->Dictionary:
 	# write domain: once a pinned profile flag is 1, stale story snapshots
 	# or host plan profile cannot set it to zero. Explicit user profile load
 	# remains a distinct operation and must not union across profiles.
-	var merged:=current.duplicate(true)
-	merged.merge(incoming.duplicate(true),true)
+	# Detach the result once. A large read bank present in both profiles
+	# would otherwise be deep-copied just to be overwritten immediately.
+	var merged := current.merged(incoming, true).duplicate(true)
 	if _flags.is_empty() or not (current.has("ot_flags") or incoming.has("ot_flags")):return merged
 	var old:Variant=current.get("ot_flags",{})
 	var new:Variant=merged.get("ot_flags",{})

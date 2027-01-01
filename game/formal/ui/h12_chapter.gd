@@ -2,11 +2,12 @@ extends ColorRect
 ## A chapter boundary is supplied by the live navigation directory. No demonstration dates or story text.
 const FX := preload("res://formal/ui/interface_audio.gd")
 const H := preload("res://formal/ui/h12.gd")
+const Notice := preload("res://formal/ui/h12_notice.gd")
 var next_id := ""
 var heading := ""
 var pending:Dictionary = {}
-var _card:=ColorRect.new()
-var _passage:=preload("res://formal/ui/h12_notice.gd").new()
+var _card: ColorRect
+var _passage: Notice
 var _chapter_number:=""
 var _chapter:Label
 var _title:Label
@@ -25,6 +26,7 @@ func attach(player:Control) -> void:
 	hide()
 	player.add_child(self)
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+	_card = ColorRect.new()
 	add_child(_card)
 	H.rect(_card,249,301,782,358)
 	_card.color=Color.TRANSPARENT
@@ -37,6 +39,7 @@ func attach(player:Control) -> void:
 	_card.draw.connect(func() -> void: _card.draw_line(Vector2(220,284),Vector2(562,284),H.RED,1.5))
 	_hint=H.label(self,"点击继续",Rect2(965,849,252,58),25,H.INK,"hui",HORIZONTAL_ALIGNMENT_RIGHT,3)
 	H.pic(self,H.icon("right",48),Rect2(1057,865,28,28),H.RED)
+	_passage = Notice.new()
 	add_child(_passage)
 	_passage.hide()
 	set_process(false)

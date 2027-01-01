@@ -1,5 +1,6 @@
 extends RefCounted
 
+const ReceiptFields := preload("res://formal/receipt_fields.gd")
 const FILE := "ot-chapter01-contract-r02.json"
 const DIGEST := "ad5cc4ea3c9dd85a889899ab9e90d665189d8497bc4fe5b24e3c2a63f06b3455"
 const SCENE := "s01_01a.sob"
@@ -231,8 +232,8 @@ func complete(state: Dictionary, action: Dictionary, receipt: Dictionary) -> Str
 		var child: Dictionary = frame.get("child", {})
 		var selected: Variant = receipt.get("ui_action")
 		if frame["pc"] != 392 or child.is_empty() or action["args"]["child"] != child \
-				or not _has_parent(state["ot"], frame) or receipt.get("status") != "complete" \
-				or receipt.get("input_origin") != "control" or not selected is int or selected not in [0, 1]:
+				or not _has_parent(state["ot"], frame) or not ReceiptFields.matches(receipt.get("status"), "complete") \
+				or not ReceiptFields.matches(receipt.get("input_origin"), "control") or not selected is int or selected not in [0, 1]:
 			return "没有当前 ScSkip 子帧的已核对 H699 动作。"
 		if selected == 0:
 			var next_seen := int(flags["370"]) != 0
@@ -325,56 +326,70 @@ func line_fields(step: String, state: Dictionary) -> Dictionary:
 
 
 func advance_line(state: Dictionary, event: Dictionary, receipt: Dictionary) -> bool:
-	var metadata: Dictionary = event.get("ot_chapter_line", {})
-	var frame: Dictionary = state["ot"]["chapter01"]
+	var frame := _active_frame(state)
 	if not _valid_line_receipt(frame, event, receipt):
 		return false
+	var metadata: Dictionary = event.ot_chapter_line
 	match receipt.get("kind"):
 		"confirm":
 			_record_reveal(state, event, frame)
 		"skip":
-			if not metadata["skip_allowed"]:
+			if not is_same(metadata.get("skip_allowed"), true):
 				return false
 		"auto":
-			if not metadata["auto_allowed"] or int(state["ot"]["flags"].get("844", 0)) != 1 \
-					or receipt.get("timing_ready") != true or receipt.get("voice_idle") != true:
+			if not is_same(metadata.get("auto_allowed"), true) or not ReceiptFields.matches(state["ot"]["flags"].get("844"), 1) \
+					or not is_same(receipt.get("timing_ready"), true) or not is_same(receipt.get("voice_idle"), true):
 				return false
 			_record_reveal(state, event, frame)
 		_:
 			return false
 	_trace(frame, metadata["wait_pc"])
-	frame["pc"] = _next_line_pc[frame["pc"]]
+	frame["pc"] = _next_line_pc[int(frame["pc"])]
 	frame.erase("line_runtime")
 	return true
 
 
 func note_reveal(state: Dictionary, event: Dictionary, receipt: Dictionary) -> bool:
-	var frame: Dictionary = state["ot"]["chapter01"]
-	if not _valid_line_receipt(frame, event, receipt):
+	var frame := _active_frame(state)
+	if not ReceiptFields.matches(receipt.get("kind"), "revealed") or not _valid_line_receipt(frame, event, receipt):
 		return false
 	_record_reveal(state, event, frame)
 	return true
 
 
+func _active_frame(state: Dictionary) -> Dictionary:
+	var ot: Variant = state.get("ot")
+	if not ot is Dictionary or not ot.get("chapter01") is Dictionary or not ot.get("flags") is Dictionary \
+			or not state.get("profile") is Dictionary:
+		return {}
+	return ot.chapter01
+
+
 func _valid_line_receipt(frame: Dictionary, event: Dictionary, receipt: Dictionary) -> bool:
-	var metadata: Dictionary = event.get("ot_chapter_line", {})
-	if metadata.is_empty() or metadata["submit_pc"] != frame["pc"] \
-			or receipt.get("epoch") != event.get("epoch") or receipt.get("visit_id") != event.get("visit_id") \
-			or receipt.get("step") != event.get("step") or receipt.get("chapter_wait_pc") != metadata["wait_pc"] \
-			or receipt.get("native_ready") != true or receipt.get("glyph_ready") != true:
+	var metadata: Variant = event.get("ot_chapter_line")
+	if not is_same(receipt.get("native_ready"), true) or not is_same(receipt.get("glyph_ready"), true):
 		return false
-	return true
+	for key: String in ["epoch", "visit_id", "step"]:
+		var expected: Variant = event.get(key)
+		if not (expected is String or expected is StringName) or expected.is_empty() \
+				or not ReceiptFields.matches(receipt.get(key), expected):
+			return false
+	return _bound_line(frame, metadata, event.step, event.epoch, event.visit_id) \
+		and ReceiptFields.matches(receipt.get("chapter_wait_pc"), metadata.wait_pc)
 
 
 func _record_reveal(state: Dictionary, event: Dictionary, frame: Dictionary) -> void:
 	frame["line_runtime"]["terminal_revealed"] = true
-	var read: Dictionary = state["profile"].get_or_add(READ_PROFILE, {})
+	if not state.profile.get(READ_PROFILE) is Dictionary:
+		state.profile[READ_PROFILE] = {}
+	var read: Dictionary = state.profile[READ_PROFILE]
 	read[event["step"]] = true
 
 
 func _latch_read_state(state: Dictionary, frame: Dictionary, pc: int) -> void:
 	var step: String = _lines[pc]["id"]
-	var read: bool = state.get("profile", {}).get(READ_PROFILE, {}).get(step, false) == true
+	var bank: Variant = state.get("profile", {}).get(READ_PROFILE)
+	var read: bool = bank is Dictionary and is_same(bank.get(step), true)
 	frame["line_runtime"] = {"cached_read": read, "terminal_revealed": false}
 
 
@@ -389,21 +404,29 @@ func restore_line(state: Dictionary, reference: Dictionary, event: Dictionary, e
 
 
 func valid_line_snapshot(state: Dictionary, reference: Dictionary, event: Dictionary, epoch: String, visit: String) -> bool:
-	var pc: int = _line_steps.get(reference.get("step", ""), 0)
-	if pc == 0:
+	if not state.get("ot") is Dictionary:
 		return false
-	var frame: Variant = state.get("ot", {}).get("chapter01")
+	var step: Variant = reference.get("step")
+	var frame: Variant = state.ot.get("chapter01")
 	if frame == null:
-		return not event.has("ot_chapter_line")
-	if not frame is Dictionary or frame.get("contract") != DIGEST or frame.get("pc") != pc \
-			or frame.get("epoch") != epoch or frame.get("visit_id") != visit \
-			or not frame.get("slots") is Dictionary or not frame.get("trace") is Array or frame.has("child") \
-			or not frame.get("line_runtime", {}).get("cached_read") is bool \
-			or not frame.get("line_runtime", {}).get("terminal_revealed") is bool:
+		return _line_steps.get(step) is int and not event.has("ot_chapter_line")
+	return _bound_line(frame, event.get("ot_chapter_line"), step, epoch, visit)
+
+
+func _bound_line(frame: Variant, stored: Variant, step: Variant, epoch: String, visit: String) -> bool:
+	var pc: Variant = _line_steps.get(step)
+	if not pc is int or not _lines.has(pc) or not _next_line_pc.has(pc):
 		return false
-	var stored: Variant = event.get("ot_chapter_line")
-	return stored is Dictionary and stored.get("submit_pc") == pc \
-		and stored.get("wait_pc") == _lines[pc]["wait_pc"] and stored.get("operand_pc") == _lines[pc]["text_operand_pc"]
+	if not frame is Dictionary or not ReceiptFields.matches(frame.get("contract"), DIGEST) \
+			or not ReceiptFields.matches(frame.get("pc"), pc) or not ReceiptFields.matches(frame.get("epoch"), epoch) \
+			or not ReceiptFields.matches(frame.get("visit_id"), visit) \
+			or not frame.get("slots") is Dictionary or not frame.get("trace") is Array or frame.has("child") \
+			or not frame.get("line_runtime") is Dictionary or not frame.line_runtime.get("cached_read") is bool \
+			or not frame.line_runtime.get("terminal_revealed") is bool:
+		return false
+	return stored is Dictionary and ReceiptFields.matches(stored.get("submit_pc"), pc) \
+		and ReceiptFields.matches(stored.get("wait_pc"), _lines[pc]["wait_pc"]) \
+		and ReceiptFields.matches(stored.get("operand_pc"), _lines[pc]["text_operand_pc"])
 
 
 func _frame(epoch: String, visit: String, pc: int) -> Dictionary:

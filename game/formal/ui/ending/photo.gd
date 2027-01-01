@@ -2,6 +2,7 @@ extends Control
 ## The still is never drawn over a playing ED. Start the clock after the first submitted image.
 signal confirmed
 const H=preload("res://formal/ui/h12.gd")
+const Bindings := preload("res://system/bindings.gd")
 const D=preload("res://formal/ui/ending/paper.gd")
 const Library=preload("res://formal/ui/ending/library.gd")
 const Look=preload("res://formal/ui/ending/photo.gdshader")
@@ -92,6 +93,8 @@ func _paint(t:float) -> void:
 func handle_input(event:InputEvent) -> bool:
 	if _error:return false
 	if event.is_echo() or not event.is_pressed() or event.is_canceled():return true
+	if event is InputEventKey and not Bindings.shortcut_event(event):
+		return true
 	var pointer:bool=event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT
 	if pointer or event.is_action_pressed("ui_accept") or event.is_action_pressed("ui_cancel") \
 			or (event is InputEventKey and event.keycode==KEY_SPACE):

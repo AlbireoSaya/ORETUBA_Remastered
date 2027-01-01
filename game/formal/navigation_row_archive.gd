@@ -29,6 +29,9 @@ static func open(value: Variant, remember_verified_rows := false):
 		for row: Variant in value:
 			if not row is Dictionary or not archive.append(row):
 				return null
+		# Earlier blocks already own their encoded bytes. Detach just the
+		# open tail so editing the old save cannot change validated rows.
+		archive._tail = archive._tail.duplicate(true)
 		return archive
 	if not value is Dictionary or value.get("schema") != SCHEMA or not value.get("count") is int \
 			or value.count < 0 or value.count > 0x7fffffff or not value.get("blocks") is Array:
@@ -84,7 +87,9 @@ static func _remember_block(key: String) -> void:
 	_verified_blocks_mutex.lock()
 	if not _verified_blocks.has(key):
 		if _verified_blocks.size() == VERIFIED_BLOCK_LIMIT:
-			_verified_blocks.erase(_verified_blocks.keys()[0])
+			# Every entry is true. Find the oldest without allocating all keys
+			# under the shared lock on each eviction.
+			_verified_blocks.erase(_verified_blocks.find_key(true))
 		_verified_blocks[key] = true
 	_verified_blocks_mutex.unlock()
 

@@ -1,6 +1,7 @@
 extends RefCounted
 
 const Author := preload("res://formal/ota_author_addendum.gd")
+const Fields := preload("res://formal/receipt_fields.gd")
 ## Original common menu protocol. The Route13 C6 owner remains responsible for 13_3c0.
 
 const ACTIVE := "native_graph_choice"
@@ -44,8 +45,7 @@ static func apply(ref: Dictionary, step: Dictionary, local: Dictionary, epoch: S
 	elif not _live_matches(ref, live, record, epoch, visit):
 		return _blocked("ota_choice_wrong_predecessor")
 	elif phase == 5 and live.get("phase") == 5:
-		if live["evidence"].size() != 6 or live["evidence"][5] != identity \
-				or _wait_target(ref, step, record, live).is_empty():
+		if not _at_wait(live, record) or _wait_target(ref, step, record, live).is_empty():
 			return _blocked("ota_choice_wait_unbound")
 		return _choice(local, live, identity)
 	if live.get("phase") != phase - 1 or live.get("next_site") != identity["site"]:
@@ -209,8 +209,14 @@ static func _on_cursor(ref: Dictionary, record: Dictionary, local: Dictionary, e
 
 
 static func _live_matches(ref: Dictionary, live: Dictionary, record: Dictionary, epoch: String, visit: String) -> bool:
-	return live.get("epoch") == epoch and live.get("visit_id") == visit and live.get("scene") == ref.get("scene") \
-		and live.get("binding") == record["binding"] and live.get("evidence") is Array
+	return Fields.matches(live.get("epoch"), epoch) and Fields.matches(live.get("visit_id"), visit) \
+		and Fields.matches(live.get("scene"), ref.get("scene")) and Fields.matches(live.get("binding"), record.binding) \
+		and live.get("evidence") is Array
+
+
+static func _at_wait(live: Dictionary, record: Dictionary) -> bool:
+	return Fields.matches(live.get("phase"), 5) and Fields.matches(live.get("next_site"), record.next_site) \
+		and live.evidence.size() == 6 and Fields.matches(live.evidence[5], record.identity)
 
 
 static func _read_mark(record: Dictionary) -> int:
@@ -265,7 +271,8 @@ static func _wait_target(ref: Dictionary, step: Dictionary, record: Dictionary, 
 	for i in range(5):
 		var position: Dictionary = sealed.get(PHASES[i], {})
 		var hash: Variant = position.get("raw_sha256" if i == 0 else "record_sha256")
-		if position.get("offset") != evidence[i].get("site") or hash != evidence[i].get("record_sha256"):
+		if not evidence[i] is Dictionary or not Fields.matches(position.get("offset"), evidence[i].get("site")) \
+				or not Fields.matches(hash, evidence[i].get("record_sha256")):
 			return {}
 	var next_site: int = record["next_site"]
 	for i in requested_rows.size():
@@ -275,7 +282,7 @@ static func _wait_target(ref: Dictionary, step: Dictionary, record: Dictionary, 
 		if not _option_bound(row, i) or row.get("after_wait") != next_site \
 				or raw.get("row") != row["row"] or raw.get("input_value") != row["input_value"] \
 				or raw.get("write") != row["write"] or raw.get("target") != row["target"] \
-				or shown.get("id") != row["id"] or shown.get("enabled") != true:
+				or not Fields.matches(shown.get("id"), row["id"]) or not is_same(shown.get("enabled"), true):
 			return {}
 	var target := {"source": "OTA", "scene": ref["scene"], "step": _step_id(ref["scene"], next_site)}
 	var candidates: Array = step.get("candidates", [])
@@ -287,8 +294,7 @@ static func _pending(ref: Dictionary, step: Dictionary, local: Dictionary, epoch
 	if not _on_cursor(ref, record, local, epoch, visit) or record["phase"] != 5:
 		return {}
 	var live: Dictionary = local.get(ACTIVE, {})
-	if not _live_matches(ref, live, record, epoch, visit) or live.get("phase") != 5 \
-			or live["evidence"].size() != 6 or live["evidence"][5] != record["identity"]:
+	if not _live_matches(ref, live, record, epoch, visit) or not _at_wait(live, record):
 		return {}
 	var target := _wait_target(ref, step, record, live)
 	return {"record": record, "target": target} if not target.is_empty() else {}

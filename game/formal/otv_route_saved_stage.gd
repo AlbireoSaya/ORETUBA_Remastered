@@ -1,6 +1,7 @@
 extends RefCounted
 
 const SCHEMA := "wingless-otv-route-stage/1"
+const Layers := preload("res://formal/otv_saved_layers.gd")
 
 
 static func capture(stage) -> Dictionary:
@@ -41,8 +42,7 @@ static func _actors(table: Dictionary) -> Dictionary:
 	for slot: String in table:
 		var actor: Dictionary = table[slot]
 		var entry := {}
-		for field: String in ["saved_origin", "base", "color", "priority", "fade_gain",
-				"fade", "action", "move", "generation"]:
+		for field: String in Layers.ACTOR_FIELDS:
 			entry[field] = actor[field]
 		result[slot] = entry.duplicate(true)
 	return result
@@ -80,9 +80,21 @@ static func _particles(stage) -> Array:
 
 
 static func matches(state: Variant, runtime: Dictionary) -> bool:
-	if not state is Dictionary or state.get("schema") != SCHEMA \
-			or state.get("scene") != runtime.get("reference", {}).get("scene") \
-			or state.get("epoch") != runtime.get("epoch") or state.get("visit_id") != runtime.get("visit_id"):
+	var prefix: Variant = runtime.get("otv_source_prefix")
+	if not state is Dictionary or not prefix is Dictionary or not prefix.get("completed") is Array \
+			or not runtime.get("reference") is Dictionary or not is_same(state.get("scene"), runtime.reference.get("scene")) \
+			or not is_same(state.get("epoch"), runtime.get("epoch")) or not is_same(state.get("visit_id"), runtime.get("visit_id")):
+		return false
+	var done := {}
+	for id: Variant in prefix.completed:
+		if not id is String or done.has(id):
+			return false
+		done[id] = true
+	return _valid(state, done)
+
+
+static func _valid(state: Dictionary, done: Dictionary) -> bool:
+	if not is_same(state.get("schema"), SCHEMA) or not state.get("scene") is String:
 		return false
 	for key: String in ["cursor", "actor_cursor"]:
 		if not state.get(key) is int or state[key] < 0:
@@ -94,7 +106,7 @@ static func matches(state: Variant, runtime: Dictionary) -> bool:
 	for key: String in ["eye_nodes", "particles"]:
 		if not state.get(key) is Array:
 			return false
-	return state.get("cover") is Color and state.get("clock") is float
+	return state.get("cover") is Color and state.get("clock") is float and Layers.valid(state, done)
 
 
 static func restore(stage, data: Dictionary, admit: Dictionary, done: Dictionary) -> bool:
@@ -103,7 +115,8 @@ static func restore(stage, data: Dictionary, admit: Dictionary, done: Dictionary
 	var ids: Array = []
 	var recent_moves := {}
 	var scene: String = admit.scene
-	if not stage._scenes.has(scene):
+	if not stage._scenes.has(scene) or not is_same(data.get("scene"), scene) or not is_same(data.get("visit_id"), admit.get("visit_id")) \
+			or not _valid(data, done):
 		return false
 	stage._entry = admit.duplicate(true)
 	stage._scene_rows = stage._scenes[scene].rows
@@ -139,10 +152,15 @@ static func restore(stage, data: Dictionary, admit: Dictionary, done: Dictionary
 		return false
 	for slot: String in data.jobs:
 		var job: Dictionary = data.jobs[slot].duplicate(true)
-		if not stage._front_rows.has(job.get("owner")) or job.get("kind") not in ["fade_in", "fade_out", "move"] \
-				or job.get("duration", 0) <= 0:
-			return false
 		job["row"] = stage._front_rows[job.owner]
+		if job.has("source_updates"):
+			# Large counters or a bad alpha increment could leave the next
+			# SpriteMoveEnd waiting indefinitely. Recheck the source clock.
+			var fields: Dictionary = job.row.raw_fields
+			var ticks := maxi(int(float(fields.get("Time", 30)) / 2.0), 1)
+			if fields.get("FadeIn", 0) != 1 or not is_equal_approx(job.source_alpha_step, stage._native_f32(255.0 / ticks)) \
+					or job.source_updates != floori(job.elapsed * stage.SPRITE_BG_UPDATE_HZ):
+				return false
 		job.erase("owner")
 		stage._sprite_jobs[slot] = job
 	stage._cover.color = data.cover
@@ -170,9 +188,14 @@ static func restore(stage, data: Dictionary, admit: Dictionary, done: Dictionary
 	return true
 
 
+static func _same_or_previous(stage, scene: String) -> bool:
+	# An entry can carry the final page of the immediately preceding chapter.
+	return scene == stage._entry.scene or stage._route.get(scene, {}).get("source_target") == stage._entry.scene
+
+
 static func _row(stage, identity: Dictionary) -> Dictionary:
 	var id: String = str(identity.get("id", ""))
-	if not id.begins_with("otv-stage:" + str(identity.get("scene", "")) + ":"):
+	if not id.begins_with("otv-stage:" + str(identity.get("scene", "")) + ":") or not _same_or_previous(stage, identity.scene):
 		return {}
 	return stage.saved_row_index.get(id, {}).duplicate(true)
 
@@ -193,6 +216,11 @@ static func _put_sprites(stage, saved: Dictionary, table: Dictionary, parent: Su
 		var row := _row(stage, item.origin)
 		var texture := _texture(stage, item.origin)
 		if row.is_empty() or texture == null:
+			return false
+		var fields: Dictionary = row.fields_first_occurrence
+		var number := int(fields.Texture) + (10000000 if staged else 0)
+		# During same-slot replacement the outgoing layer has a negative key.
+		if item.instance != number and (staged or item.instance != -number - 1):
 			return false
 		var binding: Dictionary = stage._binding(row, [item.origin.role])
 		var active: Dictionary = stage._new_sprite(row, binding, texture, parent, staged)
@@ -261,13 +289,16 @@ static func _put_actors(stage, saved: Dictionary, table: Dictionary, parent: Nod
 			var origin_index: int = stage._route[pin.scene].source_read_bank_index
 			if origin_index < clearance.index or (origin_index == clearance.index and int(pin.row.source_site.offset) < clearance.offset):
 				continue
+		if not _same_or_previous(stage, pin.scene) or (not item.action.is_empty() \
+				and not stage.actors._model.definitions.has(str(item.action.id))):
+			return false
 		var texture: Texture2D = stage.actors._texture(child.pose_binding, pin.row, pin.scene)
 		if texture == null or stage.actors.saved_texture_fingerprint != identity.get("fingerprint") \
 				or not stage.actors._open(table, parent, child, texture, staged, pin.row.source_fields):
 			return false
 		var actor: Dictionary = table[slot]
-		for field: String in item:
-			actor[field] = item[field]
+		for field: String in Layers.ACTOR_FIELDS:
+			actor[field] = item[field].duplicate(true) if item[field] is Dictionary else item[field]
 		_restore_move_clock(actor, pin, recent_moves.get(slot, {}))
 		stage.actors._draw(actor)
 	return true
@@ -296,7 +327,9 @@ static func _restore_move_clock(actor: Dictionary, pose_pin: Dictionary, command
 static func _restore_effects(stage, state: Dictionary) -> bool:
 	if not state.particle_source.is_empty():
 		var row := _row(stage, state.particle_source)
-		if row.is_empty() or not stage._effect_start(row) or stage._particles.size() != state.particles.size():
+		if row.get("kind") != "EffectStart" or row.fields_first_occurrence.EffectNumber[0] != 52 \
+				or state.particle_source.role != "effect-particle-atlas-lightball" or _texture(stage, state.particle_source) == null \
+				or not stage._effect_start(row) or stage._particles.size() != state.particles.size():
 			return false
 		for index: int in stage._particles.size():
 			var particle: Dictionary = stage._particles[index]

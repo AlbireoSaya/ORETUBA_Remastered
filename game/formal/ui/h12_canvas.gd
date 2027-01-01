@@ -2,8 +2,8 @@ extends CanvasLayer
 ## One centered 4:3 coordinate system for existing controls and native presentation canvases.
 const DESIGN := Vector2(1280,960)
 const SideShader := preload("res://formal/ui/h12_sides.gdshader")
-var _first := ColorRect.new()
-var _last := ColorRect.new()
+@onready var _first := ColorRect.new()
+@onready var _last := ColorRect.new()
 var _shader := ShaderMaterial.new()
 var _window: Window
 var _movie: Control

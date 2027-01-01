@@ -155,13 +155,27 @@ func size() -> int:
 # The history is append-only. IDs stay absolute when the open tail is
 # sealed. No previous pool or caller-owned container is retained. Equality
 # also checks the ordered wire bytes, including numeric types and key order.
-var _recent_fields:={}
-var _memo_hits:=0
+var _recent_fields := {}
+var _memo_hits := 0
+var _last_state_hash: Variant
+
+# A few large flag dictionaries can recur in thousands of otherwise
+# different states. Remember only IDs of leaves we interned ourselves.
+const LARGE_BANK := 128
+const BANK_HINT_LIMIT := 16
+var _flat_ids := {}
 
 
-func intern_field(field:String,value:Variant)->int:
-	if field=="runtime.state":return _recent_id(&"state",value)
-	return intern(value,&"stage" if field=="presentation.stage" else &"")
+func intern_field(field: String, value: Variant) -> int:
+	if field == "runtime.state":
+		# Avoid serializing and retaining a deep copy of each state in a
+		# run of changing pages. A hash can only rule out a memo hit.
+		var fingerprint := hash(value)
+		if fingerprint != _last_state_hash:
+			_last_state_hash = fingerprint
+			return intern(value)
+		return _recent_id(&"state", value)
+	return intern(value, &"stage" if field == "presentation.stage" else &"")
 
 
 func _recent_id(slot:StringName,value:Variant)->int:
@@ -177,14 +191,28 @@ func _recent_id(slot:StringName,value:Variant)->int:
 	return id
 
 
-func intern(value: Variant, branch:StringName=&"") -> int:
+func intern(value: Variant, branch: StringName = &"") -> int:
 	if not value is Dictionary or value.is_typed():
 		return _insert([value])
-	var stored: Dictionary = value.duplicate(false)
+	var large: bool = value.size() >= LARGE_BANK
+	var fingerprint := 0
+	if large:
+		# Use exactly the record format and full equality check of _insert.
+		# A different bank (even one with the same hash) takes the normal path.
+		var direct := [value, []]
+		fingerprint = hash(direct)
+		var index: int = _flat_ids.get(fingerprint, -1)
+		if index >= 0 and _matches_record(index, direct):
+			return index
+	# Only a parent needs a working copy for its child IDs. _insert
+	# detaches a new record, and never retains the input on a match.
+	var stored: Dictionary = value
 	var children := []
 	for key: Variant in value:
 		var child: Variant = value[key]
 		if (child is Dictionary or child is Array) and not child.is_empty():
+			if children.is_empty():
+				stored = value.duplicate(false)
 			if branch==&"stage" and key is String and key=="ot_approx_stage":
 				stored[key]=intern(child,&"approx")
 			elif branch==&"approx" and key is String and key=="dynamic_selector":
@@ -192,7 +220,12 @@ func intern(value: Variant, branch:StringName=&"") -> int:
 			else:
 				stored[key]=intern(child)
 			children.append(key)
-	return _insert([stored, children])
+	var id := _insert([stored, children])
+	if large and children.is_empty():
+		if _flat_ids.size() >= BANK_HINT_LIMIT:
+			_flat_ids.erase(_flat_ids.keys()[0])
+		_flat_ids[fingerprint] = id
+	return id
 
 
 func _record(index: int) -> Array:
@@ -303,7 +336,9 @@ static func _remember_verified_block(key: String) -> void:
 	_verified_blocks_mutex.lock()
 	if not _verified_blocks.has(key):
 		if _verified_blocks.size() == VERIFIED_STRUCTURE_LIMIT:
-			_verified_blocks.erase(_verified_blocks.keys()[0])
+			# Every entry is true. Find the oldest without allocating all keys
+			# under the shared lock on each eviction.
+			_verified_blocks.erase(_verified_blocks.find_key(true))
 		_verified_blocks[key] = true
 	_verified_blocks_mutex.unlock()
 
@@ -437,6 +472,20 @@ func live_part(index: int, cache: Dictionary) -> Variant:
 	return _expand_part(_record, index, cache) if index >= 0 and index < size() else null
 
 
+# Read one field without expanding unrelated branches of the same
+# bookmark. The lookup is private to read-only derived views.
+func live_field(index: int, field: String) -> Variant:
+	if index < 0 or index >= size():
+		return null
+	var record: Variant = _record(index)
+	if not record is Array or record.is_empty() or not record[0] is Dictionary:
+		return null
+	var value: Variant = record[0].get(field)
+	if record.size() == 2 and record[1].has(field):
+		return live_part(value, {}) if value is int and value >= 0 and value < index else null
+	return value
+
+
 static func _expand_part(lookup: Callable, index: int, cache: Dictionary) -> Variant:
 	if cache.has(index):
 		return cache[index]
@@ -471,7 +520,7 @@ func merge(input: Variant) -> PackedInt32Array:
 			# Re-encode only the new portion of this source block. Previously
 			# merged parts stay compressed even when the destination is live.
 			while not records.is_empty():
-				if not _seal_head():
+				if not _seal_head(true):
 					break
 	else:
 		ids.resize(input.size())
@@ -494,7 +543,7 @@ func _merge_record(record: Array, ids: PackedInt32Array, index: int) -> void:
 
 func export_blocks() -> Variant:
 	while records.size() >= RECORDS_PER_BLOCK:
-		if not _seal_head():
+		if not _seal_head(true):
 			return _all_records()
 	var tail := {}
 	while not records.is_empty():
@@ -517,20 +566,34 @@ func _all_records() -> Array:
 	return all
 
 
-func _seal_head() -> bool:
+func _seal_head(batch := false) -> bool:
+	# Keep the same per-block split and release each encoded group
+	# immediately. A long export copies the reference array only once.
+	batch = batch and records.size() >= 2 * RECORDS_PER_BLOCK
+	if batch:
+		records = records.duplicate(false)
+	var first := 0
 	var count := mini(records.size(), RECORDS_PER_BLOCK)
 	while count > 0:
-		var block := _write_block(count)
-		if not block.is_empty():
-			_prefix.append_block(block)
-			records = records.slice(count)
-			return true
-		count = count >> 1
-	return false
+		var block := _write_block(count, first)
+		if block.is_empty():
+			count = count >> 1
+			continue
+		_prefix.append_block(block)
+		first += count
+		if not batch or records.size() - first < RECORDS_PER_BLOCK:
+			break
+		for index in range(first - count, first):
+			records[index] = null
+		count = RECORDS_PER_BLOCK
+	if first > 0:
+		# Even on failure the earlier blocks have joined the sealed prefix.
+		records = records.slice(first)
+	return count > 0
 
 
-func _write_block(count: int) -> Dictionary:
-	var raw := var_to_bytes(records.slice(0, count))
+func _write_block(count: int, first := 0) -> Dictionary:
+	var raw := var_to_bytes(records if count == records.size() else records.slice(first, first + count))
 	if raw.is_empty() or raw.size() > MAX_DECODED_BLOCK:
 		return {}
 	var encoded := raw.compress(FileAccess.COMPRESSION_ZSTD)

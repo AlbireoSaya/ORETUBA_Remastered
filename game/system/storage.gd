@@ -56,6 +56,14 @@ var _newest := -1
 
 
 func _ready() -> void:
+	prepare_layout()
+
+
+func prepare_layout() -> void:
+	if not _rows.is_empty():
+		return
+	if theme and not theme.default_font:
+		theme.default_font = H.system_face(PackedStringArray(["Microsoft YaHei", "Noto Sans CJK SC", "SimHei"]))
 	get_node("Surround").hide()
 	_bold = FontVariation.new()
 	_bold.base_font = H.hui()
@@ -161,7 +169,7 @@ func _input(event: InputEvent) -> void:
 			if target >= 0 and target < _limit():
 				if floori(target/6.0) != _page_index():
 					_selected = target
-					_render_page()
+					_render_page(false)
 				else:
 					_choose_row(target%6)
 				_rows[target%6].grab_focus()
@@ -263,9 +271,16 @@ func _expand_record() -> void:
 		var missing := _label(sheet.card,"Missing",Rect2(41,112,333,250),_missing(entry),20,MUTED)
 		missing.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		missing.add_theme_stylebox_override("normal",H.box(EMPTY,H.RULE,1,8))
-	var title := sheet.label(str(entry.get("title","")),Rect2(393,108,286,86),24) as Label
+	var title := sheet.label("",Rect2(393,108,286,86),24) as Label
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.clip_text = true
+	title.text = str(entry.get("title",""))
+	if title.get_line_count() > 2:
+		title.add_theme_font_size_override("font_size", 20)
+		title.max_lines_visible = 2
+		title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		title.mouse_filter = MOUSE_FILTER_PASS
+		title.tooltip_text = title.text
 	var who: String = str(entry.get("speaker",""))
 	_label(sheet.card,"Speaker",Rect2(393,198,286,35),who,19,INK,H.sans())
 	_label(sheet.card,"Stamp",Rect2(393,237,285,32),_stamp(entry),17,MUTED,H.sans())
@@ -381,12 +396,12 @@ func _switch_mode() -> void:
 	mode_changed.emit(_mode, _selected)
 
 
-func _switch_bank(index: int) -> void:
+func _switch_bank(index: int, initial_slot := -1) -> void:
 	if _blocked():
 		return
 	_last[bank] = _selected
 	bank = index
-	_selected = clampi(_last[bank], 0, _limit() - 1)
+	_selected = clampi(_last[bank] if initial_slot < 0 else initial_slot, 0, _limit() - 1)
 	_render_page()
 
 
@@ -405,9 +420,15 @@ func _pick_page() -> void:
 func _change_page(offset: int) -> void:
 	if _blocked():
 		return
-	var target_page := clampi(_page_index() + offset, 0, _pages()-1)
+	var current := _page_index()
+	var target_page := clampi(current + offset, 0, _pages()-1)
+	if offset != 0 and target_page == current:
+		return
+	var focus_row := _rows.has(get_viewport().gui_get_focus_owner())
 	_selected = mini(target_page * SLOTS_PER_PAGE + _selected % SLOTS_PER_PAGE, _limit() - 1)
-	_render_page()
+	_render_page(false)
+	if focus_row:
+		_rows[_selected % SLOTS_PER_PAGE].grab_focus()
 
 
 func _page_index() -> int:
@@ -427,19 +448,28 @@ func _stamp(entry: Dictionary) -> String:
 func _jump_latest() -> void:
 	if _blocked() or _newest < 0:
 		return
-	_selected = _newest
-	_render_page()
+	_refresh_latest()
+	if _newest >= 0:
+		_selected = _newest
+	_render_page(false)
 	_rows[_selected%SLOTS_PER_PAGE].grab_focus()
 
-func _render_page() -> void:
-	var page := _page_index()
-	for i in BANKS.size():
-		_tabs[i].set_pressed_no_signal(bank == i)
+func _refresh_latest() -> void:
 	if hub != null:
 		var key: String = hub._pick([bank],false,true)
 		_newest = -1 if key.is_empty() else maxi(0,key.get_slice("-",1).to_int()-1)
 		if _newest >= _limit():
 			_newest = -1
+
+func _render_page(refresh_latest := true) -> void:
+	var page := _page_index()
+	for i in BANKS.size():
+		_tabs[i].set_pressed_no_signal(bank == i)
+	# The badge is a snapshot of this bank. Page turns still read all
+	# visible records. Refresh on open, bank change, edits and explicit
+	# reloads. Jumping to the latest save rechecks it before moving.
+	if refresh_latest:
+		_refresh_latest()
 	_latest.disabled = _newest < 0
 	for i in SLOTS_PER_PAGE:
 		var index := page*SLOTS_PER_PAGE+i
@@ -461,7 +491,7 @@ func _render_page() -> void:
 		missing.text = _missing(entry)
 		missing.visible = not entry.has("texture")
 		missing.add_theme_font_size_override("font_size",40 if entry.is_empty() else 19)
-		row.get_node("Latest").visible = index == _newest
+		row.get_node("Latest").visible = index == _newest and not entry.is_empty() and not entry.get("damaged", false)
 		row.get_node("Fav").visible = entry.get("starred",false)
 		row.get_node("Lock").visible = entry.get("protected",false)
 		row.accessibility_name = _number(index)+"　"+row.get_node("SlotTitle").text+("　已保护" if entry.get("protected") else "")
@@ -536,7 +566,7 @@ func _submit() -> void:
 
 
 func _button(parent: Control, node_name: String, bounds: Rect2, caption: String, variant: String, action: Callable) -> Button:
-	var button := UI.make_button(caption, variant)
+	var button := UI.make_button(caption, variant, parent)
 	button.name = node_name
 	button.position = bounds.position
 	button.size = bounds.size
@@ -544,7 +574,6 @@ func _button(parent: Control, node_name: String, bounds: Rect2, caption: String,
 	button.add_theme_font_size_override("font_size",19 if variant != "tab" else 24)
 	if variant == "primary":
 		button.add_theme_font_override("font",_bold)
-	parent.add_child(button)
 	UI.wire_feedback(button, hover_requested.emit, down_requested.emit)
 	button.pressed.connect(action)
 	return button

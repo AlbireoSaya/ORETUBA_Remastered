@@ -21,8 +21,9 @@ func configure_from_config(config:ConfigFile, explicit_shared_modifier:Variant=n
   if config.has_section_key(SECTION,field):values[field]=config.get_value(SECTION,field)
  return configure(values)
 func configure(values:Dictionary)->bool:
- _settings.clear();_held.clear();_confirm_frame=-1;_mouse_frame=-1
- if values.get("mode")!="reference_normal":return false
+ _settings.clear()
+ clear_input()
+ if not is_same(values.get("mode"),"reference_normal"):return false
  for field:String in ["H9_0_6","H9_0_0","H9_0_13","app_EB8"]:
   if not _word(values,field) or int(values[field]) not in [0,1]:return false
  if int(values.H9_0_13)!=0:return false # native SceneSkip control not implemented here
@@ -40,8 +41,16 @@ func observe(event:InputEvent)->void:
  elif event is InputEventMouseButton:
   var m:InputEventMouseButton=event
   if _focused and m.button_index==MOUSE_BUTTON_LEFT and m.pressed and not m.is_canceled() and m.position.x>=0 and m.position.y>=0:_mouse_frame=Engine.get_process_frames()
-func focus_lost()->void:_focused=false;_held.clear();_confirm_frame=-1;_mouse_frame=-1
-func focus_gained()->void:_focused=true;_held.clear();_confirm_frame=-1;_mouse_frame=-1
+func clear_input()->void:
+ _held.clear()
+ _confirm_frame=-1
+ _mouse_frame=-1
+func focus_lost()->void:
+ _focused=false
+ clear_input()
+func focus_gained()->void:
+ _focused=true
+ clear_input()
 func _key_code(k:InputEventKey)->int:
  if k.physical_keycode!=0:return k.physical_keycode
  return k.keycode

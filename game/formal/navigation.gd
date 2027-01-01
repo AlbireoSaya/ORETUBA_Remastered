@@ -1,6 +1,9 @@
 extends Control
 const MapRoute := preload("res://fast/map_route.gd")
 var _pending_map := ""
+var _map_worker: Thread
+var _map_stop: Semaphore
+var _map_finish := Callable()
 
 signal closed
 signal restore_requested(bookmark: Dictionary, replay_voice: bool)
@@ -37,6 +40,7 @@ var _choice_positions := {}
 var _latest_chapters := {}
 var _guide: RefCounted
 var _guide_cg: RefCounted
+var _guide_worker: Thread
 var _guide_context: Callable
 var _guide_profile: Callable
 var _guide_progress_mode: Callable
@@ -84,7 +88,7 @@ var _current_display_page := ""
 var _current_source := ""
 var _pending_entry := ""
 var _pending_chapter := ""
-var _arrival:=preload("res://fast/arrival.gd").new()
+@onready var _arrival := preload("res://fast/arrival.gd").new()
 var _arrival_root:=""
 var _pending_prelude: Dictionary = {}
 var _prelude_log_view := false
@@ -132,6 +136,7 @@ func configure(flow_dir: String, formal_data_root: String, prepare_preview := Ca
 		_choice_proof.configure(_history, formal_data_root, flow_dir)
 	_choice_positions.clear()
 	_latest_chapters.clear()
+	_collect_guide()
 	_guide = null
 	_guide_cg = null
 	_guide_hero = ""
@@ -260,6 +265,12 @@ func _flow_can_locate() -> bool:
 	return _mode == "flow" and not _restoring and not has_confirmation()
 
 
+func can_idle_flow() -> bool:
+	# The guide sheet retains a finished read until selection or dismissal.
+	return _flow_can_locate() and not _preview.visible and _map_worker == null \
+		and (_guide_worker == null or not _guide_worker.is_alive()) and _flow_screen.can_idle()
+
+
 func _flow_location(page_id: String, slot_id: String) -> Dictionary:
 	if slot_id.is_empty():
 		return {}
@@ -273,15 +284,13 @@ func _neighbor_choice_slot(page_id: String, direction: int, anchor_slot_id: Stri
 	if not _choice_positions.has(page_id):
 		project_view(page_id)
 	var positions: Dictionary = _choice_positions.get(page_id, {})
-	var cards: Array = positions.get("cards", [])
+	var index: Dictionary = positions.get("index", {})
 	var choices: Array = positions.get("choices", [])
-	var anchor: int = positions.get("index", {}).get(anchor_slot_id, -1 if direction == 1 else cards.size())
-	var targets := choices if direction == 1 else choices.duplicate()
-	if direction == -1:
-		targets.reverse()
-	for index: int in targets:
-		if (index - anchor) * direction > 0:
-			return cards[index].slot_id
+	var anchor: int = index.get(anchor_slot_id, -1 if direction == 1 else index.size())
+	for offset in choices.size():
+		var slot: String = choices[offset if direction == 1 else -1 - offset]
+		if (index[slot] - anchor) * direction > 0:
+			return slot
 	return ""
 
 
@@ -301,13 +310,15 @@ func _remember_choice_positions(page_id: String, view: Dictionary) -> void:
 			return a.column < b.column
 		return a.slot_id < b.slot_id)
 	var index := {}
-	var choices: Array[int] = []
+	# Retain the order only. Keeping the cards here pins every projected
+	# title, menu and recommendation until the next progress change.
+	var choices: Array[String] = []
 	for i in cards.size():
 		var card: Dictionary = cards[i]
 		index[card.slot_id] = i
 		if not card.locked and not card.get("choice_options", []).is_empty():
-			choices.append(i)
-	_choice_positions[page_id] = {"cards": cards, "choices": choices, "index": index}
+			choices.append(card.slot_id)
+	_choice_positions[page_id] = {"choices": choices, "index": index}
 
 
 func _locate_page(preferred_page: String) -> String:
@@ -402,11 +413,20 @@ func note_player_choice(previous: Dictionary, following: Dictionary) -> bool:
 
 
 func export_history(for_storage := false) -> Dictionary:
+	return _export_history(for_storage, reached_choices.snapshot())
+
+
+func _history_for_write() -> Dictionary:
+	# Storage.write and post_auto both encode on the main thread before
+	# returning. Only the resulting bytes are passed to an autosave worker.
+	return _export_history(true, reached_choices._storage_view())
+
+
+func _export_history(for_storage: bool, walk: Dictionary) -> Dictionary:
 	var saved := _history.export_history(for_storage)
 	var marks := _choice_proof.export_marks()
 	if not marks.is_empty():
 		saved[ChoiceProof.SAVE_KEY] = marks
-	var walk := reached_choices.snapshot()
 	if not walk.is_empty():
 		saved[ChoiceWalk.KEY] = walk
 	return saved
@@ -451,6 +471,8 @@ func bind_age_mode(chapter_check: Callable, reference_check: Callable) -> void:
 
 
 func age_mode_changed() -> void:
+	_choice_positions.clear()
+	_latest_chapters.clear()
 	_stop_preview()
 	_speech_log.stop_voice()
 	cancel_confirmation()
@@ -471,34 +493,32 @@ func _age_chapter_locked(id: String) -> bool:
 	return _age_chapter_check.is_valid() and not id.is_empty() and _age_chapter_check.call(id)
 
 
+func _age_slot_locked(slot: Dictionary) -> bool:
+	return _age_chapter_locked(str(slot.get("node_id", ""))) or _age_chapter_locked(str(slot.get("entry_id", "")))
+
+
 func _age_mask_placements(route: Dictionary) -> void:
 	for slot: Dictionary in route.get("placements",[]):
-		var node: String = str(slot.get("node_id",""))
-		var alternate: String = str(slot.get("entry_id",""))
-		if _age_chapter_locked(node) or _age_chapter_locked(alternate):
+		if _age_slot_locked(slot):
 			slot["keep_visible_when_locked"] = not slot.get("locked",true)
 			slot["age_locked"] = true
 			slot.merge({"locked":true,"preview_read":false,"can_jump":false,"chapter_start_available":false,
 				"current":false,"choice_options":[],"title":"","guide_kind":""},true)
 
 
-func _age_log_blocked(id: String) -> bool:
+func _age_log_blocked(id: String, prelude: bool) -> bool:
 	if not _age_reference_check.is_valid():
 		return false
-	var key: Variant = JSON.parse_string(id)
-	if not key is Array or key.size()!=4:
-		return false
-	var scene: String = str(key[2])
-	var boundary := scene.find(":")
-	return boundary>0 and _age_reference_check.call({"source":scene.left(boundary),
-		"scene":scene.substr(boundary+1),"step":key[3]})
+	var ref := _history.log_reference(id, prelude)
+	return ref.is_empty() or _age_reference_check.call(ref)
 
 
-func _age_log_row(index: int, prelude: bool) -> Dictionary:
-	var row: Dictionary = _history.prelude_log_entry(index, true) if prelude else _history.log_entry(index, true)
-	if not _age_log_blocked(str(row.get("id",""))):
-		return row
-	return {"text":"全年龄模式下隐藏此句。","speaker":"","can_jump":false}
+func _age_log_row(index: int, prelude: bool, brief := false) -> Dictionary:
+	var row := (_history.prelude_log_entry(index, not brief, _age_reference_check, brief) if prelude
+		else _history.log_entry(index, not brief, _age_reference_check, brief))
+	if row.get("age_locked", false):
+		return {"text":"全年龄模式下隐藏此句。","speaker":"","can_jump":false}
+	return row
 
 
 func project_view(page_id: String) -> Dictionary:
@@ -537,17 +557,10 @@ func select_flow_choice(page_id: String, slot_id: String, menu_id: String, optio
 	if _route_atlas == null or _mode != "flow" or _restoring or has_confirmation() \
 			or not _flow_screen.is_open() or _flow_screen.active_page_id() != page_id:
 		return false
-	var cleared := _cleared_domain_confirmed()
-	var slot_resolver := Callable(self, "_catalog_slot") if cleared else Callable()
-	var found := false
-	for slot: Dictionary in project_view(page_id).get("placements", []):
-		if slot.get("slot_id") == slot_id:
-			found = not slot.get("locked", true) and not slot.get("age_locked", false)
-			break
-	if not found:
-		return false
+	MapRoute.project(self)
+	var slot_resolver := Callable(self, "_catalog_slot") if _cleared_domain_confirmed() else Callable()
 	var changed := _route_atlas.select_choice(page_id, slot_id, menu_id, option_id, _history, _choice_proof,
-		slot_resolver, true)
+		slot_resolver, true, _age_slot_locked)
 	if changed:
 		_choice_positions.erase(page_id)
 		_stop_preview()
@@ -577,6 +590,51 @@ func flow_guide_voice_root() -> String:
 	return _guide_data_root
 
 
+# Only read the two optional tables on the worker. No live player, profile,
+# progress domain, selected route or gallery permission is captured.
+func prepare_flow_guide() -> void:
+	if _guide != null or _guide_worker != null or not is_inside_tree() or not flow_guide_available():
+		return
+	var worker := Thread.new()
+	if worker.start(_read_guide.bind(_guide_route_path, _guide_data_root)) == OK:
+		_guide_worker = worker
+		get_tree().process_frame.connect(_discard_closed_guide)
+
+
+func _discard_closed_guide() -> void:
+	if _guide_worker == null or _guide_worker.is_alive():
+		return
+	if not is_instance_valid(_flow_screen) or not _flow_screen._sheets.is_visible_in_tree() \
+			or _flow_screen._sheets.mode != "Guide":
+		_collect_guide()
+
+
+func _collect_guide() -> Dictionary:
+	if _guide_worker == null:
+		return {}
+	get_tree().process_frame.disconnect(_discard_closed_guide)
+	var result: Variant = _guide_worker.wait_to_finish()
+	_guide_worker = null
+	return result if result is Dictionary else {}
+
+
+static func _read_guide(route_path: String, data_root: String) -> Dictionary:
+	var script := load(FLOW_GUIDE_PATH) as GDScript
+	if script == null or not script.can_instantiate():
+		return {}
+	var guide: RefCounted = script.new()
+	if not guide.configure_path(route_path):
+		return {}
+	var gallery: RefCounted
+	if ResourceLoader.exists(FLOW_GUIDE_CG_PATH):
+		var optional := load(FLOW_GUIDE_CG_PATH) as GDScript
+		if optional != null and optional.can_instantiate():
+			gallery = optional.new()
+			if not gallery.configure(data_root, route_path):
+				gallery = null
+	return {"guide":guide, "gallery":gallery}
+
+
 func set_flow_guide_hero(hero_id: String) -> bool:
 	if not _flow_can_locate() or hero_id == _guide_hero:
 		return false
@@ -599,14 +657,14 @@ func _load_guide_target(hero_id: String) -> bool:
 		if hero_id not in ["asuka", "kyo", "hiyoko", "naru", "ai", "kobato", "misaki"] or not flow_guide_available():
 			return false
 		if _guide == null:
-			var guide: RefCounted = load(FLOW_GUIDE_PATH).new()
-			if not guide.configure_path(_guide_route_path):
+			var result := _collect_guide()
+			if result.is_empty() or not result.guide.inputs_match(_guide_route_path) \
+					or result.gallery == null or not result.gallery.inputs_match(_guide_data_root, _guide_route_path):
+				result = _read_guide(_guide_route_path, _guide_data_root)
+			if result.is_empty():
 				return false
-			_guide = guide
-			if ResourceLoader.exists(FLOW_GUIDE_CG_PATH):
-				var guide_cg: RefCounted = load(FLOW_GUIDE_CG_PATH).new()
-				if guide_cg.configure(_guide_data_root, _guide_route_path):
-					_guide_cg = guide_cg
+			_guide = result.guide
+			_guide_cg = result.gallery
 	_guide_hero = hero_id
 	return true
 
@@ -662,12 +720,13 @@ func _apply_flow_guide(page_id: String, route: Dictionary) -> void:
 				option["guide_kind"] = "required"
 			option["recommended"] = kind == "required"
 			if gallery_ready and not _guide_hero.is_empty() and (option.enabled or option.get("mapped",false)):
-				if not progress_read:
-					profile = _guide_profile.call()
+				if mode.is_empty():
 					mode = _guide_progress_mode.call()
-					progress_read = true
 				var host: Object = _age_chapter_check.get_object() if _age_chapter_check.is_valid() else null
 				if mode == _history.progress_mode:
+					if not progress_read and _guide_cg.needs_flags(option.menu_id, option.id, mode):
+						profile = _guide_profile.call()
+						progress_read = true
 					var mark: String = _guide_cg.choice_hint(option.menu_id,option.id,profile,mode,_guide_visited,host)
 					if not mark.is_empty():
 						option["guide_kind"] = mark
@@ -799,16 +858,7 @@ func np_current_log_index(runtime: Dictionary, epoch: String) -> int:
 		return -1
 	var ref: Dictionary = runtime.get("reference", {})
 	var wanted := JSON.stringify([epoch, runtime.get("visit_id"), History.scene_id(ref), ref.get("step")])
-	var index := 0
-	for pos in _history.history_size():
-		var id: String = _history.log_row_id(pos)
-		var identity: Variant = JSON.parse_string(id)
-		if not identity is Array or identity.size() != 4 or identity[0] != epoch or not str(identity[2]).begins_with("NP:"):
-			continue
-		if id == wanted:
-			return index
-		index += 1
-	return -1
+	return _history.np_page_index(epoch, wanted)
 
 
 func bind_entry_availability(check: Callable) -> void:
@@ -903,10 +953,21 @@ func open_log(prelude := false) -> void:
 
 func _refresh_log() -> void:
 	var voiced := func(id: String) -> bool: return not _log_voice_descriptor(id).is_empty()
-	if _prelude_log_view:
-		_speech_log.open_history(_history.prelude_log_size(), _age_log_row.bind(true), voiced)
-	else:
-		_speech_log.open_history(history_size(), _age_log_row.bind(false), voiced)
+	var count := _history.prelude_log_size() if _prelude_log_view else history_size()
+	_speech_log.open_history(count, _age_log_row.bind(_prelude_log_view), voiced, _favorite_log_rows,
+		_age_log_row.bind(_prelude_log_view, true))
+
+
+func _favorite_log_rows(marks: Dictionary, prelude_prefix: int) -> Variant:
+	var rows: Variant = _history.favorite_positions(marks, _prelude_log_view)
+	if rows == null or prelude_prefix == 0:
+		return rows
+	var earlier: Variant = _history.favorite_positions(marks, true)
+	if earlier == null:
+		return null
+	for index: int in rows:
+		earlier.append(index + prelude_prefix)
+	return earlier
 
 
 func bind_log_voice_settings(prelude: Callable, speaker_gain: Callable, np_graph: Callable) -> void:
@@ -916,10 +977,10 @@ func bind_log_voice_settings(prelude: Callable, speaker_gain: Callable, np_graph
 
 
 func _log_voice_descriptor(id: String) -> Dictionary:
-	if _age_log_blocked(id):
+	var prelude := _prelude_log_view or _history.has_prelude_line(id)
+	if _age_log_blocked(id, prelude):
 		return {}
-	var row_key: Variant = JSON.parse_string(id)
-	if _prelude_log_view or (row_key is Array and row_key.size()==4 and str(row_key[2]).begins_with("Prelude:")):
+	if prelude:
 		return LogVoice.from_prelude(_history.prelude_stored_line(id, true), _log_prelude_player())
 	return _log_voice_lookup.read_bookmark(_history.read_confirmed_line_bookmark(id, true), _log_voice_np_graph)
 
@@ -964,7 +1025,10 @@ func has_confirmation() -> bool:
 
 func cancel_confirmation() -> void:
 	if _restoring:
-		return
+		# A real restore cannot be interrupted. A pending read-only plan can.
+		if _map_worker == null:
+			return
+		_discard_map_check()
 	_arrival.discard()
 	_history.cancel()
 	_pending_entry = ""
@@ -1149,6 +1213,7 @@ func _choose_slot(slot: Dictionary) -> void:
 	if slot.get("planned_entry",false):
 		var node:String=slot.get("node_id","")
 		if not _flow_can_locate() or not mapped_entry(node) or _flow_screen.active_page_id()!=_guide_hero:return
+		_reserve_guide_runner()
 		_pending_map=node
 		_arrival.prepare(node,_arrival_root)
 		_ask("按攻略选项从《%s》进入个人线？\n未保存的进度可能丢失。" % str(slot.get("title","本章")))
@@ -1186,7 +1251,7 @@ func _choose_slot(slot: Dictionary) -> void:
 
 
 func _choose_line(row_id: String) -> void:
-	if _age_log_blocked(row_id):
+	if _age_log_blocked(row_id, _prelude_log_view):
 		return
 	if has_confirmation():
 		return
@@ -1230,6 +1295,10 @@ func _confirm_jump() -> void:
 		cancel_confirmation()
 		_set_notice("该章节入口已失效。")
 		return
+	if _pending_prelude_replay and _age_reference_check.is_valid() \
+			and _age_reference_check.call(_pending_prelude.get("reference", {})):
+		cancel_confirmation()
+		return
 	if not _pending_chapter.is_empty() or not _pending_entry.is_empty() or not _pending_prelude.is_empty():
 		_begin_restore()
 		if not _pending_chapter.is_empty():
@@ -1243,6 +1312,10 @@ func _confirm_jump() -> void:
 	if target.is_empty():
 		cancel_confirmation()
 		_set_notice("书签已失效。")
+		return
+	if target.replay_voice and _age_reference_check.is_valid() \
+			and _age_reference_check.call(target.bookmark.runtime.reference):
+		cancel_confirmation()
 		return
 	_begin_restore()
 	restore_requested.emit(target["bookmark"], target["replay_voice"])
@@ -1394,12 +1467,65 @@ func map_plan(plan: Dictionary) -> Dictionary:
 	if not guide_state.stage(plan.choices):
 		return {"ok":false,"message":"流程图设置暂时无法保存，请稍后重试。"}
 	_route_atlas.itinerary=route
+	_reserve_guide_runner()
 	for group: String in _route_atlas._reachability.menus:
 		_route_atlas.clear_choice(group)
 	_route_atlas.clear_located_chapter()
 	_choice_positions.clear()
 	_stop_preview()
 	return {"ok":true,"hero":hero,"node_id":plan.id,"slot_id":entry.slot_id,"choices":plan.choices.duplicate(),"steps":plan.steps}
+
+func _reserve_guide_runner() -> void:
+	if is_inside_tree():
+		preload("res://fast/shelf.gd").reserve(get_node_or_null("/root/WinglessBoot"), "res://formal/flow_guide_run.gd")
+
+
+func _exit_tree() -> void:
+	_collect_guide()
+	if _map_worker != null:
+		_discard_map_check()
+
+
+func _discard_map_check() -> void:
+	_map_stop.post()
+	_map_worker.wait_to_finish()
+	_release_map_check()
+	_restoring = false
+
+
+func _release_map_check() -> void:
+	get_tree().process_frame.disconnect(_poll_map_check)
+	_map_worker = null
+	_map_stop = null
+	_map_finish = Callable()
+
+
+func check_mapped_route(run: Callable, finish: Callable) -> Dictionary:
+	var worker := Thread.new()
+	var stop := Semaphore.new()
+	if OS.has_feature("nothreads") or worker.start(run.bind(stop)) != OK:
+		return finish.call(run.call(null))
+	_map_worker = worker
+	_map_stop = stop
+	_map_finish = finish
+	_prompt.text = "正在核对攻略选项和章节入口…"
+	_cancel.disabled = false
+	_cancel.grab_focus()
+	get_tree().process_frame.connect(_poll_map_check)
+	return {"pending": true}
+
+
+func _poll_map_check() -> void:
+	if _map_worker == null or _map_worker.is_alive():
+		return
+	var finish := _map_finish
+	var result: Variant = _map_worker.wait_to_finish()
+	_release_map_check()
+	_cancel.disabled = true
+	if not result is Dictionary:
+		result = {"ok": false, "message": "无法核对攻略入口。"}
+	_finish_mapped_entry(finish.call(result))
+
 
 func _confirm_mapped_entry() -> void:
 	var node:=_pending_map
@@ -1411,7 +1537,12 @@ func _confirm_mapped_entry() -> void:
 		_set_notice("该攻略起点已失效，请重新设置攻略。")
 		return
 	_begin_restore()
-	var result: Dictionary=host.start_mapped_route(_guide_hero,node)
+	var result: Dictionary = host.start_mapped_route(_guide_hero, node)
+	if not result.get("pending", false):
+		_finish_mapped_entry(result)
+
+
+func _finish_mapped_entry(result: Dictionary) -> void:
 	finish_restore(result.get("ok",false))
 	if not result.get("ok",false):
 		_set_notice(result.get("message","未能进入该章节。"))
@@ -1440,7 +1571,7 @@ func validate_route_choices(proofs: Array) -> bool:
 				matches = true
 		if not matches and option.get("target") != receipt.target:
 			return false
-		receipt["options"] = options
+		receipt["options"] = options.duplicate(true)
 	return true
 
 

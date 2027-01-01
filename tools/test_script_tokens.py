@@ -55,7 +55,7 @@ def payload(path):
 
 
 def run(linux, godot, others):
-    baseline = argparse.Namespace(modified=True, compile_check=False, godot=None, runtime=None, output=None)
+    baseline = argparse.Namespace(modified=True, compile_check=False, godot=godot, runtime=None, output=None)
     original = pack.read(build.assemble(baseline))
     names = script_tokens.targets(original)
     optimized = script_tokens.optimize(original, godot)
@@ -90,7 +90,7 @@ def run(linux, godot, others):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--linux', required=True, type=Path, help='Unpacked Linux Wingless directory')
-    parser.add_argument('--godot', default='godot')
+    parser.add_argument('--godot', default=os.environ.get('GODOT') or 'godot')
     parser.add_argument('--also', type=Path, nargs='*', default=[],
                         help='Compare the same player scripts with other optimized PCKs, APKs or ZIPs')
     args = parser.parse_args()

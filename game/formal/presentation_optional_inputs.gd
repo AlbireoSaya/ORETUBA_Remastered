@@ -10,8 +10,8 @@ const NativeSHA = preload("res://formal/presentation_native_sha256.gd")
 ## The baseline default visual configure is deferred and not certified here.
 
 const StageInputs := preload("res://formal/main_opening_stage_witness.gd")
-const SOURCE_CODE_SHA256 := "5e9819e43a69c0d627577b101f7a8a8248d9afc11bfc0f2af609ebc972b7f748"
-const EDITOR_CODE_SHA256 := "d9d05f6d3f3be060aab7edf4ee06830630c5b94f10baaef96784c00e1303f438"
+const SOURCE_CODE_SHA256 := "4ab7eada8af4c36526e2396e6f3f6bb35dbc3fc087778db46b721d4ed9082b7f"
+const EDITOR_CODE_SHA256 := "cd9d7b10af9aebd5b2e1c08cb403aace863d753232e7fc6018392b577ce16cc9"
 const EXPORTED_CODE_SHA256 := "a6f690abf9d5b663404fd8043f1ab33a41da57e295c01ebb8588c8cbd03ef6d2"
 const INPUTS_SHA256 := "dbeaa6b3cf3325f617b93da21ce0be1ead3ac22e68d1056bed26b39244388fff"
 

@@ -74,6 +74,64 @@ func _active(name: String) -> bool:
 	return not OS.low_processor_usage_mode and await _sample(name,8) == 8
 
 
+func _key(code: Key) -> void:
+	for pressed in [true,false]:
+		var event := InputEventKey.new()
+		event.keycode = code
+		event.pressed = pressed
+		Input.parse_input_event(event)
+		await process_frame
+
+
+func _exercise_flow() -> bool:
+	_failed = "title flow"
+	var button: Button = _art.get_node("Menu/Button4")
+	button.grab_focus()
+	var title: Control = _host._title
+	var layer := title.visibility_layer
+	button.pressed.emit()
+	var nav = _host._navigation
+	if _host._overlay != nav or not title.visible or title.visibility_layer != 0 or not await _idle():
+		return false
+	# Compare the actual rendered viewport with and without the covered title.
+	var pixels := root.get_texture().get_image().get_data()
+	title.visibility_layer = layer
+	if await _sample("flow with title",8,true) != 8 or pixels != root.get_texture().get_image().get_data():
+		return false
+	title.visibility_layer = 0
+	if await _sample("flow without title",8,true) != 8 or not await _idle() or await _sample("unchanged flow",60) > 1:
+		return false
+	_failed = "guide shortcut"
+	await _key(KEY_G)
+	var sheets = nav._flow_screen._sheets
+	if OS.low_processor_usage_mode or not sheets.visible or sheets.mode != "Guide":
+		return false
+	if not await _idle() or await _sample("unchanged guide",60) > 1:
+		return false
+	await _key(KEY_ESCAPE)
+	if sheets.visible or not await _idle() or nav._guide_worker != null:
+		return false
+	nav._preview.start(true, [], "", func(): return true)
+	if not await _active("card preview"):
+		return false
+	nav._preview.stop()
+	if not await _idle():
+		return false
+	# Exercise the real TIME shader without changing routes or game progress.
+	var graph = nav._graph
+	graph._marked.append(graph.centered_slot_id())
+	graph._align_lights()
+	if not await _active("guide beacon"):
+		return false
+	graph._marked.clear()
+	graph._align_lights()
+	if not await _idle():
+		return false
+	_failed = "return from flow"
+	await _key(KEY_ESCAPE)
+	return _host._overlay == null and button.has_focus() and title.visibility_layer == layer and await _idle()
+
+
 func _exercise() -> bool:
 	_failed = "static title"
 	if not await _idle() or await _sample("sustained redraw",60,true) != 60:
@@ -81,12 +139,7 @@ func _exercise() -> bool:
 	if not await _idle() or await _sample("unchanged title",60) > 1:
 		return false
 	_failed = "keyboard focus"
-	for pressed in [true,false]:
-		var event := InputEventKey.new()
-		event.keycode = KEY_END
-		event.pressed = pressed
-		Input.parse_input_event(event)
-		await process_frame
+	await _key(KEY_END)
 	if not _art.get_node("Menu/Button7").has_focus() or OS.low_processor_usage_mode:
 		return false
 	if not await _idle():
@@ -126,7 +179,7 @@ func _exercise() -> bool:
 	if _host._overlay != _host._settings or not await _active("settings"):
 		return false
 	_host._close_overlay()
-	if not await _idle():
+	if not await _idle() or not await _exercise_flow():
 		return false
 	_failed = "pause and resume"
 	paused = true

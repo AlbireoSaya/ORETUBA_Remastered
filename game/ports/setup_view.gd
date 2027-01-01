@@ -26,7 +26,7 @@ func _ready() -> void:
 	_prior_power_mode = OS.low_processor_usage_mode
 	OS.low_processor_usage_mode = true
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	theme = H.GAME_THEME
+	theme = H.install_theme()
 	H.label(self, "我们没有翅膀", Rect2(LEFT, 117, 500, 56), 31, H.DEEP, "hui", HORIZONTAL_ALIGNMENT_LEFT, 5)
 	H.label(self, "重制版   /   beta 1", Rect2(LEFT, 169, 410, 39), 21, H.MUTED, "hui")
 	H.label(self, "准备游戏数据", Rect2(LEFT, 266, WIDTH, 92), 63, H.INK)

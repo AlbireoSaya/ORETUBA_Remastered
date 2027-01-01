@@ -8,8 +8,65 @@ const PRELUDE := "prelude-intake"
 
 const H := preload("res://formal/ui/h12.gd")
 const Canvas := preload("res://formal/ui/h12_canvas.gd")
+var _pad_button: Button
+var _pad_device := -1
 @onready var _sheet := Panel.new()
+
+
+func _enter_tree() -> void:
+	Input.joy_connection_changed.connect(_joy_connection_changed)
+
+
+func _exit_tree() -> void:
+	Input.joy_connection_changed.disconnect(_joy_connection_changed)
+
+
+func _watch_accept(button: Button) -> void:
+	button.gui_input.connect(_remember_accept.bind(button))
+	button.button_up.connect(_forget_accept.bind(button))
+
+
+func _remember_accept(event: InputEvent, button: Button) -> void:
+	if event is InputEventJoypadButton and event.is_action_pressed("ui_accept") and not button.button_pressed:
+		_pad_button = button
+		_pad_device = event.device
+
+
+func _forget_accept(button: Button) -> void:
+	if _pad_button == button:
+		_pad_button = null
+		_pad_device = -1
+
+
+func _joy_connection_changed(device: int, connected: bool) -> void:
+	if not connected and device == _pad_device:
+		if is_instance_valid(_pad_button):
+			_cancel_accept(_pad_button)
+		_pad_button = null
+		_pad_device = -1
+
+
+func _notification(what: int) -> void:
+	if what != NOTIFICATION_APPLICATION_PAUSED and what != NOTIFICATION_WM_WINDOW_FOCUS_OUT and what != NOTIFICATION_PAUSED:
+		return
+	if not is_inside_tree() or (what == NOTIFICATION_PAUSED and not get_tree().paused):
+		return
+	var button := get_viewport().gui_get_focus_owner() as Button
+	if button and is_ancestor_of(button):
+		_cancel_accept(button)
+
+
+func _cancel_accept(button: Button) -> void:
+	if button.button_pressed and button.has_focus() and not button.toggle_mode:
+		# Cancel the press without activating the item. Startup waits for
+		# all buttons to be up before reparenting the title into Player.
+		button.release_focus()
+		button.grab_focus()
+
+
 func _ready() -> void:
+	for button: Button in find_children("*", "Button", true, false):
+		_watch_accept(button)
 	if get_parent() is Control:
 		Canvas.install(get_parent())
 	$Card/Name.text="选择篇目"
@@ -144,6 +201,8 @@ func set_products(entries: Array[Dictionary], disabled: bool) -> void:
 		var button: Button = _buttons.get(id)
 		if button == null:
 			button = Button.new()
+			if is_node_ready():
+				_watch_accept(button)
 			H.button(button,"normal",28)
 			button.custom_minimum_size.y = 76
 			button.add_theme_font_override("font",H.tracked(H.face_for("hui"),2))
