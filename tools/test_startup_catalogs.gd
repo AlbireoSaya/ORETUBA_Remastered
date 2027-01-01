@@ -38,7 +38,11 @@ func _check_program(folder: String) -> bool:
 	var cached := Program.new()
 	var parsed := Program.new()
 	var start := Time.get_ticks_usec()
-	if not cached.configure(folder) or cached._scene_catalog == null:
+	if not cached.configure(folder):
+		printerr("Visual program could not be configured in ", folder)
+		return false
+	if cached._scene_catalog == null:
+		printerr("Visual catalog fell back to a full parse. Check its data and test_startup_sources.py")
 		return false
 	var middle := Time.get_ticks_usec()
 	if not parsed.configure(folder, {}, Program.FILE, false):
@@ -62,7 +66,11 @@ func _check_cues(folder: String) -> bool:
 	var cached := Cue.new()
 	var parsed := Cue.new()
 	var start := Time.get_ticks_usec()
-	if not cached.configure(folder, manifest) or cached._catalog == null:
+	if not cached.configure(folder, manifest):
+		printerr("Scene cues could not be configured in ", folder)
+		return false
+	if cached._catalog == null:
+		printerr("Cue catalog fell back to a full parse. Check its data and test_startup_sources.py")
 		return false
 	var middle := Time.get_ticks_usec()
 	if not parsed.configure(folder, manifest, false):

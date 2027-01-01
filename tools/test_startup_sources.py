@@ -14,6 +14,42 @@ import script_tokens
 
 
 class StartupSources(unittest.TestCase):
+    def check_dependencies(self, scripts, files):
+        self.assertEqual(len(files), len(set(files)))
+        for name in scripts:
+            code = (build.GAME / name).read_text(encoding='utf-8')
+            for dependency in re.findall(r'preload\(\s*["\']res://([^"\']+)["\']', code):
+                self.assertIn(dependency, files, f'{name} preloads {dependency}')
+
+    def check_catalog(self, reader):
+        source = (build.GAME / reader).read_text(encoding='utf-8')
+
+        def inputs(field):
+            array = source.split('const ' + field + ' := [', 1)[1].split(']', 1)[0]
+            return re.findall(r'"([^"]+)"', array)
+
+        validators = inputs('VALIDATORS')
+        original = json.loads(source.split('var original := ', 1)[1].splitlines()[0])
+        self.assertEqual(set(validators), set(original))
+        # The visual catalog uses both sibling names and absolute paths.
+        # Both programs preload their own reader, outside the digest.
+        files = [name.removeprefix('res://') if name.startswith('res://') else 'formal/' + name
+                 for name in validators + inputs('A1_EXTRA')]
+        self.check_dependencies(files, [reader, *files])
+        members = {name: pack.payload(build.ROOT, 'game/' + name) for name in files}
+        members.update({name: (build.GAME / name).read_bytes() for name in script_tokens.READERS})
+        self.assertFalse(set(files).intersection(script_tokens.targets(members)))
+        for name in files:
+            self.assertEqual(pack.sha(members[name]), pack.sha((build.GAME / name).read_bytes()), name)
+        digest = pack.sha('\n'.join(pack.sha(members[name]) for name in files).encode())
+        self.assertEqual(source.split('const A1_RAW_SHA256 := "', 1)[1].split('"', 1)[0], digest, reader)
+
+    def test_visual_catalog(self):
+        self.check_catalog('formal/ot_approx_scene_catalog.gd')
+
+    def test_cue_catalog(self):
+        self.check_catalog('formal/session_cue_catalog.gd')
+
     def check_inventory(self, reader, scripts, resources, pin):
         source = (build.GAME / 'formal' / reader).read_text(encoding='utf-8')
 
@@ -25,11 +61,7 @@ class StartupSources(unittest.TestCase):
 
         validators = paths(scripts)
         files = validators + paths(resources)
-        self.assertEqual(len(files), len(set(files)))
-        for name in validators:
-            code = (build.GAME / name).read_text(encoding='utf-8')
-            for dependency in re.findall(r'preload\(\s*["\']res://([^"\']+)["\']', code):
-                self.assertIn(dependency, files, f'{name} preloads {dependency}')
+        self.check_dependencies(validators, files)
 
         # Even a source-only checkout can check the editor inventory using
         # the immutable runtime input pins for missing, untracked data.
@@ -40,14 +72,16 @@ class StartupSources(unittest.TestCase):
             path = build.GAME / name
             editor.append(pack.sha(path.read_bytes()) if path.is_file() else inputs['game/' + name][-1])
         digest = pack.sha('\n'.join(editor).encode())
-        self.assertIn(f'const EDITOR_{pin}_SHA256 := "{digest}"', source)
+        self.assertEqual(source.split(f'const EDITOR_{pin}_SHA256 := "', 1)[1].split('"', 1)[0],
+                         digest, reader + ' (editor)')
         if any(not (build.GAME / name).is_file() for name in [*files, snow]):
             return
         members = {name: pack.payload(build.ROOT, 'game/' + name) for name in files}
         members.update({name: (build.GAME / name).read_bytes() for name in script_tokens.READERS})
         self.assertFalse(set(files).intersection(script_tokens.targets(members)))
         digest = pack.sha('\n'.join(pack.sha(members[name]) for name in files).encode())
-        self.assertIn(f'const SOURCE_{pin}_SHA256 := "{digest}"', source)
+        self.assertEqual(source.split(f'const SOURCE_{pin}_SHA256 := "', 1)[1].split('"', 1)[0],
+                         digest, reader + ' (PCK)')
 
     def test_stage(self):
         self.check_inventory('main_opening_stage_witness.gd', 'VALIDATORS', 'VALIDATOR_RESOURCES', 'VALIDATORS')
