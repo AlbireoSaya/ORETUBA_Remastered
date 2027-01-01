@@ -227,7 +227,8 @@ func _check_player(player: Node) -> void:
 	_check(hub._skip_holds.size() == 2 and player._force_skip_keys.size() == 3, "overlapping holds")
 	var held := Gesture.physical_key(_pad(1, JOY_BUTTON_A))
 	var other := Gesture.physical_key(_pad(10, JOY_BUTTON_A))
-	var gestures := [player._held_gestures, player._cinema_gestures, player._np_device_gestures, player._age_gestures]
+	var gestures := [player._held_gestures, player._cinema_gestures, player._np_device_gestures,
+			player._age_gestures, player._ui.quick_held]
 	for state: Dictionary in gestures:
 		state[held] = true
 		state[other] = true
@@ -244,6 +245,7 @@ func _check_player(player: Node) -> void:
 			and player._reference_audio_context._held.is_empty() and player._reference_effect_context._held.is_empty(),
 			"stuck skip modifier after all releases")
 	_check_pause(player, ctrl)
+	_check_quick_handoff(player)
 	player._state = {"kind": "line", "np_r10_sha256": "synthetic"}
 	player._input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER))
 	_check(not player._np_fast_input.is_empty(), "NP modifier not held")
@@ -252,6 +254,41 @@ func _check_player(player: Node) -> void:
 	_check_prompt(player)
 	player._state = original
 	player._playing = false
+
+
+func _check_quick_handoff(player: Node) -> void:
+	var ui = player._ui
+	var hub = ui.system_hub
+	player._input(_pad(1, JOY_BUTTON_RIGHT_SHOULDER))
+	var synthetic := Gesture.physical_key(hub._skip_holds.values()[0])
+	hub._suppressed[MOUSE_BUTTON_RIGHT] = true
+	var key := _key(KEY_ENTER)
+	var held := Gesture.physical_key(key)
+	var other := Gesture.physical_key(_pad(10, JOY_BUTTON_A))
+	player._held_gestures[held] = true
+	player._np_device_gestures[other] = true
+	player._np_fast_input[Vector2i.ZERO] = true
+	player._handoff_quick_input()
+	_check(hub._skip_holds.is_empty() and hub._suppressed.is_empty() and player._force_skip_keys.is_empty()
+			and player._np_fast_input.is_empty() and player._held_gestures.is_empty()
+			and player._np_device_gestures.is_empty() and not ui.quick_held.has(synthetic),
+			"quick restore left a skip or pointer active")
+	_check(ui.quick_held.has(held) and ui.quick_held.has(other), "quick restore lost physical presses")
+	ui.pending_quick_load = 17
+	ui._input(_pad(1, JOY_BUTTON_A))
+	Input.joy_connection_changed.emit(1, false)
+	_check(not ui.quick_held.has(Gesture.physical_key(_pad(1, JOY_BUTTON_A))) and ui.quick_held.has(other),
+			"quick restore lost another controller")
+	ui.pending_quick_load = null
+	key.echo = true
+	ui._input(key)
+	_check(ui.quick_held.has(held), "accepted repeat after quick restore")
+	key.echo = false
+	key.pressed = false
+	ui._input(key)
+	_check(not ui.quick_held.has(held), "quick restore lost release")
+	ui._input(_pad(10, JOY_BUTTON_A))
+	_check(not ui.quick_held.has(other), "quick restore blocked fresh press")
 
 
 func _check_prompt(player: Node) -> void:

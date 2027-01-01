@@ -55,7 +55,7 @@ func _initialize() -> void:
 func _run() -> void:
 	var errors := 0
 	var cases := ["row", "chapter", "legacy", "legacy_scene", "step", "background",
-			"not_ready", "other_chapter", "next_step", "ordinary", "off"]
+			"not_ready", "other_chapter", "next_step", "ordinary", "off", "cancel"]
 	for version: String in [Player.PreludeGate.CHECKPOINT, Player.PreludeGate.CHECKPOINT_MOTION]:
 		for scenario: String in cases:
 			if not _check(version, scenario):
@@ -91,7 +91,7 @@ func _check(version: String, scenario: String) -> bool:
 	var rating := player._age_rating
 	rating.ready = scenario != "not_ready"
 	player._all_ages = scenario != "off"
-	var row := ROW + 1 if scenario == "other_chapter" else ROW
+	var row := ROW + 1 if scenario in ["other_chapter", "cancel"] else ROW
 	player.payload = {"schema": version, "identity": {"chapter_row": row},
 		"reference": {"source": "Prelude", "scene": "chapter.sob", "step": "line-7"},
 		"stage": {"pages": [{"background": {"source": {"parts": {"asset_key": "picture"}}}}]}}
@@ -111,11 +111,22 @@ func _check(version: String, scenario: String) -> bool:
 			rating._protected_gallery_assets.picture = true
 	var allow := scenario in ["next_step", "ordinary", "off"]
 	var saved := player.payload.duplicate(true)
+	player._held_gestures["joy-1-0"] = true
 	var result := player._quick_load(KEY)
+	if scenario == "cancel":
+		var id := player._quick_load_owner
+		var queued: bool = result.status == "accepted" and id != 0 and result.request_id == id \
+				and player._ui.quick_held.has("joy-1-0") and player._held_gestures.is_empty() \
+				and not player.cancel_quick_storage(id + 1) and player.cancel_quick_storage(id)
+		player._finish_quick_input(false)
+		var cancelled := player._quick_load_owner == 0 and not player._storage_busy and opening.attempts == 0
+		player.free()
+		return queued and cancelled
 	var ok: bool = result.status == ("loaded" if allow else "denied") and player.payload == saved \
 			and opening.attempts == int(allow) and bridge.retires == int(allow) and player._quick_load_owner == 0
 	if not allow:
-		ok = ok and result.message == Player.AgeRating.SAVE_NOTE
+		ok = ok and result.message == Player.AgeRating.SAVE_NOTE and player._held_gestures.has("joy-1-0") \
+				and player._ui.quick_held.is_empty()
 	player.free()
 	return ok
 

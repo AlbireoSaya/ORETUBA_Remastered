@@ -443,8 +443,7 @@ func _notification(what: int) -> void:
 			_resume_draws()
 	if what == NOTIFICATION_DISABLED or what == NOTIFICATION_PAUSED or what == NOTIFICATION_APPLICATION_PAUSED:
 		# A modal or app pause can keep us from seeing the physical release.
-		for source in _skip_holds.keys():
-			_retire_skip(source,false)
+		cancel_held_input()
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		_skip_holds.clear()
 		_suppressed.clear()
@@ -965,6 +964,12 @@ func _forward_skip(source: InputEvent) -> void:
 	host._input(key)
 	_redirect = false
 
+func cancel_held_input() -> void:
+	_suppressed.clear()
+	for source: Vector3i in _skip_holds.keys():
+		_retire_skip(source, false)
+
+
 func release_joypad(device: int) -> void:
 	# Disconnects may arrive without a matching button-up. Negative button
 	# IDs distinguish controllers from remapped keys on the same device.
@@ -993,6 +998,7 @@ func _retire_skip(id: Vector3i, dispatch: bool) -> void:
 	# Early-returning owners may have consumed Ctrl before modifier cleanup.
 	# Only retire this synthetic device, never a physical modifier.
 	var side := Vector2i(key.device,key.location)
+	host._held_gestures.erase(host._physical_gesture(key))
 	host._force_skip_keys.erase(side)
 	host._np_fast_input.erase(side)
 	host._chapter_modifier_keys.erase("%d:%d"%[key.device,key.location])

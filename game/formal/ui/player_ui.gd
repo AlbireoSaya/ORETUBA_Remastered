@@ -749,12 +749,6 @@ func _request_quick(mode_name: String) -> void:
 			_pending_quick_key = result.get("key","")
 			quick_prior_focus = origin
 			quick_sidebar_open = sidebar._target_open
-			quick_held.merge(host._held_gestures)
-			host._force_skip_keys.clear()
-			host._chapter_modifier_keys.clear()
-			host._reading_click = ""
-			host._right_click_context = -1
-			host._set_story_paused(true)
 			feedback.focus_mode = Control.FOCUS_ALL
 			_show_feedback("正在恢复快速档……", true)
 			if _story_has_input() and get_viewport().gui_get_focus_owner() == origin:

@@ -358,6 +358,7 @@ func _joy_connection_changed(device: int, connected: bool) -> void:
 	CinemaGesture.clear_joypad(_np_device_gestures, device)
 	CinemaGesture.clear_joypad(_age_gestures, device)
 	if is_instance_valid(_ui):
+		CinemaGesture.clear_joypad(_ui.quick_held, device)
 		_ui.reader.cancel_prompt_press(device)
 		if is_instance_valid(_ui.system_hub):
 			_ui.system_hub.release_joypad(device)
@@ -604,11 +605,11 @@ func _cancel_age_advance() -> void:
 		_age_auto_delay = -1.0
 	_ui.local_read_mode = ""
 	_ui.elapsed = 0.0
-	_clear_age_modifiers()
+	_clear_reading_modifiers()
 	_age_screen.cancel_advance()
 
 
-func _clear_age_modifiers() -> void:
+func _clear_reading_modifiers() -> void:
 	_force_skip_keys.clear()
 	_np_fast_input.clear()
 	_chapter_modifier_keys.clear()
@@ -2886,7 +2887,7 @@ func _restore_bookmark(bookmark: Dictionary, replay_voice: bool, commit_history 
 	if not _gallery_recall.active():
 		_navigation.reached_choices.resume(bookmark.get(ChoiceWalk.CURSOR), str(restored.get("epoch", "")), restored)
 	if _age_screen.visible or restored.get("kind") == "age_intermission":
-		_clear_age_modifiers()
+		_clear_reading_modifiers()
 		_age_screen.retire()
 		_chapter_line = {}
 	if protected_save:
@@ -3270,10 +3271,7 @@ func _quick_load(quick_key: String) -> Dictionary:
 			_quick_load_owner = _quick_request_id
 			_motion_bridge.quick_started()
 			_quick_cancel_requested = false
-			_reading_click = ""
-			_force_skip_keys.clear()
-			_chapter_modifier_keys.clear()
-			_held_gestures.clear()
+			_handoff_quick_input()
 			if _playing:
 				_set_story_paused(true)
 			_finish_quick_prelude_load.call_deferred(_quick_request_id, payload, _state, read.get("backup_recovered")==true, notice)
@@ -3281,6 +3279,24 @@ func _quick_load(quick_key: String) -> Dictionary:
 	elif not _restore_slot(quick_key, read):
 		return {"status": "failed", "message": _slot_note.text}
 	return {"status": "loaded", "message": notice if not notice.is_empty() else "已读取快速存档。"}
+
+
+func _handoff_quick_input() -> void:
+	# Pending loads consume key-up before the old story can see it. Retire
+	# synthetic skip keys first, then carry physical presses through the
+	# modal so neither echoes nor releases reach the restored scene.
+	_ui.system_hub.cancel_held_input()
+	for held: Dictionary in [_held_gestures, _np_device_gestures, _cinema_gestures, _age_gestures]:
+		for gesture: String in held:
+			_ui.quick_held[gesture] = true
+		held.clear()
+	_clear_reading_modifiers()
+	_reference_audio_context.clear_input()
+	_reference_effect_context.clear_input()
+	_toolbar_input.clear_pointers()
+	_ui.reader.cancel_prompt_press()
+	_reading_click = ""
+	_right_click_context = -1
 
 
 func cancel_quick_storage(request_id: int) -> bool:
