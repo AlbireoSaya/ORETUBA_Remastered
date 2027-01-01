@@ -152,6 +152,14 @@ func _thumbnails() -> void:
 			var expected := Image.new()
 			_check(expected.load_jpg_from_buffer(records[i].thumbnail) == OK
 				and expected.get_data() == texture.get_image().get_data(), "preview pixels")
+	var broken: Array[Dictionary] = [
+		{"thumbnail": PackedByteArray([255, 216, 255, 217])},
+		{"thumbnail": records[0].thumbnail.slice(0, 64)},
+		{"thumbnail": records[5].thumbnail.slice(0, -5)},
+		{"thumbnail": PackedByteArray([255, 216, 255, 224, 255, 255, 0, 0, 0, 0, 255, 217])}
+	]
+	Thumbnails.attach(broken)
+	_check(broken.all(func(record: Dictionary): return not record.has("texture")), "damaged previews")
 
 
 func _record(index: int) -> Dictionary:

@@ -283,7 +283,16 @@ func _preview_cases(ui: PlayerUI, player: Player) -> bool:
 	player._all_ages = false
 	var readable := ui._record(115)
 	Store.attach_thumbnail(readable)
-	return readable.get("texture") is Texture2D
+	if not readable.get("texture") is Texture2D:
+		return false
+	# A JPEG with a valid signature but only part of its header can
+	# otherwise produce an empty Image, even on an OK decoder result.
+	var partial := image.save_jpg_to_buffer().slice(0, 64)
+	var damaged := Store.slot_key(120)
+	if not Store.write(damaged, payload, {"thumbnail": partial}, MODE):
+		return false
+	var record := Store.metadata(damaged, MODE)
+	return not record.is_empty() and not record.has("texture") and Store.read(damaged, MODE) == payload
 
 
 func _change_preview_reference(path: String, ref: Dictionary) -> bool:
