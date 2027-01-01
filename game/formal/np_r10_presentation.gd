@@ -53,6 +53,7 @@ var _quake_state: Dictionary = {}
 var _credits: Dictionary = {}
 var _accepted_driver_cancel: Dictionary = {}
 var _last_request: Dictionary = {}
+var _restored := false
 var _waiter: Dictionary = {}
 var _held: Dictionary = {}
 var _ctrl_held: Dictionary = {}
@@ -1596,7 +1597,9 @@ func _advance_shakes(step: float) -> void:
 
 
 func snapshot() -> Dictionary:
-	if _last_request.is_empty() and not visible:
+	# A chapter may queue its first portrait before it shows the scene.
+	# Restore drops the request token, but that hidden stage still owns data.
+	if not _restored and _last_request.is_empty() and not visible:
 		return {}
 	var saved := {"schema": SNAPSHOT_SCHEMA, "graph_sha256": MediaAccess.GRAPH_SHA, "visible": visible,
 		"background": _background.duplicate(true), "actors": _actors.duplicate(true), "pending": _pending.duplicate(true),
@@ -1811,6 +1814,7 @@ func restore(value: Dictionary, before_audio := Callable()) -> bool:
 	elif before_audio.is_valid():
 		before_audio.call()
 	visible = bool(value.visible)
+	_restored = true
 	return true
 
 
@@ -1867,6 +1871,7 @@ func reset() -> void:
 	_generation += 1
 	_waiter = {}
 	_last_request = {}
+	_restored = false
 	_clock_ms = 0.0
 	if _audio != null:
 		_audio.reset()

@@ -115,6 +115,28 @@ func _open_eye() -> void:
 			and stage._eye_bottom.texture == null, "new reveal finished")
 
 
+func _pending_actor(id: String) -> void:
+	# The first DrawBS is deferred until the following DrawScene. With a
+	# fresh stage, it owns no visible node yet.
+	stage.reset()
+	_check(stage.snapshot().is_empty(), id + " reset")
+	_start(id, "queue")
+	var saved := stage.snapshot()
+	_check(replies.get("queue", {}).get("ok", false) and not saved.visible
+		and saved.pending.size() == 1 and saved.actors.is_empty(), id + " deferred")
+	var slot: String = saved.pending.keys()[0]
+	var expected: Dictionary = saved.pending[slot]
+	_check(stage.restore(saved) and not stage.visible, id + " first restore")
+	var again := stage.snapshot()
+	_check(again == saved, id + " retained deferred action on resave")
+	stage.reset()
+	_check(stage.restore(again), id + " second restore")
+	var scene: String = graph.node(id).next
+	_start(scene, "draw")
+	_check(await _finish("draw") and stage._pending.is_empty() and stage._actors.get(slot) == expected
+		and stage._actor_nodes.has(slot) and stage._actor_nodes[slot].texture != null, scene + " submitted actor")
+
+
 func _run() -> void:
 	var catalog := Catalog.open(Paths.root())
 	if not graph.configure() or not catalog.error.is_empty():
@@ -130,6 +152,9 @@ func _run() -> void:
 				await _eye(step.id)
 	_check(eyes == 29, "all original eye transitions")
 	await _open_eye()
+	await _pending_actor("a02_b0/CODE/248")
+	for scene: String in ["a04_a1", "a04_a2", "a04_a3", "a04_a4", "a05_b0", "a05_c0", "a05_d0", "a05_e0"]:
+		await _pending_actor(scene + "/CODE/336")
 	for id: String in [FADE, "end_oretuba/CODE/1160", "end_oretuba/CODE/616", "end_oretuba/CODE/696"]:
 		await _replace(id)
 	stage.reset()
