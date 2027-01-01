@@ -74,6 +74,10 @@
 
 各项方向均为 10/10 组一致。列表只为可见区域和相邻行创建控件，暂停时原地更新按钮。翻页要重新绑定行内容，同步用时有所增加。引擎报告屏幕阅读器已开启时保留全部行，方便浏览完整列表。表中没有覆盖这种模式。
 
+同一脚本加 `--scan-gallery` 比较 `eb8d5fee` 和 `592c7a55`，使用 1,024 条已获准展示的合成记录，模拟每条都有语音。计时包括切换标签、全表扫描、文本换行和可见行绑定，跳过读盘、剧本校验和媒体解码。开始刷新到页脚提示出现为 131.45 → 112.74 ms，10 组中 9 组更短。最后一条语音解析完到提示出现为 101.06 → 11.16 ms，取消一条收藏后的列表更新为 81.20 → 14.68 ms，均为 10/10 组更短。
+
+换行测量分摊在扫描中，扫描期间交还主循环的次数中位数从 0 增至 9.5。帧率受限时，等到全部结果出现的耗时也受帧率影响。这里只测无头调用的耗时，不代表玩家端的绘制时长。
+
 ## 完整 beta1 数据的交付版对照
 
 对照使用前一版选章与分级修复包，箭头右侧为本次交付版。两组使用同一份包含 7,436 个文件的 beta1 运行目录。注入测试入口前，已核对两版 PCK 的摘要、Windows 原程序、DLL 和原始配置，并将 Linux 可执行文件、原生库和 PCK 与交付 ZIP 逐项比对。两端均使用带测试入口的临时 PCK，Windows 还会临时指定启动场景和用户目录。Linux 的计时跳过首次选目录和创建数据入口的过程。Linux 在同一套播放器上分别加载新旧脚本。对照版有一部分索引仅在 Windows 上启用，Linux 的差距也包括启用这些索引带来的收益。Windows 两版都使用这些索引，均运行原始 beta1 程序及其 DLL。Windows 环境为 Wine 10，未测原生 Windows。
@@ -415,6 +419,7 @@ run_perf test_log_filters.gd
 run_perf test_log_controls.gd
 run_perf test_gallery_listen.gd
 run_perf bench_listen.gd
+run_perf bench_listen.gd --scan-gallery
 run_perf test_history_navigation.gd --stress-history-lookup
 run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
