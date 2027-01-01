@@ -68,6 +68,18 @@ const AUDIO_ALIAS_SHA := "62dc85753f9973299796bfe4d1138876c972bc10eeb1bfcb6c82dc
 const AUDIO_ALIAS_LEGACY_SHA := "dec8bf64fda310a7a467ed960c465284a9d11d38adf3c4dfa3e93d9bd130d7b2"
 const MAX_SCENES := 6
 const MAX_TEXTURES := 20
+const MAX_TONE_BYTES := UnifiedPictures.RETAINED_TEXTURE_BYTES
+
+
+class FilteredPortrait:
+	var texture: ImageTexture
+	var bytes: int
+	var visible: WeakRef
+
+	func _init(image: ImageTexture, size: int) -> void:
+		texture = image
+		bytes = size
+
 
 static var _active_root := ""
 static var _active_catalog: WeakRef
@@ -82,8 +94,10 @@ var _scene_files: Dictionary
 var _all_scenes: Dictionary
 var _loaded_scenes: Dictionary
 var _scene_order: Array[String] = []
-var _textures: Dictionary
+var _textures: Dictionary[String, FilteredPortrait] = {}
 var _texture_order: Array[String] = []
+var _released: Dictionary[String, FilteredPortrait] = {}
+var _tone_bytes := 0
 var _services: Dictionary
 var _movie_bindings: Array
 var _allowed_original_movies: Array
@@ -134,6 +148,8 @@ static func trim_active_cache() -> void:
 	if current != null:
 		current._textures.clear()
 		current._texture_order.clear()
+		current._released.clear()
+		current._tone_bytes = 0
 		current._pictures.trim_cache()
 
 
@@ -1448,7 +1464,15 @@ func _picture_input(asset: Dictionary, picture_context: Dictionary, expected: St
 	if _textures.has(key):
 		_texture_order.erase(key)
 		_texture_order.append(key)
-		return _textures[key]
+		return _textures[key].texture
+	# The old and new transition pages can outlive the recent cache.
+	# Reuse a live texture only after checking the same raster and effect.
+	if _released.has(key):
+		var prior := _released[key]
+		_released.erase(key)
+		var visible := prior.visible.get_ref() as ImageTexture
+		if visible != null:
+			return _keep_tone(key, visible, prior.bytes)
 	var target: Image = OtPortraitEffects.raster(FastArt.pixels(result), int(asset["ot_portrait_effect_word"]), Vector2i(int(size[0]), int(size[1])))
 	if target == null:
 		return null
@@ -1458,11 +1482,35 @@ func _picture_input(asset: Dictionary, picture_context: Dictionary, expected: St
 		filtered.set_meta(&"_baked_portrait_word",word)
 		if word <= 6:
 			filtered.set_meta(&"_baked_portrait_input",_tone_source(asset,result,key))
-	_textures[key] = filtered
+	return _keep_tone(key, filtered, target.get_data_size())
+
+
+func _keep_tone(key: String, filtered: ImageTexture, bytes: int) -> ImageTexture:
+	var item := FilteredPortrait.new(filtered, bytes)
+	if bytes > MAX_TONE_BYTES:
+		_release_tone(key, item)
+		return filtered
+	_textures[key] = item
 	_texture_order.append(key)
-	if _texture_order.size() > MAX_TEXTURES:
-		_textures.erase(_texture_order.pop_front())
+	_tone_bytes += bytes
+	while _texture_order.size() > MAX_TEXTURES or _tone_bytes > MAX_TONE_BYTES:
+		var oldest: String = _texture_order.pop_front()
+		var prior := _textures[oldest]
+		_textures.erase(oldest)
+		_tone_bytes -= prior.bytes
+		_release_tone(oldest, prior)
 	return filtered
+
+
+func _release_tone(key: String, item: FilteredPortrait) -> void:
+	item.visible = weakref(item.texture)
+	item.texture = null
+	if item.visible.get_ref() == null:
+		return
+	# Do not keep unbounded identities if a stage replaces its pages.
+	if _released.size() >= MAX_TEXTURES:
+		_released.erase(_released.keys()[0])
+	_released[key] = item
 
 
 func payload_part(path: String, owner: Dictionary, sha := "", bytes := -1) -> Dictionary:
