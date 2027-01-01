@@ -1,6 +1,7 @@
 extends RefCounted
 ## Exact incoming s04_13b tail and s04_14a original named-call boundary.
 
+const Data := preload("res://fast/data.gd")
 const SCENE := "s04_14a.sob"
 const PREVIOUS := "s04_13b.sob"
 const INCOMING := "OT:s04_13b.sob@SOB_CODE:37324:jump:OT:s04_14a.sob"
@@ -12,16 +13,17 @@ const EYE_ID := "ot-native-eye:s04_14a.sob:932"
 const SKIP := "ot.14a_scskip"
 const SKIP_ID := "ot-scskip:s04_14a.sob:488"
 const RECIPE_FILE := "presentation-ot-14a-eye-r01.json"
+const RECIPE_BYTES := 4832
 const RECIPE_SHA := "6d6908c3f7fd339e12e952f1a45896d990342d60a3ba1a0e61379b78de1d7629"
 const ORIGINAL_SHA := "f40ba027177c9cfcbdb08e4af77d2eb851024ccfeaec6ba008f880ad8ae23b19"
 const PREVIOUS_TAIL := [[36800,109848], [36840,105816], [37004,106396], [37044,105816], [37108,105064]]
 
 
 static func recipe_for(root: String) -> Dictionary:
-	var path := root.path_join(RECIPE_FILE)
-	if not FileAccess.file_exists(path) or FileAccess.get_sha256(path) != RECIPE_SHA:
+	var packet := Data.bounded(root.path_join(RECIPE_FILE), RECIPE_BYTES, RECIPE_SHA)
+	if packet.is_empty():
 		return {}
-	var doc: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+	var doc: Variant = JSON.parse_string(packet.get_string_from_utf8())
 	if not doc is Dictionary or doc.get("schema") != "wingless-ot-14a-eye/1":
 		return {}
 	return doc["recipe"]
