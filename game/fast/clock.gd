@@ -9,7 +9,7 @@ const AGE := "formal/age_intermission.gd"
 const SCRIPTS := {
 	"formal/presentation.gd": {
 		"original_sha256": "95b0f1fa0d70f7a9e85993a0f46cc237efaea16bd791363e4d3eb990881f1ca1",
-		"patched_sha256": "ad8e88be9361a5a28098983f3a8dfd953702deb25bef602e864231b48b0bd39d"
+		"patched_sha256": "56e70d4a1b2ac898d6710e37f4aa43531e631687b6f2bb5f631fc8deabf2f583"
 	},
 	"formal/age_intermission.gd": {
 		"original_sha256": "cd12966cae60dfa03e07e5f33d0228a3db69e42b6d2b5b7aec5ee47fbc49154e",
@@ -24,7 +24,7 @@ const SCRIPTS := {
 		"patched_sha256": "3a0acd8b51dd58283f238f7d65a4154d4124a24e413916820470cbee6023e31d"
 	}
 }
-const OVERLAY_SHA256 := "15d15d89ef6811c48e3014e11697a4f2cb76f3755d0b1afa67185fbffcba2f4b"
+const OVERLAY_SHA256 := "ab177e7fe18befed161491c02958b97695187596be47182a400de07628425e46"
 var out := ""
 var manifest: Dictionary
 var actor: Variant
