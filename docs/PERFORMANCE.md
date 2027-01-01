@@ -41,6 +41,26 @@
 
 每组结束后回读四个历史书签，核对各自的已读数量和其他篇章的记录，另校验后续事件和进度的合并摘要。附加标记为合成数据，最大一档用于压力测试。恢复起点、回读校验、磁盘存档、画面呈现和播放都不计时。
 
+### 长历史首次导出
+
+[历史基准](../tools/bench_history.gd) 用 `--export-blocks` 比较主线与 `aa4052ca`。每个片段含一个编号和一个布尔值，计时只覆盖首次封装。随后再次导出，检查结果相同，并按编号读回每个片段。每档运行 10 组。
+
+| 合成片段数 | 首次导出，ms | 新版更快 |
+| ---: | ---: | ---: |
+| 511 | 0.66 → 0.65 | 6/10 |
+| 2,048 | 3.53 → 3.57 | 4/10 |
+| 16,399 | 29.10 → 24.21 | 7/10 |
+| 65,568 | 219.72 → 92.21 | 10/10 |
+| 131,201 | 748.34 → 207.20 | 10/10 |
+
+大量未封装片段集中导出时，逐块复制剩余数组开销较大。现在按顺序处理每个片段，释放已封装的内容。片段很少时差异不稳定。若有单条记录超过块大小上限，仍返回完整的旧格式数组。
+
+### 界面取消与输入
+
+[界面生命周期测试](../tools/test_ui_lifetime.gd) 对 24 个场景和控件各做 3 次创建后直接释放。对照 `2e05a3f1` 和 `18b51662`，Linux 编辑器报告的孤立节点增量从 75 降至 0。这里特意模拟界面尚未挂到场景树就被取消的路径，正常标题交接另用退出测试检查。发布版另核对弱引用是否已失效。
+
+[日志操作测试](../tools/test_log_controls.gd) 从半露的收藏按钮中心按下，下一帧移动 1 像素后松开，再检查键盘焦点、重复访问、筛选重建与重试。[鉴赏列表测试](../tools/test_gallery_listen.gd) 使用静音数据检查播放和暂停时取消其他收藏。[录制接口测试](../tools/test_capture_hooks.gd) 只验证内存与磁盘源码、注释时钟和静音通道分配，不写出影片。
+
 ## 完整 beta1 数据的交付版对照
 
 对照使用前一版选章与分级修复包，箭头右侧为本次交付版。两组使用同一份包含 7,436 个文件的 beta1 运行目录。注入测试入口前，已核对两版 PCK 的摘要、Windows 原程序、DLL 和原始配置，并将 Linux 可执行文件、原生库和 PCK 与交付 ZIP 逐项比对。两端均使用带测试入口的临时 PCK，Windows 还会临时指定启动场景和用户目录。Linux 的计时跳过首次选目录和创建数据入口的过程。Linux 在同一套播放器上分别加载新旧脚本。对照版有一部分索引仅在 Windows 上启用，Linux 的差距也包括启用这些索引带来的收益。Windows 两版都使用这些索引，均运行原始 beta1 程序及其 DLL。Windows 环境为 Wine 10，未测原生 Windows。
@@ -372,10 +392,14 @@ run_perf bench_startup.gd --bench-flow
 run_perf bench_routes.gd
 run_perf test_flow_choices.gd
 run_perf test_title_layout.gd
+run_perf test_ui_lifetime.gd
+run_perf test_capture_hooks.gd
 run_perf test_title_routes.gd
 run_perf test_theme_updates.gd
 run_perf test_log_age.gd
 run_perf test_log_filters.gd
+run_perf test_log_controls.gd
+run_perf test_gallery_listen.gd
 run_perf test_history_navigation.gd --stress-history-lookup
 run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
