@@ -22,7 +22,9 @@ func _run() -> void:
 		await process_frame
 		if current_scene and current_scene.name == "FormalPlayer" and current_scene._title_data_initialized:
 			if current_scene._available:
-				if "--drag" in OS.get_cmdline_user_args():
+				if "--gallery-drag" in OS.get_cmdline_user_args():
+					await _gallery_drag(current_scene)
+				elif "--drag" in OS.get_cmdline_user_args():
 					await _drag(current_scene)
 				else:
 					_exercise(current_scene)
@@ -116,9 +118,9 @@ func _check(ok: bool, detail: String) -> void:
 
 func _mouse(slider: HSlider, ratio: float, action: String) -> int:
 	var event: InputEventMouse
-	if action == "move":
+	if action in ["move", "no button"]:
 		event = InputEventMouseMotion.new()
-		event.button_mask = MOUSE_BUTTON_MASK_LEFT
+		event.button_mask = MOUSE_BUTTON_MASK_LEFT if action == "move" else 0
 	else:
 		event = InputEventMouseButton.new()
 		event.button_index = MOUSE_BUTTON_LEFT
@@ -131,6 +133,57 @@ func _mouse(slider: HSlider, ratio: float, action: String) -> int:
 	var start := Time.get_ticks_usec()
 	root.push_input(event, true)
 	return Time.get_ticks_usec() - start
+
+
+func _gallery_drag(player: Node) -> void:
+	var ui = player._ui
+	var panel = ui.preferences
+	var commits := []
+	panel.range_committed.connect(func(key: String, value: Variant): commits.append([key, value]))
+	for key: String in ["music_volume", "movie_volume"]:
+		var bus := AudioServer.get_bus_index("FormalMusic" if key == "music_volume" else "FormalMovie")
+		var path: String = player.settings_path()
+		var cfg := ConfigFile.new()
+		var initial: Variant = cfg.get_value("formal_ui", key, -1.0) if cfg.load(path) == OK else -1.0
+		commits.clear()
+		ui.gallery._volume(key)
+		var sheet = player.get_node("SystemSheet")
+		var slider: HSlider = sheet.card.find_children("*", "HSlider", true, false)[0]
+		for frame in 4:
+			await process_frame
+		var steps := 0
+		var previous := slider.value
+		var elapsed := 0
+		var early := 0
+		for i in 42:
+			elapsed += _mouse(slider, .17 + .015 * i, "press" if i == 0 else ("release" if i == 41 else "move"))
+			if previous != slider.value:
+				previous = slider.value
+				steps += 1
+			var live := previous / 100.0
+			_check(ui.values[key] == live and is_equal_approx(AudioServer.get_bus_volume_linear(bus), live),
+					"live gallery volume %s step %d" % [key, i])
+			if i < 41:
+				var disk: Variant = cfg.get_value("formal_ui", key, -1.0) if cfg.load(path) == OK else -1.0
+				if disk != initial or not commits.is_empty():
+					early += 1
+		print("Gallery ", key, " steps ", steps, " early ", early, " commits ", commits.size(), " input_us ", elapsed)
+		_check(steps >= 30 and early == 0 and commits == [[key, previous / 100.0]]
+				and _saved(player, key, previous / 100.0), "gallery release " + key)
+		for reason in ["focus", "cancel", "no button", "dismiss"]:
+			commits.clear()
+			_mouse(slider, .3 if slider.value >= 50 else .7, "press")
+			var value := slider.value / 100.0
+			_check(panel.dragging(key) and commits.is_empty(), "gallery press " + reason)
+			match reason:
+				"focus": root.focus_exited.emit()
+				"dismiss": sheet.dismiss()
+				_: _mouse(slider, .5, reason)
+			_mouse(slider, .55, "move")
+			_mouse(slider, .55, "release")
+			_check(not panel.dragging(key) and commits == [[key, value]] and ui.values[key] == value
+					and _saved(player, key, value), "gallery interruption " + reason)
+		await process_frame
 
 
 func _drag(player: Node) -> void:
@@ -173,7 +226,7 @@ func _drag(player: Node) -> void:
 	_check(master.value == previous and commits.size() == 1, "return to original volume")
 	panel._apply_range("master_volume", 37)
 	_check(_saved(player, "master_volume", .37), "discrete edit")
-	for reason: String in ["focus", "tab", "pause", "cancel", "close", "hide", "suspend", "switch", "exit"]:
+	for reason: String in ["focus", "tab", "pause", "cancel", "no button", "close", "hide", "suspend", "switch", "exit"]:
 		commits.clear()
 		var ratio := .3 if music.value >= 50 else .7
 		var old := music.value
@@ -186,6 +239,7 @@ func _drag(player: Node) -> void:
 			"pause": panel.notification(Node.NOTIFICATION_PAUSED)
 			"suspend": panel.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
 			"cancel": _mouse(music, ratio, "cancel")
+			"no button": _mouse(music, .57, "no button")
 			"close": root.close_requested.emit()
 			"hide": player._close_overlay()
 			"switch":
@@ -201,8 +255,12 @@ func _drag(player: Node) -> void:
 				and is_equal_approx(cfg.get_value("formal_ui", "music_volume", -1.), value), reason + " during drag")
 		if reason == "exit":
 			break
+		_check(music.get_theme_icon("grabber") == music.rest_thumb, "held slider after " + reason)
+		var after: Variant = ui.values.music_volume
+		_mouse(music, .57, "move")
 		_mouse(music, ratio, "release")
-		_check(commits.size() == 1 and not panel.dragging("music_volume"), "late release after " + reason)
+		_check(commits.size() == 1 and not panel.dragging("music_volume") and ui.values.music_volume == after,
+				"late movement or release after " + reason)
 		if reason == "switch":
 			_check(player.progress_mode_state().active == "cleared" and player.settings_path() != path
 					and ui.values.music_volume == panel._groups[3].music_volume

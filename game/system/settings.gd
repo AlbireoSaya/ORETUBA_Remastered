@@ -123,6 +123,7 @@ var _sync: Array[Callable] = []
 var _range_updates: Dictionary[String, Array] = {}
 var _drag_key := ""
 var _drag_start: Variant
+var _drag_meter: HSlider
 var _active := -1
 var _values := {}
 var _audition_kind := ""
@@ -150,6 +151,7 @@ func _init() -> void:
 
 func _ready() -> void:
 	get_window().close_requested.connect(finish_drag)
+	get_window().focus_exited.connect(finish_drag)
 	prepare_layout()
 	_build_page(0)
 	_build_departure()
@@ -807,9 +809,30 @@ func _shown(key: String, value: float) -> float:
 
 # Show each step immediately. A finished drag is one edit, including when
 # the slider loses the pointer before Godot sends drag_ended.
-func _start_drag(key: String) -> void:
+func bind_range_drag(meter: HSlider, key: String) -> void:
+	meter.drag_started.connect(_start_drag.bind(key, meter))
+	meter.drag_ended.connect(func(_changed: bool):
+		if meter == _drag_meter: finish_drag())
+	meter.visibility_changed.connect(func():
+		if meter == _drag_meter and not meter.is_visible_in_tree(): finish_drag())
+	meter.gui_input.connect(_range_input.bind(meter))
+
+func _range_input(event: InputEvent, meter: HSlider) -> void:
+	# Mouse capture may outlast a focus change or a closed modal. Do not
+	# let an old motion become a new, immediately persisted edit.
+	if event is InputEventMouseMotion:
+		if meter == _drag_meter and (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+			return
+	elif not (event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.is_canceled()):
+		return
+	if meter == _drag_meter:
+		finish_drag()
+	meter.accept_event()
+
+func _start_drag(key: String, meter: HSlider) -> void:
 	finish_drag()
 	_drag_key = key
+	_drag_meter = meter
 	_drag_start = _values[key]
 
 func dragging(key: String) -> bool:
@@ -820,6 +843,10 @@ func finish_drag() -> void:
 		return
 	var key := _drag_key
 	_drag_key = ""
+	if is_instance_valid(_drag_meter) and _drag_meter is UI.SystemSlider \
+			and _drag_meter.get_theme_icon("grabber") == _drag_meter.held_thumb:
+		_drag_meter._show_rest()
+	_drag_meter = null
 	if _values[key] != _drag_start:
 		range_committed.emit(key, _values[key])
 
@@ -860,7 +887,8 @@ func _range_row(parent: Control,key: String,caption: String,left: float,right: f
 	meter.name = "Slider"
 	meter.accessibility_name = caption
 	meter.gui_input.connect(func(event: InputEvent) -> void:
-		if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and event.double_click and event.pressed:
+		if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and event.double_click \
+				and event.pressed and not event.is_canceled():
 			for options: Dictionary in _groups:
 				if options.has(key):
 					_change(key,options[key])
@@ -871,9 +899,7 @@ func _range_row(parent: Control,key: String,caption: String,left: float,right: f
 	value.accessibility_name = "精确调整"+caption
 	H.font(value,15,INK,"sans")
 	value.pressed.connect(_exact.bind(key,caption))
-	meter.drag_started.connect(_start_drag.bind(key))
-	meter.drag_ended.connect(func(_changed: bool):
-		if dragging(key): finish_drag())
+	bind_range_drag(meter, key)
 	meter.value_changed.connect(func(n: float) -> void: _apply_range(key,n))
 	_watch_range([key], func() -> void:
 		var n := snappedf(_shown(key,_values[key]),spec[2])

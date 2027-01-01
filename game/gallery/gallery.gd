@@ -836,6 +836,7 @@ func _volume(key:String) -> void:
 	slider.max_value=100.
 	slider.value=roundf(float(_host._ui.values.get(key,1.))*100.)
 	D.slider(slider)
+	_host._ui.preferences.bind_range_drag(slider, key)
 	var value:=D.title(sheet.card,"%d%%"%int(slider.value),Rect2(565,124,105,50),23,H.INK,"sans")
 	slider.value_changed.connect(func(v:float):
 		_host._ui.preferences._change(key,v/100.)

@@ -569,6 +569,15 @@ Linux 每项在 6 组中均有改善。Wine 的主音量有 3 组改善，其余
 
 ### 拖动中断和保存时机
 
+`bench_settings.gd --without-intro --gallery-drag` 在鉴赏的音乐和影片音量弹窗各拖动一次。旧版 `482f4b74` 每种音量的 41 次有效变化均在松开前写入磁盘。合并后每一步都更新声道增益，拖动中配置值不变，松开只提交一次。另测失焦、取消、丢失左键状态和关闭弹窗，随后补发旧手势的移动及松开事件。普通设置页还核对中断后滑块恢复静止外观。
+
+另用相同的 42 次输入正反向拖动两个弹窗。以 `482f4b74` 为基线，在 Godot 4.7.2 无头模式下各交替运行 8 对独立进程，每进程预热 1 次后再测 4 次，表中取进程内中位数后再取组间中位数。只计同步处理输入的耗时，逐步核对文件和界面值的时间另计。各组 41 次变化的顺序和结果相同。两平台各 8 对的拖动总耗时均下降，松开时多了一次最终保存。
+
+| 鉴赏弹窗 | Linux 整次拖动（ms） | Linux 松开（ms） | Windows x64 / Wine 10 整次拖动（ms） | Wine 松开（ms） |
+|---|---:|---:|---:|---:|
+| 音乐 | 31.94 → 3.68 | 0.02 → 0.56 | 113.13 → 6.39 | 0.04 → 2.13 |
+| 影片 | 29.39 → 3.62 | 0.02 → 0.55 | 142.43 → 6.10 | 0.04 → 2.15 |
+
 `bench_settings.gd --without-intro --drag` 在实际设置页发送一次按下、40 次移动和一次松开。逐步核对主声道增益和界面数值，松开前检查磁盘仍保留旧值。拖回起点不提交，非拖动编辑仍立即保存。另测背景音乐滑杆在失焦、切页、暂停、取消、关窗、关闭设置、应用挂起、切换阅读进度及销毁播放器时的保存。切换进度后读取两个目录，核对新进度没有继承刚才的拖动。
 
 对比 `f811b5ea` 与合并拖动写入后版本，Linux 和 Windows x64（Wine 10）各交替运行 8 对无头进程，独立配置目录。每个滑杆按上述顺序正反向拖动，预热一次，再取 4 次中位数，表中为 8 组中位数（毫秒）。计时只覆盖 42 次 `Viewport.push_input` 的累计时间，包含同步保存，排除帧绘制和测试读盘。新旧每一步的实时值序列摘要一致。
@@ -687,6 +696,7 @@ run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
 run_perf bench_settings.gd --without-intro
 run_perf bench_settings.gd --without-intro --drag
+run_perf bench_settings.gd --without-intro --gallery-drag
 run_perf test_startup_preferences.gd --without-intro
 run_perf test_startup_preferences.gd --without-intro --fresh-exit
 run_perf test_joypad_disconnect.gd --without-intro
