@@ -30,6 +30,7 @@ const OTARoute13Choice = preload("res://formal/side_ota_route13_choice.gd")
 const OTACompiled = preload("res://formal/ota_compiled_program.gd")
 const SNAPSHOT_SCHEMA := "wingless-session/1"
 const NP_R10_SHA := ExecutionStore.NP_R10_SHA
+const NP_TITLE_ENTRY := "title._bp/FILE/2670"
 const MAX_INTERNAL_STEPS := 1024
 const OT_HOST_PATH := "res://formal/controls.gd"
 const OT_OPENING_HOST_PATH := "res://formal/controls_ot.gd"
@@ -1851,6 +1852,13 @@ func _np_snapshot_choice_valid(bookmark: Dictionary, ref: Dictionary, canonical:
 	var settings := _np_settings.duplicate()
 	# The offered read prompt belongs to its saved visit independently of today's setting.
 	if _np_node(ref["step"]).get("control", {}).get("kind") == "chapter_call":
+		# resolve() can recreate an identical menu, but choose() consumes the
+		# original offer in the saved state. Check it before rebasing the visit.
+		var offer := {"node": ref.step, "epoch": bookmark.epoch, "visit_id": bookmark.visit_id}
+		var profile: Variant = bookmark.state.get("profile")
+		if not ReceiptFields.matches(bookmark.state.side.NP.get("active_read_choice"), offer) \
+				or not profile is Dictionary or not profile.get("np_r10_completed_chapters") is Array:
+			return false
 		settings["ask_read_skip"] = true
 	var ctx := {"graph_sha256": NP_R10_SHA, "epoch": bookmark["epoch"], "visit_id": bookmark["visit_id"],
 		"stack": stack, "frame": stack.back() if not stack.is_empty() else {}, "settings": settings}
@@ -1872,36 +1880,58 @@ func _np_snapshot_choice_valid(bookmark: Dictionary, ref: Dictionary, canonical:
 
 
 func _np_snapshot_frames_valid(bookmark: Dictionary) -> bool:
+	var side: Variant = bookmark.state.get("side")
+	if not side is Dictionary or not side.get("NP") is Dictionary:
+		return false
+	var local: Dictionary = side.NP
+	if not ReceiptFields.matches(local.get("epoch"), bookmark.epoch) \
+			or not ReceiptFields.matches(local.get("np_r10_sha256"), NP_R10_SHA):
+		return false
+	var displayed: bool = bookmark.event.get("kind") in ["line", "choice"]
+	# A gallery child returns to its live gallery callback, never to a
+	# chapter. Normal play must instead connect the title to the current page.
+	if displayed and bookmark.stack.is_empty():
+		return _gallery_np_return.is_valid() and not local.has("work_selection") \
+			and _same_scene(_reference, bookmark.reference)
+	var parent := _np_ref(NP_TITLE_ENTRY)
 	var frame_ids := {}
 	for frame: Variant in bookmark["stack"]:
-		if not frame is Dictionary or frame.get("epoch") != bookmark["epoch"] \
+		if not frame is Dictionary or not ReceiptFields.matches(frame.get("epoch"), bookmark.epoch) \
 				or not frame.get("visit_id") is String or frame["visit_id"].is_empty() \
 				or not frame.get("stack_frame_id") is String or frame["stack_frame_id"].is_empty() \
 				or frame_ids.has(frame["stack_frame_id"]):
 			return false
 		var caller := _np_ref(frame.get("call_node"))
-		if caller.is_empty() or frame.get("caller") != caller:
+		if caller.is_empty() or not ReceiptFields.matches(frame.get("caller"), caller):
+			return false
+		if displayed and (not _same_scene(parent, caller) or not is_same(frame.get("body_retired"), false) \
+				or not is_same(frame.get("skipped", false), false) or frame.get("read_decision", "") not in ["", "no"]):
 			return false
 		var control: Dictionary = _np_node(caller["step"]).get("control", {})
 		var entry := _np_ref(control.get("edges", {}).get("callee"))
 		var resume := _np_ref(control.get("edges", {}).get("resume"))
-		if entry.is_empty() or resume.is_empty() or frame.get("entry") != entry or frame.get("resume") != resume \
-				or frame.get("callee") != entry or frame.get("entry_detour") != _np_ref(control.get("edges", {}).get("date_path")):
+		var detour := _np_ref(control.get("edges", {}).get("date_path"))
+		if entry.is_empty() or resume.is_empty() or not ReceiptFields.matches(frame.get("entry"), entry) \
+				or not ReceiptFields.matches(frame.get("resume"), resume) or not ReceiptFields.matches(frame.get("callee"), entry) \
+				or not ReceiptFields.matches(frame.get("entry_detour"), detour):
 			return false
 		if control.get("kind") == "chapter_call":
-			if frame.get("role") != "chapter" or frame.get("framework_return") != _np_ref(control.get("framework_call", {}).get("return_anchor")) \
+			var framework := _np_ref(control.get("framework_call", {}).get("return_anchor"))
+			if not ReceiptFields.matches(frame.get("role"), "chapter") or not ReceiptFields.matches(frame.get("framework_return"), framework) \
 					or frame.get("np_phase") not in ["body", "framework"]:
 				return false
-			if frame.get("body_retired") != (frame["np_phase"] == "framework"):
+			if not is_same(frame.get("body_retired"), frame["np_phase"] == "framework") or not frame.get("skipped", false) is bool:
 				return false
 			if frame.get("body_retired") == true and frame.get("skipped", false) != true:
 				var retired := _np_ref(frame.get("retired_at"))
 				if retired.get("scene") != entry["scene"] or _np_node(str(frame.get("retired_at", ""))).get("control", {}).get("kind") != "return":
 					return false
-		elif control.get("kind") != "call" or frame.get("role") != "call" or frame.get("np_phase") != "body":
+		elif control.get("kind") != "call" or not ReceiptFields.matches(frame.get("role"), "call") \
+				or not ReceiptFields.matches(frame.get("np_phase"), "body"):
 			return false
 		frame_ids[frame["stack_frame_id"]] = true
-	return true
+		parent = entry
+	return not displayed or _same_scene(parent, bookmark.reference)
 
 
 func _prepare() -> bool:
@@ -3764,7 +3794,7 @@ func _plan_np_jump(plan: Dictionary, step: Dictionary, origin: String, completed
 		_block("明日香篇原位目标未注册。")
 		return
 	if origin == "boot":
-		if target.get("step") != "title._bp/FILE/2670" or plan.has("np_frame"):
+		if target.get("step") != NP_TITLE_ENTRY or plan.has("np_frame"):
 			_block("明日香篇新游戏未从原标题进入。")
 			return
 	elif step.get("id") != _reference.get("step"):
