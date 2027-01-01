@@ -111,8 +111,18 @@ func _revalidate(real: String, scratch: String) -> bool:
 		return false
 	var corrupt := art.duplicate()
 	corrupt[corrupt.size() >> 1] ^= 1
-	return _write(path, original) and _write(image, corrupt) and Library.photo("asuka") == null \
-			and _write(image, art) and Library.photo("asuka") == texture and Library.film("asuka") == film
+	if not _write(path, original):
+		return false
+	var pending := Library.prepare_photos(["asuka"])
+	pending.join()
+	if not _write(image, corrupt) or not Library.finish_photos(pending).is_empty() or Library.photo("asuka") != null:
+		return false
+	if not _write(image, art) or Library.photo("asuka") != texture:
+		return false
+	pending = Library.prepare_photos(["asuka"])
+	pending.join()
+	return _write(path, altered) and Library.finish_photos(pending).is_empty() \
+			and _write(path, original) and Library.film("asuka") == film
 
 
 func _covers(real: String) -> Array[int]:
@@ -120,15 +130,20 @@ func _covers(real: String) -> Array[int]:
 	keys.assign(Library.PEOPLE)
 	keys.append_array(["asuka", "unknown"])
 	var result := Library.photos(keys)
+	var covers := Library.finish_photos(Library.prepare_photos(keys, true))
 	_check(result.size() == Library.PEOPLE.size() and not result.has("unknown"), "page contents")
+	_check(covers.size() == result.size() and not covers.has("unknown"), "card contents")
 	var ids: Array[int] = []
 	for key: String in Library.PEOPLE:
 		var texture := result.get(key) as Texture2D
-		if texture == null:
+		var cover := covers.get(key) as Texture2D
+		if texture == null or cover == null:
 			_check(false, "missing " + key)
 			continue
 		ids.append(texture.get_instance_id())
+		ids.append(cover.get_instance_id())
 		_check(texture == Library.photo(key), "visible reuse " + key)
+		_check(cover != texture and cover.get_size() * 2 == texture.get_size(), "half-resolution card " + key)
 		var original := Image.load_from_file(real.path_join("ending-r12/" + Library.PHOTOS[key] + ".jpg"))
 		_check(original != null and texture.get_size() == Vector2(original.get_size()), "size " + key)
 		if DisplayServer.get_name() != "headless" and original != null:
@@ -138,5 +153,10 @@ func _covers(real: String) -> Array[int]:
 			_check(actual != null and expected != null and actual.has_mipmaps() \
 					and actual.get_format() == expected.get_format() and actual.get_data() == expected.get_data(),
 					"pixel and mipmap comparison " + key)
-			_pixels += 1
+			var card := cover.get_image()
+			_check(card != null and expected != null and card.has_mipmaps() \
+					and card.get_format() == expected.get_format() \
+					and card.get_data() == expected.get_data().slice(expected.get_mipmap_offset(1)),
+					"card mipmap comparison " + key)
+			_pixels += 2
 	return ids

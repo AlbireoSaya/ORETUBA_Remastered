@@ -64,6 +64,11 @@ var _voice_entries:=[]
 var _voices_ready:=false
 var _resume_history:=false
 var _scan:=0
+const COVER_UPLOAD_USEC := 4000
+var _cover_slots := {}
+var _cover_job: L.PhotoBatch
+var _cover_page := 0
+var _loading_page := -1
 var _recall_return:=false
 var _settings:Dictionary={}
 
@@ -135,6 +140,7 @@ func return_to_recall() -> void:_recall_return=true
 
 func close() -> void:
 	_scan+=1
+	_retire_covers()
 	hide()
 	_stop_view()
 	_albums.clear()
@@ -224,6 +230,7 @@ func _help() -> void:
 	else:_notice("方向键选择，回车确认，Esc 返回。")
 
 func _refresh() -> void:
+	_retire_covers()
 	if _tab not in ["cg","recall"]:_cache.clear()
 	D.clear(_content)
 	_content.show()
@@ -735,9 +742,13 @@ func _lift(tile:Button,base:float,hot:bool) -> void:
 func _crop(tile:Control,tex:Texture2D,bounds:Rect2,zoom:=false,anchor:=.36) -> void:
 	if tex==null:return
 	var crop:=D.layer(tile,"Crop",bounds)
+	_fill_crop(crop, tex, zoom, anchor)
+
+
+func _fill_crop(crop: Control, tex: Texture2D, zoom := false, anchor := .36) -> void:
 	crop.clip_contents=true
-	var size:=tex.get_size()*maxf(bounds.size.x/tex.get_width(),bounds.size.y/tex.get_height())
-	var image:=H.pic(crop,tex,Rect2((bounds.size-size)*Vector2(.5,anchor),size))
+	var size:=tex.get_size()*maxf(crop.size.x/tex.get_width(),crop.size.y/tex.get_height())
+	var image:=H.pic(crop,tex,Rect2((crop.size-size)*Vector2(.5,anchor),size))
 	image.texture_filter=CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	image.pivot_offset=size*.5
 	if zoom:image.name="Image"
@@ -903,7 +914,7 @@ func _films() -> void:
 		allowed[key] = films.has(key) and L.feature_allowed(key, _progress, _domain)
 		if allowed[key] and key not in covers:
 			needed.append(key)
-	var photos := L.photos(needed)
+	_start_covers(needed)
 	for slot in keys.size():
 		var key: String = keys[slot]
 		var row: Dictionary = films.get(key, {})
@@ -913,9 +924,12 @@ func _films() -> void:
 		if not unlocked:
 			_sealed(card,Rect2(1,1,380,207))
 			continue
-		var art: Texture2D = D.cover(covers[key]) if key in covers else photos.get(key)
-		if art!=null:_crop(card,art,Rect2(1,1,380,207))
-		else:D.title(card,"封面暂不可用",Rect2(10,10,362,159),21,H.MUTED)
+		if key in covers:
+			var art := D.cover(covers[key])
+			if art!=null:_crop(card,art,Rect2(1,1,380,207))
+			else:D.title(card,"封面暂不可用",Rect2(10,10,362,159),21,H.MUTED)
+		else:
+			_cover_slots[key] = D.layer(card, "Crop", Rect2(1,1,380,207))
 		D.gradient(card,Rect2(1,116,380,92),Color("#091d3800"),Color("#091d38e6"))
 		H.pic(card,H.icon("start",23),Rect2(22,166,23,23))
 		var label:String=L.NAMES[key]+"　ED" if key in L.PEOPLE else str(row.get("title","影片资料暂不可用"))
@@ -923,6 +937,98 @@ func _films() -> void:
 		card.tooltip_text=label+"　"+Film._clock(float(row.get("seconds",0.)))
 		D.title(card,label,Rect2(58,155,315,44),22,Color.WHITE,"hui",HORIZONTAL_ALIGNMENT_LEFT)
 		if view.get("picked","")==key:_restore_focus=card
+	_watch_covers()
+
+
+func _retire_covers() -> void:
+	_cover_page += 1
+	_cover_slots.clear()
+	if is_inside_tree() and get_viewport().size_changed.is_connected(_upgrade_covers):
+		get_viewport().size_changed.disconnect(_upgrade_covers)
+
+
+func _small_covers() -> bool:
+	# A 380 × 207 crop never needs the top level of a 1600 × 1200
+	# picture up to 2× display scale. Keep full resolution above that.
+	var scale := (get_viewport().get_final_transform() * get_global_transform()).get_scale().abs()
+	return scale.x <= 2.0 and scale.y <= 2.0
+
+
+func _upgrade_covers() -> void:
+	if _small_covers():
+		return
+	_retire_covers()
+	# Keep the active controls, focus and existing art until replacements
+	# are ready. A playing film may currently be hiding the page.
+	for key: String in ORDER:
+		var crop := _content.get_node_or_null("Movie_" + key + "/Crop")
+		if is_instance_valid(crop):
+			_cover_slots[key] = crop
+	_resume_covers()
+
+
+func _start_covers(keys: Array[String]) -> void:
+	if keys.is_empty() or _cover_job != null:
+		return
+	_loading_page = _cover_page
+	var small := _small_covers()
+	if small:
+		get_viewport().size_changed.connect(_upgrade_covers)
+	_cover_job = L.prepare_photos(keys, small)
+
+
+func _watch_covers() -> void:
+	if _loading_page != _cover_page or _cover_job == null:
+		return
+	if _cover_job.group >= 0:
+		get_tree().process_frame.connect(_collect_covers)
+	else:
+		_collect_covers()
+
+
+func _collect_covers() -> void:
+	var deferred := get_tree().process_frame.is_connected(_collect_covers)
+	if _loading_page != _cover_page:
+		if _cover_job.waiting():
+			return
+		_cover_job.join()
+	else:
+		var textures := L.finish_photos(_cover_job, COVER_UPLOAD_USEC if deferred else 0)
+		for key: String in textures:
+			var crop: Control = _cover_slots[key]
+			if is_instance_valid(crop) and L.feature_allowed(key, _progress, _domain):
+				D.clear(crop)
+				_fill_crop(crop, textures[key])
+				_cover_slots.erase(key)
+		if not _cover_job.finished():
+			return
+		for crop: Control in _cover_slots.values():
+			if is_instance_valid(crop):
+				D.clear(crop)
+				D.title(crop, "封面暂不可用", Rect2(9,9,362,159), 21, H.MUTED)
+		_cover_slots.clear()
+	if deferred:
+		get_tree().process_frame.disconnect(_collect_covers)
+	_cover_job = null
+	_resume_covers()
+
+
+func _resume_covers() -> void:
+	if not _cover_slots.is_empty():
+		# Keep at most one running batch and only the newest page request.
+		var keys: Array[String] = []
+		keys.assign(_cover_slots.keys())
+		_start_covers(keys)
+		_watch_covers()
+
+
+func _exit_tree() -> void:
+	_retire_covers()
+	if get_tree().process_frame.is_connected(_collect_covers):
+		get_tree().process_frame.disconnect(_collect_covers)
+	if _cover_job != null:
+		_cover_job.join()
+		_cover_job = null
 
 func _switch_mode() -> void:
 	if not is_instance_valid(_host):return

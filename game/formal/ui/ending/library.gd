@@ -80,27 +80,39 @@ static func match_cue(location: Dictionary, media: Dictionary) -> String:
 			return key
 	return ""
 
+class PhotoFile:
+	extends RefCounted
+	var key: String
+	var thumbnail: bool
+	var path: String
+	var expected: String
+	var reusable: bool
+	var packet := PackedByteArray()
+	var bitmap: Image
+	var ready := Semaphore.new()
+
+	func cache_key() -> String:
+		return key + "/cover" if thumbnail else key
+
+
 class PhotoBatch:
 	extends RefCounted
-	var packets: Array[PackedByteArray] = []
-	var images: Array[Image] = []
+	var files: Array[PhotoFile] = []
+	var cached := {}
+	var cursor := 0
+	var group := -1
+	var revalidate := false
 
-	func decode(index: int) -> void:
-		var bitmap := Image.new()
-		if bitmap.load_jpg_from_buffer(packets[index]) == OK and bitmap.generate_mipmaps() == OK:
-			images[index] = bitmap
+	func waiting() -> bool:
+		return group >= 0 and not WorkerThreadPool.is_group_task_completed(group)
 
-	func run() -> void:
-		images.resize(packets.size())
-		var workers := mini(packets.size(), mini(4, OS.get_processor_count()))
-		var group := -1
-		if workers > 1 and Thread.is_main_thread() and not OS.has_environment("WINGLESS_CAPTURE_MANAGED"):
-			group = WorkerThreadPool.add_group_task(decode, packets.size(), workers, true, "Film covers")
+	func join() -> void:
 		if group >= 0:
 			WorkerThreadPool.wait_for_group_task_completion(group)
-		else:
-			for i in packets.size():
-				decode(i)
+			group = -1
+
+	func finished() -> bool:
+		return cursor >= files.size()
 
 
 static func photo(key: String) -> Texture2D:
@@ -108,44 +120,109 @@ static func photo(key: String) -> Texture2D:
 
 
 static func photos(keys: Array[String]) -> Dictionary:
-	var result := {}
-	if keys.is_empty():
-		return result
-	var hashes: Dictionary = data().get("photos", {})
+	return finish_photos(prepare_photos(keys, false, false))
+
+
+# Workers get only an immutable list of paths and independent decode slots.
+# Every JPEG in the authenticated metadata is smaller than 1 MiB.
+static func _decode_photo(index: int, files: Array[PhotoFile]) -> void:
+	var item := files[index]
+	_load_photo(item)
+	item.ready.post()
+
+
+static func _load_photo(item: PhotoFile) -> void:
+	var packet := _read(item.path, 1024 * 1024)
+	if packet.is_empty() or Integrity.digest(packet) != item.expected:
+		return
+	item.packet = packet
+	if item.reusable:
+		return
+	var bitmap := Image.new()
+	if bitmap.load_jpg_from_buffer(packet) == OK and bitmap.generate_mipmaps() == OK:
+		# Drop only the top level. Every retained mip is byte-identical to
+		# the original chain sampled by the film cards at this scale.
+		if item.thumbnail:
+			bitmap.shrink_x2()
+		item.bitmap = bitmap
+
+
+static func prepare_photos(keys: Array[String], thumbnail := false, background := true) -> PhotoBatch:
 	var batch := PhotoBatch.new()
-	var pending: Array[String] = []
+	if keys.is_empty():
+		return batch
+	var hashes: Dictionary = data().get("photos", {})
+	var seen := {}
 	for key in keys:
 		var stem: String = PHOTOS.get(key, "")
-		if not hashes.has(stem) or result.has(key) or key in pending:
+		if not hashes.has(stem) or seen.has(key):
 			continue
-		# Every JPEG in the pinned index is under 1 MiB. Authenticate the
-		# exact packet we decode, including when reusing an existing texture.
-		var packet := _read(Paths.root().path_join("ending-r12/" + stem + ".jpg"), 1024 * 1024)
-		if packet.is_empty() or Integrity.digest(packet) != hashes[stem]:
-			continue
-		var texture: Texture2D = _visible[key].get_ref() if _visible.has(key) else null
+		seen[key] = true
+		var item := PhotoFile.new()
+		item.key = key
+		item.thumbnail = thumbnail
+		item.path = Paths.root().path_join("ending-r12/" + stem + ".jpg")
+		item.expected = hashes[stem]
+		var id := item.cache_key()
+		var texture: Texture2D = _visible[id].get_ref() if _visible.has(id) else null
 		if texture != null:
-			result[key] = texture
-		else:
-			pending.append(key)
-			batch.packets.append(packet)
-	batch.run()
-	for i in pending.size():
-		if batch.images[i] != null:
-			var texture := ImageTexture.create_from_image(batch.images[i])
-			batch.images[i] = null
-			_visible[pending[i]] = weakref(texture)
-			result[pending[i]] = texture
-	# Resolve the whole page before evicting either of the two retained
-	# entries. Any other textures are owned only by the visible controls.
-	for key in keys:
-		if result.has(key):
-			_ages.erase(key)
-			_ages.append(key)
-			_cache[key] = result[key]
+			batch.cached[key] = texture
+			item.reusable = true
+		batch.files.append(item)
+	var count := batch.files.size()
+	var workers := mini(count, mini(4, OS.get_processor_count()))
+	if batch.cached.size() < count and (workers > 1 or (workers == 1 and background)) and Thread.is_main_thread() \
+			and not OS.has_environment("WINGLESS_CAPTURE_MANAGED"):
+		batch.group = WorkerThreadPool.add_group_task(_decode_photo.bind(batch.files), count, workers, true, "Film covers")
+	batch.revalidate = background
+	if batch.group < 0:
+		for i in count:
+			_decode_photo(i, batch.files)
+	return batch
+
+
+static func finish_photos(batch: PhotoBatch, budget_usec := 0) -> Dictionary:
+	if budget_usec <= 0:
+		batch.join()
+	var result := {}
+	var start := Time.get_ticks_usec()
+	var first := batch.cursor
+	var valid := true
+	while not batch.finished():
+		var item := batch.files[batch.cursor]
+		# Each worker releases only its own slot. Keep presentation and
+		# cache eviction in page order without waiting for the whole page.
+		if batch.group >= 0 and not item.ready.try_wait():
+			break
+		if batch.revalidate and first == batch.cursor:
+			valid = not data().is_empty()
+		batch.cursor += 1
+		if not valid or item.packet.is_empty():
+			continue
+		# A different directory or replacement may now own the path.
+		if batch.revalidate and (item.path != Paths.root().path_join("ending-r12/" + PHOTOS[item.key] + ".jpg") \
+				or _read(item.path, 1024 * 1024) != item.packet):
+			continue
+		var texture: Texture2D = batch.cached.get(item.key)
+		var id := item.cache_key()
+		if texture == null and item.bitmap != null:
+			texture = ImageTexture.create_from_image(item.bitmap)
+			item.bitmap = null
+			_visible[id] = weakref(texture)
+		if texture != null:
+			result[item.key] = texture
+			# The page keeps its own references. Retain only the last two.
+			_ages.erase(id)
+			_ages.append(id)
+			_cache[id] = texture
 			while _ages.size() > 2:
 				_cache.erase(_ages.pop_front())
+		if budget_usec > 0 and Time.get_ticks_usec() - start >= budget_usec:
+			break
+	if batch.finished():
+		batch.join()
 	return result
+
 
 static func marked(profile: Dictionary, bank: String, key: String) -> bool:
 	var flags: Variant = profile.get(bank)

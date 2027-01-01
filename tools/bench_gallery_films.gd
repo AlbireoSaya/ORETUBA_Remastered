@@ -2,6 +2,8 @@ extends SceneTree
 ## Refresh a hidden gallery. Do not play movies or present the covers.
 const Gallery := preload("res://gallery/gallery.gd")
 var _panel := Gallery.new()
+var _gap := 0
+var _first_cover := 0
 
 
 func _initialize() -> void:
@@ -17,12 +19,15 @@ func _run() -> void:
 	_panel._domain = "cleared"
 	var ids := []
 	var times := []
+	var setup := []
 	var reuse := []
+	var opening := Time.get_ticks_usec()
 	for pass_id in 5:
 		var start := Time.get_ticks_usec()
 		_panel._refresh()
+		setup.append((Time.get_ticks_usec() - start) / 1000.0)
+		var current := await _wait_for_covers()
 		times.append((Time.get_ticks_usec() - start) / 1000.0)
-		var current := _ids()
 		if current.size() != Gallery.ORDER.size():
 			printerr("Missing covers at pass ", pass_id)
 			_panel.free()
@@ -44,8 +49,9 @@ func _run() -> void:
 	_panel._view().page = 0
 	var back := Time.get_ticks_usec()
 	_panel._refresh()
+	var return_setup := (Time.get_ticks_usec() - back) / 1000.0
+	var returned := await _wait_for_covers()
 	var reopen := (Time.get_ticks_usec() - back) / 1000.0
-	var returned := _ids()
 	var kept := 0
 	for id: int in returned:
 		kept += int(id in ids)
@@ -55,9 +61,28 @@ func _run() -> void:
 	var retained := 0
 	for id: int in returned:
 		retained += int(is_instance_id_valid(id))
+	var first_setup: float = setup.pop_front()
+	setup.sort()
 	print("FILMS ", JSON.stringify({"first_ms": first, "refresh_ms": (times[1] + times[2]) * .5,
-		"reuse": reuse, "return_ms": reopen, "warm": kept, "retained": retained}))
+		"reuse": reuse, "return_ms": reopen, "warm": kept, "retained": retained,
+		"first_setup_ms": first_setup, "refresh_setup_ms": (setup[1] + setup[2]) * .5,
+		"first_cover_ms": (_first_cover - opening) / 1000.0,
+		"return_setup_ms": return_setup, "max_wait_gap_ms": _gap / 1000.0}))
 	quit(0 if retained <= 2 and returned.size() == Gallery.ORDER.size() else 1)
+
+
+func _wait_for_covers() -> Array:
+	var previous := Time.get_ticks_usec()
+	var deadline := previous + 10000000
+	while previous < deadline:
+		var ready := _ids()
+		if not ready.is_empty():
+			return ready
+		await process_frame
+		var now := Time.get_ticks_usec()
+		_gap = maxi(_gap, now - previous)
+		previous = now
+	return []
 
 
 func _ids() -> Array:
@@ -69,5 +94,7 @@ func _ids() -> Array:
 		var art := crop.get_child(0) as TextureRect
 		if art == null or art.texture == null:
 			return []
+		if _first_cover == 0:
+			_first_cover = Time.get_ticks_usec()
 		ids.append(art.texture.get_instance_id())
 	return ids
