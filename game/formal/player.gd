@@ -1317,9 +1317,7 @@ func _flow_entry_available(entry: Dictionary) -> bool:
 		return false
 	if entry["kind"] == "prelude":
 		return _prelude_entry_ready and _prelude_entry_gate.entry(entry["row"]).get("scene") == entry["scene"]
-	if entry["kind"] == "ota_original":
-		return FlowSourceEntry.allowed(entry["id"], _session.profile())
-	return entry["kind"] in ["after_story", "np_asuka"] and FlowProgress.allows(entry["page"], _session.profile())
+	return _session.flow_entry_available(entry)
 
 
 func _launch_flow_entry(entry_id: String) -> void:
@@ -2371,21 +2369,7 @@ func _navigation_context(state: Dictionary) -> Dictionary:
 
 
 func _flow_guide_flags() -> Dictionary:
-	var result := {}
-	if not _playing:
-		var completed: Dictionary = _session.profile().get("ot_flags", {})
-		for key: String in ["1", "2", "3", "681"]:
-			result[key] = completed.get(key, 0)
-		return result
-	var runtime: Dictionary = _session.snapshot()
-	var flags: Dictionary = runtime.get("state", {}).get("ot", {}).get("flags", {})
-	for key: String in ["1", "2", "3", "681"]:
-		if flags.has(key):
-			result[key] = flags[key]
-	for key: String in ["791", "792", "793", "794", "795", "796", "797", "798", "799", "800", "801", "802"]:
-		if flags.get(key) is int:
-			result[key] = flags[key]
-	return result
+	return _session.flow_guide_flags(_playing)
 
 
 func _reference(state: Dictionary) -> Dictionary:

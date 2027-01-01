@@ -1256,9 +1256,48 @@ func toggle_ot_chapter_auto() -> bool:
 	return flags["844"] == 1
 
 
+func _can_snapshot() -> bool:
+	return not replay_projection_active() and not _reference.is_empty() \
+		and _event.get("kind") != "action" and _cg_span_pending.is_empty()
+
+
+# An availability query is read-only. Only the return bank and side_ota
+# are consulted. Both use the ordinary top-level replacement rule, never
+# the special gallery flag unions. The actual entry still checks progress.
+func flow_entry_available(entry: Dictionary) -> bool:
+	var progress := _profile
+	if not replay_projection_active() and _state.get("profile") is Dictionary:
+		progress = _profile.merged(_state.profile, true)
+	if entry.get("kind") == "ota_original":
+		return FlowSourceEntry.allowed(entry.id, progress)
+	return entry.get("kind") in ["after_story", "np_asuka"] and FlowProductProgress.allows(entry.page, progress)
+
+
+func flow_guide_flags(playing: bool) -> Dictionary:
+	var flags: Variant
+	if playing:
+		if not _can_snapshot():
+			return {}
+		flags = _state.get("ot", {}).get("flags", {})
+	else:
+		_sync_profile()
+		flags = _profile.get("ot_flags", {})
+	if not flags is Dictionary:
+		return {}
+	var result := {}
+	for key: String in ["1", "2", "3", "681"]:
+		if not playing or flags.has(key):
+			result[key] = flags.get(key, 0)
+	if playing:
+		for i in range(791, 803):
+			var key := str(i)
+			if flags.get(key) is int:
+				result[key] = flags[key]
+	return result.duplicate(true)
+
+
 func snapshot() -> Dictionary:
-	if _replay_active() or _event.get("kind")=="gallery":return {}
-	if _reference.is_empty() or _event.get("kind") == "action" or not _cg_span_pending.is_empty():
+	if not _can_snapshot():
 		return {}
 	var displayed: Dictionary = _event.get("reference", _reference)
 	var bookmark := {
