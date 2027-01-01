@@ -22,7 +22,7 @@ func _initialize() -> void:
 		return
 	_hub.ui = {"values": {"quick_count": 3}}
 	var ok := true
-	for check: Callable in [_ties, _recovery, _rotation, _domains, _staged, _pending, _previews]:
+	for check: Callable in [_stamps, _ties, _recovery, _rotation, _domains, _staged, _pending, _previews]:
 		if not check.call():
 			printerr("FAIL storage ", check.get_method())
 			ok = false
@@ -58,6 +58,33 @@ func _damage(path: String, truncate: bool) -> bool:
 	var ok := file.store_buffer(bytes)
 	file.close()
 	return ok
+
+
+func _stamps() -> bool:
+	# A damaged optional timestamp must not make the only readable save
+	# disappear from Continue, even with a positive local UTC offset.
+	var key := "slot-119"
+	var summary := {"time": "2024-02-30 16:04:07", "saved_msec": -1, "damaged": "bad", "title": {}}
+	if not Store.write(key, {"slot": key}, summary, MODE) or _hub.latest_slot() != key:
+		return false
+	var record := Store.metadata(key, MODE, false)
+	if record.is_empty() or record.has("damaged") or record.has("title"):
+		return false
+	var fallback := FileAccess.get_modified_time(record.path) * 1000
+	if Hub.Ranking._stamp(record) != fallback:
+		return false
+	record.erase("saved_msec")
+	for date in ["2024-13-11T12:00:00", "2024-11-01T25:00:00", "2023-02-29T01:20:00",
+			"2100-02-29 16:15:14", "2021-09-00 16:15:14", "not a valid date/time"]:
+		record.time = date
+		if Hub.Ranking._stamp(record) != fallback:
+			return false
+	for date in ["2000-02-29 08:38:01", "2024-02-29T16:04:07", "2024-12-31 23:59:59"]:
+		record.time = date
+		if Hub.Ranking._stamp(record) != Time.get_unix_time_from_datetime_string(date) * 1000 \
+				- Time.get_time_zone_from_system().bias * 60000:
+			return false
+	return Store.annotate(key, "remove", true, 1, MODE)
 
 
 func _ties() -> bool:

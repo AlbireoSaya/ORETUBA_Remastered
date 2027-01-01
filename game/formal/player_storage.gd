@@ -231,10 +231,11 @@ static func view_record(view:DirectoryView,key:String,mode:="",with_texture:=tru
 	if result.is_empty():
 		return {}
 	if is_player_slot(key):
-		for key_name: String in ["time","speaker","product","line","chapter_title"]:
+		for key_name: String in ["time","speaker","product","line","chapter_title","title"]:
 			if result.has(key_name) and not result[key_name] is String:
 				result.erase(key_name)
 		# Derived UI state never comes from a serialized object.
+		result.erase("damaged")
 		result.erase("texture")
 		result.erase("preview_hidden")
 		var marks := _view_marks(key, root,view.find(root))
