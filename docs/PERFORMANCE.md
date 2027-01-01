@@ -19,6 +19,23 @@
 
 另用 Linux 编辑器交替复测主线与 `d1d61306` 10 组。标题就绪中位数从 12.181 秒降至 10.252 秒，9 组更快。峰值 RSS 从 769.4 MiB 降至 625.7 MiB，10 组均降低。首个菜单从 864 ms 到 820 ms，6 组更快。最长逻辑帧间隔从 442 ms 到 330 ms，7 组缩短。两次实验的绝对用时有波动，请比较同一批次内的两版。
 
+### 流程图待机和截图
+
+从静止标题进入流程图时，整窗底色会遮住下层标题。`a0f2bea7` 保留标题的可见状态和亮度，在返回时恢复绘制层。[窗口测试](../tools/bench_title_idle.gd) 逐字节比较有、无下层标题时的视口像素。Linux Xvfb 640×480 和 Windows x64 / Wine 800×600 各跑一轮，均使用单线程 Mesa llvmpipe 与 60 FPS 上限。
+
+| 场景 | 逻辑帧 | Linux 绘制帧 | Windows 绘制帧 |
+| --- | ---: | ---: | ---: |
+| 强制持续重绘的流程图 | 8 | 8 | 8 |
+| 静止流程图 | 60 | 0 | 0 |
+| 静止攻略面板 | 60 | 0 | 0 |
+| 卡片预览 | 8 | 8 | 8 |
+| 可见的攻略闪光标记 | 8 | 8 | 8 |
+| 逐层返回并静置标题 | 60 | 0 | 0 |
+
+测试还用 G 打开攻略、Esc 返回，核对标题按钮焦点、绘制等待者、暂停恢复及外部低占用设置。结果只说明这些条件下的重绘次数。首次打开流程图仍受图形驱动和着色器编译影响。
+
+截图预览只需「带对白」和「隐藏对白」两张图。`3f8dd653` 取消未使用的中间画面，关闭面板时解除绘制回调并恢复原透明度。以 800×600 的固定测试图形连续采集 10 次，完成两种预览所需的绘制帧从 3 降到 2，每次少读回并持有一张全尺寸图片。[截图窗口测试](../tools/test_capture_window.gd) 在 Linux Xvfb 的 640×480、1280×720 和 Windows x64 / Wine 的 800×600 窗口把两种预览与视口像素逐字节比较，覆盖绘制前、第一帧后和预览打开时取消并立即重试，以及隐藏对白时退出。没有导出游戏画面。
+
 ### 自动存档与快速存档
 
 [存档基准](../tools/bench_slots.gd) 比较对照版与 `bc9ca1ea`，每项 10 组。每进程以 768 KiB 随机数据填充 6 个自动和 12 个快速存档位，先写一代再写第二代。每代连续选位 5 次，首轮指刚写完该代后的第一次选位，重复选位先取余下 4 次的中位数。单位为毫秒，选位计时不含写入。
@@ -537,6 +554,7 @@ run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
 run_perf test_player_storage.gd --without-intro --continue-refresh
 run_perf test_preferences.gd
+run_perf test_port_screenshot.gd
 run_perf bench_slots.gd
 run_perf bench_slots.gd --rotate-writes
 run_perf bench_slots.gd --page-turns
@@ -557,18 +575,31 @@ run_perf test_title_exit.gd
 
 存档测试会写入合成数据并故意破坏部分测试文件。`bench_slots.gd` 和 `test_player_storage.gd` 只在全新的隔离存档目录内执行，每次调用都应重新创建目录。
 
-标题待机需要可绘制的窗口。接上面的临时副本，在 Linux 的独立 X11 显示器或 Xvfb 下运行，期间不要移动指针或按键。
+标题待机、流程图与截图需要可绘制的窗口。接上面的临时副本，在 Linux 的独立 X11 显示器或 Xvfb 下运行，期间不要移动指针或按键。
 
 ```bash
-profile=$(mktemp -d "$work/profile.XXXXXXXX")
-mkdir -p "$profile/data/Wingless/Candidate-20261212-RC02"
-printf '[display]\nwindowed_size=Vector2i(640, 480)\nfullscreen=false\n' \
-    > "$profile/data/Wingless/Candidate-20261212-RC02/settings.cfg"
-HOME="$profile" XDG_DATA_HOME="$profile/data" XDG_CONFIG_HOME="$profile/config" \
-XDG_CACHE_HOME="$profile/cache" LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 \
-godot --display-driver x11 --rendering-method gl_compatibility --audio-driver Dummy \
-    --path "$work/game" --script "$repo/tools/bench_title_idle.gd" -- \
-    "--formal-data-root=$WINGLESS_DATA/formal_data"
+run_window() {
+    local profile status=0
+    profile=$(mktemp -d "$work/WinglessBench-XXXXXXXX") || return 1
+    mkdir -p "$profile/data/Wingless/Candidate-20261212-RC02" || return 1
+    printf '[display]\nwindowed_size=Vector2i(%s, %s)\nfullscreen=false\n' "$2" "$3" \
+        > "$profile/data/Wingless/Candidate-20261212-RC02/settings.cfg" || return 1
+    HOME="$profile" XDG_DATA_HOME="$profile/data" XDG_CONFIG_HOME="$profile/config" \
+    XDG_CACHE_HOME="$profile/cache" LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=1 \
+    godot --display-driver x11 --rendering-method gl_compatibility --audio-driver Dummy \
+        --max-fps 60 --path "$work/game" --script "$repo/tools/$1" -- \
+        "--formal-data-root=$WINGLESS_DATA/formal_data" "--np-r10-media-root=$WINGLESS_DATA/np-media" \
+        --without-intro >"$profile/engine.log" 2>&1 || status=$?
+    cat "$profile/engine.log" || return 1
+    if grep -v '^WARNING: Could not set V-Sync mode,' "$profile/engine.log" \
+        | grep -E 'ERROR:|leaked|invalid UID|FAIL|WARNING:' >/dev/null; then
+        return 1
+    fi
+    return "$status"
+}
+run_window bench_title_idle.gd 640 480
+run_window test_capture_window.gd 640 480
+run_window test_capture_window.gd 1280 720
 ```
 
 流程图基准核对 R01 的页面、位置和路线结果，并单独检查临时跳转标识。历史基准核对导出后全部行、片段编号、读取顺序和书签抽样，还检查哈希冲突、缓存淘汰及大记录。`test_startup_catalogs.gd` 将索引结果与完整解析逐项比较，覆盖 383 个视觉场景、419 个提示场景、三套计划、舞台运行时所需的前置步骤、可选程序和 32 个 NP 菜单目的地。输入或脚本身份不匹配时，游戏保留完整解析路径。基准脚本会因预期结果不符而以非零状态退出。
