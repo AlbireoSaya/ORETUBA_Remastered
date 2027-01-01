@@ -38,10 +38,10 @@ static func title(parent: Control, text:String, bounds:Rect2, px:int, color:=H.I
 static func action(parent:Control, text:String, bounds:Rect2, fn:Callable, kind:="normal", glyph:="", px:=24) -> Button:
 	var btn:=Button.new()
 	parent.add_child(btn)
-	btn.text=text
 	btn.clip_text=true
 	btn.disabled=not fn.is_valid()
 	H.button(btn,kind,px)
+	btn.text=text
 	if not glyph.is_empty():
 		btn.icon=H.icon(glyph,mini(px,24))
 		if text.is_empty():btn.icon_alignment=HORIZONTAL_ALIGNMENT_CENTER
@@ -144,9 +144,11 @@ static func tool(parent:Control,bounds:Rect2,callback:Callable,glyph:String,hint
 	return b
 
 static func tab(parent:Control,caption:String,bounds:Rect2,fn:Callable,selected:bool) -> Button:
-	var b:=control(parent,caption,bounds,fn,"",23,Color("#005f98") if selected else H.INK,H.RED,Color("#cceaff66"))
+	# Assign the caption once the final font and spacing are in place.
+	var b:=control(parent,"",bounds,fn,"",23,Color("#005f98") if selected else H.INK,H.RED,Color("#cceaff66"))
 	b.set_meta("ui_tone","page")
 	b.add_theme_font_override("font",H.tracked(H.hui(),2))
+	b.text = caption
 	if selected:
 		if not _decor.has("brush"):
 			_decor.brush=H.svg('<defs><linearGradient id="w"><stop stop-color="#5db9ef" stop-opacity=".47"/><stop offset="1" stop-color="#ace3ff" stop-opacity=".18"/></linearGradient></defs><path fill="url(#w)" d="M2 26L9 25 3 18 24 15 45 20 87 12 80 17 99 16 95 36 99 40 94 51 100 64 92 67 99 81 75 81 59 90 10 87 0 92 5 73 0 66 3 52 0 42Z"/>',384,96,"0 0 100 100")

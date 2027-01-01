@@ -113,6 +113,21 @@ func _revalidate(real: String, scratch: String) -> bool:
 	corrupt[corrupt.size() >> 1] ^= 1
 	if not _write(path, original):
 		return false
+	# Warm cards may skip another digest. A same-length change before
+	# either preparation or publication must still revoke that texture.
+	var cards := Library.finish_photos(Library.prepare_photos(["asuka"], true))
+	if cards.get("asuka") == null:
+		return false
+	var warm := Library.prepare_photos(["asuka"], true)
+	if not _write(image, corrupt) or not Library.finish_photos(warm).is_empty():
+		return false
+	if not Library.finish_photos(Library.prepare_photos(["asuka"], true)).is_empty():
+		return false
+	if not _write(image, art) or Library.finish_photos(Library.prepare_photos(["asuka"], true)) != cards:
+		return false
+	var invalid := Library.prepare_photos(["asuka"], true)
+	if not _write(path, altered) or not Library.finish_photos(invalid).is_empty() or not _write(path, original):
+		return false
 	var pending := Library.prepare_photos(["asuka"])
 	pending.join()
 	if not _write(image, corrupt) or not Library.finish_photos(pending).is_empty() or Library.photo("asuka") != null:

@@ -80,6 +80,13 @@ static func match_cue(location: Dictionary, media: Dictionary) -> String:
 			return key
 	return ""
 
+class CoverTexture:
+	extends ImageTexture
+	# The two retained thumbnails and any live cards also keep the small
+	# verified JPEG. Never reuse it without comparing the current file.
+	var _source_jpeg := PackedByteArray()
+
+
 class PhotoFile:
 	extends RefCounted
 	var key: String
@@ -87,6 +94,7 @@ class PhotoFile:
 	var path: String
 	var expected: String
 	var reusable: bool
+	var compare_card: bool
 	var packet := PackedByteArray()
 	var bitmap: Image
 	var ready := Semaphore.new()
@@ -140,7 +148,7 @@ static func _decode_photo(index: int, files: Array[PhotoFile]) -> void:
 
 
 static func _load_photo(item: PhotoFile) -> void:
-	if item.retired.try_wait():
+	if item.retired.try_wait() or item.compare_card:
 		return
 	var packet := _read(item.path, 1024 * 1024)
 	if packet.is_empty() or item.retired.try_wait() or Integrity.digest(packet) != item.expected:
@@ -178,6 +186,8 @@ static func prepare_photos(keys: Array[String], thumbnail := false, background :
 		if texture != null:
 			batch.cached[key] = texture
 			item.reusable = true
+			# Only the background API re-reads files at publication time.
+			item.compare_card = background and texture is CoverTexture
 		batch.files.append(item)
 	var count := batch.files.size()
 	var workers := mini(count, mini(4, OS.get_processor_count()))
@@ -207,16 +217,26 @@ static func finish_photos(batch: PhotoBatch, budget_usec := 0) -> Dictionary:
 		if batch.revalidate and first == batch.cursor:
 			valid = not data().is_empty()
 		batch.cursor += 1
-		if not valid or item.packet.is_empty():
+		if not valid:
+			continue
+		var texture: Texture2D = batch.cached.get(item.key)
+		var verified: PackedByteArray = texture._source_jpeg if item.compare_card and texture is CoverTexture else item.packet
+		if verified.is_empty():
 			continue
 		# A different directory or replacement may now own the path.
 		if batch.revalidate and (item.path != Paths.root().path_join("ending-r12/" + PHOTOS[item.key] + ".jpg") \
-				or _read(item.path, 1024 * 1024) != item.packet):
+				or _read(item.path, 1024 * 1024) != verified):
 			continue
-		var texture: Texture2D = batch.cached.get(item.key)
 		var id := item.cache_key()
 		if texture == null and item.bitmap != null:
-			texture = ImageTexture.create_from_image(item.bitmap)
+			if item.thumbnail:
+				var cover := CoverTexture.new()
+				cover.set_image(item.bitmap)
+				cover._source_jpeg = verified
+				item.packet = PackedByteArray()
+				texture = cover
+			else:
+				texture = ImageTexture.create_from_image(item.bitmap)
 			item.bitmap = null
 			_visible[id] = weakref(texture)
 		if texture != null:
