@@ -490,6 +490,8 @@ Linux x86_64 发行模板与 Windows beta1 原程序分别做 12 组。每组运
 
 标题有时会提前创建玩家场景，等待资料准备完成后再挂入场景树。若在这段时间退出，原实现会留下 25 个无父节点的对象。现在等到场景准备挂接这些控件时再创建它们。[退出回归](../tools/test_title_exit.gd) 的 `--staged-player` 用例固定了这个时序。Linux 编辑器的孤立节点计数在退出前后均为零，未再出现相关渲染资源泄漏警告。
 
+场景加载成功时，部分节点仍可能缺少脚本。用 `--broken-panel` 在本次进程的资源缓存里将存档面板替换为普通控件，旧版每帧调用不存在的 `prepare_layout`，无法进入游戏。`--broken-player` 另测直接交接时缺失播放器脚本。两种情况现在都停止后台准备，显示检查文件的提示，并将焦点移到退出按钮。磁盘上的场景文件不变。
+
 ## 静态标题待机
 
 标题就绪且主菜单静止 750 ms 后，Godot 可以跳过没有画面变化的帧。输入和逻辑仍持续处理，不改用户设置的帧率上限。加载环使用着色器的 `TIME`，显示期间持续绘制。动态标题、弹窗、设置、剧情、录制、等待绘制结果和无限制帧率均不启用此优化。若调用方已启用低处理器占用模式，退出标题时保留该设置。
@@ -586,6 +588,8 @@ run_perf test_title_exit.gd --test-title-queue --formal-opening-probe=hold-until
 run_perf test_title_exit.gd --test-title-queue --formal-opening-probe=hold-until-bg01
 run_perf test_title_exit.gd --staged-player
 run_perf test_title_exit.gd --staged-panels
+run_perf test_title_exit.gd --broken-panel
+run_perf test_title_exit.gd --broken-player
 run_perf test_title_exit.gd --without-intro --exit-continue-scan
 run_perf test_title_exit.gd
 ```

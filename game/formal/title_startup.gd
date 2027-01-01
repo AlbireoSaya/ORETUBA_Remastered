@@ -95,12 +95,12 @@ func _check_empty_slots() -> void:
 	_artwork._refresh()
 
 
-func _request_player() -> void:
-	if _player_requested:
-		return
-	_player_requested = true
-	if ResourceLoader.load_threaded_request(PLAYER_SCENE, "PackedScene", false) != OK:
-		_show_load_failure()
+func _request_player() -> bool:
+	if not _player_requested:
+		_player_requested = true
+		if ResourceLoader.load_threaded_request(PLAYER_SCENE, "PackedScene", false) != OK:
+			_show_load_failure()
+	return not _load_failed
 
 
 func _select(index: int) -> void:
@@ -197,12 +197,15 @@ func _input(event: InputEvent) -> void:
 
 
 func _process(_delta: float) -> void:
+	if _load_failed:
+		return
 	if _opening_requested and _opening_mode != Domain.active_mode():
 		_opening.cancel_early()
 		_opening_requested = false
 		_opening_proof = {}
 		_progress.cancel()
-		_request_player()
+		if not _request_player():
+			return
 	var grant := _progress.poll()
 	if _opening_requested and not grant.is_empty():
 		_opening_proof = grant
@@ -213,8 +216,8 @@ func _process(_delta: float) -> void:
 			and not _hold_player_for_probe and not _hold_player_for_bg01:
 		# Queue after the first chance for input, before the title data can
 		# overlap the peak memory of loading the player scene on desktop.
-		if not _player_requested and OS.get_name() in ["Linux", "Windows"]:
-			_request_player()
+		if not _player_requested and OS.get_name() in ["Linux", "Windows"] and not _request_player():
+			return
 		_title_work = _opening.prepare_full_title(get_tree(), DataPaths.root().simplify_path())
 		if _title_work != null:
 			_check_empty_slots()
@@ -229,7 +232,7 @@ func _process(_delta: float) -> void:
 		var opening_probe := _hold_player_for_probe or _hold_player_for_bg01
 		if (not opening_probe and not _opening_requested) or _opening.ready_to_handoff() or (not _product.is_empty() and not _opening_requested):
 			_request_player()
-	if not prepared or not _player_requested or _opening_requested or (_opening.active() and not _opening.ready_to_handoff()):
+	if _load_failed or not prepared or not _player_requested or _opening_requested or (_opening.active() and not _opening.ready_to_handoff()):
 		return
 	if get_window().has_meta(&"wingless_maker") and get_window().get_meta(&"wingless_maker").hold_install():return
 	# Keep input on the title while we build one hidden panel per frame.
@@ -325,21 +328,48 @@ func _notification(what: int) -> void:
 func _take_player() -> Node:
 	_player_consumed = true
 	var scene := ResourceLoader.load_threaded_get(PLAYER_SCENE) as PackedScene
-	return scene.instantiate() if scene != null else null
+	if scene == null or not scene.can_instantiate():
+		return null
+	var player := scene.instantiate()
+	if player != null and not _can_install(player):
+		player.free()
+		return null
+	return player
+
+
+# A PackedScene can load with an unscripted Control in place of a panel.
+# Reject it before either the staged or direct handoff takes ownership.
+func _can_install(player: Node) -> bool:
+	if not player.has_method(&"accept_title_data") or not player.has_method(&"accept_early_history") \
+			or not player.has_method(&"accept_main_opening") or not player.has_node(^"Title"):
+		return false
+	var settings := player.get_node_or_null(^"Settings")
+	if settings == null or not settings.has_method(&"adopt_startup_window"):
+		return false
+	for path: NodePath in STARTUP_PANELS:
+		var panel := player.get_node_or_null(path)
+		if panel == null or not panel.has_method(&"prepare_layout"):
+			return false
+	return true
 
 
 func _exit_tree() -> void:
 	Input.joy_connection_changed.disconnect(_opening.joy_connection_changed)
+	_stop_title_sound()
+	_release_preparation()
+	if _player_requested and not _player_consumed and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
+		ResourceLoader.load_threaded_get(PLAYER_SCENE)
+
+
+func _release_preparation() -> void:
 	if _staged_player != null:
 		_staged_player.free()
 		_staged_player = null
 	if _title_work != null:
 		_title_work.cancel()
-	_stop_title_sound()
+		_title_work = null
 	_opening.cancel()
 	_progress.stop()
-	if _player_requested and not _player_consumed and ResourceLoader.load_threaded_get_status(PLAYER_SCENE) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
-		ResourceLoader.load_threaded_get(PLAYER_SCENE)
 
 
 func _install_after_title_frame() -> void:
@@ -352,6 +382,8 @@ func _install_after_title_frame() -> void:
 
 
 func _install_player() -> void:
+	if _load_failed:
+		return
 	# Selection may change while the pointer is held across frame_post_draw.
 	if _opening_requested or not _opening.poll_resources():
 		set_process(true)
@@ -408,7 +440,11 @@ func _has_pressed_button() -> bool:
 func _show_load_failure() -> void:
 	_load_failed = true
 	set_process(false)
-	_opening.cancel()
+	_selected = -1
+	_product = ""
+	_opening_requested = false
+	_opening_proof = {}
+	_release_preparation()
 	_title.show()
 	var status: Label = _artwork.get_node("Status")
 	status.show()

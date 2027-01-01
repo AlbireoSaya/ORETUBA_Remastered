@@ -15,8 +15,8 @@ func _run() -> void:
 	var ok := false
 	if "--test-title-queue" in args or "--cancel-start" in args:
 		ok = _check_queue(path, args)
-	elif "--staged-player" in args or "--staged-panels" in args:
-		ok = await _close_staged(path, "--staged-panels" in args)
+	elif "--staged-player" in args or "--staged-panels" in args or "--broken-panel" in args or "--broken-player" in args:
+		ok = await _close_staged(path, args)
 	elif "--early" in args or "--early-player" in args or "--empty-menu" in args or "--pending-menu" in args:
 		var title := load(path).instantiate() as Control
 		root.add_child(title)
@@ -74,7 +74,26 @@ class SlowTitle:
 		cancelled = true
 
 
-func _close_staged(path: String, panels: bool) -> bool:
+# Replace the cache entry only in this test process. Godot can still
+# instantiate the scene if a script on its root or a child is unavailable.
+func _damaged_scene(path: String, panel: bool) -> PackedScene:
+	var source := load(path).instantiate() as Node if panel else Control.new()
+	if panel:
+		source.get_node("Slots/Storage").free()
+		var empty := Control.new()
+		empty.name = "Storage"
+		source.get_node("Slots").add_child(empty)
+		empty.owner = source
+	var scene := PackedScene.new()
+	var packed := scene.pack(source)
+	source.free()
+	if packed != OK:
+		return null
+	scene.take_over_path(path)
+	return scene
+
+
+func _close_staged(path: String, args: PackedStringArray) -> bool:
 	# Simulate a slow title worker. Keep the actual player and title exit
 	# paths, but stop automatic handoff so the narrow window is repeatable.
 	var before := int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
@@ -88,20 +107,38 @@ func _close_staged(path: String, panels: bool) -> bool:
 			title.free()
 			return false
 		await process_frame
-	title.call("_request_player")
+	var damaged: PackedScene
+	if "--broken-panel" in args or "--broken-player" in args:
+		damaged = _damaged_scene(title.PLAYER_SCENE, "--broken-panel" in args)
+		if damaged == null:
+			title.free()
+			return false
+		title.call("_select", 1)
+	else:
+		title.call("_request_player")
 	var work := SlowTitle.new()
 	title.set("_title_work", work)
+	if "--broken-player" in args:
+		title.call("_install_player")
 	while title.get("_staged_player") == null and Time.get_ticks_msec() < deadline:
-		title.call("_process", 0.0)
 		if title.get("_load_failed"):
 			break
+		title.call("_process", 0.0)
 		await process_frame
 	var player := title.get("_staged_player") as Node
+	if damaged != null:
+		var art := title.get_node("Title/Artwork")
+		var stopped: bool = title.get("_load_failed") and not title.is_processing() and player == null and work.cancelled \
+				and title.get("_selected") == -1 and title.get("_title_work") == null \
+				and art.get_node("Menu/Button7").has_focus() and art.get_node("Menu/Button2").disabled \
+				and art.get_node("Status").is_visible_in_tree() and art.get_node("Status").text.contains("无法载入")
+		title.free()
+		return stopped and int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)) == before
 	if player == null or player.is_inside_tree():
 		title.free()
 		return false
 	var ok := not player.has_node("Slots/Storage/ModeTray") and not player.has_node("Settings/Preferences/Find")
-	if panels:
+	if "--staged-panels" in args:
 		# Input stays on the title while both panels are prepared. Neither
 		# a queued action nor a cancellation may require a live player.
 		title.call("_select", 1)
