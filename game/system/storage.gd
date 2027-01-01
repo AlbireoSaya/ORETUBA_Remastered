@@ -269,9 +269,16 @@ func _expand_record() -> void:
 		var missing := _label(sheet.card,"Missing",Rect2(41,112,333,250),_missing(entry),20,MUTED)
 		missing.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		missing.add_theme_stylebox_override("normal",H.box(EMPTY,H.RULE,1,8))
-	var title := sheet.label(str(entry.get("title","")),Rect2(393,108,286,86),24) as Label
+	var title := sheet.label("",Rect2(393,108,286,86),24) as Label
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.clip_text = true
+	title.text = str(entry.get("title",""))
+	if title.get_line_count() > 2:
+		title.add_theme_font_size_override("font_size", 20)
+		title.max_lines_visible = 2
+		title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		title.mouse_filter = MOUSE_FILTER_PASS
+		title.tooltip_text = title.text
 	var who: String = str(entry.get("speaker",""))
 	_label(sheet.card,"Speaker",Rect2(393,198,286,35),who,19,INK,H.sans())
 	_label(sheet.card,"Stamp",Rect2(393,237,285,32),_stamp(entry),17,MUTED,H.sans())

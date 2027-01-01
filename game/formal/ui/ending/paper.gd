@@ -28,9 +28,11 @@ static func box(parent: Control, bounds: Rect2, color:=H.PAPER, edge:=H.RULE, sh
 	return frame
 
 static func title(parent: Control, text:String, bounds:Rect2, px:int, color:=H.INK, family:="hui", align:=HORIZONTAL_ALIGNMENT_CENTER) -> Label:
-	var label := H.label(parent,text,bounds,px,color,family,align)
+	# Enable clipping before the text can stretch the initial rectangle.
+	var label := H.label(parent,"",bounds,px,color,family,align)
 	label.clip_text=true
 	label.text_overrun_behavior=TextServer.OVERRUN_TRIM_ELLIPSIS
+	label.text=text
 	return label
 
 static func action(parent:Control, text:String, bounds:Rect2, fn:Callable, kind:="normal", glyph:="", px:=24) -> Button:

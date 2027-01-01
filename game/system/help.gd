@@ -26,7 +26,8 @@ static func open(host: Control,page: String,values: Dictionary) -> void:
 	if key=="story" and values.has("bindings"):
 		var keyboard: Array = values.bindings.keyboard
 		detail.append("日志 %s　　设置 %s　　快捷菜单 %s" % [Bindings.describe("keyboard",keyboard[6]),Bindings.describe("keyboard",keyboard[13]),Bindings.describe("keyboard",keyboard[18])])
-	var panel = Sheet.create(host,"操作帮助","","",Callable(),728 if key=="flow" else 596,"How to play")
+	# The settings page has four rows, including the progress reset notice.
+	var panel = Sheet.create(host,"操作帮助","","",Callable(),728 if detail.size() > 3 else 596,"How to play")
 	var section: Label = panel.label(rows[0],Rect2(40,106,638,49),28)
 	section.add_theme_color_override("font_color",H.RED)
 	var area: Label = panel.card.get_node("Body")

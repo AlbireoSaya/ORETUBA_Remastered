@@ -406,6 +406,7 @@ run_perf bench_routes.gd
 run_perf test_flow_choices.gd
 run_perf test_title_layout.gd
 run_perf test_ui_lifetime.gd
+run_perf test_ui_bounds.gd
 run_perf test_capture_hooks.gd
 run_perf test_title_routes.gd
 run_perf test_theme_updates.gd
