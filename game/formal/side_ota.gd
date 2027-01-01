@@ -591,9 +591,13 @@ func _read_slot(state: Dictionary, scene: String, index: int) -> Dictionary:
 		return state
 	if nibble >= bits.length():
 		bits += "0".repeat(nibble + 1 - bits.length())
-	var updated := state.duplicate(true)
-	var next_profile: Dictionary = updated.get_or_add("profile", {})
-	var next_read: Dictionary = next_profile.get_or_add("side_ota_read_slots", {})
+	# Only this branch of the host's private state changes. The Session
+	# still makes a detached copy of the whole plan when it adopts it.
+	var updated := state.duplicate()
+	var next_profile := profile.duplicate()
+	var next_read := reads.duplicate()
+	updated["profile"] = next_profile
+	next_profile["side_ota_read_slots"] = next_read
 	next_read[scene] = bits.left(nibble) + HEX_BITS.substr(value | bit, 1) + bits.substr(nibble + 1)
 	next_profile["side_ota_read_count"] = int(profile.get("side_ota_read_count", 0)) + 1
 	return updated

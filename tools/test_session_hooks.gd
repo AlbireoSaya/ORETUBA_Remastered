@@ -1,0 +1,136 @@
+extends SceneTree
+## Use beta1 story data only. No presentation, media playback or save files.
+const Paths := preload("res://formal/data_paths.gd")
+const Menu := preload("res://formal/cleared_chapter_select.gd")
+const Session := preload("res://formal/session.gd")
+const Rating := preload("res://formal/age_rating.gd")
+const Gallery := preload("res://formal/otv_cg_capabilities.gd")
+const CHAPTER := "OTA:31_1"
+
+var _session := Session.new()
+var _added := 0
+
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+
+func _run() -> void:
+	var ok := _session._prepare() and _session._hosts.size() == 2
+	ok = ok and _guards() and _check_ota_hooks() and _advance_lines() and _profiles()
+	print("Session hooks and profile ownership ", "PASS" if ok else "FAIL")
+	quit(0 if ok else 1)
+
+
+func _guards() -> bool:
+	var main := _session._ot_host
+	var side := _session._side_host
+	var other := RefCounted.new()
+	for hook in [&"before_step", &"after_line"]:
+		for source in ["OTR", "OTV", "NP", "OTA"]:
+			var ref := {"source": source, "scene": "unit", "step": "line-1"}
+			var step := {"id": ref.step}
+			if not _session._skip_empty_hook(main, hook, ref, step) \
+					or _session._skip_empty_hook(side, hook, ref, step) != (source != "OTA") \
+					or _session._skip_empty_hook(other, hook, ref, step) \
+					or _session._skip_empty_hook(main, hook, ref, {}) \
+					or _session._skip_empty_hook(side, &"resolve", ref, step):
+				return false
+		for scene in Session._CROSSOVER_SCENES:
+			if _session._skip_empty_hook(main, hook, {"source": "OTR", "scene": scene}, {"id": "line-1"}):
+				return false
+		for scene: String in Session._MENU_LINES:
+			if _session._skip_empty_hook(main, hook, {"source": "OT", "scene": scene}, {"id": Session._MENU_LINES[scene]}):
+				return false
+	return not _session._skip_empty_hook(side, &"before_step", {"source": "OTA", "scene": "gallery"}, {"id": "blocked-exit"})
+
+
+func _check_ota_hooks() -> bool:
+	# Execute both pinned hosts directly for every elided call. No outcome
+	# may be lost, including at the compiled native choice boundary.
+	var checked := 0
+	var lines := 0
+	var state := {"ot": {"parent": {}}, "otr": {}, "profile": {}}
+	for scene: String in Session.OTACompiled._scenes:
+		var doc: Dictionary = _session._store.load_scene("OTA", scene)
+		if doc.is_empty():
+			return false
+		for step: Dictionary in doc.steps:
+			var ref := {"source": "OTA", "scene": scene, "step": step.id}
+			var line: bool = step.get("kind") == "line"
+			if line:
+				lines += 1
+			for hook in [&"before_step", &"after_line"]:
+				if hook == &"after_line" and not line:
+					continue
+				for host: Object in _session._hosts:
+					if not _session._skip_empty_hook(host, hook, ref, step):
+						continue
+					var result: Dictionary = host.call(hook, ref, step, state, "epoch", "1")
+					if result.get("kind") != "unhandled":
+						printerr("Lost ", hook, " at ", ref, " result ", result.get("kind"))
+						return false
+					checked += 1
+	print("OTA hooks checked ", checked, " lines ", lines)
+	return checked == 128093 and lines == 18007
+
+
+func _advance_lines() -> bool:
+	var menu := Menu.new()
+	var rating := Rating.new()
+	if not menu.configure(Paths.flow_dir(), Paths.root().path_join("prelude-chapters")) \
+			or not rating.configure(Paths.root()) or rating.chapter_locked(CHAPTER):
+		return false
+	var mark: Dictionary = menu.selection(CHAPTER, null, {}).get("bookmark", {})
+	if mark.is_empty() or not rating.protected_interval(mark.runtime.reference).is_empty():
+		return false
+	_session.set_age_rating(rating, true)
+	_session.ota_line_read_added.connect(func() -> void: _added += 1)
+	_session.load_profile({"np_r10_page_read": {"keep": true}})
+	var saved := var_to_bytes(mark)
+	for visit in 2:
+		var event := _session.restore(mark.runtime, true)
+		for i in 4:
+			if event.get("kind") != "line" or not event.has("ota_source_line") \
+					or event.ota_source_line.was_read != (visit == 1):
+				return false
+			var prior: Dictionary = _session._state.profile
+			var bytes := var_to_bytes(prior)
+			var pc: int = event.ota_source_line.wait_pc
+			if _session.advance({"ota_wait_pc": pc + 1, "confirmed": true}) != event:
+				return false
+			event = _session.advance({"ota_wait_pc": pc, "confirmed": true}, true)
+			if bytes != var_to_bytes(prior) or _added != (i + 1 if visit == 0 else 4):
+				return false
+		if event.get("kind") != "action" or _session.profile().get("side_ota_read_count") != 4:
+			return false
+	return var_to_bytes(mark) == saved and _session.profile().np_r10_page_read == {"keep": true}
+
+
+func _profiles() -> bool:
+	var session := Session.new()
+	session._cg_writes._flags = {"pinned": true}
+	session._otv_cg_caps = Gallery.new()
+	session._otv_cg_caps._flags = {"pinned": true}
+	var old := {"ot_flags": {"pinned": 1, "other": 1}, "otv_cg_flags": {"pinned": 1},
+			"left": [{"nested": [1]}], "right": [0]}
+	var incoming := {"ot_flags": {"pinned": 0, "other": 0}, "otv_cg_flags": {"pinned": 0}, "right": [2]}
+	var sealed := var_to_bytes([old, incoming])
+	session._profile = old
+	session._state = {"profile": incoming}
+	var merged := session.profile()
+	if merged.ot_flags != {"pinned": 1, "other": 0} or merged.otv_cg_flags != {"pinned": 1} \
+			or merged.right != [2] or merged.left != old.left:
+		return false
+	merged.left[0].nested.append(3)
+	merged.right.clear()
+	if session._profile.left != old.left or session._profile.right != incoming.right:
+		return false
+	session._profile.left[0].nested.clear()
+	session._profile.right.clear()
+	session._profile.ot_flags.clear()
+	session._profile.otv_cg_flags.clear()
+	if var_to_bytes([old, incoming]) != sealed:
+		return false
+	session.load_profile(incoming)
+	return session.profile() == incoming

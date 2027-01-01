@@ -41,7 +41,7 @@ func apply(location:Dictionary,action:Dictionary,receipt:Dictionary,admission:Di
  var out:=profile.duplicate(true);var flags:Dictionary=old.duplicate(true);flags[key]=1;out[KEY]=flags
  return {"ok":true,"profile":out,"flag":int(p.flag),"before":int(before),"after":1,"changed":before!=1,"grade":"target_profile_projection_exact_source_flag_id"}
 func merge_profile(current:Dictionary,incoming:Dictionary)->Dictionary:
- var out:=current.duplicate(true);out.merge(incoming.duplicate(true),true)
+ var out:=current.merged(incoming,true).duplicate(true)
  var old:Variant=current.get(KEY,{})
  if not old is Dictionary:return out
  var now:Variant=out.get(KEY,{})

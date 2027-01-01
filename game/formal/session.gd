@@ -2026,9 +2026,16 @@ func _sync_profile() -> void:
 	if _replay_active() or _event.get("kind")=="gallery":return
 	var runtime_profile: Variant = _state.get("profile")
 	if runtime_profile is Dictionary:
-		var previous_profile:=_profile.duplicate(true)
-		_profile = _cg_writes.merge_profile(_profile,runtime_profile)
-		if _otv_cg_caps!=null:_profile=_otv_cg_caps.merge_profile(previous_profile,_profile)
+		_merge_profile(runtime_profile)
+
+
+func _merge_profile(incoming: Dictionary) -> void:
+	# Both mergers return detached progress. Retain the previous profile
+	# for the optional OTV flag check without copying it on every line.
+	var previous := _profile
+	_profile = _cg_writes.merge_profile(previous, incoming)
+	if _otv_cg_caps != null:
+		_profile = _otv_cg_caps.merge_profile(previous, _profile)
 
 
 func _rebase(value: Variant, old_epoch: String) -> Variant:
@@ -3715,9 +3722,7 @@ func _commit_profile(plan: Dictionary) -> void:
 	if _replay_active():return
 	_sync_profile()
 	if plan.get("profile") is Dictionary:
-		var previous_profile:=_profile.duplicate(true)
-		_profile = _cg_writes.merge_profile(_profile,plan["profile"])
-		if _otv_cg_caps!=null:_profile=_otv_cg_caps.merge_profile(previous_profile,_profile)
+		_merge_profile(plan["profile"])
 		_state["profile"] = _profile.duplicate(true)
 
 
@@ -4821,21 +4826,31 @@ func _outgoing_pulse(edge: Dictionary) -> Array:
 const _MENU_LINES:={"s01_12b.sob":"line-534","s01_13b.sob":"line-694"}
 const _CROSSOVER_SCENES:=["s03_23a.sob","s03_23a.tob","s03_24.tob","s03c_01d.sob","s03c_01d2.tob","s03c_04b.sob"]
 
-func _skip_empty_hook(host:Object,method:StringName,ref:Dictionary,step:Dictionary)->bool:
-	if method!=&"before_step" and method!=&"after_line":return false
-	var source:Variant=ref.get("source")
-	if not source is String or source.is_empty():return false
-	var program:Script=host.get_script()
-	if program==null:return false
-	var scene:Variant=ref.get("scene")
-	var id:Variant=step.get("id")
-	if not scene is String or scene.is_empty() or not id is String or id.is_empty():return false
-	if host==_side_host and program.resource_path==SIDE_HOST_PATH:
-		return source in ["OT","OTR","OTV"]
-	if source!="OT" or host!=_ot_host or program.resource_path not in [OT_HOST_PATH,OT_OPENING_HOST_PATH]:
+func _skip_empty_hook(host: Object, method: StringName, ref: Dictionary, step: Dictionary) -> bool:
+	if method != &"before_step" and method != &"after_line":
 		return false
-	if scene in _CROSSOVER_SCENES:return false
-	return _MENU_LINES.get(scene,"")!=id
+	var source: Variant = ref.get("source")
+	var scene: Variant = ref.get("scene")
+	var id: Variant = step.get("id")
+	if not source is String or not scene is String or scene.is_empty() or not id is String or id.is_empty():
+		return false
+	var program: Script = host.get_script()
+	if program == null:
+		return false
+	if host == _side_host and program.resource_path == SIDE_HOST_PATH:
+		if source == "OTA":
+			# Compiled scenes have no legacy pre-step hooks. Keep the
+			# gallery and original route 13 choice, and every read receipt.
+			return method == &"before_step" and OTACompiled.owns(ref) \
+				and scene not in ["gallery", OTARoute13Choice.SCENE]
+		return source in ["OT", "OTR", "OTV", "NP"]
+	if host != _ot_host or program.resource_path not in [OT_HOST_PATH, OT_OPENING_HOST_PATH]:
+		return false
+	if scene in _CROSSOVER_SCENES:
+		return false
+	if source == "OT":
+		return _MENU_LINES.get(scene, "") != id
+	return source in ["OTR", "OTV", "OTA", "NP"]
 
 
 # Own at most one pending reviewed scene, private to this Session.

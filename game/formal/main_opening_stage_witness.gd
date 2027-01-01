@@ -19,10 +19,10 @@ const DATA_ROOT_ARGUMENT := "--formal-data-root="
 const DATA_DIRECTORY := "formal_data"
 # Each identity is SHA-256 of newline-joined entries, without a final newline.
 # Data entries use the sha256sum format with a root-relative path.
-# Requalified after the OTR 20a resume fix. The seven configure paths still
-# read the same 199 inputs and produce the original stage and audio data.
-const SOURCE_VALIDATORS_SHA256 := "62b9d4df10d8dd5779b964e76ef6f0a3b67320eaf3b854d21026080f31fdb9f8"
-const EDITOR_VALIDATORS_SHA256 := "4a81066063d5929410e02862fae1fadf3bb6c75d8d6ede54c58af0602e55c423"
+# Requalified after the OTR 20a resume and profile merge changes. The seven
+# configure paths read the same 199 inputs and produce the original data.
+const SOURCE_VALIDATORS_SHA256 := "d16db68c22afcc1354b7aff1e43e3171c842778529cc0de1280a8177c9222ff2"
+const EDITOR_VALIDATORS_SHA256 := "a6df0dfa72b4feef612c1120c73e71e97562b8c6b80379a7d98cf7014d672fa9"
 const EXPORTED_VALIDATORS_SHA256 := "0ad7a84d7eeaffc787255462b44ea9056cd905165391cff67138f2c25669739f"
 const TABLES_SHA256 := "373974d6595a4aa78ec78ed07f10c8d264813f2853152bdd47890eb1c01f995d"
 const SCENES_AND_DONORS_SHA256 := "b08f8947c91c44022daefeb6fb1481d56d8f4f4ed6e090f90fc64349cf494895"
