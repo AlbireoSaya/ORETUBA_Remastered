@@ -28,6 +28,19 @@
 
 代价是可保留至多 32 条校验记录，其中正文缓冲区单条上限 2 MiB，合计上限 16 MiB。两代测试中 Godot 静态内存计数增加约 15.9 MiB。每次仍重开文件，核对文件头和完整正文。刚写完的字节不能证明旧存档转换或历史解码成功，首次读取仍需通过解析。缓冲区被淘汰或文件超限时重新计算摘要。
 
+### 确认台词并写入历史
+
+[逐句基准](../tools/bench_session.gd) 使用 `--with-history` 对照主线和 `2ca8e979`。从普通篇章 `OTA:31_1` 的书签恢复，连续 4 次生成可回跳快照、写入历史并确认推进。每进程重复 5 组取中位数，再取 10 个进程的中位数。表内为每句平均毫秒数，写历史是合计中的一步，两列分开统计。四档负载的合计用时均为 10/10 组更短。
+
+| 附加的 NP 已读标记数 | 写历史 | 快照、写历史及推进合计 |
+| ---: | ---: | ---: |
+| 0 | 1.78 → 0.60 | 5.70 → 2.03 |
+| 1,024 | 3.47 → 1.18 | 12.33 → 4.23 |
+| 4,096 | 14.26 → 3.33 | 55.22 → 12.86 |
+| 16,384 | 44.36 → 12.87 | 177.42 → 47.94 |
+
+每组结束后回读四个历史书签，核对各自的已读数量和其他篇章的记录，另校验后续事件和进度的合并摘要。附加标记为合成数据，最大一档用于压力测试。恢复起点、回读校验、磁盘存档、画面呈现和播放都不计时。
+
 ## 完整 beta1 数据的交付版对照
 
 对照使用前一版选章与分级修复包，箭头右侧为本次交付版。两组使用同一份包含 7,436 个文件的 beta1 运行目录。注入测试入口前，已核对两版 PCK 的摘要、Windows 原程序、DLL 和原始配置，并将 Linux 可执行文件、原生库和 PCK 与交付 ZIP 逐项比对。两端均使用带测试入口的临时 PCK，Windows 还会临时指定启动场景和用户目录。Linux 的计时跳过首次选目录和创建数据入口的过程。Linux 在同一套播放器上分别加载新旧脚本。对照版有一部分索引仅在 Windows 上启用，Linux 的差距也包括启用这些索引带来的收益。Windows 两版都使用这些索引，均运行原始 beta1 程序及其 DLL。Windows 环境为 Wine 10，未测原生 Windows。
@@ -366,8 +379,10 @@ run_perf test_log_filters.gd
 run_perf test_history_navigation.gd --stress-history-lookup
 run_perf test_history_cache.gd --stress-history-cache
 run_perf bench_history.gd --repeat-single-block
+run_perf bench_history.gd --export-blocks
 run_perf test_session_hooks.gd --stress-session-hooks
 run_perf bench_session.gd
+run_perf bench_session.gd --with-history
 run_perf test_slot_progress.gd --stress-slot-progress
 run_perf test_player_storage.gd --stress-player-storage
 run_perf bench_slots.gd
