@@ -40,7 +40,7 @@ func _start(id: String, tag: String) -> void:
 	var rows := []
 	for item: Variant in node.semantics.get("asset_uses", []):
 		rows.append(graph.material(int(item)))
-	var args := {"semantics":node.semantics, "resources":rows,
+	var args := {"semantics":node.semantics, "resources":rows, "source_state":{"ending_skip_input_gate":true},
 		"receipt_kind":node.semantics.get("presentation_receipt", {}).get("kind", "")}
 	replies[tag] = await stage.run(stage, ref, {"np_request":ticket, "args":args}, Callable())
 
@@ -137,6 +137,69 @@ func _pending_actor(id: String) -> void:
 		and stage._actor_nodes.has(slot) and stage._actor_nodes[slot].texture != null, scene + " submitted actor")
 
 
+func _press(key: Key, down: bool) -> void:
+	var event: Variant
+	if key == KEY_NONE:
+		event = InputEventMouseButton.new()
+		event.button_index = MOUSE_BUTTON_LEFT
+	else:
+		event = InputEventKey.new()
+		event.keycode = key
+	event.pressed = down
+	stage.source_input(event)
+
+
+func _interruption(id: String, interruption: String, button: Key) -> void:
+	stage.reset()
+	_start(id, "wait")
+	await process_frame
+	if Engine.get_process_frames() == stage._waiter.get("frame"):
+		await process_frame
+	var label := id + " " + interruption + " " + str(button)
+	_check(stage.owns_input(), label + " waiting")
+	_press(button, true)
+	_press(KEY_CTRL, true)
+	_check(not stage._held.is_empty() and not stage._ctrl_held.is_empty() and stage._held.values()[0].fresh,
+		label + " initial press")
+	match interruption:
+		"window":
+			stage.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_OUT)
+			stage.notification(Node.NOTIFICATION_WM_WINDOW_FOCUS_IN)
+		"focus":
+			stage.notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+			stage.notification(Node.NOTIFICATION_APPLICATION_FOCUS_IN)
+		"application":
+			stage.notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+			stage.notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+		"tree":
+			paused = true
+			paused = false
+		"menu":
+			stage.set_paused(true)
+			_press(KEY_CTRL, true)
+			stage.set_paused(false)
+		"reset":
+			stage.reset()
+			_start(id, "next")
+			await process_frame
+			_check(replies.has("wait") and not replies.wait.ok, label + " old request cancelled")
+			_check(stage._held.is_empty() and stage._ctrl_held.is_empty(), label + " discarded prior input")
+			_press(button, true)
+			_press(button, false)
+			await process_frame
+			_check(replies.get("next", {}).get("cause") == "input", label + " new request released")
+			return
+	_check(stage._ctrl_held.is_empty(), label + " no held skip")
+	_press(KEY_CTRL, false)
+	_press(button, false)
+	await process_frame
+	_check(stage.owns_input() and not replies.has("wait"), label + " old release ignored")
+	_press(button, true)
+	_press(button, false)
+	await process_frame
+	_check(replies.get("wait", {}).get("cause") == "input", label + " fresh confirm")
+
+
 func _run() -> void:
 	var catalog := Catalog.open(Paths.root())
 	if not graph.configure() or not catalog.error.is_empty():
@@ -146,10 +209,18 @@ func _run() -> void:
 	root.add_child(stage)
 	stage._media.configure(catalog)
 	stage.set_process(false)
+	var waits := 0
 	for scene: String in graph._index.scenes:
 		for step: Dictionary in graph.load_scene(scene).steps:
-			if step.np_node.get("semantics", {}).get("rule") == "eyecatch":
+			var rule: String = step.np_node.get("semantics", {}).get("rule", "")
+			if rule == "eyecatch":
 				await _eye(step.id)
+			if rule == "wait" or step.id == "end_oretuba/CODE/672":
+				waits += 1
+				for mode: String in ["window", "focus", "application", "tree", "menu", "reset"]:
+					for key in [KEY_ENTER, KEY_NONE]:
+						await _interruption(step.id, mode, key)
+	_check(waits == 20, "waits and end page")
 	_check(eyes == 29, "all original eye transitions")
 	await _open_eye()
 	await _pending_actor("a02_b0/CODE/248")

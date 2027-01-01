@@ -1235,7 +1235,7 @@ func source_input(event: InputEvent) -> bool:
 	if event is InputEventKey:
 		gesture = "key:%d:%s" % [event.device, event.physical_keycode if event.physical_keycode else event.keycode]
 		if event.keycode == KEY_CTRL or event.physical_keycode == KEY_CTRL:
-			if event.is_pressed() and not event.is_echo() and not _last_request.is_empty():
+			if event.is_pressed() and not event.is_echo() and not _last_request.is_empty() and _has_front_input():
 				_ctrl_held[gesture] = {"intent": "ctrl_held", "gesture": gesture}
 			elif not event.is_pressed():
 				_ctrl_held.erase(gesture)
@@ -1262,7 +1262,7 @@ func source_input(event: InputEvent) -> bool:
 	if not owned and not _held.has(gesture):
 		return false
 	if event.is_pressed():
-		if owned and not event.is_echo() and not _held.has(gesture):
+		if owned and not event.is_echo() and not _held.has(gesture) and _has_front_input():
 			_held[gesture] = {"request": _waiter.ticket.request, "intent": intent,
 				"fresh": Engine.get_process_frames() > int(_waiter.frame)}
 		return true
@@ -1335,13 +1335,14 @@ func _wait_input(ticket: Dictionary, duration: float, mode: String, args: Dictio
 		"gate_input": accepted.get("intent", "") in ["ctrl_held", "motion_confirm"]})
 
 
-func _roll_has_front_input() -> bool:
-	return not _paused and not _muted and (DisplayServer.get_name() == "headless" or get_window().has_focus())
+func _has_front_input() -> bool:
+	return not _paused and not _muted and is_inside_tree() and not get_tree().paused \
+		and (DisplayServer.get_name() == "headless" or get_window().has_focus())
 
 
 func _roll_can_accept_keyboard() -> bool:
 	# The current NP task owns the input scope after its first active update.
-	return _waiter.get("roll_gate", false) and _waiter.accepted.is_empty() and _roll_has_front_input() \
+	return _waiter.get("roll_gate", false) and _waiter.accepted.is_empty() and _has_front_input() \
 		and Engine.get_process_frames() > int(_waiter.frame)
 
 
@@ -1354,8 +1355,15 @@ func _accept_roll_ctrl_if_active() -> void:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
-		_ctrl_held.clear()
+	if what in [NOTIFICATION_WM_WINDOW_FOCUS_OUT, NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED] \
+			or (what == NOTIFICATION_PAUSED and is_inside_tree() and get_tree().paused):
+		_clear_held_input()
+
+
+func _clear_held_input() -> void:
+	# Preserve the script wait. A release after returning must have a new press.
+	_ctrl_held.clear()
+	_held.clear()
 
 
 func _ending_motion_timing(args: Dictionary) -> Dictionary:
@@ -1370,7 +1378,7 @@ func _motion_timing(args: Dictionary, duration: int) -> Dictionary:
 	var word32: int = int(source.get("endroll_input_word32", 1))
 	var mode_switch: int = int(source.get("endroll_modeswitch_c228", 0))
 	var instant_override: int = int(source.get("endroll_override_600", 0))
-	var fast_held := _roll_has_front_input() and not _ctrl_held.is_empty()
+	var fast_held := _has_front_input() and not _ctrl_held.is_empty()
 	var immediate := input_allowed and ((mode_switch == 0 and word32 == 0) or instant_override != 0 or fast_held)
 	return {"duration_ms": 0 if immediate else duration, "input_allowed": input_allowed,
 		"instant_by_held_ctrl": immediate and fast_held}
@@ -1872,6 +1880,7 @@ func reset() -> void:
 	_waiter = {}
 	_last_request = {}
 	_restored = false
+	_clear_held_input()
 	_clock_ms = 0.0
 	if _audio != null:
 		_audio.reset()
@@ -1893,7 +1902,6 @@ func reset() -> void:
 	_quake_state = {}
 	_credits = {}
 	_accepted_driver_cancel = {}
-	_ctrl_held.clear()
 	_event_background()
 	_background_image.texture = null
 	_background_image.material = null
@@ -1913,8 +1921,7 @@ func reset() -> void:
 func set_paused(paused: bool) -> void:
 	_paused = paused
 	if paused:
-		_ctrl_held.clear()
-		_held.clear()
+		_clear_held_input()
 	if _audio != null:
 		_audio.set_paused(paused)
 	if _credit_player != null:
