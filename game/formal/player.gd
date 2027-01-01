@@ -1385,8 +1385,12 @@ func _restore_prelude_flow(mark: Dictionary, replay_voice: bool) -> void:
 		_navigation.finish_restore(restored)
 
 
+func _prelude_checkpoint_locked(mark: Dictionary) -> bool:
+	return _all_ages and _age_rating.prelude_bookmark_locked(mark)
+
+
 func _restore_prelude_checkpoint(mark: Dictionary, replay_voice: bool, navigation: bool) -> bool:
-	if _all_ages and _age_rating.prelude_bookmark_locked(mark):
+	if _prelude_checkpoint_locked(mark):
 		return false
 	var identity: Variant = mark.get("identity")
 	if not identity is Dictionary or not identity.get("chapter_row") is int:
@@ -3254,6 +3258,8 @@ func _quick_load(quick_key: String) -> Dictionary:
 		var identity: Variant = payload.get("identity")
 		if not identity is Dictionary or not identity.get("chapter_row") is int:
 			return {"status": "failed", "message": "无法恢复前奏诗快速存档。"}
+		if _prelude_checkpoint_locked(payload):
+			return {"status": "denied", "message": AgeRating.SAVE_NOTE}
 		if _prelude_active() and _prelude_opening.current_chapter_row() == identity.chapter_row:
 			_motion_bridge.retire("restore")
 			if not _prelude_opening.restore_read_checkpoint(payload, false):
@@ -4875,6 +4881,7 @@ func _prelude_begin_options(entry: Dictionary) -> Dictionary:
 		"chapter_picker": _navigation.uses_chapter_directory() or "--prelude-six-chapter-candidate" in OS.get_cmdline_user_args()}
 	allowed["effects_enabled"] = _ota_effects_enabled
 	allowed["visual_reading_fast"] = Callable(self, "_prelude_visual_reading_fast")
+	allowed["checkpoint_locked"] = _prelude_checkpoint_locked
 	allowed["prelude_movie_run"] = Callable(self, "_run_prelude_movie_request")
 	if not entry.is_empty():
 		allowed["chapter_picker"] = true
